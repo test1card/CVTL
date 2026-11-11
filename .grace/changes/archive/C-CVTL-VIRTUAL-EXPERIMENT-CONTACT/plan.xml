@@ -1,0 +1,67 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VIRTUAL-EXPERIMENT-CONTACT>
+    <IntentSummary>Последовательно расширить конфигурируемый A1 на базе a51ba6303f8204c4369e777835ee87c1213a567f и выполнить непрерывный опыт с 300 К с температурным КТС и отдельной оценочной полосой. Сохранять независимый от M8 эталон и протокол проверки. Эмулировать профиль типичного последовательного чтения из сводки стенда RM-KP от 11.11.2026.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>.grace/changes/archive/C-CVTL-M9-HANDOFF/plan.xml</Value><Value>crates/cvtl-cli/examples/m8_a1_calibration.rs</Value><Value>M-CVTL-SIM</Value><Value>M-CVTL-CLI</Value><Value>M-CVTL-ANALYSIS</Value></MustExist>
+      <MustNotExist><Value>crates/cvtl-cli/examples/a1_virtual_experiment_nominal.rs</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>crates/cvtl-cli/examples/a1_virtual_experiment_nominal.rs</Value><Value>crates/cvtl-sim/src/a1/contact.rs</Value><Value>docs/VIRTUAL_EXPERIMENT.md</Value></MustExist>
+      <MustVerify><Module>M-CVTL-SIM</Module><Module>M-CVTL-CLI</Module><Module>M-CVTL-ANALYSIS</Module></MustVerify>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+      <MustPassCommand>
+        <Command budgetSeconds="4">cargo fmt --all -- --check</Command>
+        <Command budgetSeconds="58">cargo test --workspace --locked</Command>
+      </MustPassCommand>
+    </TargetAssertions>
+    <DurableScope>
+      <GraphAnchors><M-CVTL-SIM /><M-CVTL-CLI /><M-CVTL-ANALYSIS /></GraphAnchors>
+      <VerificationAnchors><V-M-CVTL-SIM /><V-M-CVTL-CLI /><V-M-CVTL-ANALYSIS /></VerificationAnchors>
+    </DurableScope>
+    <ObservedWriteScope>
+      <File>crates/cvtl-sim/src/a1.rs</File>
+      <File>crates/cvtl-sim/src/a1/contact.rs</File>
+      <File>crates/cvtl-sim/src/head.rs</File>
+      <File>crates/cvtl-sim/src/recording.rs</File>
+      <File>crates/cvtl-sim/src/keithley.rs</File>
+      <File>crates/cvtl-sim/src/lakeshore.rs</File>
+      <File>crates/cvtl-cli/examples/a1_virtual_experiment_nominal.rs</File>
+      <File>.grace/verification/main.xml</File>
+      <File>docs/STATUS.md</File>
+      <File>docs/VIRTUAL_EXPERIMENT.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001>
+        <Title>Расчёт и свидетельство теплового шага из 300 К</Title>
+        <DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Сначала аналитические тесты общей температуры 300 К, нулевого начального потока тела и проводника, начальных отводов 76,21 и 223,85 Вт, скоростей охлаждения двух ступеней и энергетических знаков при разделившихся температурах. Для тела взять OFHC RRR 100, 20 кг при scale 0,1, G=0,006 Вт/К, прежние C1/C2/Cf=10/20/5 Дж/К и G12=0,05 Вт/К. Опорный канал jacket фиксирован на 300 К. Рабочие температуры узлов остаются в пределах 4–300 К.</Criterion>
+          <Criterion>Сначала тесты расчёта КТС. Температура механики стыка Tj=(T_stage2+T_tf)/2. Для условных четырёх М4 взять 8,78 мм² на винт, эффективную длину винта 24 мм, медную длину 20 мм, номинальный диаметр площадки 73 мм, отношение жёсткостей пакета и винта 3 при 300 К и преднатяг 2500 Н на винт при 300 К, осадку 0. D=L_Cu(c_Cu−c_304), S=1/k_b+1/k_m, F=(F0 S(300)−D)/S(Tj). Усадки приведены к 300 К. Использовать компактную линейную таблицу D и S из NIST OFHC, 304 и Monograph 177 §6: E_Cu=137−0,000127T² ГПа, для E_304 условно удерживать E(293) в 293–300 К и E(5) ниже 5 К. Узлы таблицы 4,2; 20; 40; 57; 77; 100; 150; 200; 250; 293; 300 К. Проверить 2500 Н при старте, около 2351 Н при 4,2 К и явный отказ при потере прижима или выходе из диапазона.</Criterion>
+          <Criterion>Общая синтетическая форма f=k_OFHC,RRR100(Tj)/k(300) × sqrt(F/F0). Использовать её с истинным R300=2,70 К/Вт только в растении. G=f/R300, q=G(T_tf−T_stage2). Один расчёт q на левой границе даёт противоположные вклады и фактическое G для проверки явного шага. Сохранить истинные F, G, q и температуры обеих сторон в отдельной таблице. В снимке A1 v2 существующий слот связи содержит расчётное опорное 1/3 Вт/К при 300 К и помечен как оценочный. Истинная нормировка остаётся вне первичного архива и входов анализа. Существующие сценарии сохраняют фиксированный контакт.</Criterion>
+          <Criterion>Только в новом явном сценарии A1 Q1=1,6+0,27(T_stage1−30)+0,006(T_stage2−15) Вт и Q2=4+0,79(T_stage2−20)−0,005(T_stage1−30) Вт. Это гладкие условные зависимости на используемом участке. Добавить в stage2 постоянные 0,2 Вт и поток OFHC площадью 10⁻⁷ м² и длиной 0,2 м, вычитаемый у stage1. Применять их через существующую схему эффективных отводов. Эталон относится к gross Q1/Q2 до поправок и рассчитывается на левой границе того же шага, который использовал эти значения. Недопустимая мощность или область дают явную ошибку, значения не подрезаются.</Criterion>
+          <Criterion>Файловый RecordingLoop сохраняет действительный начальный снимок A1 v2 и известные притоки штатным форматом. Вне raw вернуть отдельную запись эталона с монотонными границами того же EnergyInterval, температурами и Q1/Q2, притоками и фактической энергией. Прежние профили и реплей остаются совместимы. Существующий loopback-допуск, защиты, atomic raw и подтверждение OFF используются через текущие пути.</Criterion>
+          <Criterion>В существующих эмуляторах только при явном включении задерживать ответ Keithley measure.iv() на 21 мс и каждый из шестнадцати ответов 218S RDGST/KRDG/SRDG на условные 10,3 мс. Снимать блокировку состояния до ожидания. Прежние конструкторы сохраняют нулевую добавку и прежние инъекции отказов. 16×10,3+2×21=206,8 мс. Это разложение на модельные компоненты, полученное из сводной медианы, без независимого замера всех 16 задержек.</Criterion>
+          <Criterion>Период 400 мс используется только новым A1: расписание, пропуск такта, первая dt регулятора и снимок согласованы. Последующие интервалы определяются фактическими монотонными отметками. Он даёт запас над исторической p95 372,5 мс и укладывается в предел M8 500 мс. Выбросы стенда и время применения мощности в этом прогоне не воспроизводятся.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>cargo test --locked -p cvtl-sim</Command></Verification>
+      </T-001>
+      <T-002>
+        <Title>Непрерывное захолаживание и сопоставление окон</Title>
+        <DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Сначала короткие тесты сравнения с заранее вычисленным взвешенным средним на неровной сетке. Ошибка эталона за допуском и разрыв интервалов дают отказ. Пример принимает явный новый каталог, использует штатные A1 v2, режимы обоих loopback-эмуляторов и 355 тактов на периоде 400 мс. Контролировать отсутствие пропусков, пригодный обмен, наличие положительной измеренной мощности, остановку с OFF и полную квитанцию. Раздельно сохранить измеренные на эмуляторах интервалы начала чтения A до конца сбора всех входов и до последнего подтверждения. Для каждого такта первый интервал не меньше заданных 206,8 мс, второй меньше периода 400 мс. Сохранить фактические медиану, p95 и максимум обеих метрик; 206,8 и 372,5 мс из сводки относятся к сбору входов, а не к команде или времени физического нагрева.</Criterion>
+          <Criterion>Через штатный реплей и M8 сохранить три отчёта анализа до сопоставления с отдельной таблицей эталона. Окна запрашивать от 3, 102 и 125 с от начала первого теплового интервала, каждое шириной 12 с. Сопоставление использует именно полные границы M8, взвешивает Q2 по фактическому времени, подтверждает число интервалов и отсутствие разрыва. Длительности не менее 10 с. Средняя T_stage2 выше 150 К в первом окне и ниже 35 К в двух остальных. Разность двух холодных эталонных средних не менее 0,05 Вт. Ошибка каждого окна не более 0,01 Вт. Вывести эталон, оценку и абсолютную и относительную ошибку.</Criterion>
+          <Criterion>Независимая расчётная нормировка R300=3,0 К/Вт, границы 2,25 и 3,75 К/Вт. Использовать ту же условную форму с наблюдаемыми, округлёнными температурами из проверенного raw, без данных истины. Для каждого из трёх значений R300 отдельно усреднить знаковый q по целым окнам M8 и только затем упорядочить края. В отдельном расчёте одного узла Q2_1node=Q2_M8−mean(P)+Cf·(Tf_end−Tf_start)/dt+mean(q_contact), что алгебраически равно одновузловому балансу. Границы и центр сохранить до сопоставления с эталоном; ширина ненулевая и охватывает истинный средний q и Q2 на трёх окнах. Проверить на тестах смену знака и нулевую разность температур, общую нормировку всего окна и независимость вычисления от истинной нормировки.</Criterion>
+          <Criterion>Хранить архив, таблицу истинной траектории, оценки без эталона и итоговый отчёт сравнения в каталоге свидетельств вне отслеживаемого дерева. Отметить профиль времени, условия test_only и полные результаты в STATUS и docs/VIRTUAL_EXPERIMENT.md. Зафиксировать размеры, хэши, команду, среду и источник временных данных instrument-delays.md SHA-256 94a0366e522c8886f249ae9ca0b29c25a6df8b7fc73d69dfc513968bedb9973d. Исходные стендовые трассы отсутствуют в предоставленном комплекте. Известные притоки и теплоёмкости синтетические, на тёплой части проводник считается квазистационарным. Пригодность стенда, форма хвоста, возраст преобразования и задержка применения мощности, эквивалентность, перенос на реальную головку и критерий памяти остаются непроверенными. Подтвердить fmt, build, clippy, workspace tests, target и final перед свежим Astra APPLY.</Criterion>
+        </AcceptanceCriteria>
+        <Verification>
+          <Command>cargo test --locked -p cvtl-cli --example a1_virtual_experiment_nominal</Command>
+          <Command>cargo run --release --locked -p cvtl-cli --example a1_virtual_experiment_nominal -- НОВЫЙ_ЛОКАЛЬНЫЙ_КАТАЛОГ</Command>
+          <Command>cargo build --workspace --locked</Command>
+          <Command>cargo clippy --workspace --all-targets --locked -- -D warnings</Command>
+        </Verification>
+      </T-002>
+    </ImplementationPlan>
+  </C-CVTL-VIRTUAL-EXPERIMENT-CONTACT>
+</GraceChangePlan>

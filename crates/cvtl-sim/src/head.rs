@@ -50,7 +50,7 @@ impl fmt::Display for HeadError {
             Self::Parameters => "Недопустимая теплоёмкость или проводимость модели головки",
             Self::Step => "Недопустимый шаг синтетической головки",
             Self::Power => "Мощность нагрева и величина отвода должны быть неотрицательными",
-            Self::Temperature => "Температура модели ниже 0 К или не конечна",
+            Self::Temperature => "Температура вышла за допустимый диапазон модели",
         })
     }
 }
@@ -99,7 +99,18 @@ impl SyntheticHead {
         heater: [Watts; 2],
         cooling: [Watts; 2],
     ) -> Result<(), HeadError> {
-        self.advance_inner(dt, heater, cooling, None)
+        self.advance_inner(dt, heater, cooling, None, None)
+            .map(|_| ())
+    }
+
+    pub(super) fn advance_with_contact(
+        &mut self,
+        dt: Seconds,
+        heater: [Watts; 2],
+        cooling: [Watts; 2],
+        conductance: WattsPerKelvin,
+    ) -> Result<Watts, HeadError> {
+        self.advance_inner(dt, heater, cooling, None, Some(conductance))
     }
 
     pub(super) fn advance_with_fixture(
@@ -116,7 +127,8 @@ impl SyntheticHead {
         if parasitic.get() < 0.0 {
             return Err(HeadError::Power);
         }
-        self.advance_inner(dt, heater, cooling, Some((capacity, parasitic)))
+        self.advance_inner(dt, heater, cooling, Some((capacity, parasitic)), None)
+            .map(|_| ())
     }
 
     fn advance_inner(
@@ -125,7 +137,8 @@ impl SyntheticHead {
         heater: [Watts; 2],
         cooling: [Watts; 2],
         fixture: Option<(JoulesPerKelvin, Watts)>,
-    ) -> Result<(), HeadError> {
+        contact: Option<WattsPerKelvin>,
+    ) -> Result<Watts, HeadError> {
         let p = self.parameters;
         let [c1, c2, cf] = [
             p.stage1_capacity.get(),
@@ -135,9 +148,10 @@ impl SyntheticHead {
                 .get(),
         ];
         let g12 = p.stage_link.get();
-        let gf2 = p.fixture_link.get();
+        let gf2 = contact.unwrap_or(p.fixture_link).get();
         let dt = dt.get();
-        if dt <= 0.0
+        if gf2 < 0.0
+            || dt <= 0.0
             || [g12, g12 + gf2, gf2]
                 .into_iter()
                 .zip([c1, c2, cf])
@@ -162,8 +176,16 @@ impl SyntheticHead {
             stage2: step(t.stage2, -cooling[1].get() + q12 + qf2, dt, c2)?,
             tf: step(t.tf, fixture_power, dt, cf)?,
         };
+        if contact.is_some()
+            && [next.stage1, next.stage2, next.tf]
+                .into_iter()
+                .any(|t| !(4.0..=300.0).contains(&t.get()))
+        {
+            return Err(HeadError::Temperature);
+        }
+        let contact_w = Watts::new(qf2).ok_or(HeadError::Power)?;
         self.temperatures = next;
-        Ok(())
+        Ok(contact_w)
     }
 }
 
@@ -171,4 +193,39 @@ fn step(temperature: Kelvin, power: f64, dt: f64, capacity: f64) -> Result<Kelvi
     Kelvin::new(temperature.get() + power * dt / capacity)
         .filter(|next| next.get() >= 0.0)
         .ok_or(HeadError::Temperature)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_contact_moves_signed_heat_and_guards_its_actual_conductance() {
+        let initial = HeadTemperatures {
+            stage1: Kelvin::new(50.0).unwrap(),
+            stage2: Kelvin::new(50.0).unwrap(),
+            tf: Kelvin::new(40.0).unwrap(),
+        };
+        let parameters = HeadParameters {
+            stage1_capacity: JoulesPerKelvin::new(10.0).unwrap(),
+            stage2_capacity: JoulesPerKelvin::new(20.0).unwrap(),
+            fixture_capacity: JoulesPerKelvin::new(5.0).unwrap(),
+            stage_link: WattsPerKelvin::new(0.05).unwrap(),
+            fixture_link: WattsPerKelvin::new(0.5).unwrap(),
+        };
+        let dt = Seconds::new(0.4).unwrap();
+        let zero = [Watts::new(0.0).unwrap(); 2];
+        let mut head = SyntheticHead::new(parameters, initial).unwrap();
+        assert_eq!(
+            head.advance_with_contact(dt, zero, zero, WattsPerKelvin::new(20.0).unwrap()),
+            Err(HeadError::Step)
+        );
+        assert_eq!(head.temperatures(), initial);
+        let q = head.advance_with_contact(dt, zero, zero, WattsPerKelvin::new(2.0).unwrap());
+        assert_eq!(q.unwrap().get(), -20.0);
+        let next = head.temperatures();
+        assert_eq!(next.stage2.get(), 49.6);
+        assert_eq!(next.tf.get(), 41.6);
+        assert_eq!(next.stage1, initial.stage1);
+    }
 }
