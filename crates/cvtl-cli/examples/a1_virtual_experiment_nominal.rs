@@ -13,11 +13,16 @@ use std::{
 
 use cvtl_analysis::m8::{Options, Report, WindowReport};
 use cvtl_cli::{analyze_archive, run_replay};
+use cvtl_core::units::Kelvin;
+use cvtl_physics::{
+    scenario::{BodySetup, BridgeSetup},
+    Bridge,
+};
 use cvtl_safety::{machine::OutputState, supervisor::OperatorAction};
 use cvtl_sim::{
     keithley::KeithleySimulator,
     lakeshore::LakeShoreSim,
-    recording::{A1Contact, A1Truth, RecordingLoop, COOLDOWN_PERIOD},
+    recording::{A1Contact, A1CooldownInput, A1Truth, RecordingLoop, COOLDOWN_PERIOD},
 };
 use cvtl_store::{
     record::{Correlation, Event, Inputs, Quality},
@@ -26,6 +31,7 @@ use cvtl_store::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -38,12 +44,24 @@ const STARTS_S: [f64; 3] = [3.0, 102.0, 125.0];
 const Q2_TOLERANCE_W: f64 = 0.01;
 const R300_K_PER_W: [f64; 3] = [2.25, 3.0, 3.75];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize)]
 struct Observation {
     begin_ns: u64,
     end_ns: u64,
-    left_k: [f64; 2],
-    right_fixture_k: f64,
+    left_k: [f64; 3],
+    right_k: [f64; 3],
+    heater_energy_j: [f64; 2],
+    body_end_k: f64,
+}
+
+#[derive(Serialize)]
+struct ProjectedObservation {
+    #[serde(flatten)]
+    observation: Observation,
+    wire_w: f64,
+    wire_dleft_w_per_k: [f64; 2],
+    contact_scaled_k: f64,
+    contact_scaled_dleft: [f64; 2],
 }
 
 #[derive(Serialize)]
@@ -98,24 +116,35 @@ fn main() -> Result<()> {
     let root = args
         .next()
         .ok_or("Укажите новый локальный каталог результата")?;
-    if args.next().is_some() {
-        return Err("Нужен один новый локальный каталог результата".into());
-    }
+    let condition = match (args.next(), args.next(), args.next()) {
+        (None, None, None) => A1CooldownInput::NOMINAL,
+        (Some(mass), Some(heat), None) => {
+            let number = |arg: std::ffi::OsString| {
+                arg.to_str()
+                    .and_then(|arg| arg.parse::<f64>().ok())
+                    .ok_or("Укажите численные массу в кг и приток в Вт")
+            };
+            A1CooldownInput::series(number(mass)?, number(heat)?)?
+        }
+        _ => return Err("Укажите новый локальный каталог и, для серии, массу и приток".into()),
+    };
     fs::create_dir(&root)?;
     let root = fs::canonicalize(root)?;
     let archive = root.join(RUN);
-    let run = record(&archive)?;
+    let run = record(&archive, condition)?;
     let (replay, status) = run_replay(&archive)?;
     let replay: Value = serde_json::from_str(&replay)?;
     write_json(&root.join("replay.json"), &replay)?;
     if status != ExitCode::SUCCESS || replay["replayed_ticks"] != TICKS {
         return Err("Реплей не подтвердил все такты".into());
     }
-    let observed = read_observations(&archive, &run.receipt)?;
+    let (observed, raw_sha256) = read_observations(&archive, &run.receipt)?;
     let contact = A1Contact::new()?;
     let snapshot: yaml_serde::Value =
         yaml_serde::from_reader(File::open(archive.join("config.snapshot.yaml"))?)?;
-    let capacity = snapshot["test_only"]["a1"]["head_capacity_j_per_k"][2]
+    let a1 = &snapshot["test_only"]["a1"];
+    write_observations(&root, &archive, a1, &observed, &raw_sha256, &contact)?;
+    let capacity = a1["head_capacity_j_per_k"][2]
         .as_f64()
         .filter(|capacity| capacity.is_finite() && *capacity > 0.0)
         .ok_or("Нет положительной теплоёмкости насадки в архиве")?;
@@ -144,7 +173,7 @@ fn main() -> Result<()> {
         let first = &rows[0];
         let last = rows.last().unwrap();
         let dt = seconds(last.end_ns - first.begin_ns);
-        let fixture_storage = capacity * (last.right_fixture_k - first.left_k[1]) / dt;
+        let fixture_storage = capacity * (last.right_k[2] - first.left_k[2]) / dt;
         let single_node = flow.shifted(q2 - window.mean_heater_w + fixture_storage);
         estimates.push(WindowEstimate {
             requested_start_s: start,
@@ -184,12 +213,18 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn record(archive: &Path) -> Result<Run> {
+fn record(archive: &Path, condition: A1CooldownInput) -> Result<Run> {
     let source = KeithleySimulator::start_with_iv_delay(IV_DELAY)?;
     let thermometer = LakeShoreSim::spawn_with_query_delay(TEMPERATURE_QUERY_DELAY)?;
     let epoch = Instant::now();
-    let mut owner =
-        RecordingLoop::new_a1_cooldown(&source, &thermometer, RUN, archive.into(), epoch)?;
+    let mut owner = RecordingLoop::new_a1_cooldown_with_input(
+        &source,
+        &thermometer,
+        RUN,
+        archive.into(),
+        epoch,
+        condition,
+    )?;
     loop {
         let status = owner.poll();
         if let Some(failure) = status.failure {
@@ -278,14 +313,15 @@ fn quantiles(values: &mut [Duration]) -> Value {
     json!({"p50": at(50), "p95": at(95), "max": at(100)})
 }
 
-fn read_observations(archive: &Path, receipt: &Completed) -> Result<Vec<Observation>> {
+fn read_observations(archive: &Path, receipt: &Completed) -> Result<(Vec<Observation>, String)> {
+    let raw = fs::read(archive.join("raw.ndjson.zst"))?;
     let mut previous = None;
     let mut rows = Vec::with_capacity(TICKS as usize);
-    let recovered = recover(File::open(archive.join("raw.ndjson.zst"))?, |row| {
+    let recovered = recover(raw.as_slice(), |row| {
         let Event::Inputs { frame } = row.event else {
             return;
         };
-        let current = observed_pair(&frame);
+        let current = observed_temperatures(&frame);
         if let Correlation::Tick(_) = row.correlation {
             if let Some(interval) = observation(&frame, previous, current) {
                 rows.push(interval);
@@ -305,22 +341,28 @@ fn read_observations(archive: &Path, receipt: &Completed) -> Result<Vec<Observat
     {
         return Err("Raw не подтверждает непрерывный ряд тепловых интервалов".into());
     }
-    Ok(rows)
+    Ok((rows, format!("{:x}", Sha256::digest(raw))))
 }
 
-fn observed_pair(frame: &Inputs<'_>) -> Option<([f64; 2], u64)> {
-    let [_, stage2, fixture, _] = frame.temperatures;
-    (stage2.quality == Quality::Measured && fixture.quality == Quality::Measured).then_some(())?;
+fn observed_temperatures(frame: &Inputs<'_>) -> Option<([f64; 3], u64)> {
+    let measured = frame.temperatures.map(|sample| {
+        sample
+            .temperature_k
+            .filter(|_| sample.quality == Quality::Measured)
+    });
+    let [Some(stage1), Some(stage2), Some(fixture), _] = measured else {
+        return None;
+    };
     Some((
-        [stage2.temperature_k?, fixture.temperature_k?],
-        fixture.read_started_ns?,
+        [stage1, stage2, fixture],
+        frame.temperatures[2].read_started_ns?,
     ))
 }
 
 fn observation(
     frame: &Inputs<'_>,
-    previous: Option<([f64; 2], u64)>,
-    current: Option<([f64; 2], u64)>,
+    previous: Option<([f64; 3], u64)>,
+    current: Option<([f64; 3], u64)>,
 ) -> Option<Observation> {
     let (left_k, held_at_ns) = previous?;
     let step = frame.a1_step_v1?;
@@ -329,8 +371,105 @@ fn observation(
         begin_ns: end_ns.checked_sub(step.interval_ns)?,
         end_ns,
         left_k,
-        right_fixture_k: current?.0[1],
+        right_k: current?.0,
+        heater_energy_j: step.heater_energy_j,
+        body_end_k: step.body_temperature_k,
     })
+}
+
+fn write_observations(
+    root: &Path,
+    archive: &Path,
+    a1: &yaml_serde::Value,
+    observed: &[Observation],
+    raw_sha256: &str,
+    contact: &A1Contact,
+) -> Result<()> {
+    let setup: BodySetup = yaml_serde::from_value(a1["setup"].clone())?;
+    let wire: BridgeSetup = yaml_serde::from_value(a1["m8"]["wire"].clone())?;
+    let catalog = fs::read_to_string(archive.join("references/nist_csv"))?;
+    let wire = wire.build(&catalog)?;
+    let other_w = a1["m8"]["other_w"]
+        .as_f64()
+        .ok_or("Нет известного притока в архиве")?;
+    let capacities: [f64; 3] = yaml_serde::from_value(a1["head_capacity_j_per_k"].clone())?;
+    let stage_link = a1["head_links_w_per_k"][0]
+        .as_f64()
+        .ok_or("Нет связи ступеней в архиве")?;
+    let rows = observed
+        .iter()
+        .map(|&observation| {
+            let (wire_w, wire_dleft_w_per_k) = wire_terms(&wire, observation.left_k)?;
+            let (contact_scaled_k, contact_scaled_dleft) =
+                contact_terms(contact, observation.left_k)?;
+            Ok(ProjectedObservation {
+                observation,
+                wire_w,
+                wire_dleft_w_per_k,
+                contact_scaled_k,
+                contact_scaled_dleft,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    write_json(
+        &root.join("observations.json"),
+        &json!({
+            "schema_version": 1,
+            "raw_sha256": raw_sha256,
+            "mass_kg": setup.mass_kg,
+            "scale": setup.scale,
+            "other_w": other_w,
+            "head_capacity_j_per_k": capacities,
+            "stage_link_w_per_k": stage_link,
+            "initial_body_k": setup.temperature_k,
+            "rows": rows,
+        }),
+    )
+}
+
+fn wire_terms(bridge: &Bridge, [stage1, stage2, _]: [f64; 3]) -> Result<(f64, [f64; 2])> {
+    let Bridge::Conductor {
+        conductivity,
+        area,
+        length,
+    } = bridge
+    else {
+        return Err("В архиве нужен проводник между ступенями".into());
+    };
+    let stage1 = Kelvin::new(stage1).ok_or("Недопустимая температура stage1")?;
+    let stage2 = Kelvin::new(stage2).ok_or("Недопустимая температура stage2")?;
+    let a_over_l = area.get() / length.get();
+    let derivative = |temperature| {
+        conductivity
+            .value(temperature)
+            .map(|k| a_over_l * k.get())
+            .map_err(|error| format!("Нет теплопроводности провода: {error:?}"))
+    };
+    let flow = bridge.flow(stage1, stage2)?.get();
+    Ok((flow, [derivative(stage1)?, -derivative(stage2)?]))
+}
+
+fn contact_terms(contact: &A1Contact, [_, stage2, fixture]: [f64; 3]) -> Result<(f64, [f64; 2])> {
+    let scaled = |pair| scaled_contact(contact, pair);
+    let base = [stage2, fixture];
+    let value = scaled(base)?;
+    let mut derivatives = [0.0; 2];
+    for (index, derivative) in derivatives.iter_mut().enumerate() {
+        let mut lower = base;
+        let mut upper = base;
+        // The contact fit requires the midpoint to stay at or above 4.2 K.
+        lower[index] = (base[index] - 0.001).max(4.0).max(8.4 - base[1 - index]);
+        upper[index] = (base[index] + 0.001).min(300.0);
+        *derivative = (scaled(upper)? - scaled(lower)?) / (upper[index] - lower[index]);
+    }
+    Ok((value, derivatives))
+}
+
+fn scaled_contact(
+    contact: &A1Contact,
+    [stage2, fixture]: [f64; 2],
+) -> std::result::Result<f64, String> {
+    Ok(contact.shape(stage2, fixture)? * (fixture - stage2))
 }
 
 fn window_rows<'a>(rows: &'a [Observation], window: &WindowReport) -> Result<&'a [Observation]> {
@@ -354,9 +493,9 @@ fn contact_band(rows: &[Observation], contact: &A1Contact) -> Result<ContactBand
     let scaled = rows
         .iter()
         .map(|row| {
-            let [stage2, fixture] = row.left_k;
-            let shape = contact.shape(stage2, fixture)?;
-            Ok((row.begin_ns, row.end_ns, shape * (fixture - stage2)))
+            let [_, stage2, fixture] = row.left_k;
+            let scaled = scaled_contact(contact, [stage2, fixture])?;
+            Ok((row.begin_ns, row.end_ns, scaled))
         })
         .collect::<std::result::Result<Vec<_>, String>>()?;
     let mean = weighted_mean(rows[0].begin_ns, rows.last().unwrap().end_ns, scaled)?;
@@ -485,6 +624,45 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_preserves_wire_integral_and_signed_derivatives() {
+        let wire = cvtl_physics::scenario::BridgeSetup::Conductor {
+            material: "ofhc_rrr100".into(),
+            area_m2: 1e-7,
+            length_m: 0.2,
+        }
+        .build(include_str!("../../../data/materials/nist.csv"))
+        .unwrap();
+        let left = [90.0, 40.0, 55.0];
+        let (flow, derivatives) = wire_terms(&wire, left).unwrap();
+        assert!(flow > 0.0);
+        for (index, slope) in derivatives.into_iter().enumerate() {
+            let h = 0.001;
+            let mut lower = left;
+            let mut upper = left;
+            lower[index] -= h;
+            upper[index] += h;
+            let a = wire_terms(&wire, lower).unwrap().0;
+            let b = wire_terms(&wire, upper).unwrap().0;
+            assert!((slope - (b - a) / (2.0 * h)).abs() < 1e-8);
+        }
+        assert!(derivatives[0] > 0.0);
+        assert!(derivatives[1] < 0.0);
+    }
+
+    #[test]
+    fn contact_projection_has_one_sided_derivatives_at_300_k() {
+        let contact = A1Contact::new().unwrap();
+        let (value, [stage2, fixture]) = contact_terms(&contact, [300.0; 3]).unwrap();
+        assert_eq!(value, 0.0);
+        assert!((stage2 + 1.0).abs() < 1e-5);
+        assert!((fixture - 1.0).abs() < 1e-5);
+        let (warm_fixture, _) = contact_terms(&contact, [100.0, 40.0, 60.0]).unwrap();
+        let (cold_fixture, _) = contact_terms(&contact, [100.0, 60.0, 40.0]).unwrap();
+        assert!(warm_fixture > 0.0);
+        assert_eq!(warm_fixture, -cold_fixture);
+    }
 
     #[test]
     fn weighting_uses_complete_unequal_intervals_and_rejects_gaps() {

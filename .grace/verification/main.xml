@@ -22,12 +22,14 @@
       <Command>cargo test --locked -p cvtl-physics</Command>
       <Scenario>Остывание одноузлового тела, тепловые мосты и потоки по проводке.</Scenario>
       <TestFiles>
+        <File>crates/cvtl-physics/src/lib.rs</File>
         <File>crates/cvtl-physics/tests/physical_references.rs</File>
         <File>crates/cvtl-physics/tests/scenario.rs</File>
         <File>crates/cvtl-physics/tests/wire_references.rs</File>
       </TestFiles>
       <TraceAssertion>Аналитические эталоны проверяют потоки и энергобаланс, включая dH_event.</TraceAssertion>
       <TraceAssertion>Четыре типа мостов сравниваются с действующей моделью. Совместная смена массы и scale сохраняет температуру и вычисляет один знаковый dH_event.</TraceAssertion>
+      <TraceAssertion>Точный максимум полной энтальпии OFHC при 1,65 кг возвращает 300 К. Соседние значения по обе стороны границы и атомарность отказа проверяются без численного допуска.</TraceAssertion>
     </V-M-CVTL-PHYSICS>
     <V-M-CVTL-ENVELOPE>
       <Command>cargo test --locked -p cvtl-envelope</Command>
@@ -118,13 +120,16 @@
     <V-M-CVTL-ANALYSIS>
       <Command>cargo test --locked -p cvtl-analysis --test stage_i</Command>
       <Command>cargo test --locked -p cvtl-analysis --test m8</Command>
+      <Command>python3 -m unittest discover -s tools/virtual_experiment</Command>
       <Scenario>Импорт фактической транскрипции ТЗ, проверка строк и проекция штатных опор.</Scenario>
       <TestFiles>
         <File>crates/cvtl-analysis/tests/stage_i.rs</File>
         <File>crates/cvtl-analysis/tests/m8.rs</File>
+        <File>tools/virtual_experiment/test_analysis.py</File>
       </TestFiles>
       <TraceAssertion>Ступени сопоставляются явно, неизвестный ток остаётся неизвестным, производный CSV совпадает с опорами 1–6.</TraceAssertion>
       <TraceAssertion>Энергетический баланс, наклоны на неравномерных временах и неопределённость сверяются с аналитикой. Парная оценка требует различимости, скрытый приток оставляет Q2 неопределённым.</TraceAssertion>
+      <TraceAssertion>В виртуальной серии холодный баланс сохраняет два аналитических вырождения. Проверяются SVD, гауссовское обновление, ковариация смежных окон и удержанный прогноз. Повторные синтетические реализации выявляют некалиброванные интервалы совместной инверсии при шумной матрице.</TraceAssertion>
     </V-M-CVTL-ANALYSIS>
     <V-M-CVTL-DAEMON>
       <Command>cargo run --locked -p cvtl-daemon -- config/simulator.yaml</Command>
@@ -176,6 +181,7 @@
       <TraceAssertion>Четыре отдельные синтетические записи проверяют два известных уровня, дифференциальную пару и неизмеренный приток. Анализ воспроизводим, хэши архива совпадают.</TraceAssertion>
       <TraceAssertion>Release-пример M9 сверяет строки хоста с raw, проверяет целевые метрики §8.4, насыщение и четыре завершённых отказных прогона. При отказе writer сохраняются проверенный префикс и отдельное свидетельство обеих ветвей.</TraceAssertion>
       <TraceAssertion>Первый виртуальный опыт взвешивает полные интервалы, отклоняет неверный эталон и разрыв. Синтетический контакт сохраняет общую нормировку внутри окна. Прогон с 300 К сравнивает M8 и одноузловую оценку с отдельным эталоном после OFF и реплея.</TraceAssertion>
+      <TraceAssertion>Серия использует закрытые архивы A1, наблюдаемую проекцию полного raw, архивный каталог, хэш источника и отдельно сохранённую истину. Явные масса и приток не изменяют исходный номинальный вызов.</TraceAssertion>
       <TraceAssertion>Тесты разделяют численное округление пересчитанных тепловых полей и точную сверку удержанного tf, решений M4/M5 и команд. Реплей и оценка M8 сверяются на macOS и Ubuntu на одних архивных байтах.</TraceAssertion>
       <TraceAssertion>Экспорт записывает полный семантически проверенный ряд в согласованные CSV и Parquet. Префикс, квитанция и оценка M8 различаются. Повтор и сбой публикации сохраняют первичные файлы и связность HTML с набором.</TraceAssertion>
       <TraceAssertion>Файловые прогоны и реплей проверяют профиль мощности, удержание, оба порта тела, компенсацию, насыщение и OFF. CSV и Parquet выбирают схему по проверенному профилю и сохраняют разные значения потока и запроса.</TraceAssertion>

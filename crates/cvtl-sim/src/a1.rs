@@ -15,6 +15,7 @@
 //   A1Calibration - test-only applied heat and recorded boundary inputs
 //   A1OtherHeat - measured or concealed applied heat
 //   A1Truth - simulator-only interval reference kept outside raw
+//   A1CooldownInput - accepted synthetic cooldown conditions
 // END_MODULE_MAP
 use std::{fmt::Write, time::Duration};
 
@@ -51,8 +52,34 @@ pub(super) const HEAD_LINKS_W_PER_K: [f64; 2] = [0.05, 0.5];
 const PREVIEW_STEPS: u32 = 30;
 pub(super) const DEFAULT_REMOVAL_W: [f64; 2] = [2.0, 4.0];
 const COOLDOWN_K: f64 = 300.0;
-const COOLDOWN_OTHER_W: f64 = 0.2;
 const PLANT_CONTACT_K_PER_W: f64 = 2.70;
+
+/// Explicit test-only conditions for the existing 300 K cooldown.
+#[derive(Clone, Copy)]
+pub struct A1CooldownInput {
+    mass_kg: f64,
+    scale: f64,
+    other_w: f64,
+}
+
+impl A1CooldownInput {
+    pub const NOMINAL: Self = Self {
+        mass_kg: MASS_KG,
+        scale: INITIAL_SCALE,
+        other_w: 0.2,
+    };
+
+    pub fn series(mass_kg: f64, other_w: f64) -> Result<Self, String> {
+        if !(1.0..=100.0).contains(&mass_kg) || !(0.0..=0.4).contains(&other_w) {
+            return Err("Для серии нужны масса 1–100 кг и известный приток 0–0,4 Вт".into());
+        }
+        Ok(Self {
+            mass_kg,
+            scale: 1.0,
+            other_w,
+        })
+    }
+}
 
 /// An explicitly selected synthetic calibration scenario.
 pub struct A1Calibration {
@@ -102,9 +129,15 @@ pub struct A1Truth {
 struct CooldownHeat {
     gross_removal_w: [f64; 2],
     wire_w: f64,
+    other_w: f64,
     contact_force_n_per_bolt: f64,
     contact_conductance_w_per_k: f64,
     contact_w: f64,
+}
+
+struct Cooldown {
+    contact: A1Contact,
+    other_w: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -138,7 +171,7 @@ pub(super) struct A1Scenario {
     head: SyntheticHead,
     net_cold_removal: Watts,
     applied_wire: Option<Bridge>,
-    cooldown_contact: Option<A1Contact>,
+    cooldown: Option<Cooldown>,
     allow_mass: bool,
     pending: Option<Change>,
     pub(super) held: Option<HeldTf>,
@@ -174,19 +207,21 @@ impl A1Scenario {
         Ok(scenario)
     }
 
-    pub(super) fn cooldown() -> Result<(Self, BodySetup, A1Calibration), String> {
+    pub(super) fn cooldown(
+        input: A1CooldownInput,
+    ) -> Result<(Self, BodySetup, A1Calibration), String> {
         let setup = BodySetup {
             material: MATERIAL.into(),
-            mass_kg: MASS_KG,
+            mass_kg: input.mass_kg,
             temperature_k: COOLDOWN_K,
-            scale: INITIAL_SCALE,
+            scale: input.scale,
             bridge: BridgeSetup::Constant {
                 conductance_w_per_k: 0.006,
             },
         };
         let calibration = A1Calibration {
             cold_removal: Watts::new(cooldown_gross_removals(COOLDOWN_K, COOLDOWN_K)[1]).unwrap(),
-            other_heat: A1OtherHeat::Known(Watts::new(COOLDOWN_OTHER_W).unwrap()),
+            other_heat: A1OtherHeat::Known(Watts::new(input.other_w).unwrap()),
             wire: Some(BridgeSetup::Conductor {
                 material: MATERIAL.into(),
                 area_m2: 1e-7,
@@ -195,7 +230,11 @@ impl A1Scenario {
             group: None,
         };
         let (body, bridge) = setup.build(CATALOG, Kelvin::new(COOLDOWN_K).unwrap())?;
-        let mut scenario = Self::with_body(body, bridge, false, Some(A1Contact::new()?));
+        let cooldown = Cooldown {
+            contact: A1Contact::new()?,
+            other_w: input.other_w,
+        };
+        let mut scenario = Self::with_body(body, bridge, false, Some(cooldown));
         scenario.apply_calibration(&calibration)?;
         Ok((scenario, setup, calibration))
     }
@@ -217,13 +256,8 @@ impl A1Scenario {
         Ok(())
     }
 
-    fn with_body(
-        body: Body,
-        bridge: Bridge,
-        allow_mass: bool,
-        cooldown_contact: Option<A1Contact>,
-    ) -> Self {
-        let initial = if cooldown_contact.is_some() {
+    fn with_body(body: Body, bridge: Bridge, allow_mass: bool, cooldown: Option<Cooldown>) -> Self {
+        let initial = if cooldown.is_some() {
             [COOLDOWN_K; 3]
         } else {
             HEAD_K
@@ -249,7 +283,7 @@ impl A1Scenario {
             .unwrap(),
             net_cold_removal: Watts::new(DEFAULT_REMOVAL_W[1]).unwrap(),
             applied_wire: None,
-            cooldown_contact,
+            cooldown,
             allow_mass,
             pending: None,
             held: None,
@@ -284,7 +318,7 @@ impl A1Scenario {
             )
             .unwrap();
         }
-        let (initial_head_k, links, jacket_k) = if self.cooldown_contact.is_some() {
+        let (initial_head_k, links, jacket_k) = if self.cooldown.is_some() {
             snapshot
                 .config_yaml
                 .push_str("    fixture_link_kind: estimate_at_300_k\n");
@@ -340,7 +374,7 @@ impl A1Scenario {
 
     fn monitored_temperatures(&self) -> [Kelvin; 4] {
         let head = self.head.temperatures();
-        let jacket_k = if self.cooldown_contact.is_some() {
+        let jacket_k = if self.cooldown.is_some() {
             COOLDOWN_K
         } else {
             JACKET_K
@@ -399,7 +433,7 @@ impl A1Scenario {
         heater: [Watts; 2],
         port: PortSample,
     ) -> Result<Option<CooldownHeat>, String> {
-        let heat = if let Some(contact) = &self.cooldown_contact {
+        let heat = if let Some(cooldown) = &self.cooldown {
             let t = self.head.temperatures();
             let stage1_k = t.stage1.get();
             let stage2_k = t.stage2.get();
@@ -408,8 +442,8 @@ impl A1Scenario {
                 return Err("Синтетический отвод за пределами модели".into());
             }
             let (removal, wire_w) =
-                self.effective_removals(gross_removal_w[0], gross_removal_w[1] - COOLDOWN_OTHER_W)?;
-            let sample = contact.sample(stage2_k, t.tf.get())?;
+                self.effective_removals(gross_removal_w[0], gross_removal_w[1] - cooldown.other_w)?;
+            let sample = cooldown.contact.sample(stage2_k, t.tf.get())?;
             let conductance = WattsPerKelvin::new(sample.shape / PLANT_CONTACT_K_PER_W)
                 .ok_or("Проводимость синтетического стыка не конечна")?;
             let contact_w = self
@@ -419,6 +453,7 @@ impl A1Scenario {
             Some(CooldownHeat {
                 gross_removal_w,
                 wire_w,
+                other_w: cooldown.other_w,
                 contact_force_n_per_bolt: sample.force_n_per_bolt,
                 contact_conductance_w_per_k: conductance.get(),
                 contact_w: contact_w.get(),
@@ -503,7 +538,7 @@ impl A1Scenario {
         let dt = Seconds::new(seconds)?;
         let heater_energy_j = interval.energy.map(|e| e.get());
         let [a, b] = heater_energy_j.map(|e| Watts::new(e / seconds));
-        let start = self.cooldown_contact.as_ref().map(|_| {
+        let start = self.cooldown.as_ref().map(|_| {
             (
                 self.monitored_temperatures().map(Kelvin::get),
                 self.body.temperature().get(),
@@ -559,7 +594,7 @@ impl A1Scenario {
                 body_end_k,
                 gross_removal_w: heat.gross_removal_w,
                 wire_w: heat.wire_w,
-                other_w: COOLDOWN_OTHER_W,
+                other_w: heat.other_w,
                 heater_energy_j,
                 contact_force_n_per_bolt: heat.contact_force_n_per_bolt,
                 contact_conductance_w_per_k: heat.contact_conductance_w_per_k,
@@ -611,6 +646,50 @@ mod tests {
     use cvtl_physics::scenario::BridgeSetup;
 
     #[test]
+    fn cooldown_series_accepts_only_explicit_mass_and_heat_bounds() {
+        for (mass, heat) in [(1.0, 0.0), (100.0, 0.4)] {
+            let input = A1CooldownInput::series(mass, heat).unwrap();
+            let (_, setup, calibration) = A1Scenario::cooldown(input).unwrap();
+            assert_eq!((setup.mass_kg, setup.scale), (mass, 1.0));
+            assert!(matches!(calibration.other_heat, A1OtherHeat::Known(w) if w.get() == heat));
+        }
+        for (mass, heat) in [
+            (0.999, 0.2),
+            (100.001, 0.2),
+            (10.0, -0.001),
+            (10.0, 0.401),
+            (f64::NAN, 0.2),
+            (10.0, f64::INFINITY),
+        ] {
+            assert!(A1CooldownInput::series(mass, heat).is_err());
+        }
+    }
+
+    #[test]
+    fn selected_cooldown_heat_changes_the_applied_stage2_balance() {
+        let first = |heat| {
+            let input = A1CooldownInput::series(10.0, heat).unwrap();
+            let (mut scenario, _, _) = A1Scenario::cooldown(input).unwrap();
+            let port = PortSample {
+                temperature: Kelvin::new(300.0).unwrap(),
+                age: Seconds::new(0.0).unwrap(),
+            };
+            let applied = scenario
+                .advance_thermal(
+                    Seconds::new(0.4).unwrap(),
+                    [Watts::new(0.0).unwrap(); 2],
+                    port,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(applied.other_w, heat);
+            scenario.head.temperatures().stage2.get()
+        };
+        let difference = first(0.4) - first(0.0);
+        assert!((difference - 0.4 * 0.4 / 20.0).abs() < 1e-12);
+    }
+
+    #[test]
     fn cooldown_removal_couples_both_stages() {
         let [warm, cold] = cooldown_gross_removals(200.0, 100.0);
         let [warm_from_cold, _] = cooldown_gross_removals(200.0, 101.0);
@@ -621,7 +700,8 @@ mod tests {
 
     #[test]
     fn cooldown_starts_isothermal_and_matches_the_first_two_energy_balances() {
-        let (mut scenario, setup, calibration) = A1Scenario::cooldown().unwrap();
+        let (mut scenario, setup, calibration) =
+            A1Scenario::cooldown(A1CooldownInput::NOMINAL).unwrap();
         let start = Kelvin::new(300.0).unwrap();
         let port = PortSample {
             temperature: start,

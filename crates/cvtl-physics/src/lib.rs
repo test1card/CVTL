@@ -166,7 +166,7 @@ impl Body {
             return Err("enthalpy underflow".into());
         }
         // Ensure the public inverse is representable before committing a state.
-        material(cp.inverse_integral(unit(JoulesPerKilogram::new(h / effective_mass))?))?;
+        Self::temperature_from_enthalpy(cp, effective_mass, h)?;
         Ok(h)
     }
     pub fn enthalpy(&self) -> Joules {
@@ -176,9 +176,23 @@ impl Body {
         self.temperature_for(self.h).expect("validated enthalpy")
     }
     fn temperature_for(&self, h: f64) -> Result<Kelvin> {
-        material(self.cp.inverse_integral(unit(JoulesPerKilogram::new(
-            h / (self.mass.get() * self.scale),
-        ))?))
+        Self::temperature_from_enthalpy(&self.cp, self.mass.get() * self.scale, h)
+    }
+    fn temperature_from_enthalpy(
+        cp: &HeatCapacityCurve,
+        effective_mass: f64,
+        h: f64,
+    ) -> Result<Kelvin> {
+        let (minimum, maximum) = cp.bounds();
+        let maximum_h = effective_mass * material(cp.integral(minimum, maximum))?.get();
+        if h > maximum_h {
+            return material(Err(cvtl_materials::MaterialError::OutOfRange));
+        }
+        // Dividing the exact total endpoint by mass can round above the catalog.
+        if h == maximum_h && h.is_finite() && h > 0.0 {
+            return Ok(maximum);
+        }
+        material(cp.inverse_integral(unit(JoulesPerKilogram::new(h / effective_mass))?))
     }
     /// Enthalpy references each curve’s lower bound. Changing curves therefore
     /// records the corresponding reference reset in the signed event as well.
@@ -448,4 +462,48 @@ pub fn balance(
         heaters.iter().map(|p| p.get()).sum::<f64>() + wire.get() + radiation.get() + other.get()
             - cf.get() * derivative.get(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cvtl_materials::nist_heat_capacity;
+
+    #[test]
+    fn body_upper_endpoint_survives_extensive_roundtrip() {
+        let curve = nist_heat_capacity("ofhc_rrr100").unwrap().curve;
+        let (minimum, maximum) = curve.bounds();
+        let mass = Kilograms::new(1.65).unwrap();
+        let specific_maximum = curve.integral(minimum, maximum).unwrap().get();
+        let total_maximum = mass.get() * specific_maximum;
+        assert!(total_maximum / mass.get() > specific_maximum);
+        let mut body = Body::new(curve.clone(), mass, 1.0, maximum).unwrap();
+        assert_eq!(body.temperature(), maximum);
+        assert_eq!(body.enthalpy().get(), total_maximum);
+        assert!(body.temperature_for(total_maximum.next_down()).unwrap() <= maximum);
+        assert!(body.temperature_for(total_maximum.next_up()).is_err());
+        assert!(Body::new(
+            curve,
+            mass,
+            1.0,
+            Kelvin::new(maximum.get().next_up()).unwrap()
+        )
+        .is_err());
+
+        let sample = PortSample {
+            temperature: maximum,
+            age: Seconds::new(0.0).unwrap(),
+        };
+        let bridge = Bridge::Constant(WattsPerKelvin::new(0.0).unwrap());
+        assert!(body
+            .step(
+                Seconds::new(1.0).unwrap(),
+                sample,
+                &bridge,
+                Watts::new(1.0).unwrap()
+            )
+            .is_err());
+        assert_eq!(body.enthalpy().get(), total_maximum);
+        assert_eq!(body.temperature(), maximum);
+    }
 }

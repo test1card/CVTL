@@ -65,7 +65,9 @@ use crate::{
     },
 };
 
-pub use crate::a1::{A1Calibration, A1Contact, A1OtherHeat, A1PreviewPoint, A1Truth};
+pub use crate::a1::{
+    A1Calibration, A1Contact, A1CooldownInput, A1OtherHeat, A1PreviewPoint, A1Truth,
+};
 pub use crate::modes::PERIOD;
 
 pub const COOLDOWN_PERIOD: Duration = Duration::from_millis(400);
@@ -232,7 +234,7 @@ enum A1Selection<'a> {
     Default,
     Configured(&'a BodySetup),
     Calibrated(&'a BodySetup, &'a A1Calibration),
-    Cooldown,
+    Cooldown(A1CooldownInput),
 }
 
 struct OperatorMode {
@@ -444,7 +446,33 @@ impl<'a> RecordingLoop<'a> {
         path: PathBuf,
         epoch: Instant,
     ) -> Result<Self, Error> {
-        Self::new_a1_file(source, thermometer, run, path, epoch, A1Selection::Cooldown)
+        Self::new_a1_cooldown_with_input(
+            source,
+            thermometer,
+            run,
+            path,
+            epoch,
+            A1CooldownInput::NOMINAL,
+        )
+    }
+
+    /// Create the same test-only cooldown with explicit synthetic mass and heat.
+    pub fn new_a1_cooldown_with_input(
+        source: &'a KeithleySimulator,
+        thermometer: &'a LakeShoreSim,
+        run: &str,
+        path: PathBuf,
+        epoch: Instant,
+        input: A1CooldownInput,
+    ) -> Result<Self, Error> {
+        Self::new_a1_file(
+            source,
+            thermometer,
+            run,
+            path,
+            epoch,
+            A1Selection::Cooldown(input),
+        )
     }
 
     /// Create a loopback-only acceptance run with an explicit temperature age
@@ -515,8 +543,9 @@ impl<'a> RecordingLoop<'a> {
                 PERIOD,
             ),
             A1Selection::Default => (A1Scenario::new(), SCENARIO, None, None, PERIOD),
-            A1Selection::Cooldown => {
-                let (a1, setup, calibration) = A1Scenario::cooldown().map_err(Error::Scenario)?;
+            A1Selection::Cooldown(input) => {
+                let (a1, setup, calibration) =
+                    A1Scenario::cooldown(input).map_err(Error::Scenario)?;
                 cooldown_setup = setup;
                 cooldown_calibration = calibration;
                 (
