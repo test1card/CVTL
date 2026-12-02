@@ -1,0 +1,36 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-CONTROL-FIGURES>
+    <IntentSummary>Две проверенные фигуры по исходной серии и отдельная фигура обновления по продолжениям.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>M-CVTL-ANALYSIS</Value><Value>V-M-CVTL-ANALYSIS</Value><Value>docs/VTN_VISUALIZATION_REVIEW_REQUEST.md</Value><Value>tools/virtual_experiment/coupled_cooldown/run_stationarity_continuation.py</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/coupled_cooldown/plot_vtn_controls.py</Value><Value>tools/virtual_experiment/coupled_cooldown/plot_vtn_continuation.py</Value><Value>docs/VTN_CONTROL_FIGURES.md</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/coupled_cooldown/plot_vtn_controls.py</Value><Value>tools/virtual_experiment/coupled_cooldown/plot_vtn_continuation.py</Value><Value>docs/VTN_CONTROL_FIGURES.md</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/coupled_cooldown/plot_vtn_controls.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/plot_vtn_continuation.py</File>
+      <File>docs/VTN_CONTROL_FIGURES.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001><Title>Исходная матрица и парные контрасты</Title><DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Локальный CLI с явными путями к run-index.json, wide-corner.json, error-data.json и каталогу выхода. Использовать манифест для знаменателей, проверить полные блоки и парность. Две фигуры и четыре CSV. Условная ошибка, время, покрытие и исходы соответствуют рецензии. Проверить паритет исходных CSV рецензента.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/plot_vtn_controls.py --help</Command></Verification>
+      </T-001>
+      <T-002><Title>События после 12 часов и покрытие</Title><DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Локальный CLI принимает run-index и необязательный plot-data продолжения. Один исход на исходный ID. Показать подтверждённые времена и покрытие, неизвестные исходы, прирост к последней отметке и обе доли поздних стационаров по настройкам. При отсутствии продолжения статус явно указан. Контроль с искусственным входом проверяет склейку, метрики и отображение. Сохранить PNG, PDF, SVG и CSV.</Criterion>
+          <Criterion>Записать команды и состав полей в документацию. Для точного покрытия на более ранних горизонтах нужны соответствующие точки или время подтверждения ячеек. Новые значения диагностической MAE требуют оконного эталона.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/plot_vtn_continuation.py --help</Command></Verification>
+      </T-002>
+    </ImplementationPlan>
+  </C-CVTL-VTN-CONTROL-FIGURES>
+</GraceChangePlan>

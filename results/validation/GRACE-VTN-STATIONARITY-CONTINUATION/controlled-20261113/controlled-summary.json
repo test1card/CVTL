@@ -1,0 +1,820 @@
+{
+  "captured": "2026-11-13T21:17:24.978876+03:00",
+  "states": {
+    "weekend.J7yzae46": {
+      "state": "finished",
+      "updated_utc": "2026-11-13T15:58:51.881182+00:00",
+      "manifest_sha256": "5a87ff6f75dcf5e13a585e882b6d1abb982337403dae7435901a5f278dc82f00",
+      "elapsed_s": 3148.5,
+      "total": 500,
+      "completed": 500,
+      "failed": {},
+      "active": 0,
+      "queued": 0,
+      "worker_limit": 128,
+      "maximum_active": 97,
+      "memory_available_gib": 321.91,
+      "disk_available_gib": 140.37,
+      "stages": {
+        "S1": {
+          "completed": 140,
+          "total": 140
+        },
+        "S1J": {
+          "completed": 160,
+          "total": 160
+        },
+        "WIDE": {
+          "completed": 200,
+          "total": 200
+        }
+      }
+    },
+    "expand.uJ8dlFqJ": {
+      "state": "running",
+      "updated_utc": "2026-11-13T18:17:21.573061+00:00",
+      "manifest_sha256": "9816bd845e85d290666aa54606fabd123af7189043791dc93691cff2a5a659da",
+      "total": 1800,
+      "completed": 1449,
+      "failed": {},
+      "active": 55,
+      "queued": 296,
+      "worker_limit": 128,
+      "prior": {
+        "completed": 500,
+        "failed": 0,
+        "exit_code": 0
+      },
+      "memory_available_gib": 188.65,
+      "disk_available_gib": 131.92,
+      "stages": {
+        "CORNER": {
+          "completed": 640,
+          "total": 640
+        },
+        "WIDE_CORNER": {
+          "completed": 600,
+          "total": 600
+        },
+        "VALIDATION": {
+          "completed": 209,
+          "total": 560
+        }
+      },
+      "stop_counts": {
+        "horizon": 600,
+        "map_boundary": 104,
+        "solver_failure": 0,
+        "steady": 745,
+        "thermal_domain": 0
+      }
+    },
+    "steady-cont.bc3KlWKi": {
+      "state": "waiting_previous",
+      "updated_utc": "2026-11-13T18:17:05.886324+00:00"
+    }
+  },
+  "grid": [
+    {
+      "mass": 1,
+      "bridge": 1,
+      "total": 24,
+      "steady": 18,
+      "with_windows": 18,
+      "outcome": {
+        "steady": 18,
+        "map_boundary": 6
+      },
+      "error_mw": [
+        178.51930221069992,
+        194.74722497728408,
+        208.7444048681661
+      ],
+      "confirmed_cells": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "time_h": [
+        2.187777777777778,
+        2.208611111111111,
+        2.363611111111111
+      ]
+    },
+    {
+      "mass": 1,
+      "bridge": 5,
+      "total": 24,
+      "steady": 22,
+      "with_windows": 22,
+      "outcome": {
+        "steady": 22,
+        "map_boundary": 2
+      },
+      "error_mw": [
+        183.87405935786268,
+        197.64035084241675,
+        207.83360441475685
+      ],
+      "confirmed_cells": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "time_h": [
+        2.1994444444444445,
+        2.5283333333333333,
+        2.7244444444444444
+      ]
+    },
+    {
+      "mass": 1,
+      "bridge": 20,
+      "total": 24,
+      "steady": 13,
+      "with_windows": 13,
+      "outcome": {
+        "horizon": 11,
+        "steady": 13
+      },
+      "error_mw": [
+        184.96086357859883,
+        191.81579830692573,
+        215.40330842233197
+      ],
+      "confirmed_cells": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "time_h": [
+        2.208888888888889,
+        2.5283333333333333,
+        2.696888888888889
+      ]
+    },
+    {
+      "mass": 1,
+      "bridge": 50,
+      "total": 24,
+      "steady": 12,
+      "with_windows": 12,
+      "outcome": {
+        "horizon": 12,
+        "steady": 12
+      },
+      "error_mw": [
+        193.25503115396194,
+        201.4364685672781,
+        210.76963615131962
+      ],
+      "confirmed_cells": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "time_h": [
+        2.2612222222222225,
+        2.6755555555555555,
+        4.324777777777778
+      ]
+    },
+    {
+      "mass": 1,
+      "bridge": 100,
+      "total": 24,
+      "steady": 1,
+      "with_windows": 1,
+      "outcome": {
+        "horizon": 23,
+        "steady": 1
+      },
+      "error_mw": [
+        189.91554134444996,
+        189.91554134444996,
+        189.91554134444996
+      ],
+      "confirmed_cells": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "time_h": [
+        11.326666666666666,
+        11.326666666666666,
+        11.326666666666666
+      ]
+    },
+    {
+      "mass": 2,
+      "bridge": 1,
+      "total": 24,
+      "steady": 18,
+      "with_windows": 18,
+      "outcome": {
+        "steady": 18,
+        "map_boundary": 6
+      },
+      "error_mw": [
+        191.7533252577509,
+        198.7811115419346,
+        209.8818153473429
+      ],
+      "confirmed_cells": [
+        0.0,
+        0.0,
+        7.0
+      ],
+      "time_h": [
+        2.785388888888889,
+        2.8119444444444444,
+        2.95
+      ]
+    },
+    {
+      "mass": 2,
+      "bridge": 5,
+      "total": 24,
+      "steady": 22,
+      "with_windows": 22,
+      "outcome": {
+        "steady": 22,
+        "map_boundary": 2
+      },
+      "error_mw": [
+        187.14883379257017,
+        202.9195695550889,
+        215.26483813022614
+      ],
+      "confirmed_cells": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "time_h": [
+        2.7244444444444444,
+        2.8125,
+        3.295
+      ]
+    },
+    {
+      "mass": 2,
+      "bridge": 20,
+      "total": 24,
+      "steady": 13,
+      "with_windows": 13,
+      "outcome": {
+        "horizon": 11,
+        "steady": 13
+      },
+      "error_mw": [
+        192.23891698303171,
+        203.05306888493678,
+        208.89605487854942
+      ],
+      "confirmed_cells": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "time_h": [
+        2.7403333333333335,
+        2.811111111111111,
+        3.7883333333333336
+      ]
+    },
+    {
+      "mass": 2,
+      "bridge": 50,
+      "total": 24,
+      "steady": 12,
+      "with_windows": 12,
+      "outcome": {
+        "horizon": 12,
+        "steady": 12
+      },
+      "error_mw": [
+        186.1291045310885,
+        196.82031419483116,
+        209.8785374835481
+      ],
+      "confirmed_cells": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "time_h": [
+        2.826111111111111,
+        4.491666666666666,
+        8.695
+      ]
+    },
+    {
+      "mass": 2,
+      "bridge": 100,
+      "total": 24,
+      "steady": 1,
+      "with_windows": 1,
+      "outcome": {
+        "horizon": 23,
+        "steady": 1
+      },
+      "error_mw": [
+        217.74118783551927,
+        217.74118783551927,
+        217.74118783551927
+      ],
+      "confirmed_cells": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "time_h": [
+        11.326666666666666,
+        11.326666666666666,
+        11.326666666666666
+      ]
+    },
+    {
+      "mass": 10,
+      "bridge": 1,
+      "total": 24,
+      "steady": 18,
+      "with_windows": 18,
+      "outcome": {
+        "steady": 18,
+        "map_boundary": 6
+      },
+      "error_mw": [
+        188.71456550797788,
+        201.56192333117133,
+        206.36715509910945
+      ],
+      "confirmed_cells": [
+        10.0,
+        10.5,
+        16.0
+      ],
+      "time_h": [
+        5.97,
+        6.0841666666666665,
+        6.156833333333333
+      ]
+    },
+    {
+      "mass": 10,
+      "bridge": 5,
+      "total": 24,
+      "steady": 18,
+      "with_windows": 18,
+      "outcome": {
+        "steady": 18,
+        "map_boundary": 6
+      },
+      "error_mw": [
+        188.82906157643737,
+        199.6453951816169,
+        210.2629451195256
+      ],
+      "confirmed_cells": [
+        0.0,
+        0.0,
+        4.0
+      ],
+      "time_h": [
+        4.3822222222222225,
+        4.496944444444445,
+        4.56
+      ]
+    },
+    {
+      "mass": 10,
+      "bridge": 20,
+      "total": 24,
+      "steady": 18,
+      "with_windows": 18,
+      "outcome": {
+        "horizon": 4,
+        "steady": 18,
+        "map_boundary": 2
+      },
+      "error_mw": [
+        186.08349439797485,
+        195.41079374005383,
+        209.5885520268909
+      ],
+      "confirmed_cells": [
+        0.0,
+        0.0,
+        2.0
+      ],
+      "time_h": [
+        4.317166666666666,
+        4.6722222222222225,
+        8.740555555555556
+      ]
+    },
+    {
+      "mass": 10,
+      "bridge": 50,
+      "total": 24,
+      "steady": 12,
+      "with_windows": 12,
+      "outcome": {
+        "horizon": 12,
+        "steady": 12
+      },
+      "error_mw": [
+        194.40143538938497,
+        206.48972524914893,
+        212.66996029063364
+      ],
+      "confirmed_cells": [
+        0.0,
+        0.5,
+        1.0
+      ],
+      "time_h": [
+        4.307166666666667,
+        5.782222222222222,
+        8.695
+      ]
+    },
+    {
+      "mass": 10,
+      "bridge": 100,
+      "total": 24,
+      "steady": 1,
+      "with_windows": 1,
+      "outcome": {
+        "horizon": 23,
+        "steady": 1
+      },
+      "error_mw": [
+        208.99985503408624,
+        208.99985503408624,
+        208.99985503408624
+      ],
+      "confirmed_cells": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "time_h": [
+        11.326666666666666,
+        11.326666666666666,
+        11.326666666666666
+      ]
+    },
+    {
+      "mass": 30,
+      "bridge": 1,
+      "total": 24,
+      "steady": 0,
+      "with_windows": 0,
+      "outcome": {
+        "horizon": 24
+      },
+      "error_mw": [
+        null,
+        null,
+        null
+      ],
+      "confirmed_cells": [
+        null,
+        null,
+        null
+      ],
+      "time_h": [
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "mass": 30,
+      "bridge": 5,
+      "total": 24,
+      "steady": 18,
+      "with_windows": 18,
+      "outcome": {
+        "steady": 18,
+        "map_boundary": 6
+      },
+      "error_mw": [
+        191.82867056175616,
+        197.6471697803409,
+        205.71460737766267
+      ],
+      "confirmed_cells": [
+        0.0,
+        2.0,
+        10.0
+      ],
+      "time_h": [
+        5.897611111111111,
+        6.0727777777777785,
+        6.146277777777778
+      ]
+    },
+    {
+      "mass": 30,
+      "bridge": 20,
+      "total": 24,
+      "steady": 22,
+      "with_windows": 22,
+      "outcome": {
+        "steady": 22,
+        "map_boundary": 2
+      },
+      "error_mw": [
+        189.50716503201966,
+        201.3857341416121,
+        214.26444228381268
+      ],
+      "confirmed_cells": [
+        0.0,
+        0.0,
+        5.0
+      ],
+      "time_h": [
+        5.1066666666666665,
+        5.268611111111111,
+        5.366333333333333
+      ]
+    },
+    {
+      "mass": 30,
+      "bridge": 50,
+      "total": 24,
+      "steady": 12,
+      "with_windows": 12,
+      "outcome": {
+        "horizon": 12,
+        "steady": 12
+      },
+      "error_mw": [
+        192.25883374049195,
+        202.49384761282863,
+        208.6134612234951
+      ],
+      "confirmed_cells": [
+        0.0,
+        2.0,
+        4.0
+      ],
+      "time_h": [
+        5.021777777777778,
+        5.476111111111111,
+        6.258722222222222
+      ]
+    },
+    {
+      "mass": 30,
+      "bridge": 100,
+      "total": 24,
+      "steady": 1,
+      "with_windows": 1,
+      "outcome": {
+        "horizon": 23,
+        "steady": 1
+      },
+      "error_mw": [
+        203.31992252788496,
+        203.31992252788496,
+        203.31992252788496
+      ],
+      "confirmed_cells": [
+        4.0,
+        4.0,
+        4.0
+      ],
+      "time_h": [
+        11.326666666666666,
+        11.326666666666666,
+        11.326666666666666
+      ]
+    },
+    {
+      "mass": 100,
+      "bridge": 1,
+      "total": 24,
+      "steady": 0,
+      "with_windows": 0,
+      "outcome": {
+        "horizon": 24
+      },
+      "error_mw": [
+        null,
+        null,
+        null
+      ],
+      "confirmed_cells": [
+        null,
+        null,
+        null
+      ],
+      "time_h": [
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "mass": 100,
+      "bridge": 5,
+      "total": 24,
+      "steady": 0,
+      "with_windows": 0,
+      "outcome": {
+        "horizon": 24
+      },
+      "error_mw": [
+        null,
+        null,
+        null
+      ],
+      "confirmed_cells": [
+        null,
+        null,
+        null
+      ],
+      "time_h": [
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "mass": 100,
+      "bridge": 20,
+      "total": 24,
+      "steady": 22,
+      "with_windows": 22,
+      "outcome": {
+        "steady": 22,
+        "map_boundary": 2
+      },
+      "error_mw": [
+        188.71576950894766,
+        202.68989567238782,
+        212.99710144632095
+      ],
+      "confirmed_cells": [
+        2.0,
+        2.5,
+        10.0
+      ],
+      "time_h": [
+        7.1418888888888885,
+        7.348333333333333,
+        7.714611111111112
+      ]
+    },
+    {
+      "mass": 100,
+      "bridge": 50,
+      "total": 24,
+      "steady": 13,
+      "with_windows": 13,
+      "outcome": {
+        "horizon": 11,
+        "steady": 13
+      },
+      "error_mw": [
+        189.64315911185932,
+        196.39938275671508,
+        201.9554678920167
+      ],
+      "confirmed_cells": [
+        0.0,
+        8.0,
+        8.0
+      ],
+      "time_h": [
+        6.279333333333334,
+        6.4927777777777775,
+        6.890555555555555
+      ]
+    },
+    {
+      "mass": 100,
+      "bridge": 100,
+      "total": 24,
+      "steady": 12,
+      "with_windows": 12,
+      "outcome": {
+        "horizon": 12,
+        "steady": 12
+      },
+      "error_mw": [
+        188.56897199512153,
+        200.31194715778767,
+        208.21784385546277
+      ],
+      "confirmed_cells": [
+        0.0,
+        4.0,
+        8.0
+      ],
+      "time_h": [
+        6.268555555555555,
+        6.839444444444444,
+        7.533333333333333
+      ]
+    }
+  ],
+  "comparisons": [
+    {
+      "label": "Свободное → профиль 6 Вт",
+      "low": "F",
+      "high": "T06",
+      "total": 64,
+      "steady": 32,
+      "with_common_cells": 32,
+      "change_mae_mw": [
+        -15.38338488520643,
+        -1.4940372129589874,
+        13.723019252063272
+      ]
+    },
+    {
+      "label": "Профиль 6 → 24 Вт",
+      "low": "T06",
+      "high": "T24",
+      "total": 64,
+      "steady": 64,
+      "with_common_cells": 64,
+      "change_mae_mw": [
+        -15.671437446158036,
+        -0.4819212515805872,
+        16.733905393417675
+      ]
+    },
+    {
+      "label": "Темп 6 → 24 Вт",
+      "low": "R06",
+      "high": "R24",
+      "total": 64,
+      "steady": 0,
+      "with_common_cells": 0,
+      "change_mae_mw": [
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "label": "Масса 2 → 10 кг · мост 1",
+      "low": "V2G1",
+      "high": "V10G1",
+      "total": 24,
+      "steady": 18,
+      "with_common_cells": 18,
+      "change_mae_mw": [
+        -16.100618270326887,
+        -0.8981432834481509,
+        19.51724194755794
+      ]
+    },
+    {
+      "label": "Масса 10 → 30 кг · мост 5",
+      "low": "V10G5",
+      "high": "V30G5",
+      "total": 24,
+      "steady": 18,
+      "with_common_cells": 18,
+      "change_mae_mw": [
+        -14.4775191501548,
+        3.423252712342844,
+        9.871327506319458
+      ]
+    },
+    {
+      "label": "Мост 1 → 5 Вт/К · 10 кг",
+      "low": "V10G1",
+      "high": "V10G5",
+      "total": 24,
+      "steady": 18,
+      "with_common_cells": 18,
+      "change_mae_mw": [
+        -14.907354889536808,
+        1.3156546538856488,
+        11.087679549841965
+      ]
+    },
+    {
+      "label": "Мост 1 → 20 Вт/К · 10 кг",
+      "low": "V10G1",
+      "high": "V10G20",
+      "total": 24,
+      "steady": 15,
+      "with_common_cells": 15,
+      "change_mae_mw": [
+        -22.042291829197524,
+        -7.005657492642897,
+        12.93297650022985
+      ]
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-V3-RETENTION-PARALLEL>
+    <IntentSummary>Использовать ограниченные группы потоков в прежнем batch и сохранить проверку каждого прогона.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>M-CVTL-ANALYSIS</Value><Value>V-M-CVTL-ANALYSIS</Value><Value>tools/virtual_experiment/vtn_campaign/steady_retention.py</Value></MustExist>
+      <MustContain><File>tools/virtual_experiment/vtn_campaign/steady_retention.py</File><Text>for job in jobs:</Text></MustContain>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustContain><File>tools/virtual_experiment/vtn_campaign/steady_retention.py</File><Text>ThreadPoolExecutor</Text></MustContain>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/vtn_campaign/steady_retention.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/test_steady_retention.py</File>
+      <File>docs/VTN_V3_STEADY_RETENTION.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001><Title>Параллельная проверка независимых архивов</Title><DependsOn></DependsOn>
+        <AcceptanceCriteria><Criterion>Один ThreadPoolExecutor с небольшими группами по числу запрошенных работников, штатная последовательная обработка по умолчанию. Один процесс удерживает lock всей серии до выхода всех потоков, каждый job имеет уникальный каталог и старый протокол доказательства перед удалением. Отказ отображается, следующая группа не подаётся, готовые квитанции принимаются после перезапуска. Точный пакет и тесты на параллельный повтор/восстановление.</Criterion></AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest tools.virtual_experiment.vtn_campaign.test_steady_retention</Command></Verification>
+      </T-001>
+      <T-002><Title>Передача фоновой уборки и сверка сохранности</Title><DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria><Criterion>После свежего final и разрешения Astra прогнать серверные тесты, контрольную обработку и восстановление, остановить только подтверждённые старые уборщики, брать прежний lock перед любым действием. Изначально до 24 потоков, один поток численных библиотек, пониженный приоритет; ресурсный профиль эмпирический, при отклонении скорректировать число потоков. Завершить оба корня; сверить квитанции, наличие и SHA сохранённых архивов, отсутствие таблиц только для 1 500 стационаров, 30 horizon полностью целы. Записать величину и состояние N1, подтвердить компактный экспорт текущей и будущих фаз по кодовым путям и существующему тесту.</Criterion></AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest tools.virtual_experiment.vtn_campaign.test_compact</Command><Scenario>Проверить серверные журналы, завершённые стадии и контрольные суммы архивов.</Scenario></Verification>
+      </T-002>
+    </ImplementationPlan>
+  </C-CVTL-VTN-V3-RETENTION-PARALLEL>
+</GraceChangePlan>

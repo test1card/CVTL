@@ -1,0 +1,52 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-BRIDGE-EXPLAIN>
+    <IntentSummary>Проверить архив ВТН 5 кг из C-CVTL-VTN-CONTACT-MASS и два сценарных варианта проводимости. Новые файлы используются только для воспроизводимого офлайн анализа.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>.grace/changes/archive/C-CVTL-VTN-CONTACT-MASS/spec.xml</Value><Value>tools/virtual_experiment/coupled_cooldown/model.py</Value><Value>tools/virtual_experiment/coupled_cooldown/run.py</Value><Value>M-CVTL-ANALYSIS</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/coupled_cooldown/bridge_analysis.py</Value><Value>tools/virtual_experiment/coupled_cooldown/bridge_plot.py</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/coupled_cooldown/bridge_analysis.py</Value><Value>tools/virtual_experiment/coupled_cooldown/bridge_plot.py</Value><Value>tools/virtual_experiment/coupled_cooldown/test_bridge_analysis.py</Value><Value>docs/VIRTUAL_EXPERIMENT_BRIDGE.md</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+      <MustPassCommand><Command budgetSeconds="5">python3 -m unittest discover -s tools/virtual_experiment/coupled_cooldown</Command></MustPassCommand>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/coupled_cooldown/bridge_analysis.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/bridge_plot.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/test_bridge_analysis.py</File>
+      <File>docs/VIRTUAL_EXPERIMENT_BRIDGE.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001>
+        <Title>Обосновать и проверить запрос по сохранённым шагам</Title>
+        <DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Начать с аналитических тестов. Воспроизвести P_req=(G300/k(300))·интеграл от T_f до T_v k(T)dT и ограничение 0–6 Вт на всех сохранённых точках .local/GRACE-VTN-CONTACT-MASS/run/private/loaded.csv, с допуском 10⁻⁹ Вт. Проверить нулевой запрос при изотермическом старте, пропорциональность геометрическому множителю при фиксированных температурах и явное ограничение мощности.</Criterion>
+          <Criterion>Зафиксировать происхождение 0,006 из раннего сценария и последующую нормировку для OFHC RRR100. В CSV дать времена, все температуры, интеграл k, запрос, факт, контактный поток, отвод карты, радиацию и результирующий отвод из теплового запаса stage2. Мощности относятся к сохранённым точкам, интегралы энергии используются из существующего интегратора.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest discover -s tools/virtual_experiment/coupled_cooldown</Command></Verification>
+      </T-001>
+      <T-002>
+        <Title>Проверить усиление виртуального моста</Title>
+        <DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>При массе 5 кг и той же конфигурации изменять только G300 с 0,006 до 0,009 и 0,012 Вт/К. Переиспользовать интегратор и Copper.bridge. Старт 300 К, прежняя радиация и КТС, горизонт 4500 с и порог 4,2 К. Сохранить обе новые траектории на шаге 0,4 с и проверить сходимость на шаге 0,2 с по прежнему критерию 0,1 К и невязке карты 0,2 К.</Criterion>
+          <Criterion>Показать времена первых достижений T2=100, 50, 20, 10, 8, 7 и 6 К, длительности после 50 К, максимальный нагрев, факт ограничения, конечную пару температур и терминальный статус. Недостигнутый порог обозначить явно, состояние на горизонте не объявлять установившимся без свидетельства.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/bridge_analysis.py BASE OUTPUT</Command></Verification>
+      </T-002>
+      <T-003>
+        <Title>Температурные графики и инженерное объяснение</Title>
+        <DependsOn>T-002</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Использовать T2 на оси X в направлении охлаждения. Показать запрос и факт, отвод stage2 и контакт для базового варианта, скорость либо мощность охлаждения и длительность холодного участка. Объяснить расчёт пика на одном конкретном шаге, влияние A/L и материала и причину зависимости достижимой температуры от нагрузки. Дать формулу баланса для подбора мощности под заданный темп.</Criterion>
+          <Criterion>Сохранить воспроизведение, графики и хэши. Подтвердить неизменность прежних входов, GRACE target и final, отдельное ревью Astra точного дерева до применения.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/bridge_plot.py OUTPUT</Command></Verification>
+      </T-003>
+    </ImplementationPlan>
+  </C-CVTL-VTN-BRIDGE-EXPLAIN>
+</GraceChangePlan>

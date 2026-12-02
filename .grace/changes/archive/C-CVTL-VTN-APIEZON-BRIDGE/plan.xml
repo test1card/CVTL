@@ -1,0 +1,50 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-APIEZON-BRIDGE>
+    <IntentSummary>Один исследовательский сценарий переопределяет только метод виртуального моста ContactScenario. Сохраняются штатный RK4, баланс насадки, источник, карта и калибровка. При численной жёсткости добавить один необязательный предел внутреннего шага для нового сценария.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>tools/virtual_experiment/coupled_cooldown/run.py</Value><Value>tools/virtual_experiment/coupled_cooldown/method_profile_audit.py</Value><Value>.grace/changes/archive/C-CVTL-VTN-METHOD-AUDIT/plan.xml</Value><Value>M-CVTL-ANALYSIS</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/coupled_cooldown/apiezon_bridge.py</Value><Value>tools/virtual_experiment/coupled_cooldown/test_apiezon_bridge.py</Value><Value>docs/VIRTUAL_EXPERIMENT_APIEZON_BRIDGE.md</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/coupled_cooldown/apiezon_bridge.py</Value><Value>tools/virtual_experiment/coupled_cooldown/test_apiezon_bridge.py</Value><Value>docs/VIRTUAL_EXPERIMENT_APIEZON_BRIDGE.md</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/coupled_cooldown/run.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/apiezon_bridge.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/test_apiezon_bridge.py</File>
+      <File>docs/VIRTUAL_EXPERIMENT_APIEZON_BRIDGE.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001>
+        <Title>Температурный закон и тесты</Title>
+        <DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Сначала аналитические тесты. Для G(T)=A h(T) взять номинальную площадь 0,0041854 м², закон Salerno для медного стыка с Apiezon N 0,0149 T^1,55 Вт/К при 112 и 224 Н с переносом по площади Ø10,2→Ø73 мм. Диапазон 4–6 К. Оценка давления владельца 2,25–2,39 МПа внутри интервала сил этих строк при Ø10,2 мм. Использовать оцифровку Gmelin Fig. 72 line 9: T = 20,1;39,2;58,6;77,4;96,6;146,4;196;248,1;293 К, h = 5270;7910;7220;13190;14460;17370;12030;19810;19040 Вт/(м²·К). Между опорами степенная интерполяция в log-log, 293–300 К явно продолжить последним степенным отрезком. За пределами 4–300 К явный отказ.</Criterion>
+          <Criterion>Для P_req использовать разность первообразной G между Tv и Tf. Интегрирование по степенным отрезкам точное. Проверить знак, симметрию, нулевой поток, опоры и непрерывность. Применение закона на больших перепадах и перенос площади являются диагностическими допущениями. Тёплый прижим источника не определён численно, дополнительных множителей прижима нет.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest discover -s tools/virtual_experiment/coupled_cooldown</Command></Verification>
+      </T-001>
+      <T-002>
+        <Title>Прогоны и численная сверка</Title>
+        <DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Калибровка CONTACT-MASS, все узлы 300 К, горизонт 4500 с, действующее событие 4,2 К, предел 6 Вт. Воспроизвести сводку резерва 18 мВт/К (с точностью 1e-7 в её численных полях). Новый сценарий на шагах 0,4 и 0,2 с. Если численная проверка этих шагов не проходит, повторить на 0,1 и 0,05 с. Для общего интервала требовать расхождение температуры не больше 0,1 К, запроса не больше 0,2 Вт, накопленных энергий не больше 10 Дж, одинаковый исход и времена общих событий в пределах 1 с. Неудачные проверки сохранять в сводке. Если обе пары не прошли, сохранить их артефакты, ограничить внутренний шаг дополнительной оценкой 0,5/(G(Tv)/Cv+G(Tf)/Cf) на каждой принятой точке. Cv и Cf — полные теплоёмкости в Дж/К. Передавать оценку одним необязательным аргументом штатного интегратора. При отсутствии аргумента исходная траектория должна сохраняться. Проверить расчёт ограничения и повторить 0,4/0,2 с с теми же допусками; обязательно независимо сравнить основной прогон и прогон с двукратно меньшим пределом внутренних шагов на общей сетке наблюдения и с теми же допусками. Результаты обеих проверок сохранить раздельно.</Criterion>
+          <Criterion>Проверить энергетическое замыкание виртуального тела и предел фактического нагрева. Указывать знаковый запрос, насыщение, расхождение энергии и отдельно недостижимые температурные отметки. Суммарный баланс stage2 и насадки основан на фактической подаче.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/apiezon_bridge.py BASE AUDIT OUTPUT</Command></Verification>
+      </T-002>
+      <T-003>
+        <Title>Временные графики и протокол</Title>
+        <DependsOn>T-002</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Сохранить CSV и сравнение по времени для температур, отводов, запроса и подачи, потока и КТС физического стыка, внешних притоков и накопленной разницы энергии. Записать источник и допущения, отличие виртуальной проводимости и реального КТС, проверенное и открытое. Проверить точное дерево и простоту через Astra.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/apiezon_bridge.py BASE AUDIT OUTPUT</Command></Verification>
+      </T-003>
+    </ImplementationPlan>
+  </C-CVTL-VTN-APIEZON-BRIDGE>
+</GraceChangePlan>

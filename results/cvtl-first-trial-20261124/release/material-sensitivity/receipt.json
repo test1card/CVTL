@@ -1,0 +1,6 @@
+{
+  "rows": 15,
+  "catalog_sha256": "8fc2db9ac619476918fc8ac51fc9ca201763f64d7350da0e20d6b35c61757801",
+  "script_sha256": "afb7bda24e5e0b4ac3340b3904ebfed3866ce7b43946bdecb3d26acf341fe622",
+  "scope": "conditional per-gram material sensitivity; no actual omitted mass assumed"
+}

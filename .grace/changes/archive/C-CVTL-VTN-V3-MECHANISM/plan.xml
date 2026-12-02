@@ -1,0 +1,46 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-V3-MECHANISM>
+    <IntentSummary>Первый изолированный исполнитель v3. Источник требований: docs/VTN_NEW_RUN_REQUIREMENTS.txt SHA256 61d7087dc4a70ef69b69bd8eaf12c56ebfee1a98f07e84539f3312460021a4d9.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>M-CVTL-ANALYSIS</Value><Value>V-M-CVTL-ANALYSIS</Value><Value>docs/VTN_NEW_RUN_REQUIREMENTS.txt</Value><Value>tools/virtual_experiment/coupled_cooldown/protocol_pilot.py</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/vtn_v3/dynamics.py</Value><Value>tools/virtual_experiment/vtn_v3/windows.py</Value><Value>tools/virtual_experiment/vtn_v3/run.py</Value><Value>docs/VTN_V3_MECHANISM.md</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/vtn_v3/dynamics.py</Value><Value>tools/virtual_experiment/vtn_v3/windows.py</Value><Value>tools/virtual_experiment/vtn_v3/run.py</Value><Value>docs/VTN_V3_MECHANISM.md</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/vtn_v3/dynamics.py</File>
+      <File>tools/virtual_experiment/vtn_v3/windows.py</File>
+      <File>tools/virtual_experiment/vtn_v3/run.py</File>
+      <File>tools/virtual_experiment/vtn_v3/plots.py</File>
+      <File>tools/virtual_experiment/vtn_v3/test_dynamics.py</File>
+      <File>tools/virtual_experiment/vtn_v3/test_windows.py</File>
+      <File>tools/virtual_experiment/vtn_v3/test_run.py</File>
+      <File>docs/VTN_V3_MECHANISM.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001><Title>Изолированная динамика и контроллер</Title><DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Использовать старые физические примитивы и решатель из неизменяемой зависимости. В новом тиковом цикле закон Cᵥ/Hᵥ, локальный gain, причинный O0, ZOH, счётчики и исходы v3. Выход для полного журнала наблюдений, состояния контроллера и private истина с интегралами на каждой 0,4 с и экстремумами; хранить точное состояние и 600 с истории для стыка. V01–V06, V08, V11–V13 проверить в границах этой фазы. Межсегментный запуск свыше 12 ч не авторизуется.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest discover -s tools/virtual_experiment/vtn_v3 -p test_dynamics.py</Command></Verification>
+      </T-001>
+      <T-002><Title>Непрореженная калориметрия и графики</Title><DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Публичная оценка 6, 12, 24 с из наблюдений, явные границы и причины, проверяющий отдельно присоединяет truth после SHA. Температура и энергия интегрируются по объявленным интерполянтам. Оконные метрики без температурных ячеек. V05–V10, V14, V17, V20. Графики по наблюдаемой T₂ плюс ошибка, неопределённость и размах, без соединения пробелов.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest discover -s tools/virtual_experiment/vtn_v3 -p test_windows.py</Command></Verification>
+      </T-002>
+      <T-003><Title>Манифест, атомарная публикация и гейты серв2</Title><DependsOn>T-001,T-002</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Зафиксировать и проверить хэши контракта, таблиц, калибровки, кода и зависимостей. Отдельный каталог, атомарные результаты и публикации только полных групп, идемпотентный повтор, ресурсные границы. V18–V19. Сначала локальный синтетический тест и итоговое независимое ревью. Отдельный допуск серв2 к PREFLIGHT. Из 16 траекторий сравнить численные пары по v3, включая фиксированную подачу отдельным контрольным повтором. V15 с измеренным вердиктом, затем отдельный допуск к 102. При BLOCK сообщить и сохранить результаты, не менять допуски. V16 и двухветвевой финал за областью пакета.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest discover -s tools/virtual_experiment/vtn_v3</Command></Verification>
+      </T-003>
+    </ImplementationPlan>
+  </C-CVTL-VTN-V3-MECHANISM>
+</GraceChangePlan>

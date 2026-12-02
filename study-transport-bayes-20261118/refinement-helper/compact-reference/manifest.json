@@ -1,0 +1,83 @@
+{
+  "status": "verified_lossless_field_projection",
+  "original_selected_input_bytes": 10574012,
+  "compact_input_bytes": 657940,
+  "files": {
+    "numerical-analysis.json": {
+      "sha256": "67a41e323584f0d4b7dd76577c6e4578c4f4ec727ce404092ddb7fd310f38aca",
+      "bytes": 6471
+    },
+    "refinement.json": {
+      "sha256": "cc6fa2c0339dbf521b5cdce52e57ce62902bf9c9114a5d438991c6e12488950e",
+      "bytes": 3512
+    },
+    "dev-02-M0-0/coarse-summary.json": {
+      "sha256": "77a3bdaec5ffa6bc45b3bf5ca6efa30738141a787e1229b7adbb29e439eb219d",
+      "bytes": 12531
+    },
+    "dev-02-M0-0/fine-summary.json": {
+      "sha256": "9952fbac7a94ccdbdb40d7a4fc2610800d861b65ca0d4ed0df735528154161a8",
+      "bytes": 12554
+    },
+    "dev-02-M0-0/coarse-estimates.npz": {
+      "sha256": "1104bad7d055c6f02b6ee3a87f59228993fc20ace7eff4e5e4f0b65df2433567",
+      "bytes": 68250
+    },
+    "dev-02-M0-0/fine-estimates.npz": {
+      "sha256": "d6461a092b7fd2a0247dd5a8fb7584bdd2ab5eb109c2bfcb76f6e8c018320ba1",
+      "bytes": 68247
+    },
+    "dev-03-M0-0/coarse-summary.json": {
+      "sha256": "7a18d5af31a4f8bba19b1dff775577c4a3a7194203c0799e20fb897404df1f07",
+      "bytes": 12565
+    },
+    "dev-03-M0-0/fine-summary.json": {
+      "sha256": "132e160d1ccf4e9c0c43626fe0ee6ad901b5f4fb1c8e6ca95432456185b112f0",
+      "bytes": 12567
+    },
+    "dev-03-M0-0/coarse-estimates.npz": {
+      "sha256": "7427ec0986b2361e073c4b190cbfbe2735ef83bac59437200e6acd4c91c10536",
+      "bytes": 69023
+    },
+    "dev-03-M0-0/fine-estimates.npz": {
+      "sha256": "ea6e5756c1caed9f27c4063c8d60610bfebf5fc60a75422b252e441cdc0d48e6",
+      "bytes": 69038
+    },
+    "dev-00-M0-0/coarse-summary.json": {
+      "sha256": "bca6c1fe8b0eef4314a3de07f2be6b6d8cfb587969aed934d139edad8f5be0bd",
+      "bytes": 12517
+    },
+    "dev-00-M0-0/fine-summary.json": {
+      "sha256": "7bbdafbc82f7f7180669f16510204a4efff3330e867de9cd3f85c818252b267c",
+      "bytes": 12511
+    },
+    "dev-00-M0-0/coarse-estimates.npz": {
+      "sha256": "a62143881a9f1d0e8fff830990d08d0b365c9a1721f0efc63d9df0f1d20e8633",
+      "bytes": 67551
+    },
+    "dev-00-M0-0/fine-estimates.npz": {
+      "sha256": "088403597ade16666eed6a33c2bd52b2d04398ebc5e95ae96081fc5b78981e9c",
+      "bytes": 67498
+    },
+    "dev-01-M0-0/coarse-summary.json": {
+      "sha256": "c4cc392820c3b1c17f0096b4d8f5ff5a67f6f51861f0bd8019bf775521c82dfb",
+      "bytes": 12542
+    },
+    "dev-01-M0-0/fine-summary.json": {
+      "sha256": "3d98c4328954bca178138239b072579287a44f2e12d1b89ddf3f420fcaaa59a1",
+      "bytes": 12546
+    },
+    "dev-01-M0-0/coarse-estimates.npz": {
+      "sha256": "7513b9eb900402bc91ecebb4bc6a40545f41ba31c992d12ebae3d333485711fa",
+      "bytes": 69005
+    },
+    "dev-01-M0-0/fine-estimates.npz": {
+      "sha256": "3f14b38cdc5d1a90499318c02c5ad0d933b0bdc98a478265c0ba790286189ff1",
+      "bytes": 69012
+    }
+  },
+  "original_full_arrays_unchanged": true,
+  "fields_exact": true,
+  "scope": "Q(time) diagnostic only; not a full estimator checkpoint",
+  "script_sha256": "90e963a6e31a141ef0bf46202f59f9fb2c5119a8ee9d415b320ecc1866cbe6a1"
+}

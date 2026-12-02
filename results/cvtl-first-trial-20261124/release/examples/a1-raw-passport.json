@@ -1,0 +1,113 @@
+{
+  "schema_version": 1,
+  "assembly_id": "A1-loop-test-only",
+  "status": "test_only",
+  "boundary": "object_to_stage2",
+  "parts": [
+    {
+      "id": "object",
+      "mass_kg": 1.0,
+      "temperature_channel": "Tf",
+      "model": {
+        "kind": "constant_cp",
+        "cp_J_kg_K": 5.0,
+        "T_min_K": 4.0,
+        "T_max_K": 301.0
+      },
+      "source": "frozen emulator nominal config: fixture capacity 5 J/K at 300 K (a1.rs CAPACITY_J_PER_K[2]); 1 kg x 5 J/kg/K is the synthetic public equivalent, not the 0.972 kg physical mass"
+    }
+  ],
+  "branches": [
+    {
+      "id": "A",
+      "voltage_channel": "U_A",
+      "current_channel": "I_A",
+      "current_sign": 1,
+      "physical_boundary": "heater_sense"
+    },
+    {
+      "id": "B",
+      "voltage_channel": "U_B",
+      "current_channel": "I_B",
+      "current_sign": 1,
+      "physical_boundary": "heater_sense"
+    }
+  ],
+  "temperatures": {
+    "Tf": "Tf",
+    "T2": "T2",
+    "T1": "T1",
+    "screens": []
+  },
+  "background": {
+    "status": "known",
+    "constant_W": 0.0,
+    "radiation": [],
+    "conduction": [],
+    "source": "emulator object-side source is zero; wire_w and other_w=0.2 W are stage-2 terms and are excluded from the object boundary"
+  },
+  "field_correction": {
+    "status": "test_only",
+    "constant_W": 0.0,
+    "source": "test_only isothermal field assumption; no field term is applied"
+  },
+  "uncertainty": {
+    "kind": "scenario",
+    "parameters": [
+      {
+        "name": "object_cp",
+        "targets": [
+          "cp:object"
+        ],
+        "half_width": 0.01,
+        "source": "synthetic relative object cp scenario +/-1% around C=5 J/K"
+      },
+      {
+        "name": "tf_common_offset",
+        "targets": [
+          "offset:Tf"
+        ],
+        "half_width": 0.002,
+        "source": "common Tf offset +/-2 mK; constant cp cancels between both window ends"
+      },
+      {
+        "name": "voltage_gain",
+        "targets": [
+          "gain:U_A",
+          "gain:U_B"
+        ],
+        "half_width": 0.001,
+        "source": "common voltage-sense gain +/-0.1%"
+      },
+      {
+        "name": "current_gain",
+        "targets": [
+          "gain:I_A",
+          "gain:I_B"
+        ],
+        "half_width": 0.001,
+        "source": "common current-sense gain +/-0.1%"
+      },
+      {
+        "name": "object_background",
+        "targets": [
+          "background:constant"
+        ],
+        "half_width": 0.005,
+        "source": "unknown object-side background +/-5 mW; not measured"
+      }
+    ],
+    "covariance": [],
+    "samples": 32,
+    "seed": 20261124,
+    "coverage": 0.95
+  },
+  "window_lengths_s": [
+    6,
+    12,
+    24
+  ],
+  "step_s": 2.0,
+  "start_s": 1.0,
+  "end_s": 142.0
+}

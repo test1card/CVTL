@@ -9,3 +9,9 @@
 /CVTL_TZ_overview.docx
 /CVTL-M2-architecture-review*.zip
 /DOCX_TASK.md
+
+# Generated caches and local runner state
+__pycache__/
+*.py[cod]
+/.openscience/
+/.openscience-trash/

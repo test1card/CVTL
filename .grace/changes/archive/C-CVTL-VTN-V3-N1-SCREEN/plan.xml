@@ -1,0 +1,30 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-V3-N1-SCREEN>
+    <IntentSummary>Отдельная обёртка N1 для 286 вариантов управления без регуляторов темпа. Используется замороженная копия квалификации N1.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>M-CVTL-ANALYSIS</Value><Value>V-M-CVTL-ANALYSIS</Value><Value>tools/virtual_experiment/vtn_campaign/n1.py</Value><Value>.grace/changes/archive/C-CVTL-VTN-V3-N1/plan.xml</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/vtn_campaign/n1_screen.py</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/vtn_campaign/n1_screen.py</Value><Value>tools/virtual_experiment/vtn_campaign/test_n1_screen.py</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/vtn_campaign/n1_screen.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/test_n1_screen.py</File>
+      <File>docs/VTN_V3_N1.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001><Title>Манифест и сокращённый запуск</Title><DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Проверить точный SHA отчёта, полную программную идентичность и прежние численные пределы. F000/F014/F176/T24 PASS, R24 FAIL. Переиспользовать исходную генерацию N1, исключить ровно R24/R06, проверить 30×286 и номинальные группы первыми. В манифесте исходный FAIL, исключения и хэши. Новый каталог на /mnt/disk3. Исходный исполнитель неизменен.</Criterion>
+          <Criterion>Прежняя очередь со всеми доступными CPU, без RAM-квоты. Применить измеренную двойную дисковую норму и резерв 30 ГиБ. Тесты, GRACE target/final, независимые APPLY/RUN. Подтвердить серверный манифест и фактический расчёт.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest tools.virtual_experiment.vtn_campaign.test_n1_screen</Command></Verification>
+      </T-001>
+    </ImplementationPlan>
+  </C-CVTL-VTN-V3-N1-SCREEN>
+</GraceChangePlan>

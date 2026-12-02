@@ -1,0 +1,683 @@
+{
+  "status": "integrity_checked_scientific_partial",
+  "conditions": 15,
+  "valid_local_designs": 10,
+  "outside_domain_or_source_envelope": 5,
+  "numerically_converged": 6,
+  "conditions_with_all_known_nulls_verified": 4,
+  "forward_calls": 970,
+  "scientific_wall_s": 63.929437847808,
+  "scope_wall_s": 64.83009847067297,
+  "max_worker_RSS_MiB": 75.9296875,
+  "resource_limits": {
+    "status": "diagnostic",
+    "absolute_deadline_epoch": 1795445863.641213,
+    "CPU_limit": 16,
+    "RAM_limit_GiB": 32,
+    "workers": 16,
+    "half_free_CPU_estimate": 116.374267578125,
+    "half_MemAvailable_GiB": 158.8695888519287,
+    "CPU_affinity": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15",
+    "threads_per_worker": 1,
+    "GPU_count": 0,
+    "max_new_output_GiB": 2,
+    "recover_after_deadline": false,
+    "restart_policy": "no",
+    "unit": "cvtl-fisher-f387188941.scope",
+    "grant_basis": "user16CPU32GiBandno more than half measured free"
+  },
+  "own_scope_inactive": true,
+  "dummy_groupkill_verified": true,
+  "source_module_hashes_verified": [
+    "model.py",
+    "launch.py",
+    "test_information.py",
+    "test_fisher.py",
+    "run.py",
+    "information.py"
+  ],
+  "transport_sidecars": [
+    {
+      "name": "._model.py",
+      "producer_recorded_sha256": "4d745aff86cda28ba9b99700ba7ad8bd2bc76a5fef5c658e60f9826af4acd530",
+      "local_bytes_available": false,
+      "classification": "transport-generated sidecar, not named or imported scientific module"
+    },
+    {
+      "name": "._run.py",
+      "producer_recorded_sha256": "4d745aff86cda28ba9b99700ba7ad8bd2bc76a5fef5c658e60f9826af4acd530",
+      "local_bytes_available": false,
+      "classification": "transport-generated sidecar, not named or imported scientific module"
+    },
+    {
+      "name": "._information.py",
+      "producer_recorded_sha256": "4d745aff86cda28ba9b99700ba7ad8bd2bc76a5fef5c658e60f9826af4acd530",
+      "local_bytes_available": false,
+      "classification": "transport-generated sidecar, not named or imported scientific module"
+    },
+    {
+      "name": "._test_information.py",
+      "producer_recorded_sha256": "4d745aff86cda28ba9b99700ba7ad8bd2bc76a5fef5c658e60f9826af4acd530",
+      "local_bytes_available": false,
+      "classification": "transport-generated sidecar, not named or imported scientific module"
+    },
+    {
+      "name": "._launch.py",
+      "producer_recorded_sha256": "4d745aff86cda28ba9b99700ba7ad8bd2bc76a5fef5c658e60f9826af4acd530",
+      "local_bytes_available": false,
+      "classification": "transport-generated sidecar, not named or imported scientific module"
+    },
+    {
+      "name": "._test_fisher.py",
+      "producer_recorded_sha256": "4d745aff86cda28ba9b99700ba7ad8bd2bc76a5fef5c658e60f9826af4acd530",
+      "local_bytes_available": false,
+      "classification": "transport-generated sidecar, not named or imported scientific module"
+    }
+  ],
+  "full_prior_field_hash_verified": true,
+  "derivatives_and_FIM_recomputed": true,
+  "validation": {
+    "calls": 584,
+    "profiles_completed": 28,
+    "converged_profiles": 0,
+    "direction_rows": 24,
+    "completion": "partial",
+    "scope": "bounded expected-mean fixed-covariance profiles; no confidence interval from unfinished fits"
+  },
+  "comparisons": [
+    {
+      "regime": "T280",
+      "reference": "U1",
+      "best_N_design": "U1",
+      "reference_uN_mW": 834.6786698610937,
+      "best_uN_mW": 834.6786698610937,
+      "uN_standard_sd_reduction_percent": 0.0,
+      "reference_uQ_mW": 835.1470724162416,
+      "best_uQ_mW": 835.1470724162416,
+      "N_time_reference_s": null,
+      "N_time_best_s": null,
+      "qualification": "provisional if sensitivity convergence/null verification fails",
+      "reference_numerically_qualified": true,
+      "best_numerically_qualified": true
+    },
+    {
+      "regime": "T30",
+      "reference": "U1",
+      "best_N_design": "U4",
+      "reference_uN_mW": 49.88846180008221,
+      "best_uN_mW": 49.70422341101443,
+      "uN_standard_sd_reduction_percent": 0.3693006006199928,
+      "reference_uQ_mW": 126.49472402784228,
+      "best_uQ_mW": 126.42059122829161,
+      "N_time_reference_s": 30.0,
+      "N_time_best_s": 20.0,
+      "qualification": "provisional if sensitivity convergence/null verification fails",
+      "reference_numerically_qualified": true,
+      "best_numerically_qualified": false
+    },
+    {
+      "regime": "T5",
+      "reference": "U1",
+      "best_N_design": "U4",
+      "reference_uN_mW": 12.405665510669062,
+      "best_uN_mW": 11.059694634599046,
+      "uN_standard_sd_reduction_percent": 10.849646678869917,
+      "reference_uQ_mW": 116.91477917772217,
+      "best_uQ_mW": 116.84890408609324,
+      "N_time_reference_s": 10.0,
+      "N_time_best_s": 10.0,
+      "qualification": "provisional if sensitivity convergence/null verification fails",
+      "reference_numerically_qualified": true,
+      "best_numerically_qualified": false
+    }
+  ],
+  "numerical_details": [
+    {
+      "regime": "T280",
+      "design": "U0",
+      "convergence": true,
+      "rank": {
+        "machine_cut": 3.0649791752349845e-10,
+        "threshold": 0.00010286087621248335,
+        "resolved_rank": 8,
+        "numerical_zero_count": 2,
+        "numerically_unresolved_count": 2,
+        "declared_bound": 9,
+        "consistent_with_declared_bound": true,
+        "smallest_resolved_singular": 0.007888472224059053,
+        "weakest_resolved_vector": [
+          0.002752863607768747,
+          0.0027667647127364203,
+          0.0028608452915734983,
+          -0.003476230323822396,
+          0.13183841877550637,
+          -0.011958093356660877,
+          4.4735308082130224e-17,
+          -9.584329549773671e-05,
+          -0.00017569597609531982,
+          9.480053808254163e-05,
+          0.00017608875436538502,
+          -0.0
+        ]
+      },
+      "nulls": {
+        "common_Q_B_gauge": {
+          "residual_relative": 0.0,
+          "singular_equivalent": 0.0,
+          "exact": true,
+          "zero_vector": false
+        },
+        "thermal_and_power_scale": {
+          "residual_relative": 8.639157098730722e-12,
+          "singular_equivalent": 4.001680491319816e-08,
+          "exact": true,
+          "zero_vector": false
+        },
+        "unused_electrical_gain": {
+          "residual_relative": 0.0,
+          "singular_equivalent": 0.0,
+          "exact": true,
+          "zero_vector": false
+        }
+      },
+      "global": 2.2206452285241127e-09,
+      "columns_above_1pct": []
+    },
+    {
+      "regime": "T280",
+      "design": "U1",
+      "convergence": true,
+      "rank": {
+        "machine_cut": 3.0410426754633266e-10,
+        "threshold": 0.00014576709595902972,
+        "resolved_rank": 8,
+        "numerical_zero_count": 1,
+        "numerically_unresolved_count": 3,
+        "declared_bound": 10,
+        "consistent_with_declared_bound": true,
+        "smallest_resolved_singular": 0.012615464965828415,
+        "weakest_resolved_vector": [
+          -0.02687887276456033,
+          -0.027205796265696865,
+          -0.02769253646447445,
+          -0.0008384449715220021,
+          -0.5901620402077979,
+          0.1518094128118834,
+          -2.779669628404208e-17,
+          -0.004543435549905098,
+          0.004505940240558377,
+          0.004539765131289642,
+          -0.004498472274443439,
+          7.186047828601956e-05
+        ]
+      },
+      "nulls": {
+        "common_Q_B_gauge": {
+          "residual_relative": 0.0,
+          "singular_equivalent": 0.0,
+          "exact": true,
+          "zero_vector": false
+        },
+        "thermal_and_power_scale": {
+          "residual_relative": 1.5375442434432813e-10,
+          "singular_equivalent": 7.066325631548714e-07,
+          "exact": true,
+          "zero_vector": false
+        }
+      },
+      "global": 3.171710036608231e-09,
+      "columns_above_1pct": []
+    },
+    {
+      "regime": "T30",
+      "design": "U1",
+      "convergence": true,
+      "rank": {
+        "machine_cut": 4.842487982336634e-10,
+        "threshold": 0.007009539619806656,
+        "resolved_rank": 7,
+        "numerical_zero_count": 1,
+        "numerically_unresolved_count": 4,
+        "declared_bound": 10,
+        "consistent_with_declared_bound": true,
+        "smallest_resolved_singular": 0.04617395050005152,
+        "weakest_resolved_vector": [
+          0.0007623135885819758,
+          0.0022305479271088604,
+          0.0005579326908145734,
+          2.0769555619507428e-05,
+          -0.0018656420496861823,
+          -0.36206671650935685,
+          1.4005875106127376e-17,
+          0.0002085743789710802,
+          -0.00022258848315025178,
+          -0.000234667745651948,
+          0.00023553900840591648,
+          1.0107666798966785e-05
+        ]
+      },
+      "nulls": {
+        "common_Q_B_gauge": {
+          "residual_relative": 0.0,
+          "singular_equivalent": 0.0,
+          "exact": true,
+          "zero_vector": false
+        },
+        "thermal_and_power_scale": {
+          "residual_relative": 3.1120457809582665e-11,
+          "singular_equivalent": 2.2774981835701776e-07,
+          "exact": true,
+          "zero_vector": false
+        }
+      },
+      "global": 9.578057342765362e-08,
+      "columns_above_1pct": []
+    },
+    {
+      "regime": "T30",
+      "design": "U2",
+      "convergence": true,
+      "rank": {
+        "machine_cut": 4.845811224777541e-10,
+        "threshold": 0.17949254294193817,
+        "resolved_rank": 7,
+        "numerical_zero_count": 1,
+        "numerically_unresolved_count": 4,
+        "declared_bound": 10,
+        "consistent_with_declared_bound": true,
+        "smallest_resolved_singular": 0.2981432498407838,
+        "weakest_resolved_vector": [
+          0.0028464003030365796,
+          0.0021590590852134236,
+          0.014770916650010185,
+          0.0005698871913039168,
+          -0.00272769054625267,
+          -0.022982973569363813,
+          2.5610743051204346e-17,
+          0.006608543182260669,
+          -0.006966763766958575,
+          -0.006388070644305619,
+          0.006294081449291704,
+          -5.610872067851334e-06
+        ]
+      },
+      "nulls": {
+        "common_Q_B_gauge": {
+          "residual_relative": 0.0,
+          "singular_equivalent": 0.0,
+          "exact": true,
+          "zero_vector": false
+        },
+        "thermal_and_power_scale": {
+          "residual_relative": 2.6418042181409585e-08,
+          "singular_equivalent": 0.00019346866341185003,
+          "exact": false,
+          "zero_vector": false
+        }
+      },
+      "global": 2.4509610430265445e-06,
+      "columns_above_1pct": []
+    },
+    {
+      "regime": "T30",
+      "design": "U3",
+      "convergence": true,
+      "rank": {
+        "machine_cut": 4.842376468174282e-10,
+        "threshold": 0.7411401751905199,
+        "resolved_rank": 5,
+        "numerical_zero_count": 1,
+        "numerically_unresolved_count": 6,
+        "declared_bound": 10,
+        "consistent_with_declared_bound": true,
+        "smallest_resolved_singular": 1.2278818017278732,
+        "weakest_resolved_vector": [
+          -0.056930244308663294,
+          0.006225457123058479,
+          -5.254493360509766e-05,
+          1.0330766102665994e-05,
+          0.0015087227682144618,
+          0.0016538253901887728,
+          -4.001678601750679e-19,
+          -0.000328251125546894,
+          -0.0023221277905995366,
+          -0.00019368372274407815,
+          -0.0003199745389105815,
+          6.344509468592075e-05
+        ]
+      },
+      "nulls": {
+        "common_Q_B_gauge": {
+          "residual_relative": 0.0,
+          "singular_equivalent": 0.0,
+          "exact": true,
+          "zero_vector": false
+        },
+        "thermal_and_power_scale": {
+          "residual_relative": 8.738453737335451e-08,
+          "singular_equivalent": 0.0006394942623042754,
+          "exact": false,
+          "zero_vector": false
+        }
+      },
+      "global": 1.012740772754819e-05,
+      "columns_above_1pct": []
+    },
+    {
+      "regime": "T30",
+      "design": "U4",
+      "convergence": false,
+      "rank": {
+        "machine_cut": 4.842250807420717e-10,
+        "threshold": 1.2140484475038675,
+        "resolved_rank": 6,
+        "numerical_zero_count": 1,
+        "numerically_unresolved_count": 5,
+        "declared_bound": 10,
+        "consistent_with_declared_bound": true,
+        "smallest_resolved_singular": 1.2736936188744161,
+        "weakest_resolved_vector": [
+          0.006969509035552858,
+          0.057187306962387885,
+          -0.00017221181262597294,
+          -2.1528475828668065e-06,
+          -0.0012813418545313047,
+          -0.0026020840453928264,
+          0.0,
+          -0.0009267834243602729,
+          0.0006809519054946675,
+          7.701811985369217e-05,
+          -1.8601620098588024e-05,
+          -6.1027438734777895e-05
+        ]
+      },
+      "nulls": {
+        "common_Q_B_gauge": {
+          "residual_relative": 0.0,
+          "singular_equivalent": 0.0,
+          "exact": true,
+          "zero_vector": false
+        },
+        "thermal_and_power_scale": {
+          "residual_relative": 1.0761699140958428e-05,
+          "singular_equivalent": 0.07875382155174464,
+          "exact": false,
+          "zero_vector": false
+        }
+      },
+      "global": 1.6589955734401884e-05,
+      "columns_above_1pct": [
+        "a2",
+        "NT_W"
+      ]
+    },
+    {
+      "regime": "T5",
+      "design": "U1",
+      "convergence": true,
+      "rank": {
+        "machine_cut": 3.074808541552664e-11,
+        "threshold": 7.070829946968599e-05,
+        "resolved_rank": 5,
+        "numerical_zero_count": 1,
+        "numerically_unresolved_count": 6,
+        "declared_bound": 10,
+        "consistent_with_declared_bound": true,
+        "smallest_resolved_singular": 0.0034755910162106293,
+        "weakest_resolved_vector": [
+          -6.673469729226698e-05,
+          1.032741040328104e-05,
+          -0.050842719451951776,
+          2.7362767766032814e-05,
+          0.007332861114203622,
+          -0.0006121734505569122,
+          0.0,
+          -0.006210555797698049,
+          -4.38595831127903e-06,
+          0.006215803985239096,
+          -0.007444532431936283,
+          1.271789893802858e-06
+        ]
+      },
+      "nulls": {
+        "common_Q_B_gauge": {
+          "residual_relative": 0.0,
+          "singular_equivalent": 0.0,
+          "exact": true,
+          "zero_vector": false
+        },
+        "thermal_and_power_scale": {
+          "residual_relative": 3.304934487917927e-11,
+          "singular_equivalent": 1.5357638633364656e-08,
+          "exact": true,
+          "zero_vector": false
+        }
+      },
+      "global": 1.521629093366657e-08,
+      "columns_above_1pct": []
+    },
+    {
+      "regime": "T5",
+      "design": "U2",
+      "convergence": false,
+      "rank": {
+        "machine_cut": 3.085890208508806e-11,
+        "threshold": 0.0031872958748659927,
+        "resolved_rank": 7,
+        "numerical_zero_count": 1,
+        "numerically_unresolved_count": 4,
+        "declared_bound": 10,
+        "consistent_with_declared_bound": true,
+        "smallest_resolved_singular": 0.006336346329047632,
+        "weakest_resolved_vector": [
+          0.0063926894062398786,
+          0.00402815715159616,
+          9.751662982301628e-05,
+          -0.0006122708242762423,
+          -0.00023739689805004531,
+          0.35053263250028954,
+          2.5613302405307293e-17,
+          0.00015833421980072606,
+          -3.1119264716507345e-05,
+          -0.0001642255648038659,
+          -5.948373510004202e-05,
+          -2.1367020524639457e-05
+        ]
+      },
+      "nulls": {
+        "common_Q_B_gauge": {
+          "residual_relative": 0.0,
+          "singular_equivalent": 0.0,
+          "exact": true,
+          "zero_vector": false
+        },
+        "thermal_and_power_scale": {
+          "residual_relative": 3.5455264199476085e-07,
+          "singular_equivalent": 0.0001653501932447469,
+          "exact": false,
+          "zero_vector": false
+        }
+      },
+      "global": 6.83436862743819e-07,
+      "columns_above_1pct": [
+        "NT_W",
+        "Tf0_K"
+      ]
+    },
+    {
+      "regime": "T5",
+      "design": "U3",
+      "convergence": false,
+      "rank": {
+        "machine_cut": 3.075627105154398e-11,
+        "threshold": 0.015194725282952511,
+        "resolved_rank": 7,
+        "numerical_zero_count": 1,
+        "numerically_unresolved_count": 4,
+        "declared_bound": 10,
+        "consistent_with_declared_bound": true,
+        "smallest_resolved_singular": 0.016085194342364544,
+        "weakest_resolved_vector": [
+          -0.00400583016028625,
+          -0.0016302875959744007,
+          0.00014419306014595585,
+          4.00725961557482e-05,
+          0.0007487992355589739,
+          0.3529774898782171,
+          0.0,
+          -1.7659066684985294e-05,
+          5.831452363223837e-07,
+          1.633746169849902e-05,
+          5.018022059696101e-05,
+          -6.88413963983598e-06
+        ]
+      },
+      "nulls": {
+        "common_Q_B_gauge": {
+          "residual_relative": 0.0,
+          "singular_equivalent": 0.0,
+          "exact": true,
+          "zero_vector": false
+        },
+        "thermal_and_power_scale": {
+          "residual_relative": 1.805096331278163e-07,
+          "singular_equivalent": 8.390301624258661e-05,
+          "exact": false,
+          "zero_vector": false
+        }
+      },
+      "global": 3.269005584225414e-06,
+      "columns_above_1pct": [
+        "Tf0_K"
+      ]
+    },
+    {
+      "regime": "T5",
+      "design": "U4",
+      "convergence": false,
+      "rank": {
+        "machine_cut": 3.077458325178598e-11,
+        "threshold": 0.039304249229496976,
+        "resolved_rank": 6,
+        "numerical_zero_count": 1,
+        "numerically_unresolved_count": 5,
+        "declared_bound": 10,
+        "consistent_with_declared_bound": true,
+        "smallest_resolved_singular": 0.0571729745936083,
+        "weakest_resolved_vector": [
+          0.057305312942517776,
+          0.005948850085686455,
+          -0.00041872349799100664,
+          -8.549318297565487e-05,
+          -0.0005848472899175152,
+          0.001901405913199564,
+          0.0,
+          0.0003377560698663772,
+          1.1284522425262565e-05,
+          -0.00032601466588062355,
+          -0.0003801935390862642,
+          -7.895959109974134e-05
+        ]
+      },
+      "nulls": {
+        "common_Q_B_gauge": {
+          "residual_relative": 0.0,
+          "singular_equivalent": 0.0,
+          "exact": true,
+          "zero_vector": false
+        },
+        "thermal_and_power_scale": {
+          "residual_relative": 2.5611070130034257e-06,
+          "singular_equivalent": 0.0011911416653753325,
+          "exact": false,
+          "zero_vector": false
+        }
+      },
+      "global": 8.450916567575542e-06,
+      "columns_above_1pct": [
+        "af",
+        "a2",
+        "Tf0_K"
+      ]
+    }
+  ],
+  "important_limitations": [
+    "mean-only fixed covariance conditional on input except gain",
+    "T1-history conditional",
+    "historical dry300K branch, not LN2",
+    "N prior widths diagnostic, not calibrated",
+    "profile optimizations not converged",
+    "transport metadata hashes verified by producing run, original bytes not retained in delivered package"
+  ],
+  "script_sha256": "af69ca2cdef9527b5bf9a9eda83190aa52d36ca65b2756ed6d9d3ab4e3722553",
+  "output_sha256": {
+    "dummy-proof.json": "78a27f76161458794e9b2d885c73a847014714abf106a99097fcd2331a29264d",
+    "observation-model.json": "ab692ff6fe67d4a6964951d3cdce993597a32b4fce0097bf704e022255348442",
+    "monitor.json": "6560adf8586244ea3d4cbb42bb98eaed461bbd937d017ec7ab86c6fcaf37440a",
+    "source-hashes.json": "dbe4ff99936d8e09b573d21f1319727862bac272bf2abbca66626b9bbdacfc4d",
+    "resource-contract.json": "071ff5b3f54f54b66a2566c2fd10cba79718558755a48da0017f8e372ba52f7c",
+    "pilot-report.json": "3d3bf3befc1193df10b6ea0f9a4d6c0fab7d040872e67969250ab4899648c84e",
+    "input-comparison.csv": "7c6c2c490f589346f67f0692625f82ba6361e6bc280b54aea7613e6d8498f2c7",
+    "job-receipt.json": "1d45d1db20b41772a19d7d005950d57cd19587d2c7a7982e04f18fd68a22e8f0",
+    "prior.json": "ae843d44bc4e37f14aabffdeca387f155dc9377fb2afef98e162143acf192185",
+    "parameter-scales.json": "e0faf60282f6cb104c18055b50c067a07ded4ee1a64b57df9c85dc4f60d1ef1a",
+    "RESULTS.md": "cff0eca3f310da6d51b71e8b42e889c5f0d6ec465b1970926b901120952b3a14",
+    "inputs.json": "13af464dbfaed1477627426dc792431390e442df9f85be3f68b428d4a0a9e190",
+    "identifiability-map.csv": "7c6c2c490f589346f67f0692625f82ba6361e6bc280b54aea7613e6d8498f2c7",
+    "verification.json": "f0ff511c98320c25f5fd4becf059a340ac0ddc53559dd6a4f09b97a3bf0beacc",
+    "anchors.csv": "839b23334de1485505607b7bf94b2abf066a8cf4346d11e8766e3093a5d50964",
+    "preflight-check.json": "3fa8f35ff19d24ec1a5934b3bb52f20356cc2aef20d39e19f9999f5593cb20f2",
+    "status.json": "a5e49f99a373be785bf2f5d6a634e11ef2969a2cfaf5d31accc2b1828cc2d8ce",
+    "pilot-budget.json": "e9effa07bd11c696e6f225029ee935504ba11534abc9acada9976cd707ce5ce6",
+    "designs.json": "fb3a616b3e4e4f4b0a6b0dd9c8a7aab426287ecaad207c10693d07831cb9f10b",
+    "cases/T5/U0/summary.json": "01a4e998dd8fc5d99c84ba17ddb73df9b71aa177e830a37f69642941b9580287",
+    "cases/T5/U1/summary.json": "127a31897a9de5108f9a9ccf4e7cf29f46e8f416703c8e0a6d0043dd66bbd4af",
+    "cases/T5/U1/sensitivities.npz": "bc5c7f84fa3fbc19250869f4eebcf82a8f4bfd599ee73420d0194d6bce1a623b",
+    "cases/T5/U1/information.npz": "0f4dfaa20329c8c892a0fb9e71bea3210350dd7a3efb30e982ff9c137783df0a",
+    "cases/T5/U1/prefix-information.json": "6907a6799ca46124d3e986406cb04e142d0968f0adb723445fdea23e6cee227a",
+    "cases/T5/U3/summary.json": "6a60e1cc5f1f86ceabd3765c393902d9f6b0b9f809f59b0b76c3708cf32e42ad",
+    "cases/T5/U3/sensitivities.npz": "ff606d2018bb600d80ca895c0ff22d7b76ea2900445784abd5a08bf3099e2775",
+    "cases/T5/U3/information.npz": "99ce017758bd8e4450f9c7f3bb6344e29bb033ac307a261146ee54537d7fd7f4",
+    "cases/T5/U3/prefix-information.json": "dfdc24e87b5496d427c2722132c2cc4824c6d9692b6fbfc8f8bb9961bd79ab8b",
+    "cases/T5/U4/summary.json": "a2c0468260501f5470c169b3988f1b6d73f772b9eda7e297220bf72a1bbf19de",
+    "cases/T5/U4/sensitivities.npz": "f7b4ddeee5f8b4e99b1456589f82a0c24fea4e27607d97b51d86dd41a3a65e3f",
+    "cases/T5/U4/information.npz": "dba8f177d946a95ca63662f0c68c713db33e130db84ad402e76ff1ffbfcc59b9",
+    "cases/T5/U4/prefix-information.json": "17259cc0d076fdf82bace10aa2283e5dd9960c72d557b690e604dc0b580aae53",
+    "cases/T5/U2/summary.json": "17f9aea6ecc89ce7016413689c9e602be55473aee3a4452cee520b40689f02ee",
+    "cases/T5/U2/sensitivities.npz": "9c5b3e4c46738d753f543eadf9a813fed8a671aa5c8ee3639a1d06f340f8d315",
+    "cases/T5/U2/information.npz": "a5f9a37c3cb0b3b5eec8ee7eae84c1f4ecb866f9ec731a678b6748e6eb6b62bd",
+    "cases/T5/U2/prefix-information.json": "67ce80ebe5afb339467e7801cf8ad4afdee940a425aac71dbb6b393ab6bbd925",
+    "cases/T280/U0/summary.json": "4bbc85d817a30e7bc1ab5eb78365e6c5b80b84932b4aba9a9d2bca50219a7ab9",
+    "cases/T280/U0/sensitivities.npz": "23b479d0e2c750b0cb9f42203e2fb3fc69b6b7e080888da32002234da8e3055f",
+    "cases/T280/U0/information.npz": "9cc2380548a90534df498f0dc42c1ab6ea19ce317a49eed7cd5099d486fa835b",
+    "cases/T280/U0/prefix-information.json": "3f9bf84d370c46e94ab2eb190cbfedf145706500ffc057383b948c8863034fbf",
+    "cases/T280/U1/summary.json": "15e1b5c7d2daca8fb621849dedbaf432e9574f6dcfdd4f3303ad2726c8b965bd",
+    "cases/T280/U1/sensitivities.npz": "057985b3561984d62f35c5fb52f80748dcf7f6387af916b665aa0b115a7d2ba5",
+    "cases/T280/U1/information.npz": "b5bd0261e92cbd9e3fc9eda30a887aa37ef73a33e2fe23c43eb473cf950809f9",
+    "cases/T280/U1/prefix-information.json": "6a5c63e24f1963741ff7944bedfc75c0c4ed8a069435fdb71483e3104e86a2a9",
+    "cases/T280/U3/summary.json": "d509fe8f8eb385d1581f8cebfd3c95b4dd751dadcc88b0b141e9baf4fa84ad1f",
+    "cases/T280/U4/summary.json": "b39bf5a594cb3f70e35c46a250e779b7aed976366fd556d4252f79606dd23e20",
+    "cases/T280/U2/summary.json": "a3d065d348321d5bdd14d792ba560761fd7ee70ca0fa4e6a63477519cee61262",
+    "cases/T30/U0/summary.json": "0aefe10553721b14e219e4e0025822183061a2189e3ce4d14ddae66ee09f46e3",
+    "cases/T30/U1/summary.json": "6fce8c64f6a459740b7b66558d532fdece3d2039e13aa46f43f00f74a055b5f3",
+    "cases/T30/U1/sensitivities.npz": "a1031a252706e11bbd7cb3ebb8d2a3878c810d04ea8308ace9f50d8a50952234",
+    "cases/T30/U1/information.npz": "d37ee31c5790f77116d62e766fcafe9d7eeb55e5e2a7bcc9a7784703d53ca676",
+    "cases/T30/U1/prefix-information.json": "74e892a0fa91b9927d557515d55ed5edf051793269ceccc0ab3662965a2e963b",
+    "cases/T30/U3/summary.json": "611b4f5b746db462552e9b3b07d6d3b0f35d9b6dab896c11126463e925c28e50",
+    "cases/T30/U3/sensitivities.npz": "f9c8d64863ea878aabe43a1bd4105529c547d6b78b3ce75b761de8d7790bbc63",
+    "cases/T30/U3/information.npz": "0524b543b079237ad95ed5e085464e3dcc7fc0b48feb4390cbb2523d5f8c9537",
+    "cases/T30/U3/prefix-information.json": "ae4aa5e7c244a7cb5ef0610d4b0a85dd9de6b83184bcca52c533075cb1f8848c",
+    "cases/T30/U4/summary.json": "55f1c9ffac3ca77735f631b90ab6155460f53a2ebdf9cedd66bc585eea930ea0",
+    "cases/T30/U4/sensitivities.npz": "a9a84527c786c6f22a0564b2d5368c44468ba86716f7a0ebc5b5079f145f2a5e",
+    "cases/T30/U4/information.npz": "510919c4b199a62e43c29b5a7138acaacf06344d1182312a70750d3141a21ec0",
+    "cases/T30/U4/prefix-information.json": "b020966a1db972806c476ef879aeb4fdcfa2834196d4c600f8bfa38fb016b288",
+    "cases/T30/U2/summary.json": "47fb33eb403e1be12a94fcfe6aebb7f4d3e55de943a9565fda6554a998f8655e",
+    "cases/T30/U2/sensitivities.npz": "09d6b1f39bdb9b07e5fc9201aa97ee08880d5752b472946aae6e0270fd1583cb",
+    "cases/T30/U2/information.npz": "2b4546197e9312ea07fb35f1961f04748874e31df4cbef43f540919a1cb11c2a",
+    "cases/T30/U2/prefix-information.json": "ab5f46928d84536b3e5df7ffb9665e99c882f79b9e83b27d0528b1229a8d268e",
+    "validation/optimizer-status.json": "a78bfce67f45348ddbc94e0b40ec690039c9ed7cb055ccb0c73254a55adf6438",
+    "validation/profiles.csv": "83873cb2590b735882bc31f09ed95ea7a4732e3a15a0906402a7f9ca5f023675",
+    "validation/validation-choice.json": "a70b0bfebf7dee5f8c59b547283e227afc1709f4d02adfecb67f4c462431e198",
+    "validation/directions.csv": "70a9f532bf8007a3f4fcc1406ae18a5e7723dbb06dc99e1c2cb6fb25fd2fa626"
+  }
+}

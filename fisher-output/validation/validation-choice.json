@@ -1,0 +1,13 @@
+{
+  "rule": "coolest qualified U1 with qualified probe, fallback coolest U1",
+  "conditions": [
+    [
+      "T30",
+      "U1"
+    ],
+    [
+      "T30",
+      "U2"
+    ]
+  ]
+}

@@ -1,0 +1,4322 @@
+[
+  {
+    "compatible": true,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-nominal",
+    "protocol": "free",
+    "hidden": [
+      0.1,
+      10.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 1.0818148498400003e-08,
+        "stage2_k": 2.5698118212183305e-07,
+        "fixture_k": 2.5417710818124785e-07
+      },
+      "150–50": {
+        "stage1_k": 8.221437695711007e-07,
+        "stage2_k": 0.0005468031672368687,
+        "fixture_k": 0.000512837108816581
+      },
+      "50–30": {
+        "stage1_k": 0.002258890286323095,
+        "stage2_k": 0.04386244541184275,
+        "fixture_k": 0.043340045208898705
+      },
+      "30–20": {
+        "stage1_k": 0.010756092412599425,
+        "stage2_k": 0.07461522813597213,
+        "fixture_k": 0.07537148243372684
+      },
+      "20–10": {
+        "stage1_k": 0.00666304158876237,
+        "stage2_k": 0.025801726150675098,
+        "fixture_k": 0.02590621816435869
+      },
+      "10–6": {
+        "stage1_k": 0.003973922460259125,
+        "stage2_k": 0.01008829317234658,
+        "fixture_k": 0.010088087789552058
+      },
+      "6–4.2": {
+        "stage1_k": 0.00860492047604601,
+        "stage2_k": 0.014447184720976688,
+        "fixture_k": 0.014447353419564985
+      },
+      "4.2–4": {
+        "stage1_k": 0.010118976411772299,
+        "stage2_k": 0.01280028365460992,
+        "fixture_k": 0.012800857687126807
+      },
+      "4–2.8": {
+        "stage1_k": 0.0041431719183392945,
+        "stage2_k": 0.003525684282316799,
+        "fixture_k": 0.0035258352333312755
+      },
+      "tail": {
+        "stage1_k": 6.890490138611048e-05,
+        "stage2_k": 7.961814916605581e-06,
+        "fixture_k": 7.962519542251774e-06
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2191.659384655104,
+        "alternative_s": 2191.6593719578777,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 3352.239653040794,
+        "alternative_s": 3352.215023580361,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 3451.1262271368787,
+        "alternative_s": 3450.6299647042842,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 3543.457655574064,
+        "alternative_s": 3542.742783172084,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 3754.0909064938915,
+        "alternative_s": 3754.0951691650075,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 3932.3281164058108,
+        "alternative_s": 3933.2826137743423,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": 4104.5165830443575,
+        "alternative_s": 4106.480398789469,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": 4136.703050590206,
+        "alternative_s": 4138.867530515601,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": true,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-nominal",
+    "protocol": "profile-6",
+    "hidden": [
+      0.1,
+      10.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 1.0750151318323926e-08,
+        "stage2_k": 2.508812638164643e-07,
+        "fixture_k": 2.482868990629442e-07
+      },
+      "150–50": {
+        "stage1_k": 7.43755606710611e-07,
+        "stage2_k": 0.00047362175530185765,
+        "fixture_k": 0.00044987823440668034
+      },
+      "50–30": {
+        "stage1_k": 0.002212424918189658,
+        "stage2_k": 0.03458687041406839,
+        "fixture_k": 0.034175259028844066
+      },
+      "30–20": {
+        "stage1_k": 0.009719467796216125,
+        "stage2_k": 0.057488795290482994,
+        "fixture_k": 0.057698033700932835
+      },
+      "20–10": {
+        "stage1_k": 0.005606802666040767,
+        "stage2_k": 0.020449115153438543,
+        "fixture_k": 0.020454149867425823
+      },
+      "10–6": {
+        "stage1_k": 0.0037168767330054316,
+        "stage2_k": 0.009268872812337696,
+        "fixture_k": 0.009244703473278855
+      },
+      "6–4.2": {
+        "stage1_k": 0.007966823693916518,
+        "stage2_k": 0.012207527965666808,
+        "fixture_k": 0.012111928251899846
+      },
+      "4.2–4": {
+        "stage1_k": 0.009024599473169104,
+        "stage2_k": 0.010330193042934572,
+        "fixture_k": 0.010254418388042872
+      },
+      "4–2.8": {
+        "stage1_k": 0.003505445234627063,
+        "stage2_k": 0.0028435379729390016,
+        "fixture_k": 0.0028265011140477313
+      },
+      "tail": {
+        "stage1_k": 6.121463514207098e-05,
+        "stage2_k": 9.217648844820171e-06,
+        "fixture_k": 9.189131608936663e-06
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2226.4303751196903,
+        "alternative_s": 2226.430362437789,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 3515.2713732118514,
+        "alternative_s": 3515.2461956956877,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 3642.4257277178976,
+        "alternative_s": 3641.9184451833976,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 3757.71715548803,
+        "alternative_s": 3757.046626512853,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 3999.4393280581066,
+        "alternative_s": 3999.481989656879,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 4198.269946042799,
+        "alternative_s": 4199.203211937116,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": 4391.137509319528,
+        "alternative_s": 4392.932286925702,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": 4427.382479360223,
+        "alternative_s": 4429.337841389897,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": true,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-nominal",
+    "protocol": "profile-12",
+    "hidden": [
+      0.1,
+      10.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 1.0690071834877045e-08,
+        "stage2_k": 2.443502020103119e-07,
+        "fixture_k": 2.419629883036562e-07
+      },
+      "150–50": {
+        "stage1_k": 7.447060598576879e-07,
+        "stage2_k": 0.0003927557320860649,
+        "fixture_k": 0.0003779606009023644
+      },
+      "50–30": {
+        "stage1_k": 0.002161435507122072,
+        "stage2_k": 0.024636785440253925,
+        "fixture_k": 0.024355484150261723
+      },
+      "30–20": {
+        "stage1_k": 0.00841930600523422,
+        "stage2_k": 0.039894845455694446,
+        "fixture_k": 0.03976918071747589
+      },
+      "20–10": {
+        "stage1_k": 0.00445442747365541,
+        "stage2_k": 0.015175224745319215,
+        "fixture_k": 0.015120828641260667
+      },
+      "10–6": {
+        "stage1_k": 0.0034190660910823284,
+        "stage2_k": 0.0082028533504355,
+        "fixture_k": 0.008160494257908657
+      },
+      "6–4.2": {
+        "stage1_k": 0.007135465667628211,
+        "stage2_k": 0.009902576265612589,
+        "fixture_k": 0.009749607921807445
+      },
+      "4.2–4": {
+        "stage1_k": 0.007724987301463581,
+        "stage2_k": 0.00797466350884426,
+        "fixture_k": 0.007858381957342949
+      },
+      "4–2.8": {
+        "stage1_k": 0.0028540680793720367,
+        "stage2_k": 0.002201308014600399,
+        "fixture_k": 0.0021745258160546614
+      },
+      "tail": {
+        "stage1_k": 5.214323645952107e-05,
+        "stage2_k": 9.894644225713329e-06,
+        "fixture_k": 9.827721119736313e-06
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2262.8044135367895,
+        "alternative_s": 2262.8044008716192,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 3723.3761605136506,
+        "alternative_s": 3723.3505374848755,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 3901.0002721808687,
+        "alternative_s": 3900.5006794062974,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 4055.128920436525,
+        "alternative_s": 4054.516782975144,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 4340.004501851902,
+        "alternative_s": 4340.080564770647,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 4565.311825283871,
+        "alternative_s": 4566.201079081151,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": 4784.542398218325,
+        "alternative_s": 4786.13480397633,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": 4825.990926751533,
+        "alternative_s": 4827.7001939726515,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": true,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-nominal",
+    "protocol": "profile-24",
+    "hidden": [
+      0.1,
+      10.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 1.0629718952878544e-08,
+        "stage2_k": 2.3150850185624398e-07,
+        "fixture_k": 2.295121923555716e-07
+      },
+      "150–50": {
+        "stage1_k": 6.54262117106326e-07,
+        "stage2_k": 0.00019619266394774242,
+        "fixture_k": 0.0001939491466340988
+      },
+      "50–30": {
+        "stage1_k": 0.0005718487807889722,
+        "stage2_k": 0.0018506431740319084,
+        "fixture_k": 0.0018391199426228775
+      },
+      "30–20": {
+        "stage1_k": 0.0017346078929559223,
+        "stage2_k": 0.00767512830323996,
+        "fixture_k": 0.007546541089837409
+      },
+      "20–10": {
+        "stage1_k": 0.0011385753417670573,
+        "stage2_k": 0.007362739586088963,
+        "fixture_k": 0.007278538625779619
+      },
+      "10–6": {
+        "stage1_k": 0.0017945431159063574,
+        "stage2_k": 0.004879278172609539,
+        "fixture_k": 0.004829268088954457
+      },
+      "6–4.2": {
+        "stage1_k": 0.00431806498237949,
+        "stage2_k": 0.00532266532041428,
+        "fixture_k": 0.005163538680803623
+      },
+      "4.2–4": {
+        "stage1_k": 0.004291919755807851,
+        "stage2_k": 0.00385343415677049,
+        "fixture_k": 0.003743245043557053
+      },
+      "4–2.8": {
+        "stage1_k": 0.0014674201117434518,
+        "stage2_k": 0.001097280789388219,
+        "fixture_k": 0.0010701383757802403
+      },
+      "tail": {
+        "stage1_k": 3.1493420437927425e-05,
+        "stage2_k": 1.1551620218988337e-05,
+        "fixture_k": 1.136504584864336e-05
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2340.9164414682186,
+        "alternative_s": 2340.9164288434436,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 4474.276663623539,
+        "alternative_s": 4474.252169087002,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 5734.62491783619,
+        "alternative_s": 5735.32544144719,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 6518.06213050698,
+        "alternative_s": 6517.544540851152,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 6971.867882372399,
+        "alternative_s": 6971.922527022937,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 7279.995919343083,
+        "alternative_s": 7280.683200567788,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": 7581.410544773203,
+        "alternative_s": 7582.504925974309,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": 7639.47169651746,
+        "alternative_s": 7640.611202457272,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": true,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-nominal",
+    "protocol": "rate-6",
+    "hidden": [
+      0.1,
+      10.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 1.0818148498400003e-08,
+        "stage2_k": 2.5698118212183305e-07,
+        "fixture_k": 2.5417710818124785e-07
+      },
+      "150–50": {
+        "stage1_k": 8.220751826342584e-07,
+        "stage2_k": 0.0005450029346747302,
+        "fixture_k": 0.0005117370636894425
+      },
+      "50–30": {
+        "stage1_k": 0.0023081980229258977,
+        "stage2_k": 0.038904229459104225,
+        "fixture_k": 0.038422142421360925
+      },
+      "30–20": {
+        "stage1_k": 0.010535964681724063,
+        "stage2_k": 0.07157137348331671,
+        "fixture_k": 0.07214831083797404
+      },
+      "20–10": {
+        "stage1_k": 0.006534424780279645,
+        "stage2_k": 0.02589650720623699,
+        "fixture_k": 0.02600124616927485
+      },
+      "10–6": {
+        "stage1_k": 0.004014131329062617,
+        "stage2_k": 0.010576178086335451,
+        "fixture_k": 0.010563027065396358
+      },
+      "6–4.2": {
+        "stage1_k": 0.001148955687624201,
+        "stage2_k": 0.001965335028432166,
+        "fixture_k": 0.0018581801383706282
+      },
+      "tail": {
+        "stage1_k": 0.00011267882354206303,
+        "stage2_k": 0.0015688093145065252,
+        "fixture_k": 0.0014591881311999172
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2191.659384655104,
+        "alternative_s": 2191.6593719578777,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 3352.3759496734333,
+        "alternative_s": 3352.3510798259917,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 3463.0869838278463,
+        "alternative_s": 3462.5961209006177,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 3557.566109079046,
+        "alternative_s": 3556.8496579719495,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 3768.1809950085535,
+        "alternative_s": 3768.1835765252235,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 3951.465639408067,
+        "alternative_s": 3952.671246603928,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": true,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-nominal",
+    "protocol": "rate-12",
+    "hidden": [
+      0.1,
+      10.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 1.0818148498400003e-08,
+        "stage2_k": 2.5698118212183305e-07,
+        "fixture_k": 2.5417710818124785e-07
+      },
+      "150–50": {
+        "stage1_k": 8.220526594075867e-07,
+        "stage2_k": 0.0005434621006866362,
+        "fixture_k": 0.0005107521211739256
+      },
+      "50–30": {
+        "stage1_k": 0.0022929270226562056,
+        "stage2_k": 0.035825709101436315,
+        "fixture_k": 0.03536186640332741
+      },
+      "30–20": {
+        "stage1_k": 0.010374330266225952,
+        "stage2_k": 0.0699315268367604,
+        "fixture_k": 0.0704202114051945
+      },
+      "20–10": {
+        "stage1_k": 0.006437845757072783,
+        "stage2_k": 0.025919631172583824,
+        "fixture_k": 0.02602415850020507
+      },
+      "10–6": {
+        "stage1_k": 0.004056548925482015,
+        "stage2_k": 0.010900678463098655,
+        "fixture_k": 0.010876284629201285
+      },
+      "6–4.2": {
+        "stage1_k": 0.0011509586203433267,
+        "stage2_k": 0.00216234714537763,
+        "fixture_k": 0.0020344932092785173
+      },
+      "tail": {
+        "stage1_k": 6.870634298316185e-05,
+        "stage2_k": 0.0016628924488268403,
+        "fixture_k": 0.0015579547260853985
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2191.659384655104,
+        "alternative_s": 2191.6593719578777,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 3352.495593351408,
+        "alternative_s": 3352.4705482540376,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 3471.494173025318,
+        "alternative_s": 3471.006141299626,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 3567.2244019975897,
+        "alternative_s": 3566.5076283553362,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 3777.825116556545,
+        "alternative_s": 3777.826826769166,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 3965.044100762919,
+        "alternative_s": 3966.1273245527045,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": true,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-nominal",
+    "protocol": "rate-24",
+    "hidden": [
+      0.1,
+      10.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 1.0818148498400003e-08,
+        "stage2_k": 2.5698118212183305e-07,
+        "fixture_k": 2.5417710818124785e-07
+      },
+      "150–50": {
+        "stage1_k": 8.219460298292528e-07,
+        "stage2_k": 0.0005409784423473107,
+        "fixture_k": 0.0005091165071212288
+      },
+      "50–30": {
+        "stage1_k": 0.0022889621427001168,
+        "stage2_k": 0.03267055535472458,
+        "fixture_k": 0.03223693509496533
+      },
+      "30–20": {
+        "stage1_k": 0.010185828731718667,
+        "stage2_k": 0.0683221030547573,
+        "fixture_k": 0.06872667853224293
+      },
+      "20–10": {
+        "stage1_k": 0.006330160404209706,
+        "stage2_k": 0.026012840815322083,
+        "fixture_k": 0.02611800625088521
+      },
+      "10–6": {
+        "stage1_k": 0.004131309958373562,
+        "stage2_k": 0.011391642763818497,
+        "fixture_k": 0.011352377663763815
+      },
+      "6–4.2": {
+        "stage1_k": 0.0011520872280086456,
+        "stage2_k": 0.0024661826379490477,
+        "fixture_k": 0.0023055516814522387
+      },
+      "tail": {
+        "stage1_k": 0.00010805079506324562,
+        "stage2_k": 0.0019952805325492216,
+        "fixture_k": 0.0018547079699364139
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2191.659384655104,
+        "alternative_s": 2191.6593719578777,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 3352.687476524338,
+        "alternative_s": 3352.6622123983448,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 3482.508318050334,
+        "alternative_s": 3482.0300034625534,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 3579.654643585435,
+        "alternative_s": 3578.936098635367,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 3790.236208531434,
+        "alternative_s": 3790.2365114143126,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 3982.592545652796,
+        "alternative_s": 3983.628485115669,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": true,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-nominal",
+    "protocol": "vtn-1kg",
+    "hidden": [
+      0.1,
+      10.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 4.545957765708808e-08,
+        "stage2_k": 1.5386625328689175e-07,
+        "fixture_k": 1.5306749049466844e-07
+      },
+      "150–50": {
+        "stage1_k": 6.646082936565475e-07,
+        "stage2_k": 0.0003209068108439269,
+        "fixture_k": 0.0003092303790698892
+      },
+      "50–30": {
+        "stage1_k": 0.0019440868022729063,
+        "stage2_k": 0.026000970513758263,
+        "fixture_k": 0.025634101439796355
+      },
+      "30–20": {
+        "stage1_k": 0.008972842597191754,
+        "stage2_k": 0.05296529017655939,
+        "fixture_k": 0.05302960801884818
+      },
+      "20–10": {
+        "stage1_k": 0.0049098104779318015,
+        "stage2_k": 0.016753221473198174,
+        "fixture_k": 0.01672516101595614
+      },
+      "10–6": {
+        "stage1_k": 0.005735219115806495,
+        "stage2_k": 0.009577246944648982,
+        "fixture_k": 0.009458209013186315
+      },
+      "6–4.2": {
+        "stage1_k": 0.0008322703668071441,
+        "stage2_k": 0.0009652880876783527,
+        "fixture_k": 0.0009020075052729416
+      },
+      "tail": {
+        "stage1_k": 1.435944782925768e-06,
+        "stage2_k": 0.000736975716004045,
+        "fixture_k": 0.000681903206268337
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 3506.6181950294413,
+        "alternative_s": 3506.6181828453396,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 5510.716128789582,
+        "alternative_s": 5510.690560572087,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 5684.442539235025,
+        "alternative_s": 5683.953254928605,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 5807.736439575265,
+        "alternative_s": 5807.156720521886,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 6090.350635692212,
+        "alternative_s": 6090.540836674905,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 6422.8251259610215,
+        "alternative_s": 6423.44350118057,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": true,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-nominal",
+    "protocol": "vtn-5kg",
+    "hidden": [
+      0.1,
+      10.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 4.2744401184121856e-09,
+        "stage2_k": 7.581525478665496e-08,
+        "fixture_k": 7.585223253354675e-08
+      },
+      "150–50": {
+        "stage1_k": 4.068040565827389e-07,
+        "stage2_k": 0.0001356544296757346,
+        "fixture_k": 0.0001334752866778106
+      },
+      "50–30": {
+        "stage1_k": 0.001524558567072829,
+        "stage2_k": 0.013105275713980142,
+        "fixture_k": 0.012895561201166177
+      },
+      "30–20": {
+        "stage1_k": 0.007719535273043065,
+        "stage2_k": 0.04273306737171821,
+        "fixture_k": 0.042562904156305245
+      },
+      "20–10": {
+        "stage1_k": 0.004409962631731718,
+        "stage2_k": 0.02221492710840226,
+        "fixture_k": 0.02222429387343599
+      },
+      "10–6": {
+        "stage1_k": 0.002716679017526779,
+        "stage2_k": 0.009151823076126737,
+        "fixture_k": 0.009139341390338559
+      },
+      "6–4.2": {
+        "stage1_k": 0.0073693091635984925,
+        "stage2_k": 0.012989517159565539,
+        "fixture_k": 0.012946029360745012
+      },
+      "4.2–4": {
+        "stage1_k": 0.008859039528871727,
+        "stage2_k": 0.011416614726181863,
+        "fixture_k": 0.011385261513503386
+      },
+      "4–2.8": {
+        "stage1_k": 0.003660970695616789,
+        "stage2_k": 0.003177196917766701,
+        "fixture_k": 0.00317210528295336
+      },
+      "tail": {
+        "stage1_k": 6.547509561474903e-05,
+        "stage2_k": 9.565113852198384e-06,
+        "fixture_k": 9.555309645081175e-06
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 5684.382520867089,
+        "alternative_s": 5684.3825099002015,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 10214.648493446764,
+        "alternative_s": 10214.623843271418,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 10572.711602733483,
+        "alternative_s": 10572.248359094585,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 10716.669246656638,
+        "alternative_s": 10716.00313798672,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 10947.862734703562,
+        "alternative_s": 10947.859908938397,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 11136.134993491994,
+        "alternative_s": 11137.096681849653,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": 11316.548658167772,
+        "alternative_s": 11318.43370003754,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": 11350.123467124236,
+        "alternative_s": 11352.057975617181,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": true,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-nominal",
+    "protocol": "vtn-10kg",
+    "hidden": [
+      0.1,
+      10.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 3.744500130215151e-09,
+        "stage2_k": 7.555283759263959e-08,
+        "fixture_k": 7.559047509811015e-08
+      },
+      "150–50": {
+        "stage1_k": 2.8510036830444994e-07,
+        "stage2_k": 8.11108418759288e-05,
+        "fixture_k": 8.03499647519485e-05
+      },
+      "50–30": {
+        "stage1_k": 0.0012175453494823177,
+        "stage2_k": 0.007530366437644574,
+        "fixture_k": 0.0074087540822291315
+      },
+      "30–20": {
+        "stage1_k": 0.006395153955107313,
+        "stage2_k": 0.03020087569628007,
+        "fixture_k": 0.029944564896094143
+      },
+      "20–10": {
+        "stage1_k": 0.003420157812720092,
+        "stage2_k": 0.01671412288403882,
+        "fixture_k": 0.016663066870487464
+      },
+      "10–6": {
+        "stage1_k": 0.005023964424325733,
+        "stage2_k": 0.009459618057169836,
+        "fixture_k": 0.009341765984921774
+      },
+      "6–4.2": {
+        "stage1_k": 0.0008987356545463876,
+        "stage2_k": 0.001007313811475618,
+        "fixture_k": 0.0009421060804503474
+      },
+      "tail": {
+        "stage1_k": 1.4360391494177384e-06,
+        "stage2_k": 0.0007369732651564894,
+        "fixture_k": 0.0006816083910708273
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 5690.916020423146,
+        "alternative_s": 5690.916009469107,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 12002.915914163286,
+        "alternative_s": 12002.893154794318,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 12598.821403705937,
+        "alternative_s": 12598.385210119557,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 12790.786191344385,
+        "alternative_s": 12790.113601743962,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 13073.132491444858,
+        "alternative_s": 13073.272695533815,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 13405.256881481002,
+        "alternative_s": 13405.835725188073,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": true,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-stress",
+    "protocol": "free",
+    "hidden": [
+      0.1,
+      10.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 1.0947985218961574e-08,
+        "stage2_k": 2.590874914042178e-07,
+        "fixture_k": 2.555973661130188e-07
+      },
+      "150–50": {
+        "stage1_k": 8.614624501434796e-07,
+        "stage2_k": 0.000539809187318918,
+        "fixture_k": 0.0004984599029925266
+      },
+      "50–30": {
+        "stage1_k": 0.0022517629401317316,
+        "stage2_k": 0.04347214682840804,
+        "fixture_k": 0.04281374747061231
+      },
+      "30–20": {
+        "stage1_k": 0.010874202328219102,
+        "stage2_k": 0.0743786978800023,
+        "fixture_k": 0.07532373462396011
+      },
+      "20–10": {
+        "stage1_k": 0.006787172823133287,
+        "stage2_k": 0.025653279570959437,
+        "fixture_k": 0.025783835571647054
+      },
+      "10–6": {
+        "stage1_k": 0.004064821672654003,
+        "stage2_k": 0.010133600126355112,
+        "fixture_k": 0.010133131773949576
+      },
+      "6–4.2": {
+        "stage1_k": 0.008544365560569714,
+        "stage2_k": 0.014397010183239585,
+        "fixture_k": 0.014397550492631068
+      },
+      "4.2–4": {
+        "stage1_k": 0.01004857007995103,
+        "stage2_k": 0.012683750300778115,
+        "fixture_k": 0.01268448881242272
+      },
+      "4–2.8": {
+        "stage1_k": 0.004129810001067138,
+        "stage2_k": 0.0034612652092177185,
+        "fixture_k": 0.003461495824806874
+      },
+      "tail": {
+        "stage1_k": 6.649342618903114e-05,
+        "stage2_k": 7.022843115342857e-06,
+        "fixture_k": 7.023626620920959e-06
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2192.4883095509963,
+        "alternative_s": 2192.4882967976646,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 3353.937566879558,
+        "alternative_s": 3353.9127201776787,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 3453.198758937855,
+        "alternative_s": 3452.7030487335046,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 3545.7276521569893,
+        "alternative_s": 3545.0142105968894,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 3757.12446319906,
+        "alternative_s": 3757.1335543782716,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 3936.4268647438403,
+        "alternative_s": 3937.388539555689,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": 4110.397906081918,
+        "alternative_s": 4112.376167760452,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": 4143.1057286666755,
+        "alternative_s": 4145.287686169624,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": true,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-stress",
+    "protocol": "profile-6",
+    "hidden": [
+      0.1,
+      10.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 1.0882953443766352e-08,
+        "stage2_k": 2.529299626882752e-07,
+        "fixture_k": 2.497012959826594e-07
+      },
+      "150–50": {
+        "stage1_k": 7.495831825439246e-07,
+        "stage2_k": 0.00046915333750724794,
+        "fixture_k": 0.00043998618988897554
+      },
+      "50–30": {
+        "stage1_k": 0.0022205010262817486,
+        "stage2_k": 0.03424866980480838,
+        "fixture_k": 0.033731746531263665
+      },
+      "30–20": {
+        "stage1_k": 0.009804343929683944,
+        "stage2_k": 0.05714269506271675,
+        "fixture_k": 0.05740469526583273
+      },
+      "20–10": {
+        "stage1_k": 0.005673340749452968,
+        "stage2_k": 0.020245966234141474,
+        "fixture_k": 0.020252650267645018
+      },
+      "10–6": {
+        "stage1_k": 0.0037660816730869053,
+        "stage2_k": 0.009279263592766552,
+        "fixture_k": 0.009249111725282384
+      },
+      "6–4.2": {
+        "stage1_k": 0.008001519023232042,
+        "stage2_k": 0.012156359855362803,
+        "fixture_k": 0.012038436572219873
+      },
+      "4.2–4": {
+        "stage1_k": 0.009054236823360866,
+        "stage2_k": 0.010235599405421453,
+        "fixture_k": 0.010142449098367513
+      },
+      "4–2.8": {
+        "stage1_k": 0.003526667917603163,
+        "stage2_k": 0.002798516450016736,
+        "fixture_k": 0.002777637182888836
+      },
+      "tail": {
+        "stage1_k": 6.132936366564563e-05,
+        "stage2_k": 8.261654684806343e-06,
+        "fixture_k": 8.22887465076084e-06
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2227.297595944136,
+        "alternative_s": 2227.297583206246,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 3516.885894685047,
+        "alternative_s": 3516.8605809946603,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 3644.5645250769476,
+        "alternative_s": 3644.0585640007316,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 3760.1636830145326,
+        "alternative_s": 3759.495536847415,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 4002.76885248621,
+        "alternative_s": 4002.815531548974,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 4202.837054020976,
+        "alternative_s": 4203.776719338136,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": 4397.852192589903,
+        "alternative_s": 4399.659331413314,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": 4434.71943367073,
+        "alternative_s": 4436.688006723485,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": true,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-stress",
+    "protocol": "profile-12",
+    "hidden": [
+      0.1,
+      10.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 1.082603750854394e-08,
+        "stage2_k": 2.46343832633398e-07,
+        "fixture_k": 2.4337285525221155e-07
+      },
+      "150–50": {
+        "stage1_k": 7.332830346872552e-07,
+        "stage2_k": 0.00038997236335683424,
+        "fixture_k": 0.0003716700935977915
+      },
+      "50–30": {
+        "stage1_k": 0.0021590869313169504,
+        "stage2_k": 0.02435161300103526,
+        "fixture_k": 0.024000448589751644
+      },
+      "30–20": {
+        "stage1_k": 0.008458649765857532,
+        "stage2_k": 0.03965858414339618,
+        "fixture_k": 0.03950527827468488
+      },
+      "20–10": {
+        "stage1_k": 0.004489055959277583,
+        "stage2_k": 0.015048527705437983,
+        "fixture_k": 0.014981747102058213
+      },
+      "10–6": {
+        "stage1_k": 0.0034417786043592245,
+        "stage2_k": 0.00820601991933442,
+        "fixture_k": 0.008153128641055878
+      },
+      "6–4.2": {
+        "stage1_k": 0.007148650146194941,
+        "stage2_k": 0.009840110764800613,
+        "fixture_k": 0.009652428097191945
+      },
+      "4.2–4": {
+        "stage1_k": 0.007726802159598212,
+        "stage2_k": 0.007859324135656808,
+        "fixture_k": 0.0077177790861856135
+      },
+      "4–2.8": {
+        "stage1_k": 0.0028539941400785238,
+        "stage2_k": 0.0021506960628355993,
+        "fixture_k": 0.0021181991691328074
+      },
+      "tail": {
+        "stage1_k": 5.143641831511321e-05,
+        "stage2_k": 9.231888730029983e-06,
+        "fixture_k": 9.151525536938326e-06
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2263.7130217196923,
+        "alternative_s": 2263.7130089985126,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 3724.896955165362,
+        "alternative_s": 3724.8712751918906,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 3903.377141897695,
+        "alternative_s": 3902.8778265786855,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 4058.0248664153073,
+        "alternative_s": 4057.4141647924007,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 4344.040924661849,
+        "alternative_s": 4344.120424712984,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 4570.865635212276,
+        "alternative_s": 4571.760411320589,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": 4792.781641123439,
+        "alternative_s": 4794.38063553923,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": 4835.00961151127,
+        "alternative_s": 4836.729580257643,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": true,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-stress",
+    "protocol": "profile-24",
+    "hidden": [
+      0.1,
+      10.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 1.076783034888391e-08,
+        "stage2_k": 2.3340205296865088e-07,
+        "fixture_k": 2.3091810942005796e-07
+      },
+      "150–50": {
+        "stage1_k": 6.473970608518685e-07,
+        "stage2_k": 0.00019544801824292936,
+        "fixture_k": 0.00019261509748615666
+      },
+      "50–30": {
+        "stage1_k": 0.0005682751571985686,
+        "stage2_k": 0.001815595528189962,
+        "fixture_k": 0.0018018054388450032
+      },
+      "30–20": {
+        "stage1_k": 0.0017375363991000371,
+        "stage2_k": 0.007558422467394473,
+        "fixture_k": 0.007401240783790091
+      },
+      "20–10": {
+        "stage1_k": 0.0011411365709898553,
+        "stage2_k": 0.007287753737595855,
+        "fixture_k": 0.007183857420238577
+      },
+      "10–6": {
+        "stage1_k": 0.0017532027628122033,
+        "stage2_k": 0.004863904331894744,
+        "fixture_k": 0.0048021493709927005
+      },
+      "6–4.2": {
+        "stage1_k": 0.004243236440035805,
+        "stage2_k": 0.005247404758316762,
+        "fixture_k": 0.005054400635508286
+      },
+      "4.2–4": {
+        "stage1_k": 0.00424224401544295,
+        "stage2_k": 0.0037609386519821325,
+        "fixture_k": 0.0036282279014494333
+      },
+      "4–2.8": {
+        "stage1_k": 0.0014557480330455806,
+        "stage2_k": 0.0010666719483477267,
+        "fixture_k": 0.0010338983653727077
+      },
+      "tail": {
+        "stage1_k": 3.1568272343906026e-05,
+        "stage2_k": 1.0969996277299751e-05,
+        "fixture_k": 1.074246897761084e-05
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2341.917033925188,
+        "alternative_s": 2341.9170212439967,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 4476.043168114972,
+        "alternative_s": 4476.018774375009,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 5762.274970032536,
+        "alternative_s": 5763.010039883424,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 6558.89838402781,
+        "alternative_s": 6558.383654747949,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 7015.658925915677,
+        "alternative_s": 7015.715958287521,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 7326.650188344696,
+        "alternative_s": 7327.339199260383,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": 7633.068797213894,
+        "alternative_s": 7634.163029274762,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": 7692.6428861256145,
+        "alternative_s": 7693.785678653094,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": true,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-stress",
+    "protocol": "rate-6",
+    "hidden": [
+      0.1,
+      10.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 1.0947985218961574e-08,
+        "stage2_k": 2.590874914042178e-07,
+        "fixture_k": 2.555973661130188e-07
+      },
+      "150–50": {
+        "stage1_k": 8.696885566771062e-07,
+        "stage2_k": 0.0005512658454105613,
+        "fixture_k": 0.0005097136549827236
+      },
+      "50–30": {
+        "stage1_k": 0.002318778492398174,
+        "stage2_k": 0.038814566479114986,
+        "fixture_k": 0.03820905461893904
+      },
+      "30–20": {
+        "stage1_k": 0.010650865112836647,
+        "stage2_k": 0.07132485687349736,
+        "fixture_k": 0.07204789444451606
+      },
+      "20–10": {
+        "stage1_k": 0.006644633917720427,
+        "stage2_k": 0.025727936029763955,
+        "fixture_k": 0.02585872272219929
+      },
+      "10–6": {
+        "stage1_k": 0.004097473794303221,
+        "stage2_k": 0.010606745681635816,
+        "fixture_k": 0.010590754709253743
+      },
+      "6–4.2": {
+        "stage1_k": 0.0011507308753419025,
+        "stage2_k": 0.001963296296920442,
+        "fixture_k": 0.0018375689905704724
+      },
+      "tail": {
+        "stage1_k": 6.017746510313608e-05,
+        "stage2_k": 0.0014796983747235922,
+        "fixture_k": 0.0013656295326606007
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2192.4883095509963,
+        "alternative_s": 2192.4882967976646,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 3354.0639015257066,
+        "alternative_s": 3354.038943017126,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 3465.0714920803935,
+        "alternative_s": 3464.5813129709486,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 3559.741425755646,
+        "alternative_s": 3559.026593163156,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 3771.1131387463192,
+        "alternative_s": 3771.120518716098,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 3955.5434629454303,
+        "alternative_s": 3956.992401785743,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": true,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-stress",
+    "protocol": "rate-12",
+    "hidden": [
+      0.1,
+      10.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 1.0947985218961574e-08,
+        "stage2_k": 2.590874914042178e-07,
+        "fixture_k": 2.555973661130188e-07
+      },
+      "150–50": {
+        "stage1_k": 8.695744283695589e-07,
+        "stage2_k": 0.0005496855275292892,
+        "fixture_k": 0.0005087913693547547
+      },
+      "50–30": {
+        "stage1_k": 0.0023052051656742728,
+        "stage2_k": 0.03577698865539901,
+        "fixture_k": 0.035195387876166995
+      },
+      "30–20": {
+        "stage1_k": 0.010487994311053975,
+        "stage2_k": 0.06969423049882059,
+        "fixture_k": 0.07030897785210397
+      },
+      "20–10": {
+        "stage1_k": 0.00654270526578309,
+        "stage2_k": 0.02573600409608813,
+        "fixture_k": 0.025866190347849254
+      },
+      "10–6": {
+        "stage1_k": 0.004116041435869912,
+        "stage2_k": 0.010882154698021193,
+        "fixture_k": 0.010855236105943399
+      },
+      "6–4.2": {
+        "stage1_k": 0.001154664107475119,
+        "stage2_k": 0.0021694702914180105,
+        "fixture_k": 0.0020168461733462623
+      },
+      "tail": {
+        "stage1_k": 6.699616297814021e-05,
+        "stage2_k": 0.0017156656970172808,
+        "fixture_k": 0.0015752510398757203
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2192.4883095509963,
+        "alternative_s": 2192.4882967976646,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 3354.176326479389,
+        "alternative_s": 3354.151195944313,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 3473.4139017489383,
+        "alternative_s": 3472.9266752335807,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 3569.3259070121476,
+        "alternative_s": 3568.6106809692824,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 3780.6788985638595,
+        "alternative_s": 3780.6853175117235,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 3968.135339864156,
+        "alternative_s": 3969.1844915068177,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": true,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-stress",
+    "protocol": "rate-24",
+    "hidden": [
+      0.1,
+      10.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 1.0947985218961574e-08,
+        "stage2_k": 2.590874914042178e-07,
+        "fixture_k": 2.555973661130188e-07
+      },
+      "150–50": {
+        "stage1_k": 8.6948527733086e-07,
+        "stage2_k": 0.0005471296602371589,
+        "fixture_k": 0.0005072692155921097
+      },
+      "50–30": {
+        "stage1_k": 0.0023056504947687175,
+        "stage2_k": 0.03267856557044598,
+        "fixture_k": 0.03213067839490359
+      },
+      "30–20": {
+        "stage1_k": 0.01030195009198133,
+        "stage2_k": 0.06809621035744683,
+        "fixture_k": 0.06861134855000073
+      },
+      "20–10": {
+        "stage1_k": 0.006441345140466829,
+        "stage2_k": 0.02586909032902194,
+        "fixture_k": 0.02600041393494772
+      },
+      "10–6": {
+        "stage1_k": 0.0041981398906494,
+        "stage2_k": 0.011408242353224917,
+        "fixture_k": 0.011357447840711223
+      },
+      "6–4.2": {
+        "stage1_k": 0.0011582111450936401,
+        "stage2_k": 0.002480786036731505,
+        "fixture_k": 0.0022883321696492934
+      },
+      "tail": {
+        "stage1_k": 0.0001287952189228971,
+        "stage2_k": 0.002162248076826847,
+        "fixture_k": 0.001987598345123512
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2192.4883095509963,
+        "alternative_s": 2192.4882967976646,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 3354.361400928979,
+        "alternative_s": 3354.336045691916,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 3484.320643447896,
+        "alternative_s": 3483.828688954082,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 3581.6550922083934,
+        "alternative_s": 3580.9382220007824,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 3792.982784958904,
+        "alternative_s": 3792.987788961624,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 3985.8086939688415,
+        "alternative_s": 3989.2926828745403,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": true,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-stress",
+    "protocol": "vtn-1kg",
+    "hidden": [
+      0.1,
+      10.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 7.582918764526486e-08,
+        "stage2_k": 1.5523343476806537e-07,
+        "fixture_k": 1.5455285352149359e-07
+      },
+      "150–50": {
+        "stage1_k": 6.799371529732264e-07,
+        "stage2_k": 0.0003221987469617653,
+        "fixture_k": 0.0003076468768731266
+      },
+      "50–30": {
+        "stage1_k": 0.0019641767743807876,
+        "stage2_k": 0.025850353120042163,
+        "fixture_k": 0.02539488159237647
+      },
+      "30–20": {
+        "stage1_k": 0.008962296803912676,
+        "stage2_k": 0.05080503560753578,
+        "fixture_k": 0.05085978613834073
+      },
+      "20–10": {
+        "stage1_k": 0.0048155674399296775,
+        "stage2_k": 0.015143737299438511,
+        "fixture_k": 0.015099777682851862
+      },
+      "10–6": {
+        "stage1_k": 0.006638314687407917,
+        "stage2_k": 0.008020062636628392,
+        "fixture_k": 0.007857613072591358
+      },
+      "6–4.2": {
+        "stage1_k": 0.000527018889326353,
+        "stage2_k": 0.0007251809634197065,
+        "fixture_k": 0.0006645664370058261
+      },
+      "tail": {
+        "stage1_k": 1.406913451944589e-06,
+        "stage2_k": 0.0006819197123204635,
+        "fixture_k": 0.0006220807752853183
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 3506.8268744589873,
+        "alternative_s": 3506.8268616858804,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 5511.376349725388,
+        "alternative_s": 5511.350739683063,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 5686.26969727721,
+        "alternative_s": 5685.778366387435,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 5814.071521379566,
+        "alternative_s": 5813.342148243504,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 6122.8766869748815,
+        "alternative_s": 6123.137386217201,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 6679.836993535289,
+        "alternative_s": 6683.538705725412,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": true,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-stress",
+    "protocol": "vtn-5kg",
+    "hidden": [
+      0.1,
+      10.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 4.002607630116042e-09,
+        "stage2_k": 7.798129901891857e-08,
+        "fixture_k": 7.802816814102993e-08
+      },
+      "150–50": {
+        "stage1_k": 4.030094508853285e-07,
+        "stage2_k": 0.0001350236978266761,
+        "fixture_k": 0.00013229573116315356
+      },
+      "50–30": {
+        "stage1_k": 0.00153368785889699,
+        "stage2_k": 0.012927044387220536,
+        "fixture_k": 0.012669193034459212
+      },
+      "30–20": {
+        "stage1_k": 0.007726078876310278,
+        "stage2_k": 0.04222450223515401,
+        "fixture_k": 0.04201159399075207
+      },
+      "20–10": {
+        "stage1_k": 0.004407210842121323,
+        "stage2_k": 0.022024936378492514,
+        "fixture_k": 0.022036336582398057
+      },
+      "10–6": {
+        "stage1_k": 0.0028493651545567875,
+        "stage2_k": 0.00920857822887939,
+        "fixture_k": 0.009187325094342431
+      },
+      "6–4.2": {
+        "stage1_k": 0.0074416662363646436,
+        "stage2_k": 0.012640927193908545,
+        "fixture_k": 0.012571981033053172
+      },
+      "4.2–4": {
+        "stage1_k": 0.008824201633607242,
+        "stage2_k": 0.010969844066682487,
+        "fixture_k": 0.010924499226246992
+      },
+      "4–2.8": {
+        "stage1_k": 0.0008632513845304885,
+        "stage2_k": 0.0007273370208100476,
+        "fixture_k": 0.0007256541692896752
+      },
+      "tail": {
+        "stage1_k": 1.0342545466320594e-06,
+        "stage2_k": 9.55703722541067e-06,
+        "fixture_k": 9.540030771834831e-06
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 5683.955079569551,
+        "alternative_s": 5683.955068472412,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 10216.463189360142,
+        "alternative_s": 10216.438435755648,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 10578.521642694033,
+        "alternative_s": 10578.059762300574,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 10723.787013820827,
+        "alternative_s": 10723.120342067381,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 10956.70388195777,
+        "alternative_s": 10956.723188600869,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 11149.882636279573,
+        "alternative_s": 11150.871283136043,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": 11335.097045240076,
+        "alternative_s": 11336.902674622192,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": 11369.553340255785,
+        "alternative_s": 11371.625964862038,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": true,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-stress",
+    "protocol": "vtn-10kg",
+    "hidden": [
+      0.1,
+      10.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 3.6108664214818334e-09,
+        "stage2_k": 7.720188592924063e-08,
+        "fixture_k": 7.724981847573665e-08
+      },
+      "150–50": {
+        "stage1_k": 2.8223606081352006e-07,
+        "stage2_k": 8.050014527986876e-05,
+        "fixture_k": 7.952651862720651e-05
+      },
+      "50–30": {
+        "stage1_k": 0.0012287854978677403,
+        "stage2_k": 0.007426180997669296,
+        "fixture_k": 0.007277611044243981
+      },
+      "30–20": {
+        "stage1_k": 0.00639228233261547,
+        "stage2_k": 0.029531578277333985,
+        "fixture_k": 0.02921572278981344
+      },
+      "20–10": {
+        "stage1_k": 0.0033663333692238364,
+        "stage2_k": 0.015186429854453296,
+        "fixture_k": 0.015114407505900202
+      },
+      "10–6": {
+        "stage1_k": 0.0061492470681453965,
+        "stage2_k": 0.008100268282015217,
+        "fixture_k": 0.007937030161440222
+      },
+      "6–4.2": {
+        "stage1_k": 0.0005912809881861915,
+        "stage2_k": 0.0007390222936531363,
+        "fixture_k": 0.0006782288767890832
+      },
+      "tail": {
+        "stage1_k": 1.4069613340614746e-06,
+        "stage2_k": 0.0006819168893138076,
+        "fixture_k": 0.0006218608174297345
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 5691.274584494499,
+        "alternative_s": 5691.274573441851,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 12005.714668643788,
+        "alternative_s": 12005.692042003022,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 12609.008719251107,
+        "alternative_s": 12608.578023340566,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 12804.529698820399,
+        "alternative_s": 12803.935443874438,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 13108.732613256967,
+        "alternative_s": 13108.963520179937,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 13657.779917006468,
+        "alternative_s": 13661.52551097675,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": false,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-nominal",
+    "protocol": "free",
+    "hidden": [
+      0.25,
+      30.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 7.888163767140265e-08,
+        "stage2_k": 1.8391966706514527e-06,
+        "fixture_k": 1.8193946816537065e-06
+      },
+      "150–50": {
+        "stage1_k": 5.146707895658185e-06,
+        "stage2_k": 0.0031661755800889728,
+        "fixture_k": 0.0029807340498327513
+      },
+      "50–30": {
+        "stage1_k": 0.01208676580654066,
+        "stage2_k": 0.23983096665950698,
+        "fixture_k": 0.23657617710452566
+      },
+      "30–20": {
+        "stage1_k": 0.06267535976426278,
+        "stage2_k": 0.502491174103992,
+        "fixture_k": 0.5062943798905473
+      },
+      "20–10": {
+        "stage1_k": 0.03608419687947771,
+        "stage2_k": 0.208301060117123,
+        "fixture_k": 0.2090634175420478
+      },
+      "10–6": {
+        "stage1_k": 0.017233553154629176,
+        "stage2_k": 0.06834693500581293,
+        "fixture_k": 0.06834356394700035
+      },
+      "6–4.2": {
+        "stage1_k": 0.054689566964667084,
+        "stage2_k": 0.107491364674438,
+        "fixture_k": 0.10749352226631771
+      },
+      "4.2–4": {
+        "stage1_k": 0.06914353058941272,
+        "stage2_k": 0.09813512690422405,
+        "fixture_k": 0.09813872447901743
+      },
+      "4–2.8": {
+        "stage1_k": 0.030422613148143946,
+        "stage2_k": 0.027944708474058343,
+        "fixture_k": 0.02794612901072816
+      },
+      "tail": {
+        "stage1_k": 0.0005909521477697724,
+        "stage2_k": 8.398232260244507e-05,
+        "fixture_k": 8.398937252115594e-05
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2191.659384655104,
+        "alternative_s": 2191.659294335463,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 3352.239653040794,
+        "alternative_s": 3352.101447912237,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 3451.1262271368787,
+        "alternative_s": 3448.3906430302695,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 3543.457655574064,
+        "alternative_s": 3537.8505537838278,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 3754.0909064938915,
+        "alternative_s": 3753.614904378794,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 3932.3281164058108,
+        "alternative_s": 3939.373943756068,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": 4104.5165830443575,
+        "alternative_s": 4119.672483665476,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": 4136.703050590206,
+        "alternative_s": 4153.481999002035,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": false,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-nominal",
+    "protocol": "profile-6",
+    "hidden": [
+      0.25,
+      30.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 7.85255900188701e-08,
+        "stage2_k": 1.798918737184881e-06,
+        "fixture_k": 1.7805555434659532e-06
+      },
+      "150–50": {
+        "stage1_k": 4.746807772781467e-06,
+        "stage2_k": 0.002848281215622188,
+        "fixture_k": 0.0027123291007750097
+      },
+      "50–30": {
+        "stage1_k": 0.012526345662256695,
+        "stage2_k": 0.2007770405545327,
+        "fixture_k": 0.19807443800354116
+      },
+      "30–20": {
+        "stage1_k": 0.05991767253807732,
+        "stage2_k": 0.3981456598764093,
+        "fixture_k": 0.39894512253106895
+      },
+      "20–10": {
+        "stage1_k": 0.0328726282305746,
+        "stage2_k": 0.16322970774955628,
+        "fixture_k": 0.1632165224265539
+      },
+      "10–6": {
+        "stage1_k": 0.019226947797930948,
+        "stage2_k": 0.06369947357019147,
+        "fixture_k": 0.06353404907680114
+      },
+      "6–4.2": {
+        "stage1_k": 0.05330783317829132,
+        "stage2_k": 0.09138769127075817,
+        "fixture_k": 0.0906928700762951
+      },
+      "4.2–4": {
+        "stage1_k": 0.063847622225347,
+        "stage2_k": 0.07963170963584403,
+        "fixture_k": 0.07905979354415843
+      },
+      "4–2.8": {
+        "stage1_k": 0.02615915452401961,
+        "stage2_k": 0.0225849456230135,
+        "fixture_k": 0.022452776637051076
+      },
+      "tail": {
+        "stage1_k": 0.0005241445335175119,
+        "stage2_k": 9.169958603979939e-05,
+        "fixture_k": 9.141568359736503e-05
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2226.4303751196903,
+        "alternative_s": 2226.4302847155664,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 3515.2713732118514,
+        "alternative_s": 3515.123954971132,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 3642.4257277178976,
+        "alternative_s": 3639.415274726902,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 3757.71715548803,
+        "alternative_s": 3752.512701421475,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 3999.4393280581066,
+        "alternative_s": 3999.3511953334305,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 4198.269946042799,
+        "alternative_s": 4205.185963181012,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": 4391.137509319528,
+        "alternative_s": 4404.982738115666,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": 4427.382479360223,
+        "alternative_s": 4442.535257943539,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": false,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-nominal",
+    "protocol": "profile-12",
+    "hidden": [
+      0.25,
+      30.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 7.822320406502625e-08,
+        "stage2_k": 1.7554486156986764e-06,
+        "fixture_k": 1.7385115917329475e-06
+      },
+      "150–50": {
+        "stage1_k": 4.860479076446901e-06,
+        "stage2_k": 0.0024671966538173085,
+        "fixture_k": 0.0023776326281962083
+      },
+      "50–30": {
+        "stage1_k": 0.013152485224733798,
+        "stage2_k": 0.15405968865392422,
+        "fixture_k": 0.1521006083049489
+      },
+      "30–20": {
+        "stage1_k": 0.05509247125286011,
+        "stage2_k": 0.282956810983562,
+        "fixture_k": 0.2818697410445199
+      },
+      "20–10": {
+        "stage1_k": 0.02813287403297906,
+        "stage2_k": 0.11966499052870792,
+        "fixture_k": 0.11920513020464632
+      },
+      "10–6": {
+        "stage1_k": 0.01993781052522631,
+        "stage2_k": 0.05714737941948635,
+        "fixture_k": 0.05685399869955112
+      },
+      "6–4.2": {
+        "stage1_k": 0.04953358643093817,
+        "stage2_k": 0.0745428276996934,
+        "fixture_k": 0.07341983283688165
+      },
+      "4.2–4": {
+        "stage1_k": 0.05601079849129113,
+        "stage2_k": 0.06176801083340708,
+        "fixture_k": 0.06088194899482022
+      },
+      "4–2.8": {
+        "stage1_k": 0.0215509686313827,
+        "stage2_k": 0.017504767986995434,
+        "fixture_k": 0.01729568999162612
+      },
+      "tail": {
+        "stage1_k": 0.0004450156734085566,
+        "stage2_k": 9.370811572675914e-05,
+        "fixture_k": 9.307444144037653e-05
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2262.8044135367895,
+        "alternative_s": 2262.8043230558296,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 3723.3761605136506,
+        "alternative_s": 3723.2184765664747,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 3901.0002721808687,
+        "alternative_s": 3897.731882254554,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 4055.128920436525,
+        "alternative_s": 4050.4485713429185,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 4340.004501851902,
+        "alternative_s": 4340.258584865398,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 4565.311825283871,
+        "alternative_s": 4571.923205598295,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": 4784.542398218325,
+        "alternative_s": 4796.825645113085,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": 4825.990926751533,
+        "alternative_s": 4839.25441064286,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": true,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-nominal",
+    "protocol": "profile-24",
+    "hidden": [
+      0.25,
+      30.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 7.804885366863061e-08,
+        "stage2_k": 1.669662578302114e-06,
+        "fixture_k": 1.6554295350645712e-06
+      },
+      "150–50": {
+        "stage1_k": 4.604149144504227e-06,
+        "stage2_k": 0.0013813072250944732,
+        "fixture_k": 0.0013654039577354461
+      },
+      "50–30": {
+        "stage1_k": 0.004343419546105211,
+        "stage2_k": 0.013730834274671897,
+        "fixture_k": 0.013637638175374613
+      },
+      "30–20": {
+        "stage1_k": 0.011838354755072883,
+        "stage2_k": 0.054440530118437275,
+        "fixture_k": 0.053524960465501606
+      },
+      "20–10": {
+        "stage1_k": 0.008143328335003662,
+        "stage2_k": 0.05638970671787872,
+        "fixture_k": 0.05573758238028509
+      },
+      "10–6": {
+        "stage1_k": 0.011698124901914374,
+        "stage2_k": 0.03459987772155083,
+        "fixture_k": 0.0342479722579231
+      },
+      "6–4.2": {
+        "stage1_k": 0.031144824971187385,
+        "stage2_k": 0.04035852727497133,
+        "fixture_k": 0.03916851507772875
+      },
+      "4.2–4": {
+        "stage1_k": 0.03204488122692048,
+        "stage2_k": 0.030034783120748944,
+        "fixture_k": 0.02918283532769979
+      },
+      "4–2.8": {
+        "stage1_k": 0.011248599234478188,
+        "stage2_k": 0.00870598711619604,
+        "fixture_k": 0.008492544868456586
+      },
+      "tail": {
+        "stage1_k": 0.00026359699870992834,
+        "stage2_k": 9.895983479528064e-05,
+        "fixture_k": 9.736316969356566e-05
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2340.9164414682186,
+        "alternative_s": 2340.916350873212,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 4474.276663623539,
+        "alternative_s": 4474.103595606195,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 5734.62491783619,
+        "alternative_s": 5739.922293342225,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 6518.06213050698,
+        "alternative_s": 6514.283868226897,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 6971.867882372399,
+        "alternative_s": 6972.114307028764,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 7279.995919343083,
+        "alternative_s": 7285.131917193836,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": 7581.410544773203,
+        "alternative_s": 7589.875851948992,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": 7639.47169651746,
+        "alternative_s": 7648.3489837161715,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": false,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-nominal",
+    "protocol": "rate-6",
+    "hidden": [
+      0.25,
+      30.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 7.888163767140265e-08,
+        "stage2_k": 1.8391966706514527e-06,
+        "fixture_k": 1.8193946816537065e-06
+      },
+      "150–50": {
+        "stage1_k": 5.146501567504814e-06,
+        "stage2_k": 0.0031604769916271165,
+        "fixture_k": 0.002977146984401877
+      },
+      "50–30": {
+        "stage1_k": 0.01285035949995813,
+        "stage2_k": 0.2204030969565085,
+        "fixture_k": 0.21741293115437985
+      },
+      "30–20": {
+        "stage1_k": 0.062391596982831754,
+        "stage2_k": 0.48072548759194417,
+        "fixture_k": 0.4837269285015424
+      },
+      "20–10": {
+        "stage1_k": 0.035892156622084045,
+        "stage2_k": 0.20866351837894573,
+        "fixture_k": 0.20942384411260184
+      },
+      "10–6": {
+        "stage1_k": 0.01800015099698656,
+        "stage2_k": 0.07159651667026648,
+        "fixture_k": 0.07150078144574251
+      },
+      "6–4.2": {
+        "stage1_k": 0.00815433553978612,
+        "stage2_k": 0.011057453723882796,
+        "fixture_k": 0.010597953366672538
+      },
+      "tail": {
+        "stage1_k": 0.0007660171780104299,
+        "stage2_k": 0.005835961138996647,
+        "fixture_k": 0.0054497361103352515
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2191.659384655104,
+        "alternative_s": 2191.659294335463,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 3352.3759496734333,
+        "alternative_s": 3352.2355954585437,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 3463.0869838278463,
+        "alternative_s": 3460.290872798194,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 3557.566109079046,
+        "alternative_s": 3551.9799309323616,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 3768.1809950085535,
+        "alternative_s": 3767.6943656266344,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 3951.465639408067,
+        "alternative_s": 3960.1165751772705,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": false,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-nominal",
+    "protocol": "rate-12",
+    "hidden": [
+      0.25,
+      30.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 7.888163767140265e-08,
+        "stage2_k": 1.8391966706514527e-06,
+        "fixture_k": 1.8193946816537065e-06
+      },
+      "150–50": {
+        "stage1_k": 5.1463491453745334e-06,
+        "stage2_k": 0.0031554852526297916,
+        "fixture_k": 0.0029739341766967828
+      },
+      "50–30": {
+        "stage1_k": 0.013042899970141207,
+        "stage2_k": 0.20667799593879202,
+        "fixture_k": 0.20381852401912287
+      },
+      "30–20": {
+        "stage1_k": 0.061946681764719985,
+        "stage2_k": 0.4684006494815807,
+        "fixture_k": 0.4709779461144412
+      },
+      "20–10": {
+        "stage1_k": 0.03562180412036776,
+        "stage2_k": 0.20874124040015474,
+        "fixture_k": 0.20949803599704442
+      },
+      "10–6": {
+        "stage1_k": 0.018613736063313603,
+        "stage2_k": 0.07378626795376061,
+        "fixture_k": 0.07361402686570494
+      },
+      "6–4.2": {
+        "stage1_k": 0.008184447435290844,
+        "stage2_k": 0.01147537443773336,
+        "fixture_k": 0.010957495911955441
+      },
+      "tail": {
+        "stage1_k": 0.00042004513829292694,
+        "stage2_k": 0.005793102554538295,
+        "fixture_k": 0.005440945427739964
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2191.659384655104,
+        "alternative_s": 2191.659294335463,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 3352.495593351408,
+        "alternative_s": 3352.35358969874,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 3471.494173025318,
+        "alternative_s": 3468.673220879321,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 3567.2244019975897,
+        "alternative_s": 3561.6485824360334,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 3777.825116556545,
+        "alternative_s": 3777.3316090792173,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 3965.044100762919,
+        "alternative_s": 3974.6494593252937,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": false,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-nominal",
+    "protocol": "rate-24",
+    "hidden": [
+      0.25,
+      30.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 7.888163767140265e-08,
+        "stage2_k": 1.8391966706514527e-06,
+        "fixture_k": 1.8193946816537065e-06
+      },
+      "150–50": {
+        "stage1_k": 5.1463573911466075e-06,
+        "stage2_k": 0.003147382145743482,
+        "fixture_k": 0.0029685617711923923
+      },
+      "50–30": {
+        "stage1_k": 0.013330192493850134,
+        "stage2_k": 0.19216005779267112,
+        "fixture_k": 0.18948621729453474
+      },
+      "30–20": {
+        "stage1_k": 0.061334555339759365,
+        "stage2_k": 0.4558740166948234,
+        "fixture_k": 0.45803687532122495
+      },
+      "20–10": {
+        "stage1_k": 0.03525675657922416,
+        "stage2_k": 0.20919743079195427,
+        "fixture_k": 0.20995583479729799
+      },
+      "10–6": {
+        "stage1_k": 0.019438014740257015,
+        "stage2_k": 0.07718094282794775,
+        "fixture_k": 0.07691304315910182
+      },
+      "6–4.2": {
+        "stage1_k": 0.00822561642460241,
+        "stage2_k": 0.012227954816299225,
+        "fixture_k": 0.01161236697172604
+      },
+      "tail": {
+        "stage1_k": 0.0007333785335768392,
+        "stage2_k": 0.007053709881693768,
+        "fixture_k": 0.006589747972848607
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2191.659384655104,
+        "alternative_s": 2191.659294335463,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 3352.687476524338,
+        "alternative_s": 3352.5432413496287,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 3482.508318050334,
+        "alternative_s": 3479.660620268399,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 3579.654643585435,
+        "alternative_s": 3574.0870535421805,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 3790.236208531434,
+        "alternative_s": 3789.7337455998963,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 3982.592545652796,
+        "alternative_s": 3995.616668221628,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": false,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-nominal",
+    "protocol": "vtn-1kg",
+    "hidden": [
+      0.25,
+      30.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 7.995274249447522e-08,
+        "stage2_k": 1.1247950474379437e-06,
+        "fixture_k": 1.1197693852079126e-06
+      },
+      "150–50": {
+        "stage1_k": 4.283170036470108e-06,
+        "stage2_k": 0.0020261772497487803,
+        "fixture_k": 0.0019552858632414243
+      },
+      "50–30": {
+        "stage1_k": 0.011519058041289783,
+        "stage2_k": 0.15576352786023992,
+        "fixture_k": 0.15346633429661613
+      },
+      "30–20": {
+        "stage1_k": 0.05610176834789746,
+        "stage2_k": 0.3655417499431845,
+        "fixture_k": 0.36551125308361865
+      },
+      "20–10": {
+        "stage1_k": 0.029068837033096904,
+        "stage2_k": 0.13431279785113723,
+        "fixture_k": 0.13404867885678667
+      },
+      "10–6": {
+        "stage1_k": 0.037189257849898,
+        "stage2_k": 0.06929811039977056,
+        "fixture_k": 0.06847705559682685
+      },
+      "6–4.2": {
+        "stage1_k": 0.006177000881684122,
+        "stage2_k": 0.005381843007878316,
+        "fixture_k": 0.00510680877272536
+      },
+      "tail": {
+        "stage1_k": 4.3164093915930964e-06,
+        "stage2_k": 0.002214216858431026,
+        "fixture_k": 0.002047806342095955
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 3506.6181950294413,
+        "alternative_s": 3506.6181049786005,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 5510.716128789582,
+        "alternative_s": 5510.558187645748,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 5684.442539235025,
+        "alternative_s": 5681.514390206068,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 5807.736439575265,
+        "alternative_s": 5802.718339994351,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 6090.350635692212,
+        "alternative_s": 6091.3515111733195,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 6422.8251259610215,
+        "alternative_s": 6435.120908285718,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": false,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-nominal",
+    "protocol": "vtn-5kg",
+    "hidden": [
+      0.25,
+      30.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 2.72993757900251e-08,
+        "stage2_k": 5.681123381369412e-07,
+        "fixture_k": 5.684000965199092e-07
+      },
+      "150–50": {
+        "stage1_k": 2.8414596449224633e-06,
+        "stage2_k": 0.0009323601068360846,
+        "fixture_k": 0.0009177132434315857
+      },
+      "50–30": {
+        "stage1_k": 0.009720952153450367,
+        "stage2_k": 0.08349498508951657,
+        "fixture_k": 0.08215530093484823
+      },
+      "30–20": {
+        "stage1_k": 0.04978427068819029,
+        "stage2_k": 0.2914630317330359,
+        "fixture_k": 0.2901923631153622
+      },
+      "20–10": {
+        "stage1_k": 0.02705797963635983,
+        "stage2_k": 0.17349886321537156,
+        "fixture_k": 0.17351950250603193
+      },
+      "10–6": {
+        "stage1_k": 0.01346060176600955,
+        "stage2_k": 0.06231810792698481,
+        "fixture_k": 0.0622341272344771
+      },
+      "6–4.2": {
+        "stage1_k": 0.04873867258316856,
+        "stage2_k": 0.09683839988448852,
+        "fixture_k": 0.09652635003182981
+      },
+      "4.2–4": {
+        "stage1_k": 0.0622044895194258,
+        "stage2_k": 0.08759478803017068,
+        "fixture_k": 0.08735978077799432
+      },
+      "4–2.8": {
+        "stage1_k": 0.027291075857465923,
+        "stage2_k": 0.025177072946998464,
+        "fixture_k": 0.025138189469223422
+      },
+      "tail": {
+        "stage1_k": 0.0005626655610857694,
+        "stage2_k": 8.57069592597668e-05,
+        "fixture_k": 8.567022943024982e-05
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 5684.382520867089,
+        "alternative_s": 5684.382439247074,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 10214.648493446764,
+        "alternative_s": 10214.48162769269,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 10572.711602733483,
+        "alternative_s": 10569.791517825637,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 10716.669246656638,
+        "alternative_s": 10711.72984805909,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 10947.862734703562,
+        "alternative_s": 10947.37686942949,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 11136.134993491994,
+        "alternative_s": 11142.92792686854,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": 11316.548658167772,
+        "alternative_s": 11330.644993706477,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": 11350.123467124236,
+        "alternative_s": 11365.774498061004,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": false,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-nominal",
+    "protocol": "vtn-10kg",
+    "hidden": [
+      0.25,
+      30.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 2.691105307668226e-08,
+        "stage2_k": 5.673666184988256e-07,
+        "fixture_k": 5.676543591069818e-07
+      },
+      "150–50": {
+        "stage1_k": 2.0421341706066954e-06,
+        "stage2_k": 0.0005752573409482512,
+        "fixture_k": 0.0005698889127131691
+      },
+      "50–30": {
+        "stage1_k": 0.008121798697319561,
+        "stage2_k": 0.05006005829613046,
+        "fixture_k": 0.049254954126716294
+      },
+      "30–20": {
+        "stage1_k": 0.04262883026970582,
+        "stage2_k": 0.2086867207241634,
+        "fixture_k": 0.20687885043177412
+      },
+      "20–10": {
+        "stage1_k": 0.02172297758186037,
+        "stage2_k": 0.12953730626840979,
+        "fixture_k": 0.1291036795427991
+      },
+      "10–6": {
+        "stage1_k": 0.03284693131523002,
+        "stage2_k": 0.0683016276447609,
+        "fixture_k": 0.06748979991463065
+      },
+      "6–4.2": {
+        "stage1_k": 0.006688693530999789,
+        "stage2_k": 0.0058424739285964965,
+        "fixture_k": 0.005546440459435627
+      },
+      "tail": {
+        "stage1_k": 4.316660427651718e-06,
+        "stage2_k": 0.002214372504343088,
+        "fixture_k": 0.002047030058603921
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 5690.916020423146,
+        "alternative_s": 5690.915938822558,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 12002.915914163286,
+        "alternative_s": 12002.755669806078,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 12598.821403705937,
+        "alternative_s": 12595.961196788003,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 12790.786191344385,
+        "alternative_s": 12786.119129008233,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 13073.132491444858,
+        "alternative_s": 13073.843218977776,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 13405.256881481002,
+        "alternative_s": 13417.285782837778,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": false,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-stress",
+    "protocol": "free",
+    "hidden": [
+      0.25,
+      30.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 7.924100619944059e-08,
+        "stage2_k": 1.8423276618819754e-06,
+        "fixture_k": 1.8176552633127642e-06
+      },
+      "150–50": {
+        "stage1_k": 5.391394053936006e-06,
+        "stage2_k": 0.0031301327896202315,
+        "fixture_k": 0.0029037005495915684
+      },
+      "50–30": {
+        "stage1_k": 0.012069858856279607,
+        "stage2_k": 0.2378374306684835,
+        "fixture_k": 0.23375062380417
+      },
+      "30–20": {
+        "stage1_k": 0.06335141648125515,
+        "stage2_k": 0.5009498485215638,
+        "fixture_k": 0.5057005893990517
+      },
+      "20–10": {
+        "stage1_k": 0.036716822707418786,
+        "stage2_k": 0.20718468863321785,
+        "fixture_k": 0.2081380233164511
+      },
+      "10–6": {
+        "stage1_k": 0.01757831187967232,
+        "stage2_k": 0.06868650967036444,
+        "fixture_k": 0.06868232444770858
+      },
+      "6–4.2": {
+        "stage1_k": 0.053939390852782265,
+        "stage2_k": 0.10714579207711408,
+        "fixture_k": 0.10714855150283194
+      },
+      "4.2–4": {
+        "stage1_k": 0.06837325213279795,
+        "stage2_k": 0.09729071662055228,
+        "fixture_k": 0.09729530994422482
+      },
+      "4–2.8": {
+        "stage1_k": 0.030227558245527978,
+        "stage2_k": 0.027443726172262376,
+        "fixture_k": 0.027445454614749676
+      },
+      "tail": {
+        "stage1_k": 0.0005692205107575459,
+        "stage2_k": 7.46134737115071e-05,
+        "fixture_k": 7.462134976328988e-05
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2192.4883095509963,
+        "alternative_s": 2192.488219096285,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 3353.937566879558,
+        "alternative_s": 3353.798078627431,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 3453.198758937855,
+        "alternative_s": 3450.465977162004,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 3545.7276521569893,
+        "alternative_s": 3540.131481264649,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 3757.12446319906,
+        "alternative_s": 3756.6849444180802,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 3936.4268647438403,
+        "alternative_s": 3943.5271909882676,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": 4110.397906081918,
+        "alternative_s": 4125.666633800114,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": 4143.1057286666755,
+        "alternative_s": 4160.015726565846,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": false,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-stress",
+    "protocol": "profile-6",
+    "hidden": [
+      0.25,
+      30.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 7.884637248093193e-08,
+        "stage2_k": 1.8016465396757375e-06,
+        "fixture_k": 1.7787690433187062e-06
+      },
+      "150–50": {
+        "stage1_k": 4.7923767400995755e-06,
+        "stage2_k": 0.0028245046347540634,
+        "fixture_k": 0.0026572042393846035
+      },
+      "50–30": {
+        "stage1_k": 0.012587385492744975,
+        "stage2_k": 0.19891939477022863,
+        "fixture_k": 0.19553248515396007
+      },
+      "30–20": {
+        "stage1_k": 0.06044472585928813,
+        "stage2_k": 0.3959416638820507,
+        "fixture_k": 0.3969465792664814
+      },
+      "20–10": {
+        "stage1_k": 0.03322683738065593,
+        "stage2_k": 0.1617310007851143,
+        "fixture_k": 0.1617185062391666
+      },
+      "10–6": {
+        "stage1_k": 0.019434488928548932,
+        "stage2_k": 0.06379833707734982,
+        "fixture_k": 0.06359180974816549
+      },
+      "6–4.2": {
+        "stage1_k": 0.053486254029493814,
+        "stage2_k": 0.09102634646755177,
+        "fixture_k": 0.09016884797924865
+      },
+      "4.2–4": {
+        "stage1_k": 0.06394199863756365,
+        "stage2_k": 0.07892952368763725,
+        "fixture_k": 0.07822566831527891
+      },
+      "4–2.8": {
+        "stage1_k": 0.026275003437078004,
+        "stage2_k": 0.0222321366409091,
+        "fixture_k": 0.022070087550403388
+      },
+      "tail": {
+        "stage1_k": 0.0005247903707036801,
+        "stage2_k": 8.289494447810897e-05,
+        "fixture_k": 8.256565474601407e-05
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2227.297595944136,
+        "alternative_s": 2227.29750541272,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 3516.885894685047,
+        "alternative_s": 3516.737601442062,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 3644.5645250769476,
+        "alternative_s": 3641.559745187695,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 3760.1636830145326,
+        "alternative_s": 3754.9701958148253,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 4002.76885248621,
+        "alternative_s": 4002.7122110348123,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 4202.837054020976,
+        "alternative_s": 4209.8007796315605,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": 4397.852192589903,
+        "alternative_s": 4411.787572327966,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": 4434.71943367073,
+        "alternative_s": 4449.975444823257,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": false,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-stress",
+    "protocol": "profile-12",
+    "hidden": [
+      0.25,
+      30.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 7.850809605292628e-08,
+        "stage2_k": 1.7577862411160508e-06,
+        "fixture_k": 1.7366837692276354e-06
+      },
+      "150–50": {
+        "stage1_k": 4.788695918852825e-06,
+        "stage2_k": 0.0024519715586799958,
+        "fixture_k": 0.002341025533551818
+      },
+      "50–30": {
+        "stage1_k": 0.013155487700610313,
+        "stage2_k": 0.15231318482584055,
+        "fixture_k": 0.1498701311612574
+      },
+      "30–20": {
+        "stage1_k": 0.0553667113598589,
+        "stage2_k": 0.28132590614412256,
+        "fixture_k": 0.27999311538236255
+      },
+      "20–10": {
+        "stage1_k": 0.02834857087272978,
+        "stage2_k": 0.11870381812494307,
+        "fixture_k": 0.11813992844084968
+      },
+      "10–6": {
+        "stage1_k": 0.020056080684943536,
+        "stage2_k": 0.057203798737387915,
+        "fixture_k": 0.056837945644907954
+      },
+      "6–4.2": {
+        "stage1_k": 0.04960852310559263,
+        "stage2_k": 0.07409812133407477,
+        "fixture_k": 0.0727191758754613
+      },
+      "4.2–4": {
+        "stage1_k": 0.055979313817911325,
+        "stage2_k": 0.06091283311514537,
+        "fixture_k": 0.05983251319414195
+      },
+      "4–2.8": {
+        "stage1_k": 0.021529951342791214,
+        "stage2_k": 0.017110125899497574,
+        "fixture_k": 0.01685623159358537
+      },
+      "tail": {
+        "stage1_k": 0.00043760136384140446,
+        "stage2_k": 8.729501037658299e-05,
+        "fixture_k": 8.653583670460539e-05
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2263.7130217196923,
+        "alternative_s": 2263.7129311186864,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 3724.896955165362,
+        "alternative_s": 3724.7388354405452,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 3903.377141897695,
+        "alternative_s": 3900.1165901757195,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 4058.0248664153073,
+        "alternative_s": 4053.356145435706,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 4344.040924661849,
+        "alternative_s": 4344.321898857587,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 4570.865635212276,
+        "alternative_s": 4577.517115799889,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": 4792.781641123439,
+        "alternative_s": 4805.123655490251,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": 4835.00961151127,
+        "alternative_s": 4848.356179071919,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": true,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-stress",
+    "protocol": "profile-24",
+    "hidden": [
+      0.25,
+      30.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 7.822934925469855e-08,
+        "stage2_k": 1.6712731347521286e-06,
+        "fixture_k": 1.6535418039720659e-06
+      },
+      "150–50": {
+        "stage1_k": 4.55743307745666e-06,
+        "stage2_k": 0.0013767025591981546,
+        "fixture_k": 0.0013566202693285328
+      },
+      "50–30": {
+        "stage1_k": 0.00431235582582294,
+        "stage2_k": 0.013473344612759187,
+        "fixture_k": 0.013361631546401258
+      },
+      "30–20": {
+        "stage1_k": 0.011868673515271837,
+        "stage2_k": 0.053632052684652785,
+        "fixture_k": 0.05251258139516699
+      },
+      "20–10": {
+        "stage1_k": 0.008152754367157145,
+        "stage2_k": 0.055810824161257905,
+        "fixture_k": 0.05500691002224599
+      },
+      "10–6": {
+        "stage1_k": 0.01139488187688906,
+        "stage2_k": 0.034523174056534635,
+        "fixture_k": 0.03408692400208647
+      },
+      "6–4.2": {
+        "stage1_k": 0.030598618329905253,
+        "stage2_k": 0.03980774929545366,
+        "fixture_k": 0.03836276793411789
+      },
+      "4.2–4": {
+        "stage1_k": 0.031666249397792355,
+        "stage2_k": 0.029335267935179907,
+        "fixture_k": 0.028307755485447776
+      },
+      "4–2.8": {
+        "stage1_k": 0.011155888775126691,
+        "stage2_k": 0.00846549515713567,
+        "fixture_k": 0.008207583192008316
+      },
+      "tail": {
+        "stage1_k": 0.0002638022084782754,
+        "stage2_k": 9.437550345495798e-05,
+        "fixture_k": 9.242027986304028e-05
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2341.917033925188,
+        "alternative_s": 2341.9169432244353,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 4476.043168114972,
+        "alternative_s": 4475.870850224574,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 5762.274970032536,
+        "alternative_s": 5767.846446758378,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 6558.89838402781,
+        "alternative_s": 6555.131594203721,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 7015.658925915677,
+        "alternative_s": 7015.924707855792,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 7326.650188344696,
+        "alternative_s": 7331.799599832721,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": 7633.068797213894,
+        "alternative_s": 7641.544623691851,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": 7692.6428861256145,
+        "alternative_s": 7701.550432564279,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": false,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-stress",
+    "protocol": "rate-6",
+    "hidden": [
+      0.25,
+      30.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 7.924100619944059e-08,
+        "stage2_k": 1.8423276618819754e-06,
+        "fixture_k": 1.8176552633127642e-06
+      },
+      "150–50": {
+        "stage1_k": 5.4396413414909195e-06,
+        "stage2_k": 0.0031968318127579953,
+        "fixture_k": 0.0029677994705932242
+      },
+      "50–30": {
+        "stage1_k": 0.012921842751530677,
+        "stage2_k": 0.22001106019794023,
+        "fixture_k": 0.2162590683249856
+      },
+      "30–20": {
+        "stage1_k": 0.06306922091188806,
+        "stage2_k": 0.4792190519483054,
+        "fixture_k": 0.48298236113847115
+      },
+      "20–10": {
+        "stage1_k": 0.03647671445182231,
+        "stage2_k": 0.20741078968574894,
+        "fixture_k": 0.20836025717553833
+      },
+      "10–6": {
+        "stage1_k": 0.018341549819006705,
+        "stage2_k": 0.07187482185686829,
+        "fixture_k": 0.07175850822325572
+      },
+      "6–4.2": {
+        "stage1_k": 0.008153260524933089,
+        "stage2_k": 0.011054531244782199,
+        "fixture_k": 0.010516096152328794
+      },
+      "tail": {
+        "stage1_k": 0.00036790898656499996,
+        "stage2_k": 0.005255682989362293,
+        "fixture_k": 0.004880441821667156
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2192.4883095509963,
+        "alternative_s": 2192.488219096285,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 3354.0639015257066,
+        "alternative_s": 3353.922725979451,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 3465.0714920803935,
+        "alternative_s": 3462.277946492542,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 3559.741425755646,
+        "alternative_s": 3554.165816712288,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 3771.1131387463192,
+        "alternative_s": 3770.662641493208,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 3955.5434629454303,
+        "alternative_s": 3964.5214482483484,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": false,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-stress",
+    "protocol": "rate-12",
+    "hidden": [
+      0.25,
+      30.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 7.924100619944059e-08,
+        "stage2_k": 1.8423276618819754e-06,
+        "fixture_k": 1.8176552633127642e-06
+      },
+      "150–50": {
+        "stage1_k": 5.439484396297735e-06,
+        "stage2_k": 0.0031917716123946132,
+        "fixture_k": 0.0029647945715420817
+      },
+      "50–30": {
+        "stage1_k": 0.0131301662271769,
+        "stage2_k": 0.20648849530665322,
+        "fixture_k": 0.20290822815647624
+      },
+      "30–20": {
+        "stage1_k": 0.06262803286563969,
+        "stage2_k": 0.46700217533896454,
+        "fixture_k": 0.47024490845021744
+      },
+      "20–10": {
+        "stage1_k": 0.036174829098568305,
+        "stage2_k": 0.20737809969529872,
+        "fixture_k": 0.2083216467323094
+      },
+      "10–6": {
+        "stage1_k": 0.018778711067531904,
+        "stage2_k": 0.07368993833409121,
+        "fixture_k": 0.07349945499758334
+      },
+      "6–4.2": {
+        "stage1_k": 0.00819312285483373,
+        "stage2_k": 0.011527187556304509,
+        "fixture_k": 0.010912747151029786
+      },
+      "tail": {
+        "stage1_k": 0.000423989761760403,
+        "stage2_k": 0.0059541224856974224,
+        "fixture_k": 0.005493522224955963
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2192.4883095509963,
+        "alternative_s": 2192.488219096285,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 3354.176326479389,
+        "alternative_s": 3354.033787686553,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 3473.4139017489383,
+        "alternative_s": 3470.606817868487,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 3569.3259070121476,
+        "alternative_s": 3563.7592942785145,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 3780.6788985638595,
+        "alternative_s": 3780.220729670005,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 3968.135339864156,
+        "alternative_s": 3977.832653275128,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": false,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-stress",
+    "protocol": "rate-24",
+    "hidden": [
+      0.25,
+      30.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 7.924100619944059e-08,
+        "stage2_k": 1.8423276618819754e-06,
+        "fixture_k": 1.8176552633127642e-06
+      },
+      "150–50": {
+        "stage1_k": 5.4392207248033935e-06,
+        "stage2_k": 0.003183419706935001,
+        "fixture_k": 0.002959713738034785
+      },
+      "50–30": {
+        "stage1_k": 0.013439019479200301,
+        "stage2_k": 0.1922141133952558,
+        "fixture_k": 0.18885790635085495
+      },
+      "30–20": {
+        "stage1_k": 0.06202948606053921,
+        "stage2_k": 0.45464174686229536,
+        "fixture_k": 0.4573864250105737
+      },
+      "20–10": {
+        "stage1_k": 0.035854192436666994,
+        "stage2_k": 0.20817466658854705,
+        "fixture_k": 0.20912133912098355
+      },
+      "10–6": {
+        "stage1_k": 0.019752014347711854,
+        "stage2_k": 0.07729254461375461,
+        "fixture_k": 0.07694807353182875
+      },
+      "6–4.2": {
+        "stage1_k": 0.008269822089592278,
+        "stage2_k": 0.012321973097615329,
+        "fixture_k": 0.011584607143139148
+      },
+      "tail": {
+        "stage1_k": 0.0008395489678506791,
+        "stage2_k": 0.008270891095865764,
+        "fixture_k": 0.007664335612382834
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 2192.4883095509963,
+        "alternative_s": 2192.488219096285,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 3354.361400928979,
+        "alternative_s": 3354.2165507161535,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 3484.320643447896,
+        "alternative_s": 3481.469024838556,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 3581.6550922083934,
+        "alternative_s": 3576.0963052376924,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 3792.982784958904,
+        "alternative_s": 3792.5160130229992,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 3985.8086939688415,
+        "alternative_s": 3998.7882887232545,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": false,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-stress",
+    "protocol": "vtn-1kg",
+    "hidden": [
+      0.25,
+      30.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 1.2190920503812854e-07,
+        "stage2_k": 1.1257902776284966e-06,
+        "fixture_k": 1.119787920536371e-06
+      },
+      "150–50": {
+        "stage1_k": 4.258625077237943e-06,
+        "stage2_k": 0.0020358830993074993,
+        "fixture_k": 0.0019474205092252007
+      },
+      "50–30": {
+        "stage1_k": 0.0116519764180665,
+        "stage2_k": 0.15508053366685806,
+        "fixture_k": 0.15222317588085627
+      },
+      "30–20": {
+        "stage1_k": 0.056329324805966814,
+        "stage2_k": 0.35279177019653196,
+        "fixture_k": 0.35256788151744833
+      },
+      "20–10": {
+        "stage1_k": 0.028589339997839164,
+        "stage2_k": 0.12127859969329344,
+        "fixture_k": 0.1209006752511139
+      },
+      "10–6": {
+        "stage1_k": 0.046223197586251104,
+        "stage2_k": 0.0593417837857777,
+        "fixture_k": 0.05818785817566921
+      },
+      "6–4.2": {
+        "stage1_k": 0.00403078760718465,
+        "stage2_k": 0.0028760961198676513,
+        "fixture_k": 0.002682960078863466
+      },
+      "tail": {
+        "stage1_k": 4.229706673352287e-06,
+        "stage2_k": 0.00204809713042639,
+        "fixture_k": 0.0018674179113087584
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 3506.8268744589873,
+        "alternative_s": 3506.826784207934,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 5511.376349725388,
+        "alternative_s": 5511.217973258318,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 5686.26969727721,
+        "alternative_s": 5683.334255039829,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 5814.071521379566,
+        "alternative_s": 5808.821897526779,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 6122.8766869748815,
+        "alternative_s": 6125.300485820793,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 6679.836993535289,
+        "alternative_s": 6699.590589347151,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": false,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-stress",
+    "protocol": "vtn-5kg",
+    "hidden": [
+      0.25,
+      30.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 2.6958892504976485e-08,
+        "stage2_k": 5.70016188604123e-07,
+        "fixture_k": 5.703718798475026e-07
+      },
+      "150–50": {
+        "stage1_k": 2.816260593356875e-06,
+        "stage2_k": 0.0009288945690851877,
+        "fixture_k": 0.0009106066485422437
+      },
+      "50–30": {
+        "stage1_k": 0.00979368518356837,
+        "stage2_k": 0.08248735904630781,
+        "fixture_k": 0.08083824721417932
+      },
+      "30–20": {
+        "stage1_k": 0.049886631112021546,
+        "stage2_k": 0.28816237445590553,
+        "fixture_k": 0.28657508190898434
+      },
+      "20–10": {
+        "stage1_k": 0.027064320776251618,
+        "stage2_k": 0.1719458704142992,
+        "fixture_k": 0.17196988221349363
+      },
+      "10–6": {
+        "stage1_k": 0.014303708451740008,
+        "stage2_k": 0.06298097643677304,
+        "fixture_k": 0.06283894332988225
+      },
+      "6–4.2": {
+        "stage1_k": 0.04948640391246196,
+        "stage2_k": 0.09444576273921167,
+        "fixture_k": 0.09394964235554847
+      },
+      "4.2–4": {
+        "stage1_k": 0.06213124320539808,
+        "stage2_k": 0.08430867759357467,
+        "fixture_k": 0.08396801582657616
+      },
+      "4–2.8": {
+        "stage1_k": 0.006435714345963242,
+        "stage2_k": 0.005766788717280159,
+        "fixture_k": 0.005753943096040754
+      },
+      "tail": {
+        "stage1_k": 6.975549174607116e-06,
+        "stage2_k": 4.852007555804616e-05,
+        "fixture_k": 4.846835176950666e-05
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 5683.955079569551,
+        "alternative_s": 5683.954997848212,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 10216.463189360142,
+        "alternative_s": 10216.295535776962,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 10578.521642694033,
+        "alternative_s": 10575.612632182816,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 10723.787013820827,
+        "alternative_s": 10718.864618133683,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 10956.70388195777,
+        "alternative_s": 10956.402006709503,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 11149.882636279573,
+        "alternative_s": 11156.83488193644,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": 11335.097045240076,
+        "alternative_s": 11349.033516357515,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": 11369.553340255785,
+        "alternative_s": 11384.93172281463,
+        "compatible": true
+      }
+    ]
+  },
+  {
+    "compatible": false,
+    "complete": true,
+    "support_compatible": true,
+    "scenario": "tune-stress",
+    "protocol": "vtn-10kg",
+    "hidden": [
+      0.25,
+      30.0
+    ],
+    "rmse_k": {
+      "300–150": {
+        "stage1_k": 2.7119424857935322e-08,
+        "stage2_k": 5.690894807822614e-07,
+        "fixture_k": 5.694474924299741e-07
+      },
+      "150–50": {
+        "stage1_k": 2.0230519255781946e-06,
+        "stage2_k": 0.0005712090587493516,
+        "fixture_k": 0.0005643992687333329
+      },
+      "50–30": {
+        "stage1_k": 0.00820597294853256,
+        "stage2_k": 0.04944763837705696,
+        "fixture_k": 0.04846095972220734
+      },
+      "30–20": {
+        "stage1_k": 0.042674572643579184,
+        "stage2_k": 0.20459659936584032,
+        "fixture_k": 0.20235408297724491
+      },
+      "20–10": {
+        "stage1_k": 0.021261022416314068,
+        "stage2_k": 0.11794936737443001,
+        "fixture_k": 0.11736437269085084
+      },
+      "10–6": {
+        "stage1_k": 0.04313627981535358,
+        "stage2_k": 0.05977267676354385,
+        "fixture_k": 0.0586143621254559
+      },
+      "6–4.2": {
+        "stage1_k": 0.0045288000284647335,
+        "stage2_k": 0.0031014912770077102,
+        "fixture_k": 0.002903672799604459
+      },
+      "tail": {
+        "stage1_k": 4.229795746368741e-06,
+        "stage2_k": 0.0020480794505702924,
+        "fixture_k": 0.0018670499182792215
+      }
+    },
+    "events": [
+      {
+        "level_k": 150,
+        "reference_s": 5691.274584494499,
+        "alternative_s": 5691.274502815783,
+        "compatible": true
+      },
+      {
+        "level_k": 50,
+        "reference_s": 12005.714668643788,
+        "alternative_s": 12005.556165533508,
+        "compatible": true
+      },
+      {
+        "level_k": 30,
+        "reference_s": 12609.008719251107,
+        "alternative_s": 12606.152532811371,
+        "compatible": true
+      },
+      {
+        "level_k": 20,
+        "reference_s": 12804.529698820399,
+        "alternative_s": 12799.995215949453,
+        "compatible": true
+      },
+      {
+        "level_k": 10,
+        "reference_s": 13108.732613256967,
+        "alternative_s": 13110.024372627995,
+        "compatible": true
+      },
+      {
+        "level_k": 6,
+        "reference_s": 13657.779917006468,
+        "alternative_s": 13677.749557750038,
+        "compatible": true
+      },
+      {
+        "level_k": 4.2,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      },
+      {
+        "level_k": 4,
+        "reference_s": null,
+        "alternative_s": null,
+        "compatible": true
+      }
+    ]
+  }
+]

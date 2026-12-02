@@ -1,0 +1,16 @@
+{
+  "authorized_total_wall_s": 43200,
+  "clock_start": "first actual baseline study dispatch",
+  "pilot_max_case_wall_s": 113.78349756076932,
+  "pilot_total_wall_s": 114.08707386255264,
+  "pilot_peak_rss_bytes": 413364224,
+  "workers": 8,
+  "fresh_case_count_baseline_plus_best": 64,
+  "estimated_fresh_seconds_with_2x_margin": 1820.535960972309,
+  "confirmation_and_refinement_reserve_s": 8640.0,
+  "search_budget_s": 34560.0,
+  "candidate_cap_s": 5400,
+  "max_candidates": 80,
+  "status": "measured_server_pilot",
+  "not_a_walltime_guarantee": true
+}

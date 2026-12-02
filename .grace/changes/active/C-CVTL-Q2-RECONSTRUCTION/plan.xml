@@ -1,0 +1,57 @@
+<GraceChangePlan graceVersion="4.0" status="approved">
+  <C-CVTL-Q2-RECONSTRUCTION>
+    <IntentSummary>Выполнить только P0: локальный инвентаризатор наблюдений, номинальной калибровки и разделённых диагностических источников. Сохранить научный маршрут к гладкой Q₂ и статье; зафиксировать готовность к P1 без подгонки и новых физических расчётов.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>M-CVTL-ANALYSIS</Value><Value>V-M-CVTL-ANALYSIS</Value><Value>docs/VTN_Q2_RECONSTRUCTION_PLAN.md</Value><Value>.local/GRACE-Q2-RECONSTRUCTION/spec-review.md</Value><Value>.local/GRACE-Q2-RECONSTRUCTION/reviewer-waiver.md</Value><Value>.local/GRACE-Q2-RECONSTRUCTION/p0-selection.json</Value><Value>.local/output/vtn-v3-analysis-20261115/mechanism-archive/inputs/calibration.json</Value></MustExist>
+      <MustNotExist><Value>tools/q2_reconstruction/inventory.py</Value><Value>.local/output/q2-reconstruction-20261115/p0-input-manifest.json</Value><Value>.local/output/q2-reconstruction-20261115/P0_INPUTS.md</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+      <MustContain><File>tools/virtual_experiment/coupled_cooldown/mass_steady.py</File><Text>FIXTURE_KG = .972</Text></MustContain>
+      <MustContain><File>tools/virtual_experiment/vtn_v3/windows.py</File><Text>q2_j = q_contact_j + stage2_bg - h2</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/q2_reconstruction/inventory.py</Value><Value>.local/output/q2-reconstruction-20261115/p0-input-manifest.json</Value><Value>.local/output/q2-reconstruction-20261115/P0_INPUTS.md</Value><Value>.local/GRACE-Q2-RECONSTRUCTION/p0-verification.json</Value></MustExist>
+      <MustContain><File>docs/PLAN.md</File><Text>VTN_Q2_RECONSTRUCTION_PLAN.md</Text></MustContain>
+      <MustContain><File>docs/STATUS.md</File><Text>C-CVTL-Q2-RECONSTRUCTION</Text></MustContain>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+      <MustContain><File>.local/output/q2-reconstruction-20261115/p0-input-manifest.json</File><Text>"data_role": "development"</Text></MustContain>
+      <MustContain><File>.local/GRACE-Q2-RECONSTRUCTION/p0-verification.json</File><Text>"status": "passed"</Text></MustContain>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/q2_reconstruction/inventory.py</File>
+      <File>docs/PLAN.md</File><File>docs/STATUS.md</File><File>docs/VTN_Q2_RECONSTRUCTION_PLAN.md</File>
+      <File>.local/output/q2-reconstruction-20261115/p0-input-manifest.json</File>
+      <File>.local/output/q2-reconstruction-20261115/P0_INPUTS.md</File>
+      <Glob>.local/GRACE-Q2-RECONSTRUCTION/*</Glob>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001><Title>Зафиксировать базу, разрешения и точный набор входов</Title><DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>SPEC одобрена отдельно; PLAN требует собственного решения и разрешения исполнения перечисленных leaf-команд. p0-selection.json фиксирует входы, не выбирает их по ошибке: observation NPZ из runs-n2-m0, n2-m1-archive/runs, mechanism-archive/mechanism/runs; окна из replayed-n2 и replayed-mechanism. Роль всех выбранных прогонов development. Процессное свидетельство preexisting-tree.json защищает источники.</Criterion>
+          <Criterion>План выполняется последовательно. current-lint.json уже фиксирует ошибки старых активных пакетов. Их scope/assertions/статусы не изменяются этим пакетом; ни отдельный baseline/target, ни готовность P0 не выдаются за общий final/APPLY. Если выбранный baseline блокируется общими ошибками, исполнение останавливается до отдельного разрешённого разрешения этого конфликта.</Criterion>
+          <Criterion>Научное приложение уже создано и утверждено как SPEC. Разрешены его статусная строка и ссылки на фактический результат в ней; научное содержание и контрольный список остаются утверждёнными. Первичные архивы и tools/virtual_experiment остаются побайтно неизменны.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 -m json.tool .local/GRACE-Q2-RECONSTRUCTION/p0-selection.json</Command></Verification>
+      </T-001>
+      <T-002><Title>Создать инвентаризатор P0 и выполнить локальный запуск</Title><DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Один CLI tools/q2_reconstruction/inventory.py; stdlib и существующий NumPy; без импорта модели, симуляции, сети, аппаратуры и новых зависимостей. Аргументы --selection, --output и необязательный --project-root. Все входные пути разрешаются внутри проекта/заданного source_root. Выход только в новом каталоге; существующие результаты не перезаписываются.</Criterion>
+          <Criterion>Манифест schema_version=1: purpose, source_root, runs, files, readiness, limitations; дополнительно версии среды, хэш selection/кода и фактически применяемая nominal_estimator. Ключ прогона source_snapshot+series+run_id, сортировка лексикографическая. Файлы имеют role,path,exists и для существующих sha256,size_bytes,format,schema. Отсутствие описано явным статусом/причиной, без заглушек и NaN/Infinity.</Criterion>
+          <Criterion>Для observations.npz проверяются структура и одинаковая длина time_s/sample_id, stage1_k/stage2_k/fixture_k, voltage_v/current_a, *_valid, *_reason_code, iv_valid, времена delivery/measurement/read. Перечисляются dtype/shape и единицы. Записываются число строк, доступные наблюдаемые диапазоны времени/температуры и число валидных/невалидных отсчётов. Диапазон min/max не объявляется полным покрытием 300→4 К. Значения truth не читаются.</Criterion>
+          <Criterion>Калибровка test_only хэшируется и записывается как предполагаемая. Отдельно по исходному коду фиксируются фактическая масса насадки FIXTURE_KG и старое поле mass_kg.fixture, H₂ и H_f, E_f и E_ΔB,2: центральные модели/источник и неопределённости остаются видимыми. Не использовать config.snapshot или truth-private/resolved_model как вход оценивателя. Кодовые определения извлекаются без исполнения физической модели.</Criterion>
+          <Criterion>Для выбранного raw учитываются theta_estimator.json, estimate-seal.json и путь отдельного truth-private/states.npz; для окон — analysis-replay-receipt.json. Оконные NPZ смешивают истину с оценкой: считываются только заголовки массивов, не значения. Truth-файлы — только наличие, SHA, размер и заголовки. fit_inputs включает только raw observations, публичную предполагаемую калибровку/theta и исходники номинального расчёта; диагностические окна и truth туда не входят.</Criterion>
+          <Criterion>integral_fit_ready означает только достаточность входов raw для следующего P1. Проверяются явные обязательные поля, размерности/единицы, монотонные конечные времена, непустые валидные наблюдения, доступность калибровки/theta/номинальных исходников. Windows-only, truth-only и metadata-only не допускаются в произвольный интеграл. Отсутствующие/нечитаемые входы дают false и конкретные blocking_reasons; отчёт сохраняется и при таких пробелах.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python3 tools/q2_reconstruction/inventory.py --selection .local/GRACE-Q2-RECONSTRUCTION/p0-selection.json --output .local/output/q2-reconstruction-20261115</Command></Verification>
+      </T-002>
+      <T-003><Title>Проверить выходы и записать фактический результат P0</Title><DependsOn>T-002</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Ведущий выполняет независимую механическую проверку готового манифеста против selection, заголовков NPZ, наблюдаемых рядов и хэшей. Проверяются уникальность ключей, единицы, формы, счётчики, диапазоны, роли, отсутствие truth в fit_inputs, различие сырых и оконных данных, сохранность защищённых источников. Небольшой нарушенный вход проверяет отказ в допуске без потери отчёта; повторный запуск не перезаписывает результат.</Criterion>
+          <Criterion>P0_INPUTS.md написан по сохранённому манифесту: реальные числа, ограничения и следующий точный шаг P1, команда/версии. Это отчёт о входах, без новых оценок точности Q₂. STATUS фиксирует сделанное и отдельно состояние технического final. Научный маршрут в docs/PLAN не подменяет аппаратные гейты.</Criterion>
+          <Criterion>Выход p0-verification.json хранит status, command, checks и фактические нарушения. После последней правки данных проверка выполняется заново. Известные ошибки старых GRACE-пакетов остаются явно открытыми; конечное применение требует свежего final и отдельного APPLY, даже при успешном P0. Никакого изменения чужих пакетов ради зелёного отчёта.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python3 .local/GRACE-Q2-RECONSTRUCTION/verify_p0.py</Command></Verification>
+      </T-003>
+    </ImplementationPlan>
+  </C-CVTL-Q2-RECONSTRUCTION>
+</GraceChangePlan>

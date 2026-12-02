@@ -1,0 +1,356 @@
+{
+  "schema_version": 1,
+  "run_id": "phase-b-five-synthetic-ticks",
+  "assembly_id": "PHASE-B-FORMAT-EXAMPLE",
+  "origin": {
+    "kind": "test_only",
+    "description": "Existing five synthetic Phase B rows; no cryogenic channels fabricated",
+    "export_sha256": "7aeaf7fbaac88aa226a81beb52294e55a118464c85a2ec4fa86f9de3c927ae56"
+  },
+  "snapshot": {
+    "assembly": "PHASE-B-FORMAT-EXAMPLE",
+    "scheme": "contact_flow_journal_v1: one record per channel per acquisition frame",
+    "calibration": {
+      "aperture": {
+        "status": "declared_test_only",
+        "model": "point",
+        "source": "Only the synthetic table-format qualification uses this point approximation",
+        "test_only": true,
+        "aperture_assumption": "point aperture assumed from source 'Only the synthetic table-format qualification uses this point approximation', point=read_finished; TEST-ONLY approximation of the unrecorded instrument aperture",
+        "statement": "t_s is the mapping-declared instant or midpoint; the recorded read interval was read_started_ns..read_finished_ns and the true instrument aperture is not recorded, so every aperture here is a declared assumption, not a measurement"
+      },
+      "aperture_assumption": "point aperture assumed from source 'Only the synthetic table-format qualification uses this point approximation', point=read_finished; TEST-ONLY approximation of the unrecorded instrument aperture"
+    },
+    "software": {
+      "adapter": "tools.contact_flow.adapters",
+      "adapter_version": 1,
+      "source_format": "phase_b ticks.csv schema 1"
+    },
+    "clock": "monotonic_ns_since_table_epoch/1e9; epoch_ns=0 (min scheduled_ns/started_ns of the first row); no wall clock in the table"
+  },
+  "channels": {
+    "T1": {
+      "unit": "K",
+      "location": "stage1",
+      "reconstruction": "linear",
+      "max_gap_s": 1.0,
+      "aperture_model": "point"
+    },
+    "T2": {
+      "unit": "K",
+      "location": "stage2",
+      "reconstruction": "linear",
+      "max_gap_s": 1.0,
+      "aperture_model": "point"
+    },
+    "Tf": {
+      "unit": "K",
+      "location": "tf",
+      "reconstruction": "linear",
+      "max_gap_s": 1.0,
+      "aperture_model": "point"
+    },
+    "U_A": {
+      "unit": "V",
+      "location": "branch:a",
+      "reconstruction": "previous",
+      "max_gap_s": 1.0,
+      "aperture_model": "point"
+    },
+    "I_A": {
+      "unit": "A",
+      "location": "branch:a",
+      "reconstruction": "previous",
+      "max_gap_s": 1.0,
+      "aperture_model": "point"
+    },
+    "U_B": {
+      "unit": "V",
+      "location": "branch:b",
+      "reconstruction": "previous",
+      "max_gap_s": 1.0,
+      "aperture_model": "point"
+    },
+    "I_B": {
+      "unit": "A",
+      "location": "branch:b",
+      "reconstruction": "previous",
+      "max_gap_s": 1.0,
+      "aperture_model": "point"
+    }
+  },
+  "records": [
+    {
+      "channel": "U_A",
+      "t_s": 0.004,
+      "aperture_start_s": 0.004,
+      "aperture_end_s": 0.004,
+      "available_at_s": 0.01,
+      "value": 10.0,
+      "quality": "good"
+    },
+    {
+      "channel": "I_A",
+      "t_s": 0.004,
+      "aperture_start_s": 0.004,
+      "aperture_end_s": 0.004,
+      "available_at_s": 0.01,
+      "value": 0.05,
+      "quality": "good"
+    },
+    {
+      "channel": "U_B",
+      "t_s": 0.007,
+      "aperture_start_s": 0.007,
+      "aperture_end_s": 0.007,
+      "available_at_s": 0.01,
+      "value": 10.0,
+      "quality": "good"
+    },
+    {
+      "channel": "I_B",
+      "t_s": 0.007,
+      "aperture_start_s": 0.007,
+      "aperture_end_s": 0.007,
+      "available_at_s": 0.01,
+      "value": 0.03,
+      "quality": "good"
+    },
+    {
+      "channel": "U_A",
+      "t_s": 0.104,
+      "aperture_start_s": 0.104,
+      "aperture_end_s": 0.104,
+      "available_at_s": 0.11,
+      "value": 10.0,
+      "quality": "good"
+    },
+    {
+      "channel": "I_A",
+      "t_s": 0.104,
+      "aperture_start_s": 0.104,
+      "aperture_end_s": 0.104,
+      "available_at_s": 0.11,
+      "value": 0.05,
+      "quality": "good"
+    },
+    {
+      "channel": "U_B",
+      "t_s": 0.107,
+      "aperture_start_s": 0.107,
+      "aperture_end_s": 0.107,
+      "available_at_s": 0.11,
+      "value": 10.0,
+      "quality": "good"
+    },
+    {
+      "channel": "I_B",
+      "t_s": 0.107,
+      "aperture_start_s": 0.107,
+      "aperture_end_s": 0.107,
+      "available_at_s": 0.11,
+      "value": 0.04,
+      "quality": "good"
+    },
+    {
+      "channel": "U_A",
+      "t_s": 0.206,
+      "aperture_start_s": 0.206,
+      "aperture_end_s": 0.206,
+      "available_at_s": 0.212,
+      "value": 10.0,
+      "quality": "good"
+    },
+    {
+      "channel": "I_A",
+      "t_s": 0.206,
+      "aperture_start_s": 0.206,
+      "aperture_end_s": 0.206,
+      "available_at_s": 0.212,
+      "value": 0.05,
+      "quality": "good"
+    },
+    {
+      "channel": "U_B",
+      "t_s": 0.209,
+      "aperture_start_s": 0.209,
+      "aperture_end_s": 0.209,
+      "available_at_s": 0.212,
+      "value": 10.0,
+      "quality": "good"
+    },
+    {
+      "channel": "I_B",
+      "t_s": 0.209,
+      "aperture_start_s": 0.209,
+      "aperture_end_s": 0.209,
+      "available_at_s": 0.212,
+      "value": 0.05,
+      "quality": "good"
+    },
+    {
+      "channel": "U_A",
+      "t_s": 0.306,
+      "aperture_start_s": 0.306,
+      "aperture_end_s": 0.306,
+      "available_at_s": 0.312,
+      "value": 10.0,
+      "quality": "good"
+    },
+    {
+      "channel": "I_A",
+      "t_s": 0.306,
+      "aperture_start_s": 0.306,
+      "aperture_end_s": 0.306,
+      "available_at_s": 0.312,
+      "value": 0.05,
+      "quality": "good"
+    },
+    {
+      "channel": "U_B",
+      "t_s": 0.309,
+      "aperture_start_s": 0.309,
+      "aperture_end_s": 0.309,
+      "available_at_s": 0.312,
+      "value": 10.0,
+      "quality": "good"
+    },
+    {
+      "channel": "I_B",
+      "t_s": 0.309,
+      "aperture_start_s": 0.309,
+      "aperture_end_s": 0.309,
+      "available_at_s": 0.312,
+      "value": 0.049,
+      "quality": "good"
+    },
+    {
+      "channel": "U_A",
+      "t_s": 0.407,
+      "aperture_start_s": 0.407,
+      "aperture_end_s": 0.407,
+      "available_at_s": 0.413,
+      "value": 10.0,
+      "quality": "good"
+    },
+    {
+      "channel": "I_A",
+      "t_s": 0.407,
+      "aperture_start_s": 0.407,
+      "aperture_end_s": 0.407,
+      "available_at_s": 0.413,
+      "value": 0.05,
+      "quality": "good"
+    },
+    {
+      "channel": "U_B",
+      "t_s": 0.41,
+      "aperture_start_s": 0.41,
+      "aperture_end_s": 0.41,
+      "available_at_s": 0.413,
+      "value": 10.0,
+      "quality": "good"
+    },
+    {
+      "channel": "I_B",
+      "t_s": 0.41,
+      "aperture_start_s": 0.41,
+      "aperture_end_s": 0.41,
+      "available_at_s": 0.413,
+      "value": 0.051,
+      "quality": "good"
+    }
+  ],
+  "commands": [
+    {
+      "t_s": 0.008,
+      "available_at_s": 0.01,
+      "tick_id": 1,
+      "requested_w": null,
+      "limited_w": 0.8,
+      "measured_w": 0.8,
+      "targets_w": null,
+      "slew_limited": null,
+      "power_limited": null,
+      "current_limited": null,
+      "source": "phase_b_row",
+      "field_source": {
+        "requested_w": null,
+        "limited_w": "target_w",
+        "measured_w": "derived from U*I columns"
+      }
+    },
+    {
+      "t_s": 0.108,
+      "available_at_s": 0.11,
+      "tick_id": 2,
+      "requested_w": null,
+      "limited_w": 1.0,
+      "measured_w": 0.9,
+      "targets_w": null,
+      "slew_limited": null,
+      "power_limited": null,
+      "current_limited": null,
+      "source": "phase_b_row",
+      "field_source": {
+        "requested_w": null,
+        "limited_w": "target_w",
+        "measured_w": "derived from U*I columns"
+      }
+    },
+    {
+      "t_s": 0.21,
+      "available_at_s": 0.212,
+      "tick_id": 3,
+      "requested_w": null,
+      "limited_w": 1.0,
+      "measured_w": 1.0,
+      "targets_w": null,
+      "slew_limited": null,
+      "power_limited": null,
+      "current_limited": null,
+      "source": "phase_b_row",
+      "field_source": {
+        "requested_w": null,
+        "limited_w": "target_w",
+        "measured_w": "derived from U*I columns"
+      }
+    },
+    {
+      "t_s": 0.31,
+      "available_at_s": 0.312,
+      "tick_id": 4,
+      "requested_w": null,
+      "limited_w": 1.0,
+      "measured_w": 0.99,
+      "targets_w": null,
+      "slew_limited": null,
+      "power_limited": null,
+      "current_limited": null,
+      "source": "phase_b_row",
+      "field_source": {
+        "requested_w": null,
+        "limited_w": "target_w",
+        "measured_w": "derived from U*I columns"
+      }
+    },
+    {
+      "t_s": 0.411,
+      "available_at_s": 0.413,
+      "tick_id": 5,
+      "requested_w": null,
+      "limited_w": 1.0,
+      "measured_w": 1.01,
+      "targets_w": null,
+      "slew_limited": null,
+      "power_limited": null,
+      "current_limited": null,
+      "source": "phase_b_row",
+      "field_source": {
+        "requested_w": null,
+        "limited_w": "target_w",
+        "measured_w": "derived from U*I columns"
+      }
+    }
+  ]
+}

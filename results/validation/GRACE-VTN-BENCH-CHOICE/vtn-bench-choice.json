@@ -1,0 +1,324 @@
+{
+  "source": {
+    "captured": "2026-11-13T21:21:39.385694+03:00",
+    "run_index_sha256": "4b1a040b516690b9788fe938e6722bdeb233ff2d4a026f195e58963a7e02bb85",
+    "job": "expand.uJ8dlFqJ",
+    "manifest_sha256": "9816bd845e85d290666aa54606fabd123af7189043791dc93691cff2a5a659da"
+  },
+  "stage": "CORNER",
+  "stage_runs": {
+    "completed": 640,
+    "total": 640
+  },
+  "profile": "test_only",
+  "horizon_s": 43200,
+  "initial_k": 300.0,
+  "protocols": {
+    "F": {
+      "runs": 64,
+      "stop_counts": {
+        "map_boundary": 32,
+        "steady": 32
+      },
+      "zones": {
+        "30–20": {
+          "confirmed": 0,
+          "total": 320,
+          "cell_outcomes": {
+            "confirmed": 0,
+            "false_claim": 0,
+            "map_support": 160,
+            "not_visited": 0,
+            "observations": 0,
+            "temperature_guard": 0,
+            "uncertainty": 160,
+            "window": 0
+          }
+        },
+        "20–10": {
+          "confirmed": 0,
+          "total": 640,
+          "cell_outcomes": {
+            "confirmed": 0,
+            "false_claim": 0,
+            "map_support": 288,
+            "not_visited": 0,
+            "observations": 0,
+            "temperature_guard": 0,
+            "uncertainty": 352,
+            "window": 0
+          }
+        },
+        "10–6": {
+          "confirmed": 0,
+          "total": 512,
+          "cell_outcomes": {
+            "confirmed": 0,
+            "false_claim": 0,
+            "map_support": 0,
+            "not_visited": 0,
+            "observations": 0,
+            "temperature_guard": 0,
+            "uncertainty": 512,
+            "window": 0
+          }
+        },
+        "6–4.2": {
+          "confirmed": 0,
+          "total": 576,
+          "cell_outcomes": {
+            "confirmed": 0,
+            "false_claim": 0,
+            "map_support": 0,
+            "not_visited": 0,
+            "observations": 0,
+            "temperature_guard": 0,
+            "uncertainty": 576,
+            "window": 0
+          }
+        },
+        "4.2–4": {
+          "confirmed": 0,
+          "total": 128,
+          "cell_outcomes": {
+            "confirmed": 0,
+            "false_claim": 0,
+            "map_support": 0,
+            "not_visited": 0,
+            "observations": 0,
+            "temperature_guard": 128,
+            "uncertainty": 0,
+            "window": 0
+          }
+        }
+      },
+      "t4": {
+        "observed": 64,
+        "missing_by_stop_status": {},
+        "seconds": {
+          "min": 4084.0957837525257,
+          "p10": 4084.0957837525257,
+          "p50": 4144.782514184089,
+          "p90": 4206.550291602192,
+          "max": 4206.550291602192
+        }
+      },
+      "steady": {
+        "observed": 32,
+        "missing_by_stop_status": {
+          "map_boundary": 32
+        },
+        "seconds": {
+          "min": 5954.0,
+          "p10": 5954.0,
+          "p50": 6233.0,
+          "p90": 6510.0,
+          "max": 6510.0
+        }
+      }
+    },
+    "T24": {
+      "runs": 64,
+      "stop_counts": {
+        "steady": 64
+      },
+      "zones": {
+        "30–20": {
+          "confirmed": 160,
+          "total": 320,
+          "cell_outcomes": {
+            "confirmed": 160,
+            "false_claim": 0,
+            "map_support": 160,
+            "not_visited": 0,
+            "observations": 0,
+            "temperature_guard": 0,
+            "uncertainty": 0,
+            "window": 0
+          }
+        },
+        "20–10": {
+          "confirmed": 0,
+          "total": 640,
+          "cell_outcomes": {
+            "confirmed": 0,
+            "false_claim": 0,
+            "map_support": 160,
+            "not_visited": 0,
+            "observations": 0,
+            "temperature_guard": 0,
+            "uncertainty": 480,
+            "window": 0
+          }
+        },
+        "10–6": {
+          "confirmed": 0,
+          "total": 512,
+          "cell_outcomes": {
+            "confirmed": 0,
+            "false_claim": 0,
+            "map_support": 0,
+            "not_visited": 0,
+            "observations": 0,
+            "temperature_guard": 0,
+            "uncertainty": 512,
+            "window": 0
+          }
+        },
+        "6–4.2": {
+          "confirmed": 0,
+          "total": 576,
+          "cell_outcomes": {
+            "confirmed": 0,
+            "false_claim": 0,
+            "map_support": 0,
+            "not_visited": 0,
+            "observations": 0,
+            "temperature_guard": 0,
+            "uncertainty": 576,
+            "window": 0
+          }
+        },
+        "4.2–4": {
+          "confirmed": 0,
+          "total": 128,
+          "cell_outcomes": {
+            "confirmed": 0,
+            "false_claim": 0,
+            "map_support": 0,
+            "not_visited": 0,
+            "observations": 0,
+            "temperature_guard": 126,
+            "uncertainty": 2,
+            "window": 0
+          }
+        }
+      },
+      "t4": {
+        "observed": 64,
+        "missing_by_stop_status": {},
+        "seconds": {
+          "min": 7136.200394226341,
+          "p10": 7147.28808142035,
+          "p50": 7786.580764371105,
+          "p90": 9119.705934664793,
+          "max": 9266.098108413411
+        }
+      },
+      "steady": {
+        "observed": 64,
+        "missing_by_stop_status": {},
+        "seconds": {
+          "min": 9174.0,
+          "p10": 9180.6,
+          "p50": 10033.0,
+          "p90": 10946.4,
+          "max": 11088.0
+        }
+      }
+    },
+    "V10G1": {
+      "runs": 64,
+      "stop_counts": {
+        "steady": 48,
+        "map_boundary": 16
+      },
+      "zones": {
+        "30–20": {
+          "confirmed": 160,
+          "total": 320,
+          "cell_outcomes": {
+            "confirmed": 160,
+            "false_claim": 0,
+            "map_support": 160,
+            "not_visited": 0,
+            "observations": 0,
+            "temperature_guard": 0,
+            "uncertainty": 0,
+            "window": 0
+          }
+        },
+        "20–10": {
+          "confirmed": 576,
+          "total": 640,
+          "cell_outcomes": {
+            "confirmed": 576,
+            "false_claim": 2,
+            "map_support": 62,
+            "not_visited": 0,
+            "observations": 0,
+            "temperature_guard": 0,
+            "uncertainty": 0,
+            "window": 0
+          }
+        },
+        "10–6": {
+          "confirmed": 120,
+          "total": 512,
+          "cell_outcomes": {
+            "confirmed": 120,
+            "false_claim": 0,
+            "map_support": 0,
+            "not_visited": 0,
+            "observations": 0,
+            "temperature_guard": 0,
+            "uncertainty": 392,
+            "window": 0
+          }
+        },
+        "6–4.2": {
+          "confirmed": 0,
+          "total": 576,
+          "cell_outcomes": {
+            "confirmed": 0,
+            "false_claim": 0,
+            "map_support": 0,
+            "not_visited": 0,
+            "observations": 0,
+            "temperature_guard": 0,
+            "uncertainty": 576,
+            "window": 0
+          }
+        },
+        "4.2–4": {
+          "confirmed": 0,
+          "total": 128,
+          "cell_outcomes": {
+            "confirmed": 0,
+            "false_claim": 0,
+            "map_support": 0,
+            "not_visited": 0,
+            "observations": 0,
+            "temperature_guard": 128,
+            "uncertainty": 0,
+            "window": 0
+          }
+        }
+      },
+      "t4": {
+        "observed": 64,
+        "missing_by_stop_status": {},
+        "seconds": {
+          "min": 19493.271753352292,
+          "p10": 19496.022591038967,
+          "p50": 19855.64917535212,
+          "p90": 20231.271196927064,
+          "max": 20234.241036585405
+        }
+      },
+      "steady": {
+        "observed": 48,
+        "missing_by_stop_status": {
+          "map_boundary": 16
+        },
+        "seconds": {
+          "min": 21490.0,
+          "p10": 21492.0,
+          "p50": 21904.0,
+          "p90": 22166.0,
+          "max": 22168.0
+        }
+      }
+    }
+  }
+}

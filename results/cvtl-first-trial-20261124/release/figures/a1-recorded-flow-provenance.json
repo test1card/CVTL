@@ -1,0 +1,11 @@
+{
+  "windows_input_sha256": "8ebe62f31d65e90cf34847defcfd1996f501b359d2e4dd63aee0c51e09e1217e",
+  "truth_input_sha256": "a4c458f44fa669ddf31683a748149a7528ca0f443baeb2522c80105fac81efbf",
+  "window_count": 65,
+  "not_determined": 0,
+  "saturated": 0,
+  "smoothing": "none",
+  "seeds": "one recorded run; no independent-build population claim",
+  "preview_width_px": 506,
+  "script_sha256": "ff04eb04b9bdff34ee17b6aad26294728d9c0a76ab3d602f324e50697a6587ea"
+}

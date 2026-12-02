@@ -1,0 +1,65 @@
+{
+  "assembly_id": "SYN-ANALYTIC-001",
+  "background": {
+    "conduction": [],
+    "constant_W": 0.2,
+    "radiation": [],
+    "source": "closed-form fixture: constant object-side leak",
+    "status": "known"
+  },
+  "boundary": "object_to_stage2",
+  "branches": [
+    {
+      "current_channel": "I_sense",
+      "current_sign": 1,
+      "id": "heater",
+      "physical_boundary": "heater_sense",
+      "voltage_channel": "U_sense"
+    }
+  ],
+  "end_s": 36.0,
+  "field_correction": {
+    "constant_W": 0.0,
+    "source": "no transient field term in the closed-form fixture",
+    "status": "validated"
+  },
+  "parts": [
+    {
+      "id": "object",
+      "mass_kg": 1.0,
+      "model": {
+        "T_max_K": 350.0,
+        "T_min_K": 250.0,
+        "cp_J_kg_K": 10.0,
+        "kind": "constant_cp"
+      },
+      "source": "closed-form fixture",
+      "temperature_channel": "Tf"
+    }
+  ],
+  "schema_version": 1,
+  "start_s": 0.0,
+  "status": "test_only",
+  "step_s": 6.0,
+  "temperatures": {
+    "T1": "T1",
+    "T2": "T2",
+    "Tf": "Tf",
+    "screens": [
+      "screen"
+    ]
+  },
+  "uncertainty": {
+    "covariance": [],
+    "coverage": 0.95,
+    "kind": "scenario",
+    "parameters": [],
+    "samples": 1,
+    "seed": 20261124
+  },
+  "window_lengths_s": [
+    6,
+    12,
+    24
+  ]
+}

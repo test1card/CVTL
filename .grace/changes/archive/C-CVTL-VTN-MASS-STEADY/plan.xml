@@ -1,0 +1,43 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-MASS-STEADY>
+    <IntentSummary>Один офлайн сценарий: два одинаковых закона Apiezon, три массы, прежние балансы и критерий стационара. Измеренная область карты имеет приоритет, за границей P1=0 явная сценарная секущая.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>tools/virtual_experiment/coupled_cooldown/steady_tail.py</Value><Value>tools/virtual_experiment/coupled_cooldown/apiezon_bridge.py</Value><Value>.grace/changes/archive/C-CVTL-VTN-STEADY-TAIL/plan.xml</Value><Value>M-CVTL-ANALYSIS</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/coupled_cooldown/mass_steady.py</Value><Value>tools/virtual_experiment/coupled_cooldown/test_mass_steady.py</Value><Value>docs/VIRTUAL_EXPERIMENT_MASS_STEADY.md</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/coupled_cooldown/mass_steady.py</Value><Value>tools/virtual_experiment/coupled_cooldown/test_mass_steady.py</Value><Value>docs/VIRTUAL_EXPERIMENT_MASS_STEADY.md</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/coupled_cooldown/mass_steady.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/test_mass_steady.py</File>
+      <File>docs/VIRTUAL_EXPERIMENT_MASS_STEADY.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001>
+        <Title>Закон стыков и продолжение карты</Title><DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Сначала тесты. Переиспользовать TailCopper.bridge для обоих стыков и ColdStorage; физический q=primitive(Tf)−primitive(T2), secant R, при равенстве 1/G. Преднатяг из теплового закона не выводить. Старый CoupledMap оставить строгим. За его границей использовать только сторону P1=0; на общем T2 получить T1 и P2 на существующих кусочно-линейных рядах P1=0 и 1 Вт. Продолжить B1 и B2 по секущей. Требовать положительный знаменатель, 0≤B2≤50 Вт и B1 не ниже минус 13 Вт как сценарный запас, мотивированный меньшим экраном в §5 Wirths. Это тестовый коридор, не измеренный диапазон. Второй вариант ограничивает продолженный B1 снизу нулём при том же B2. Обе модели непрерывны на границе. Проверить точное совпадение внутри карты, допустимую ветвь и отказ вне её.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest discover -s tools/virtual_experiment/coupled_cooldown</Command></Verification>
+      </T-001>
+      <T-002>
+        <Title>Траектории до стационара</Title><DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Для каждого варианта 1/10/100 кг все узлы стартуют 300 К. Физическая насадка 0,972 кг. Прежние независимые массы ступеней, добавочный запас stage2, среда 300 К, площади и потолок 6 Вт. Переиспользовать rates, TailCopper, SteadyWindow и тепловое равновесие. Интегрировать Radau с записью 1 с, защитный горизонт 12 часов; останов на первом полном окне 600 с при |dT/dt|≤0,001 К/мин, размахе≤0,010 К и |dH/dt|≤0,005 Вт по каждому узлу. Финальное отклонение от независимого стационарного решения≤0,025 К. При выходе из области или горизонте сохранить последнюю допустимую запись и исход.</Criterion>
+          <Criterion>Номинальный и уточнённый прогоны для трёх масс и чувствительность с ограничением B1. Сравнить max_step=10 с, rtol=1e-8 и max_step=5 с, rtol=1e-9; atol=1e-10 и 1e-11 соответственно. На общей сетке критерии температуры 0,001 К, энергий 1 Дж, баланса 0,002 Вт и момента останова 2 с. Проверить энергетический баланс насадки и stage2 вместе и отдельно энтальпию ВТН. Обе формы карты помечать в CSV. Суммарные интервалы ограничения и экстраполяции вычислять по сетке 1 с.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/mass_steady.py BASE OUTPUT</Command></Verification>
+      </T-002>
+      <T-003>
+        <Title>Графики и отчёт</Title><DependsOn>T-002</DependsOn>
+        <AcceptanceCriteria><Criterion>Показать по времени обе ступени, насадку и ВТН, запрос и подачу, поток через физический контакт, излучение и интервалы за границей карты. Привести холодные отметки, времена стационара, пики, потерю эквивалентности, отличия чувствительности и границы физической интерпретации. Отдельное итоговое ревью Astra с гейтом простоты и GRACE target/final.</Criterion></AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/mass_steady.py BASE OUTPUT</Command></Verification>
+      </T-003>
+    </ImplementationPlan>
+  </C-CVTL-VTN-MASS-STEADY>
+</GraceChangePlan>

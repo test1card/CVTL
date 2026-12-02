@@ -1,0 +1,30 @@
+<GraceChangePlan graceVersion="4.0" status="approved">
+ <C-CVTL-VTN-IDEAL-LAUNCH>
+  <IntentSummary>Доставитьнеизменяемуюбазу+изолированныйидеальныйadapterнавыявленныйserv2target,послеtests/smokeвыполнитьпервыйблокдо146траекторий,128процессов.</IntentSummary>
+  <BaselineAssertions>
+   <MustExist><Value>M-CVTL-ANALYSIS</Value><Value>V-M-CVTL-ANALYSIS</Value><Value>.local/output/vtn-ideal-search-plan-20261116/search-plan.json</Value><Value>.local/output/vtn-v3-analysis-20261115/n2-reproducibility/project/tools/virtual_experiment/vtn_v3/dynamics.py</Value><Value>.local/output/vtn-power-sweep-20261116/input-source-hashes.json</Value></MustExist>
+   <MustNotExist><Value>.local/experiments/vtn-ideal-launch-20261116/run_ideal.py</Value></MustNotExist>
+   <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+  </BaselineAssertions>
+  <TargetAssertions>
+   <MustExist><Value>.local/experiments/vtn-ideal-launch-20261116/run_ideal.py</Value><Value>.local/output/vtn-ideal-launch-20261116/job-receipt.json</Value><Value>.local/experiments/vtn-ideal-launch-20261116/tests.json</Value></MustExist>
+   <MustContain><File>.local/experiments/vtn-ideal-launch-20261116/tests.json</File><Text>"passed": true</Text></MustContain>
+  </TargetAssertions>
+  <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+  <ObservedWriteScope><Glob>.local/experiments/vtn-ideal-launch-20261116/**</Glob><Glob>.local/output/vtn-ideal-launch-20261116/**</Glob><File>docs/STATUS.md</File><File>docs/PLAN.md</File></ObservedWriteScope>
+  <ImplementationPlan>
+   <T-001><Title>Изолированныйадаптерибаза</Title><DependsOn></DependsOn>
+    <AcceptanceCriteria><Criterion>Подготовитьсамодостаточнуюпапкуjobсо скопированными73исходнымифайламиN2/калибровкой/CSV,адаптеромSnodgrassисохранённымихэшами. Отдельныйrunnerиспользуетпроверяемуюфункциональнуюкопиюsimulate: SOURCE=max0,нетверхнегоcap/slew,остановкаfirst4+24s. Legacyэквивалентностьнеправитмодуль.Линейноевиртуальноемостовоeядрозаменяеттольковиртуальныйпоток,нереальныйконтакт. Настоящиеerror/obsmodelsсохраняются.</Criterion><Criterion>НовыеCтаблицы изSobol/PCHIPположительны,интегралравенназначенномузапасу;классыLaw/gainвозвращаютконечныезначения. Kernel/energy/fузлы/aузлывкаталоге/конфиге. Профильpower/current/voltage/stepnull,UI80Омтолькофакторизациямощностибезограничений.</Criterion></AcceptanceCriteria>
+    <Verification><Command>python3 .local/experiments/vtn-ideal-launch-20261116/run_ideal.py test</Command></Verification>
+   </T-001>
+   <T-002><Title>Smokeидоставка</Title><DependsOn>T-001</DependsOn>
+    <AcceptanceCriteria><Criterion>Доосновногоблока6минимальныхтестов:идеальныйскачок0→1000,негативноль,источниковыйhash,legacy12sравенство,энергияформ,матрица. Два120сsmokeнаS003медь/S14;аудитнавыходеP=max0request,noSLEW/noCEILING,расходэнергиииmetadata.</Criterion><Criterion>Использовать compute_job SSH host_id=e2f91188,явныйcwdнашейпапкиuploadsожидаемыхартефактов,нечужиепапки. СредаPython3.10.12+существующийruntimePYTHONPATH;никакихустановок/нохуп/псевдоjob. Wall14ч,workers128,BLAS1,диск60ГиБrawсрезервом20ГиБ. ЦелыйpayloadSHAсохраняетсяпередstart.</Criterion></AcceptanceCriteria>
+    <Verification><Command>python3 run_ideal.py smoke --output results-smoke</Command></Verification>
+   </T-002>
+   <T-003><Title>Первые138+квалификациярезультаты</Title><DependsOn>T-002</DependsOn>
+    <AcceptanceCriteria><Criterion>Втомжеdurablejobпослеgreenпереходкосновномупервомублоку,uniquejobs/checkedresume. Сохранятькаждыйготовыйrunатомарно,sealsдосравненияистины,ранниелокальныеметрики/кривые.4парыуточнениясчисленнымибюджетамиN2иинтегралом;неpassedрезультатысохраняютсяиотмечаются,невыдаютсязапобеду.</Criterion><Criterion>Публиковатьstatus/checkpointпослекаждогозавершения,summary+local-metrics,source-audit,qualification,checksums. Отказыимеютконкретнуюпричину,непустыенулевыеответы. Вконцепциипотенциалаe_midиполнаяeQ(Tobs)различимы. При4Кнедостигнутообластьнепрячется. Итогпервогоэтапаdevelopment,нефинальноеподтверждение.</Criterion><Criterion>Финальнаяпроверкаведущим,target/finalиотдельныйAPPLYпоAGENTS;неправитьчужиеактивныепакетыдлязелёноголинта.Доотправкипроходитselectedbaseline;нетаппаратногодоступа.</Criterion></AcceptanceCriteria>
+    <Verification><Command>python3 run_ideal.py main --output results --workers 128</Command></Verification>
+   </T-003>
+  </ImplementationPlan>
+ </C-CVTL-VTN-IDEAL-LAUNCH>
+</GraceChangePlan>

@@ -1,0 +1,49 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-STEADY-TAIL>
+    <IntentSummary>Из последней полной строки архива продолжить существующий баланс через scipy Radau. Сохранить архивный префикс, дописать хвост и проверить стационар отдельно от температурных событий.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>tools/virtual_experiment/coupled_cooldown/apiezon_bridge.py</Value><Value>.grace/changes/archive/C-CVTL-VTN-APIEZON-BRIDGE/plan.xml</Value><Value>M-CVTL-ANALYSIS</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/coupled_cooldown/steady_tail.py</Value><Value>tools/virtual_experiment/coupled_cooldown/test_steady_tail.py</Value><Value>docs/VIRTUAL_EXPERIMENT_STEADY_TAIL.md</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/coupled_cooldown/steady_tail.py</Value><Value>tools/virtual_experiment/coupled_cooldown/test_steady_tail.py</Value><Value>docs/VIRTUAL_EXPERIMENT_STEADY_TAIL.md</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/coupled_cooldown/steady_tail.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/test_steady_tail.py</File>
+      <File>docs/VIRTUAL_EXPERIMENT_STEADY_TAIL.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001>
+        <Title>Стык с архивом и холодные свойства</Title>
+        <DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Сначала тесты. Расчёт test_only из полной архивной строки 3440,8 с: четыре температуры переводятся в удельные энтальпии, три счётчика энергии сохраняются. Проверить температуры и потоки в точке сшивки, а также сохранение равновесной записи. Диапазон новых продолжений 2,8–4,2 К. Для меди ниже 4 К использовать форму Martin cp=(γT+βT³)/M с γ=0,691 мДж/(моль К²), β=12π⁴R/(5 Θ³), Θ=344,3 К, M=0,063546 кг/моль, масштабировать к NIST cp(4 К). Продолжить k линейно по T с якорем k(4 К) как модель остаточного сопротивления. Сохранить таблицы и точку отсчёта H(4 К), формулу добавочного запаса stage2 и старые законы при допустимых температурах.</Criterion>
+          <Criterion>При средней температуре физического стыка ниже 4,2 К фиксировать механический преднатяг в точке 4,2 К, а контактную проводимость масштабировать по k(T) относительно 4,2 К. Виртуальный мост ниже 4 К продолжить исходным законом Salerno (диапазон исходной работы 1,6–6 К). Проверить непрерывность, знак, пределы. За 2,8–300 К явный отказ.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest discover -s tools/virtual_experiment/coupled_cooldown</Command></Verification>
+      </T-001>
+      <T-002>
+        <Title>Останов по стационару и численная сверка</Title>
+        <DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Переиспользовать run.rates и scipy.solve_ivp Radau с продолжением по блокам до первого принятого окна наблюдений 1 с; не выводить более поздние точки блока после останова. Горизонт 4 часа от старта — диагностический предохранитель. Статусы steady, horizon, solver_failure и domain_exit различаются. Для четырёх узлов на одном полном интервале 600 с требовать максимум |dT/dt| ≤ 0,001 К/мин, размах ≤ 0,010 К и |dH/dt| ≤ 0,005 Вт для каждого узла во всех отсчётах. Проверить логику окна и сброс выдержки при нарушении. Отдельно решить стационарные уравнения карты и радиации при P_h=q_c=0. При успехе проверить |T_i−T_eq| ≤ 0,025 К у всех четырёх узлов.</Criterion>
+          <Criterion>Сравнить базовый max_step=10 с, rtol=1e-8, atol=1e-10 и уточнённый max_step=5 с, rtol=1e-9, atol=1e-11. На общей сетке требовать max расхождение температуры ≤0,001 К, узлового дисбаланса ≤0,002 Вт, энергии ≤1 Дж, одинаковый исход, времена принятия стационара в пределах 2 с. Независимо проверить баланс объединённой сборки и виртуального тела по сохранённым интегралам и явной квадратуре лучистого притока.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/steady_tail.py BASE APZ OUTPUT</Command></Verification>
+      </T-002>
+      <T-003>
+        <Title>Временные графики и свидетельства</Title>
+        <DependsOn>T-002</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Сохранить CSV хвоста, сводку, графики всего пути и хвоста с температурой всех узлов, отводом и излучением каждой ступени и дрейфом. Показать сшивку, границы прежней модели, отметки 4,2 и 4,0 К и интервал подтверждения стационара. Опубликовать конечные температуры, мощности, время, критерии и допущения. Независимое точное итоговое ревью Astra, target и final.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/steady_tail.py BASE APZ OUTPUT</Command></Verification>
+      </T-003>
+    </ImplementationPlan>
+  </C-CVTL-VTN-STEADY-TAIL>
+</GraceChangePlan>

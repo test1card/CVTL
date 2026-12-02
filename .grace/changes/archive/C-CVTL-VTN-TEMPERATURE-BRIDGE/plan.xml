@@ -1,0 +1,54 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-TEMPERATURE-BRIDGE>
+    <IntentSummary>Переиспользовать офлайн интегратор и исходный прогон ВТН 5 кг. Один необязательный аргумент интегратора меняет запрос моста по текущей T2. Рабочие контуры и конфиги не затрагиваются.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>.grace/changes/archive/C-CVTL-VTN-BRIDGE-EXPLAIN/plan.xml</Value><Value>tools/virtual_experiment/coupled_cooldown/run.py</Value><Value>tools/virtual_experiment/coupled_cooldown/bridge_analysis.py</Value><Value>M-CVTL-ANALYSIS</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/coupled_cooldown/temperature_bridge.py</Value><Value>tools/virtual_experiment/coupled_cooldown/temperature_bridge_plot.py</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/coupled_cooldown/temperature_bridge.py</Value><Value>tools/virtual_experiment/coupled_cooldown/temperature_bridge_plot.py</Value><Value>tools/virtual_experiment/coupled_cooldown/test_temperature_bridge.py</Value><Value>docs/VIRTUAL_EXPERIMENT_TEMPERATURE_BRIDGE.md</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+      <MustPassCommand><Command budgetSeconds="6">python3 -m unittest discover -s tools/virtual_experiment/coupled_cooldown</Command></MustPassCommand>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/coupled_cooldown/run.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/temperature_bridge.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/temperature_bridge_plot.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/test_temperature_bridge.py</File>
+      <File>docs/VIRTUAL_EXPERIMENT_TEMPERATURE_BRIDGE.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001>
+        <Title>Плавный температурный профиль и исходный путь</Title>
+        <DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Начать с аналитических тестов. Профиль G_ref(T2)=G_cold+(G_warm−G_cold)·s²(3−2s), где s ограничено диапазоном 0–1 и равно (T2−8)/(T_hi−8). G_cold=0,006 Вт/К. Профиль непрерывен с нулевыми производными на границах перехода. Использовать G_ref как множитель существующего интегрального закона k(T) относительно 0,006 Вт/К. Профиль вычисляется на каждой внутренней стадии интегратора по текущей T2.</Criterion>
+          <Criterion>Сохранить текущий запрос, когда профиль отсутствует или коэффициент равен единице. Выключенный нагрев остаётся нулевым. Исходную траекторию 5 кг, 300 К, 0,4 с повторить без профиля и сверить все значения с архивом .local/GRACE-VTN-CONTACT-MASS/run/private/loaded.csv.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest discover -s tools/virtual_experiment/coupled_cooldown</Command></Verification>
+      </T-001>
+      <T-002>
+        <Title>Найти подходящую траекторию</Title>
+        <DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Проверить 15 сочетаний. G_warm 0,012/0,015/0,018/0,021/0,024 Вт/К и верхняя граница перехода T_hi 20/30/40 К. Сохранить массу 5 кг и прежние калибровку энтальпии, контакт, площади излучения, карту и изотермический старт всех узлов 300 К. Горизонт 4500 с, прежний останов 4,2 К. Сценарный предел нагревателя 6 Вт.</Criterion>
+          <Criterion>Допустимый кандидат имеет первые пересечения 50, 20 и 6 К, замедляет 50→20 К относительно исходного, сохраняет опору карты и не имеет ограниченных интервалов или запросов вне 0–6 Вт. Из допустимых выбрать максимальное время 50→20 К, при точном равенстве выбрать меньшую пиковую мощность. Сохранить кандидатов, метрики и причины исключения. При отсутствии допустимого явно зафиксировать это.</Criterion>
+          <Criterion>Для выбранного кандидата повторить расчёт с шагом 0,2 с. Проверить те же условия, сходимость температур 0,1 К, прямую невязку карты 0,2 К и разницу времен первых 50, 20 и 6 К не более 1 с. Результат не считать подтверждённым при нарушении уточнённой проверки.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/temperature_bridge.py BASE OUTPUT</Command></Verification>
+      </T-002>
+      <T-003>
+        <Title>Сравнение и физическое объяснение</Title>
+        <DependsOn>T-002</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Сохранить исходный и выбранный прогоны в CSV и сводку сетки. На графике по X только T2 в направлении охлаждения. Показать G_ref, запрос и факт, отвод из теплового запаса stage2 и время после прохождения 50 К. Численно сравнить 50→20 К и достижение 6 К. Указать достигнутый диапазон и горизонт.</Criterion>
+          <Criterion>В протоколе описать цепочку энтальпия ВТН → температура → виртуальный поток → запрос нагревателя → подведённая мощность → температура насадки. Для одного сохранённого шага показать обе входные температуры, нормировку, интеграл теплопроводности, запрос и факт. Верифицировать входные хэши, GRACE target/final и точное дерево независимым ревью Astra.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/temperature_bridge_plot.py OUTPUT</Command></Verification>
+      </T-003>
+    </ImplementationPlan>
+  </C-CVTL-VTN-TEMPERATURE-BRIDGE>
+</GraceChangePlan>

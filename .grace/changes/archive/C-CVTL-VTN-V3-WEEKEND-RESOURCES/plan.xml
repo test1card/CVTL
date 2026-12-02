@@ -1,0 +1,25 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-V3-WEEKEND-RESOURCES>
+    <IntentSummary>Явное изменение ресурсов v3 по указанию владельца. Дисковая защита сохраняется.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>M-CVTL-ANALYSIS</Value><Value>V-M-CVTL-ANALYSIS</Value><Value>.grace/changes/archive/C-CVTL-VTN-V3-MECHANISM/plan.xml</Value></MustExist>
+      <MustContain><File>tools/virtual_experiment/vtn_v3/run.py</File><Text>RAM_RESERVE = 48 * GIB</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustNotContain><File>tools/virtual_experiment/vtn_v3/run.py</File><Text>RAM_RESERVE</Text></MustNotContain>
+      <MustContain><File>tools/virtual_experiment/vtn_v3/run.py</File><Text>DISK_RESERVE = 30 * GIB</Text></MustContain>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/vtn_v3/run.py</File>
+      <File>tools/virtual_experiment/vtn_v3/test_run.py</File>
+      <File>docs/VTN_V3_MECHANISM.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001><Title>Убрать только ограничения по CPU и RAM</Title><DependsOn></DependsOn>
+        <AcceptanceCriteria><Criterion>Без параметра workers используется полное число задач этапа. Серверные команды не назначают CPU affinity, nice или RAM quota. Защита общего диска и telemetry остаются. Перезапустить согласованные 16 законных квалификационных траекторий в новом каталоге после остановки ошибочной попытки. 102 только после отдельного принятия фактических проверок.</Criterion></AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest discover -s tools/virtual_experiment/vtn_v3</Command></Verification>
+      </T-001>
+    </ImplementationPlan>
+  </C-CVTL-VTN-V3-WEEKEND-RESOURCES>
+</GraceChangePlan>

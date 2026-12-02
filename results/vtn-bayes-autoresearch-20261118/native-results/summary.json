@@ -1,0 +1,55 @@
+{
+  "native_scientific_candidates": 12,
+  "valid_candidates": 10,
+  "failed_candidates": 2,
+  "best_candidate": "native-tau-004",
+  "best_config": {
+    "controller": "posterior_rate",
+    "probe": false,
+    "parameters": {
+      "rate_nodes_K_s": [
+        0.002,
+        0.006,
+        0.025,
+        0.04
+      ],
+      "risk_fraction": 0.021,
+      "power_tau_s": 28.5714285714,
+      "feedback_gain": 0.2,
+      "probe_fraction": 0.1
+    }
+  },
+  "best_joint": 0.969610499772403,
+  "baseline_joint": 1.0,
+  "model_time_h_baseline": 5.629166666666666,
+  "model_time_h_best": 4.275,
+  "time_reduction_percent": 24.05625462620281,
+  "cooldown_RMS_reduction_percent": 29.81096090501807,
+  "joint_improvement_percent": 3.038950022759701,
+  "pareto_candidate_ids": [
+    "native-coldfast-006",
+    "native-combo-009",
+    "native-probe-005",
+    "native-riskwide-011",
+    "native-slow-010",
+    "native-tau-004",
+    "native-posterior-001"
+  ],
+  "baseline_prior_sha256": "e2d7092c10ac3464bfdf10450e3450860187aead1268477a9885cf5d6104ef8c",
+  "meanings": "A mixed absolute-relative scale max(abs(Qtrue),0.1W), not universal percent; dev bank reused, no global certificate",
+  "source_hashes": {
+    "study-transport-bayes-20261118/runs/native-baseline-sdk2/metrics.json": "86e3475debae761c17c9098ea73fed9e558a1af9f7fc29760d12fe6c2daf8711",
+    "study-transport-bayes-20261118/runs/native-coldfast-006/metrics.json": "725ce499ef213cffccb7415599e98300ef9de720f31c85c9b79c45000807519f",
+    "study-transport-bayes-20261118/runs/native-combo-009/metrics.json": "54ee3e9c4ddd06c9365a7c9dcca86eb021b36602039c55f42a0c00931ca14abc",
+    "study-transport-bayes-20261118/runs/native-gain-007/metrics.json": "ba10a794af242b88757592e8ce36f2c979c93c7f7c730ccb40d45f68419c05fd",
+    "study-transport-bayes-20261118/runs/native-probe-005/metrics.json": "6ba73b0a2f916fbe2706ca30878899f4325f87ab7b2b585de916efe9b7e41def",
+    "study-transport-bayes-20261118/runs/native-risk021-002/metrics.json": "d9ee6e0e42a65f102839e6bbc53c78efd0292d86d51d0555a409497b0cf7eaf0",
+    "study-transport-bayes-20261118/runs/native-riskwide-011/metrics.json": "435dbf8b065a38d515216018bc9e0f5dc3fce3e8df5a47a904cefdb649ec6734",
+    "study-transport-bayes-20261118/runs/native-slow-010/metrics.json": "d3c096533c27dee15467d978530d0f1227ae7f3904e3375b7d23b0cdc76b4e99",
+    "study-transport-bayes-20261118/runs/native-smooth-003/metrics.json": "23a323e70fe72928511304aa0847fb5977de17b0f85698a88a7f1ba8cbf965ee",
+    "study-transport-bayes-20261118/runs/native-tau-004/metrics.json": "51ced323e0c99f66aae46c2114319e3c8de9cb7b0694a5c8e1c3d751bc2899ed",
+    "study-transport-bayes-20261118/runs/native-tauplus-008/metrics.json": "20a1ede610fc8e89c770633eefc0c5aa147b851bb19d095b4c4ff0cc1a28bc45",
+    ".local/output/vtn-bayes-autoresearch-20261118/native-deliveries/native-posterior-001/runs/native-posterior-001/metrics.json": "b16a18a1fd3aab3477ab434704ebdc44c5b1451ba560e51ef617de03c69773aa"
+  },
+  "script_sha256": "8668ea004191e70767da9e23f7ec6610d44ca3b160ddc96ad63520e971ee9ff0"
+}

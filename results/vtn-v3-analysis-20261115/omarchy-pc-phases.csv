@@ -1,0 +1,8 @@
+phase,purpose,arms,regimes,physical_cases,observation_seeds,numerical_modes,trajectories,cumulative_trajectories
+L0,"2Wnominal/hardphysics,M0/M1,3controls,base/refined",3,2,2,1,2,24,24
+L1,"10causalvariants,3physics,2models,2seeds",10,2,3,2,1,120,144
+L2,"2WshapeA:8controls/gainoptions,12physics,M0/M1",8,2,12,2,1,384,528
+L3,"FrozenA,B,reference across3capacities andM0/M1",3,6,8,2,1,288,816
+L4,"ShapeB deterministic stress,4controls,3capacities,M0/M1",4,6,16,1,1,384,1200
+L5,"24cases,fixedpower/closedloop,base/refined",1,24,2,1,2,96,1296
+L6,"ClosedA/B only,shapeA,3capacities,M0/M1",2,6,896,1,1,10752,12048

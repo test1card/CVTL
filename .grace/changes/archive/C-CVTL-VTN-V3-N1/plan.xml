@@ -1,0 +1,41 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-V3-N1>
+    <IntentSummary>Расширенный автономный слой N1 сохраняет все данные v3 с воспроизводимым компактным представлением. Действующий MECHANISM развёрнут отдельно и остаётся неизменным.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>M-CVTL-ANALYSIS</Value><Value>V-M-CVTL-ANALYSIS</Value><Value>docs/VTN_NEW_RUN_REQUIREMENTS.txt</Value><Value>tools/virtual_experiment/vtn_v3/dynamics.py</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/vtn_campaign/n1.py</Value><Value>tools/virtual_experiment/vtn_campaign/compact.py</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/vtn_campaign/n1.py</Value><Value>tools/virtual_experiment/vtn_campaign/compact.py</Value><Value>tools/virtual_experiment/vtn_campaign/laws.py</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/vtn_campaign/laws.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/test_laws.py</File>
+      <File>tools/virtual_experiment/vtn_v3/dynamics.py</File>
+      <File>tools/virtual_experiment/vtn_v3/run.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/compact.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/test_compact.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/n1.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/test_n1.py</File>
+      <File>docs/VTN_V3_N1.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001><Title>Функциональные законы и контроли</Title><DependsOn></DependsOn>
+        <AcceptanceCriteria><Criterion>51 законов MECHANISM остаются прежними. 256 точных CSV-форм, 25 OFHC контрольных комбинаций и семь каузальных профилей из §10.4. Полная Cᵥ в Дж/К и нормировка энергии 4–300 К, G293 на восьми узлах логарифмически, холодный хвост. Узкий вызов закона в dynamics.py отделяет необходимость свежих наблюдений от наличия виртуального узла и переиспользуется в реплее. Результаты прежних законов проверяются регрессией, серверные поставки остаются побайтно неизменными. Точный новый манифест 8 640, первые 576.</Criterion></AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest tools.virtual_experiment.vtn_campaign.test_laws</Command></Verification>
+      </T-001>
+      <T-002><Title>Обратимое хранение и контроль ресурсов</Title><DependsOn></DependsOn>
+        <AcceptanceCriteria><Criterion>Сохранить исключительно полные первичные наблюдения и массивы истины, команды и метаданные. Допускается виртуальный экспорт окон с точным восстановлением и сигнатурами всех массивов. Оценка формируется и хэшируется до чтения истины. Сверка побайтно всех окон и причин на нескольких исходах, отдельный просмотр первых итоговых кривых. Ограничение диска с активными задачами, замер объёма на квалификации. Узкие необязательные параметры executor/compact в run.py переиспользуют архив и пул; путь прежнего запуска остаётся по умолчанию.</Criterion></AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest tools.virtual_experiment.vtn_campaign.test_compact</Command></Verification>
+      </T-002>
+      <T-003><Title>Очередь и квалификация новых форм</Title><DependsOn>T-001, T-002</DependsOn>
+        <AcceptanceCriteria><Criterion>Ресурсно измеренный квалификационный набор сравнивает расчёт и уточнение на функциональном жёстком случае и контрольных действиях через 4 К или до законной остановки. Пределы первой серии v3. Независимые APPLY/RUN, отдельный detached-каталог, номинальные блоки первыми. Полные группы публикуются атомарно; отсутствие места явно останавливает допуск. Для последующих этапов сохранить исходники, метрики без ячеек и незатронутые HOLDOUT.</Criterion></AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest discover -s tools/virtual_experiment/vtn_campaign</Command></Verification>
+      </T-003>
+    </ImplementationPlan>
+  </C-CVTL-VTN-V3-N1>
+</GraceChangePlan>

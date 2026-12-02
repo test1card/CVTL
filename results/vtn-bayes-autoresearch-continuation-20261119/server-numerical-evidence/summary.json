@@ -1,0 +1,87 @@
+{
+  "execution_plane": "actual_server_native_job",
+  "source_json_sha256": "d5f138ab2be3e8b61f5f86f310281f46b997169491ad411a99741ba6aa353d19",
+  "counts": {
+    "legs_planned": 16,
+    "legs_complete": 16,
+    "legs_failed": 0,
+    "reference_legs_verified": 8,
+    "reference_legs_expected": 8
+  },
+  "source_unchanged": true,
+  "axes": {
+    "plant_numerics": {
+      "contrasts": 8,
+      "range_max_abs_W": [
+        1.642245651112262e-05,
+        2.6507711019974067e-05
+      ],
+      "over_0p005_W": 0,
+      "interpretation": "closed-loop contrast: changed numerical setting can also change actions; not an identical-input replay"
+    },
+    "prediction_step": {
+      "contrasts": 28,
+      "range_max_abs_W": [
+        0.005037578151323885,
+        0.06782245844215651
+      ],
+      "over_0p005_W": 28,
+      "interpretation": "closed-loop contrast: changed numerical setting can also change actions; not an identical-input replay"
+    }
+  },
+  "case_grid_diagnostics": [
+    {
+      "case_id": "dev-00-M0-0",
+      "A_cool_3201": 0.03712626786009518,
+      "A_cool_6401": 0.03661514896513594,
+      "A_cool_12801": 0.036405736836944744,
+      "grid_relative_change": 0.013767042162312653,
+      "endpoint_diagnostics_3201": {
+        "first_point_signed_mixed_error": -0.4976941499159232,
+        "first_point_squared_mass_fraction": 0.056140569031596435,
+        "logT_trapezoidal_RMS_secondary": 0.03653030607106758,
+        "scope": "quadrature/endpoint sensitivity only; no change to frozen primary discrete RMS"
+      }
+    },
+    {
+      "case_id": "dev-01-M0-0",
+      "A_cool_3201": 0.015744874820958266,
+      "A_cool_6401": 0.014451892404875313,
+      "A_cool_12801": 0.013981787443212275,
+      "grid_relative_change": 0.08212084445167148,
+      "endpoint_diagnostics_3201": {
+        "first_point_signed_mixed_error": -0.4976941499159232,
+        "first_point_squared_mass_fraction": 0.312148299528962,
+        "logT_trapezoidal_RMS_secondary": 0.01445393167168629,
+        "scope": "quadrature/endpoint sensitivity only; no change to frozen primary discrete RMS"
+      }
+    },
+    {
+      "case_id": "dev-02-M0-0",
+      "A_cool_3201": 0.037150161703892993,
+      "A_cool_6401": 0.03654286842305776,
+      "A_cool_12801": 0.03633704282821503,
+      "grid_relative_change": 0.016346988895383278,
+      "endpoint_diagnostics_3201": {
+        "first_point_signed_mixed_error": -0.4976941499159232,
+        "first_point_squared_mass_fraction": 0.05606837647320614,
+        "logT_trapezoidal_RMS_secondary": 0.03651873949167203,
+        "scope": "quadrature/endpoint sensitivity only; no change to frozen primary discrete RMS"
+      }
+    },
+    {
+      "case_id": "dev-03-M0-0",
+      "A_cool_3201": 0.04173813218474304,
+      "A_cool_6401": 0.041333149362161696,
+      "A_cool_12801": 0.04116102587231832,
+      "grid_relative_change": 0.009702945517273985,
+      "endpoint_diagnostics_3201": {
+        "first_point_signed_mixed_error": -0.4976941499159232,
+        "first_point_squared_mass_fraction": 0.04441947051597786,
+        "logT_trapezoidal_RMS_secondary": 0.04119533697515963,
+        "scope": "quadrature/endpoint sensitivity only; no change to frozen primary discrete RMS"
+      }
+    }
+  ],
+  "script_sha256": "6af0c95f9d6c8acc1a26d8978f22655898ed74ef5f6915f9e741275de5139132"
+}

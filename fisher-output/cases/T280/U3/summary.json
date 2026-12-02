@@ -1,0 +1,11 @@
+{
+  "regime": "T280",
+  "design": "U3",
+  "status": "outside_model_domain",
+  "reason": "no_source_headroom_for_declared_signal",
+  "traceback": "Traceback (most recent call last):\n  File \"/home/rrandy/.openscience/jobs/8cbdbc3d-2f1/work/tools/fisher_identifiability/run.py\", line 51, in one_condition\n    if not design['admissible']:raise DomainError(design['invalid_reason'])\nmodel.DomainError: no_source_headroom_for_declared_signal\n",
+  "calls": 0,
+  "wall_s": 0.0006587952375411987,
+  "sum_forward_wall_s": 0,
+  "max_forward_wall_s": 0.0
+}

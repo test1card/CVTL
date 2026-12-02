@@ -1,0 +1,2673 @@
+{
+  "schema": "aggregate_cases/1",
+  "role": "candidate",
+  "valid": false,
+  "status": "invalid",
+  "reasons": [
+    {
+      "code": "case_invalid",
+      "n_failed": 1
+    }
+  ],
+  "n_expected": 8,
+  "n_cases": 8,
+  "n_valid": 7,
+  "n_failed": 1,
+  "n_missing": 0,
+  "n_extra": 0,
+  "n_duplicate": 0,
+  "failure_units": 1,
+  "score": 1001000.0,
+  "label": "scheduler_failure",
+  "not_accuracy": true,
+  "t_median_s": null,
+  "A_cool": null,
+  "A_start": null,
+  "A_tail": null,
+  "A": null,
+  "prior_gauge": {
+    "cool": null,
+    "start": null,
+    "tail": null
+  },
+  "floor_limited": null,
+  "baseline": {
+    "valid": true,
+    "t_base_s": 20265.0,
+    "A_base": 1.2569465169509406
+  },
+  "cases": [
+    {
+      "case_id": "dev-02-M0-0",
+      "valid": true,
+      "status": "complete",
+      "t_case_s": 16310.0,
+      "A_cool": 0.04023424626702478,
+      "A_start": 0.06301050586638017,
+      "A_tail": 1.6219079536522458,
+      "A_case": 1.6219079536522458,
+      "steady_status": "pass",
+      "reasons": []
+    },
+    {
+      "case_id": "dev-01-M0-0",
+      "valid": true,
+      "status": "complete",
+      "t_case_s": 16270.0,
+      "A_cool": 0.015626724640573367,
+      "A_start": 0.0632504945354674,
+      "A_tail": 0.08154117236517007,
+      "A_case": 0.08154117236517007,
+      "steady_status": "pass",
+      "reasons": []
+    },
+    {
+      "case_id": "dev-01-M0-1",
+      "valid": false,
+      "status": "invalid",
+      "t_case_s": 16220.0,
+      "A_cool": 0.015106689294493146,
+      "A_start": 0.0638495604874748,
+      "A_tail": 0.0921525511273554,
+      "A_case": 0.0921525511273554,
+      "steady_status": "false_positive",
+      "reasons": [
+        "steady_false_positive"
+      ]
+    },
+    {
+      "case_id": "dev-02-M0-1",
+      "valid": true,
+      "status": "complete",
+      "t_case_s": 16230.0,
+      "A_cool": 0.039664528965205434,
+      "A_start": 0.06513522322151284,
+      "A_tail": 1.6460666949108622,
+      "A_case": 1.6460666949108622,
+      "steady_status": "pass",
+      "reasons": []
+    },
+    {
+      "case_id": "dev-00-M0-0",
+      "valid": true,
+      "status": "complete",
+      "t_case_s": 16040.0,
+      "A_cool": 0.03621497396023984,
+      "A_start": 0.062274192819279706,
+      "A_tail": 0.6774818935905424,
+      "A_case": 0.6774818935905424,
+      "steady_status": "pass",
+      "reasons": []
+    },
+    {
+      "case_id": "dev-03-M0-0",
+      "valid": true,
+      "status": "complete",
+      "t_case_s": 16240.0,
+      "A_cool": 0.04072504643410921,
+      "A_start": 0.06396545552257009,
+      "A_tail": 1.7816412107728172,
+      "A_case": 1.7816412107728172,
+      "steady_status": "pass",
+      "reasons": []
+    },
+    {
+      "case_id": "dev-03-M0-1",
+      "valid": true,
+      "status": "complete",
+      "t_case_s": 16210.0,
+      "A_cool": 0.04061952856352981,
+      "A_start": 0.06410990025786366,
+      "A_tail": 1.7840775645113451,
+      "A_case": 1.7840775645113451,
+      "steady_status": "pass",
+      "reasons": []
+    },
+    {
+      "case_id": "dev-00-M0-1",
+      "valid": true,
+      "status": "complete",
+      "t_case_s": 16020.0,
+      "A_cool": 0.03485857651817484,
+      "A_start": 0.061560049046907726,
+      "A_tail": 0.6832900239275568,
+      "A_case": 0.6832900239275568,
+      "steady_status": "pass",
+      "reasons": []
+    }
+  ],
+  "partial_metrics": {
+    "t_median_s": 16230.0,
+    "A_cool": 0.036393453409129944,
+    "A_start": 0.0633391322890047,
+    "A_tail": 1.3432271943805754,
+    "A": 1.3432271943805754
+  },
+  "A_cooldown": null,
+  "joint_time_accuracy_ratio": 1001000.0,
+  "candidate_id": "cycle2-warmslow-005",
+  "config": {
+    "controller": "posterior_rate",
+    "probe": false,
+    "parameters": {
+      "rate_nodes_K_s": [
+        0.002,
+        0.006,
+        0.025,
+        0.03
+      ],
+      "risk_fraction": 0.021,
+      "power_tau_s": 28.5714285714,
+      "feedback_gain": 0.2,
+      "probe_fraction": 0.1
+    }
+  },
+  "bank": "dev",
+  "prior_sha256": "e2d7092c10ac3464bfdf10450e3450860187aead1268477a9885cf5d6104ef8c",
+  "source_hashes": {
+    "test_evaluate.py": "10895c9c74a82891a01600686aac141a7b306a9c0f31197d9baa4852fd0d3a90",
+    "controllers.py": "fb5aa8e9942c0e2c303f41e1ad1361983c8ffa3be15371205aa6bb11dbc8c59c",
+    "train.py": "7c953fd75fc4f0368313de51bc59dd8e35148eefacd50858d5bf85e2a0275262",
+    "bayes.py": "8e266fae2ae21e5001b161b70dfce83096464fdbad399098e2a325b1185de182",
+    "evaluate.py": "8f549066c7892f28679e8752d7716b307da7ed59d50a0861f46ec9e9b93fd12b",
+    "prepare.py": "c218af09e917025064c11e3218c3d5d046b2ef76026730899689c0f1ae38b502",
+    "thermal.py": "9df9c1aae45c46b2489fd3697ad1924ddf40c3e685d9ac11f803a3c941579703",
+    "test_pipeline.py": "80134225252d3e406f0a424b711baed5f50562c7acbab6243882aaba03318bf8",
+    "qualify.py": "41ddc49777dda8fb71b2b12f3947d958d877547c6e4332b3fb04cba7e114fbfe",
+    "launch.py": "7dd4592c5222157b52ffa90af415a756d47dcb61ea0e919816a3d56c6ed3215c",
+    "prior.json": "e2d7092c10ac3464bfdf10450e3450860187aead1268477a9885cf5d6104ef8c",
+    "protocol.json": "5599e72e914e7c81839cf247ed5775f1f5a2304ccd64f229d3f5c04072672559",
+    "banks/fresh.json": "b3f7136b286db83fa6c7d4d8177596320b7ef2213d81597c495b979a8fe6783d",
+    "banks/qualification.json": "ca587e9fcd1b1aaf0480886bce7bb8d2092807bf04da4003b2a33ffec656df7e",
+    "banks/dev.json": "58c47762ab55fb5a51fb2fb0ab6f405189d25c0b832dc32ad1d89528d28e7893"
+  },
+  "case_results": [
+    {
+      "schema": "evaluate_case/1",
+      "case_id": "dev-02-M0-0",
+      "valid": true,
+      "status": "complete",
+      "reasons": [],
+      "error_form": "mixed_scale: e=(qhat-Q_true)/max(|Q_true|,0.1 W)",
+      "terminal_reason": "observed_steady",
+      "stop_time_s": 16310.0,
+      "zero_time_s": 13902.0,
+      "time_4k_s": 13922.0,
+      "time_4k2_s": 13862.400000000001,
+      "t_case_s": 16310.0,
+      "A": 1.6219079536522458,
+      "A_cool": 0.04023424626702478,
+      "A_cooldown": 0.04023424626702478,
+      "A_start": 0.06301050586638017,
+      "A_tail": 1.6219079536522458,
+      "phases": {
+        "cool": {
+          "n": 3201,
+          "rms_mixed": 0.04023424626702478,
+          "rmse_w": 0.6448367318105596,
+          "bias_w": 0.45682810761261855,
+          "p95_abs_w": 1.0280485214348403,
+          "max_abs_w": 19.81637879325613
+        },
+        "start": {
+          "n": 151,
+          "rms_mixed": 0.06301050586638017,
+          "rmse_w": 2.5139483809240457,
+          "bias_w": -1.0003746708604937,
+          "p95_abs_w": 1.1428272522739142,
+          "max_abs_w": 19.81637879325613
+        },
+        "tail": {
+          "n": 121,
+          "rms_mixed": 1.6219079536522458,
+          "rmse_w": 0.1621907953652246,
+          "bias_w": 0.16136512914728884,
+          "p95_abs_w": 0.1860743165450164,
+          "max_abs_w": 0.19445161699515806
+        }
+      },
+      "coverage": {
+        "nominal": 0.95,
+        "z": 1.959963984540054,
+        "coverage": 0.9975007810059356,
+        "n": 3201,
+        "role": "diagnostic only"
+      },
+      "sensor_coord": {
+        "stage1": {
+          "rmse_k": 0.026664295442594806,
+          "bias_k": 0.022183837922453143,
+          "n": 8156
+        },
+        "stage2": {
+          "rmse_k": 0.010304848877224172,
+          "bias_k": -0.006258188523272082,
+          "n": 8156
+        },
+        "fixture": {
+          "rmse_k": 0.010772685128600213,
+          "bias_k": -0.00681081333832501,
+          "n": 8156
+        }
+      },
+      "energy": {
+        "heater_energy_j": 278274.12112100667,
+        "peak_heater_w": 25.92,
+        "source": "truth heater_energy_j / heater_w"
+      },
+      "steady": {
+        "checked": true,
+        "passed": true,
+        "status": "pass",
+        "t_end_s": 16310.0,
+        "stop_time_s": 16310.0,
+        "end_floored": false,
+        "windows": [
+          [
+            15110.0,
+            15710.0
+          ],
+          [
+            15710.0,
+            16310.0
+          ]
+        ],
+        "window_length_s": [
+          600.0,
+          600.0
+        ],
+        "boundaries_exact": true,
+        "limits": {
+          "slope_k_min": 0.001,
+          "span_k": 0.01,
+          "mean_delta_h_w": 0.005,
+          "balance_span_s": 590.0,
+          "blocks_per_window": 60,
+          "samples_per_block": 25
+        },
+        "nodes": {
+          "stage1": {
+            "windows": [
+              {
+                "start_s": 15110.0,
+                "end_s": 15710.0,
+                "slope_k_min": -0.0008431557612398926,
+                "span_k": 0.009262807127264239,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -0.004409964303860021
+              },
+              {
+                "start_s": 15710.0,
+                "end_s": 16310.0,
+                "slope_k_min": -4.5746174058649234e-05,
+                "span_k": 0.0005058033505065396,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -0.00024074480254550847
+              }
+            ],
+            "slope_k_min": 0.0008431557612398926,
+            "span_k": 0.009262807127264239,
+            "mean_delta_h_w": 0.004409964303860021,
+            "raw_span_k": 0.010022806684581553,
+            "block_counts_ok": true,
+            "enthalpy_available": true,
+            "slope_ok": true,
+            "span_ok": true,
+            "enthalpy_ok": true,
+            "ok": true
+          },
+          "stage2": {
+            "windows": [
+              {
+                "start_s": 15110.0,
+                "end_s": 15710.0,
+                "slope_k_min": -2.6339616664856535e-05,
+                "span_k": 0.00033718778206415223,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -9.548805844432102e-05
+              },
+              {
+                "start_s": 15710.0,
+                "end_s": 16310.0,
+                "slope_k_min": 4.631991312665017e-07,
+                "span_k": 4.131942839880054e-06,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": 1.1701230601466856e-06
+              }
+            ],
+            "slope_k_min": 2.6339616664856535e-05,
+            "span_k": 0.00033718778206415223,
+            "mean_delta_h_w": 9.548805844432102e-05,
+            "raw_span_k": 0.00035029372529393754,
+            "block_counts_ok": true,
+            "enthalpy_available": true,
+            "slope_ok": true,
+            "span_ok": true,
+            "enthalpy_ok": true,
+            "ok": true
+          },
+          "fixture": {
+            "windows": [
+              {
+                "start_s": 15110.0,
+                "end_s": 15710.0,
+                "slope_k_min": -2.6056793329380066e-05,
+                "span_k": 0.0003335654114589026,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -3.112644228906862e-08
+              },
+              {
+                "start_s": 15710.0,
+                "end_s": 16310.0,
+                "slope_k_min": 4.58147205206901e-07,
+                "span_k": 4.086751851595238e-06,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": 3.813526261592441e-10
+              }
+            ],
+            "slope_k_min": 2.6056793329380066e-05,
+            "span_k": 0.0003335654114589026,
+            "mean_delta_h_w": 3.112644228906862e-08,
+            "raw_span_k": 0.0003465304197396435,
+            "block_counts_ok": true,
+            "enthalpy_available": true,
+            "slope_ok": true,
+            "span_ok": true,
+            "enthalpy_ok": true,
+            "ok": true
+          }
+        },
+        "physical_balance_w": [
+          0.004505483488746631,
+          0.00024191530695828132
+        ],
+        "physical_balance_ok": true,
+        "observer_claim": true,
+        "marginal": [
+          {
+            "node": "stage1",
+            "quantity": "span_k",
+            "value": 0.009262807127264239,
+            "limit": 0.01,
+            "passed": true
+          },
+          {
+            "node": "physical_sum",
+            "quantity": "balance_w",
+            "value": 0.004505483488746631,
+            "limit": 0.005,
+            "passed": true
+          }
+        ],
+        "reasons": [],
+        "notes": []
+      },
+      "prior_gauge": {
+        "q_prior_at_zero_W": 19.999999994004607,
+        "rms_mixed": {
+          "cool": 2.827342811243777,
+          "start": 0.5113454759231799,
+          "tail": 199.15669365173974
+        },
+        "role": "prior-only constant prediction diagnostic; NOT the irreducible background gauge"
+      },
+      "prior_gauge_cool": 2.827342811243777,
+      "prior_gauge_start": 0.5113454759231799,
+      "prior_gauge_tail": 199.15669365173974,
+      "flags": {
+        "start_source_code": 0,
+        "n_prior": 1,
+        "n_posterior": 8155,
+        "estimate_last_s": 16310.0,
+        "truth_last_s": 16310.0,
+        "tail_end_s": 16310.0,
+        "end_floored": false,
+        "tail_grid_points": 121,
+        "start_grid_points": 151,
+        "estimate_step_s": 2.0,
+        "ignored_summary_plateau": "full_plateau/virtual node is not used"
+      },
+      "external_gauge": {
+        "cool": {
+          "mean_posterior_variance_W2": 0.012148708105263493,
+          "RMS_posterior_sd_mixed": 0.018945445985709512,
+          "interpretation": "independent external-prior Bayes-risk component, not empirical lower bound on every trial"
+        },
+        "start": {
+          "mean_posterior_variance_W2": 8.979855700270696e-06,
+          "RMS_posterior_sd_mixed": 7.233139118006066e-05,
+          "interpretation": "independent external-prior Bayes-risk component, not empirical lower bound on every trial"
+        },
+        "tail": {
+          "mean_posterior_variance_W2": 0.013306099366927839,
+          "RMS_posterior_sd_mixed": 1.1535206702494687,
+          "interpretation": "independent external-prior Bayes-risk component, not empirical lower bound on every trial"
+        }
+      },
+      "gauge_bias_component": {
+        "cool": 0.027159377848190502,
+        "start": 0.00010356488889623541,
+        "tail": 1.6536376866293363
+      },
+      "physics_id": "dev-02",
+      "model": "M0",
+      "seed": 202611180,
+      "output_hashes": {
+        "observations.npz": "c98e3d7c5ff7d22c4130b253afa585b1f4dbb6c6b83501e60058461607b1e75b",
+        "scored-curves.npz": "a9ba35b2ae917c784dae94d85bbf809db56e74c3385140e86d32f30ba5bcba9e",
+        "estimates.npz": "dadd56d9f1d0654c36075f4822771d2e0b6f981e430a7ee27613c1900d462d74",
+        "truth-scoring.npz": "a71802b7e0d5dc711be09b81086fbc175f580dd8216dbb90b9d84bee528cea39",
+        "commands.npz": "5682a7027f94298baa7d2847286bf56d0d0bcbce16dc93036b83ef3ccadc7a46",
+        "summary.json": "5abbfcf109e527eac0447f083bb2c87476052419cc6e9f6d999691948aba1f9c"
+      },
+      "signature": "f108c4f7058ad9c050c5e25a896c68c0383e1d872f850b577401d55cd95d24f2",
+      "cpu_s": 93.059916351,
+      "wall_s": 93.07314377836883,
+      "peak_rss_bytes": 388337664
+    },
+    {
+      "schema": "evaluate_case/1",
+      "case_id": "dev-01-M0-0",
+      "valid": true,
+      "status": "complete",
+      "reasons": [],
+      "error_form": "mixed_scale: e=(qhat-Q_true)/max(|Q_true|,0.1 W)",
+      "terminal_reason": "observed_steady",
+      "stop_time_s": 16270.0,
+      "zero_time_s": 13624.0,
+      "time_4k_s": 13647.2,
+      "time_4k2_s": 13584.400000000001,
+      "t_case_s": 16270.0,
+      "A": 0.08154117236517007,
+      "A_cool": 0.015626724640573367,
+      "A_cooldown": 0.015626724640573367,
+      "A_start": 0.0632504945354674,
+      "A_tail": 0.08154117236517007,
+      "phases": {
+        "cool": {
+          "n": 3201,
+          "rms_mixed": 0.015626724640573367,
+          "rmse_w": 0.45364082950980195,
+          "bias_w": 0.1683655172486741,
+          "p95_abs_w": 0.6252204191967934,
+          "max_abs_w": 19.81637879325613
+        },
+        "start": {
+          "n": 151,
+          "rms_mixed": 0.0632504945354674,
+          "rmse_w": 2.5241268077840338,
+          "bias_w": -0.5205217900015113,
+          "p95_abs_w": 1.3354906141647014,
+          "max_abs_w": 19.81637879325613
+        },
+        "tail": {
+          "n": 121,
+          "rms_mixed": 0.08154117236517007,
+          "rmse_w": 0.020065533055392215,
+          "bias_w": -0.011524228987904468,
+          "p95_abs_w": 0.037263670542199756,
+          "max_abs_w": 0.05796671500504719
+        }
+      },
+      "coverage": {
+        "nominal": 0.95,
+        "z": 1.959963984540054,
+        "coverage": 1.0,
+        "n": 3201,
+        "role": "diagnostic only"
+      },
+      "sensor_coord": {
+        "stage1": {
+          "rmse_k": 0.026515381885606152,
+          "bias_k": 0.0221424862420068,
+          "n": 8136
+        },
+        "stage2": {
+          "rmse_k": 0.006716764254854784,
+          "bias_k": -0.0042665678586901856,
+          "n": 8136
+        },
+        "fixture": {
+          "rmse_k": 0.007184455991557294,
+          "bias_k": -0.003989106157263029,
+          "n": 8136
+        }
+      },
+      "energy": {
+        "heater_energy_j": 273679.544688918,
+        "peak_heater_w": 25.92,
+        "source": "truth heater_energy_j / heater_w"
+      },
+      "steady": {
+        "checked": true,
+        "passed": true,
+        "status": "pass",
+        "t_end_s": 16270.0,
+        "stop_time_s": 16270.0,
+        "end_floored": false,
+        "windows": [
+          [
+            15070.0,
+            15670.0
+          ],
+          [
+            15670.0,
+            16270.0
+          ]
+        ],
+        "window_length_s": [
+          600.0,
+          600.0
+        ],
+        "boundaries_exact": true,
+        "limits": {
+          "slope_k_min": 0.001,
+          "span_k": 0.01,
+          "mean_delta_h_w": 0.005,
+          "balance_span_s": 590.0,
+          "blocks_per_window": 60,
+          "samples_per_block": 25
+        },
+        "nodes": {
+          "stage1": {
+            "windows": [
+              {
+                "start_s": 15070.0,
+                "end_s": 15670.0,
+                "slope_k_min": -0.0008921563006577592,
+                "span_k": 0.009449547351835008,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -0.0048661222248406605
+              },
+              {
+                "start_s": 15670.0,
+                "end_s": 16270.0,
+                "slope_k_min": -8.879110168897085e-05,
+                "span_k": 0.0009418848497233512,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -0.00048487385182837035
+              }
+            ],
+            "slope_k_min": 0.0008921563006577592,
+            "span_k": 0.009449547351835008,
+            "mean_delta_h_w": 0.0048661222248406605,
+            "raw_span_k": 0.010629473719689031,
+            "block_counts_ok": true,
+            "enthalpy_available": true,
+            "slope_ok": true,
+            "span_ok": true,
+            "enthalpy_ok": true,
+            "ok": true
+          },
+          "stage2": {
+            "windows": [
+              {
+                "start_s": 15070.0,
+                "end_s": 15670.0,
+                "slope_k_min": -5.045091348735187e-07,
+                "span_k": 3.4887469994693276e-05,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -6.2487416543912315e-06
+              },
+              {
+                "start_s": 15670.0,
+                "end_s": 16270.0,
+                "slope_k_min": 1.0396761463084143e-06,
+                "span_k": 1.0626098293720077e-05,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": 3.1235434886845445e-06
+              }
+            ],
+            "slope_k_min": 1.0396761463084143e-06,
+            "span_k": 3.4887469994693276e-05,
+            "mean_delta_h_w": 6.2487416543912315e-06,
+            "raw_span_k": 3.702230368496373e-05,
+            "block_counts_ok": true,
+            "enthalpy_available": true,
+            "slope_ok": true,
+            "span_ok": true,
+            "enthalpy_ok": true,
+            "ok": true
+          },
+          "fixture": {
+            "windows": [
+              {
+                "start_s": 15070.0,
+                "end_s": 15670.0,
+                "slope_k_min": -5.017857815648831e-07,
+                "span_k": 3.465848445305397e-05,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -1.888966043817947e-09
+              },
+              {
+                "start_s": 15670.0,
+                "end_s": 16270.0,
+                "slope_k_min": 1.0326523623817949e-06,
+                "span_k": 1.0554285879926795e-05,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": 9.438618332828943e-10
+              }
+            ],
+            "slope_k_min": 1.0326523623817949e-06,
+            "span_k": 3.465848445305397e-05,
+            "mean_delta_h_w": 1.888966043817947e-09,
+            "raw_span_k": 3.67791226905112e-05,
+            "block_counts_ok": true,
+            "enthalpy_available": true,
+            "slope_ok": true,
+            "span_ok": true,
+            "enthalpy_ok": true,
+            "ok": true
+          }
+        },
+        "physical_balance_w": [
+          0.004872372855461095,
+          0.0004879983391788882
+        ],
+        "physical_balance_ok": true,
+        "observer_claim": true,
+        "marginal": [
+          {
+            "node": "stage1",
+            "quantity": "span_k",
+            "value": 0.009449547351835008,
+            "limit": 0.01,
+            "passed": true
+          },
+          {
+            "node": "stage1",
+            "quantity": "mean_delta_h_w",
+            "value": 0.0048661222248406605,
+            "limit": 0.005,
+            "passed": true
+          },
+          {
+            "node": "physical_sum",
+            "quantity": "balance_w",
+            "value": 0.004872372855461095,
+            "limit": 0.005,
+            "passed": true
+          }
+        ],
+        "reasons": [],
+        "notes": []
+      },
+      "prior_gauge": {
+        "q_prior_at_zero_W": 19.999999994004607,
+        "rms_mixed": {
+          "cool": 2.8332797109150065,
+          "start": 0.5111950300133267,
+          "tail": 80.27439699056777
+        },
+        "role": "prior-only constant prediction diagnostic; NOT the irreducible background gauge"
+      },
+      "prior_gauge_cool": 2.8332797109150065,
+      "prior_gauge_start": 0.5111950300133267,
+      "prior_gauge_tail": 80.27439699056777,
+      "flags": {
+        "start_source_code": 0,
+        "n_prior": 1,
+        "n_posterior": 8135,
+        "estimate_last_s": 16270.0,
+        "truth_last_s": 16270.0,
+        "tail_end_s": 16270.0,
+        "end_floored": false,
+        "tail_grid_points": 121,
+        "start_grid_points": 151,
+        "estimate_step_s": 2.0,
+        "ignored_summary_plateau": "full_plateau/virtual node is not used"
+      },
+      "external_gauge": {
+        "cool": {
+          "mean_posterior_variance_W2": 0.012148661293564329,
+          "RMS_posterior_sd_mixed": 0.018988950864198627,
+          "interpretation": "independent external-prior Bayes-risk component, not empirical lower bound on every trial"
+        },
+        "start": {
+          "mean_posterior_variance_W2": 9.594594936550347e-06,
+          "RMS_posterior_sd_mixed": 7.479372374544079e-05,
+          "interpretation": "independent external-prior Bayes-risk component, not empirical lower bound on every trial"
+        },
+        "tail": {
+          "mean_posterior_variance_W2": 0.013306099323803519,
+          "RMS_posterior_sd_mixed": 0.4687584838205274,
+          "interpretation": "independent external-prior Bayes-risk component, not empirical lower bound on every trial"
+        }
+      },
+      "gauge_bias_component": {
+        "cool": 0.001853761234024413,
+        "start": 7.750968226767735e-06,
+        "tail": 0.045761683360233806
+      },
+      "physics_id": "dev-01",
+      "model": "M0",
+      "seed": 202611180,
+      "output_hashes": {
+        "observations.npz": "6a9250c6a5338a70913a464e3709dd3c76d268e5fda15ab5f612a72752de20ae",
+        "scored-curves.npz": "6a87125b796068aea0dfd799579dbeaac7835e77ffb49bef3e293a5f1aa385c0",
+        "estimates.npz": "f12361306b60ec39aa0d20143a552f49074f2f3f352f7e42695d31b9a20a2587",
+        "truth-scoring.npz": "f64ef54cac80105210e891da8968aa2d8d7bb83baa11d697f9ff1ff6d9732e13",
+        "commands.npz": "715afad77e7ae1aaeeab5b1c5be003dc889be531ea01770673560e3cbfd929ea",
+        "summary.json": "cd1a2c51e30abc1929d8c21e0abeea22e37ad63bc9ec4f38e27aaf1b5170f6ae"
+      },
+      "signature": "533b2892f307c595619bb5daf885da9ad6a15ce2e2c0d891cda9e3e0067a6076",
+      "cpu_s": 93.73275491300001,
+      "wall_s": 93.75010011158884,
+      "peak_rss_bytes": 391004160
+    },
+    {
+      "schema": "evaluate_case/1",
+      "case_id": "dev-01-M0-1",
+      "valid": false,
+      "status": "invalid",
+      "reasons": [
+        {
+          "code": "steady_false_positive",
+          "detail": "observer stop is a true-steady false positive"
+        }
+      ],
+      "error_form": "mixed_scale: e=(qhat-Q_true)/max(|Q_true|,0.1 W)",
+      "terminal_reason": "observed_steady",
+      "stop_time_s": 16220.0,
+      "zero_time_s": 13596.0,
+      "time_4k_s": 13618.400000000001,
+      "time_4k2_s": 13552.800000000001,
+      "t_case_s": 16220.0,
+      "A": 0.0921525511273554,
+      "A_cool": 0.015106689294493146,
+      "A_cooldown": 0.015106689294493146,
+      "A_start": 0.0638495604874748,
+      "A_tail": 0.0921525511273554,
+      "phases": {
+        "cool": {
+          "n": 3201,
+          "rms_mixed": 0.015106689294493146,
+          "rmse_w": 0.44146975963979046,
+          "bias_w": 0.15021731913633865,
+          "p95_abs_w": 0.6019420937490025,
+          "max_abs_w": 19.81637879325613
+        },
+        "start": {
+          "n": 151,
+          "rms_mixed": 0.0638495604874748,
+          "rmse_w": 2.5486065459327936,
+          "bias_w": -0.9146204998965687,
+          "p95_abs_w": 1.3626783967656095,
+          "max_abs_w": 19.81637879325613
+        },
+        "tail": {
+          "n": 121,
+          "rms_mixed": 0.0921525511273554,
+          "rmse_w": 0.022677285486342662,
+          "bias_w": -0.011644538056813697,
+          "p95_abs_w": 0.04221508979826752,
+          "max_abs_w": 0.06989103343765674
+        }
+      },
+      "coverage": {
+        "nominal": 0.95,
+        "z": 1.959963984540054,
+        "coverage": 1.0,
+        "n": 3201,
+        "role": "diagnostic only"
+      },
+      "sensor_coord": {
+        "stage1": {
+          "rmse_k": 0.024426168594202036,
+          "bias_k": 0.020240718096826697,
+          "n": 8111
+        },
+        "stage2": {
+          "rmse_k": 0.004578071822466402,
+          "bias_k": 0.0006849172837405959,
+          "n": 8111
+        },
+        "fixture": {
+          "rmse_k": 0.003928089031713137,
+          "bias_k": 0.0002792250473083935,
+          "n": 8111
+        }
+      },
+      "energy": {
+        "heater_energy_j": 273250.5598912081,
+        "peak_heater_w": 25.92,
+        "source": "truth heater_energy_j / heater_w"
+      },
+      "steady": {
+        "checked": true,
+        "passed": false,
+        "status": "false_positive",
+        "t_end_s": 16220.0,
+        "stop_time_s": 16220.0,
+        "end_floored": false,
+        "windows": [
+          [
+            15020.0,
+            15620.0
+          ],
+          [
+            15620.0,
+            16220.0
+          ]
+        ],
+        "window_length_s": [
+          600.0,
+          600.0
+        ],
+        "boundaries_exact": true,
+        "limits": {
+          "slope_k_min": 0.001,
+          "span_k": 0.01,
+          "mean_delta_h_w": 0.005,
+          "balance_span_s": 590.0,
+          "blocks_per_window": 60,
+          "samples_per_block": 25
+        },
+        "nodes": {
+          "stage1": {
+            "windows": [
+              {
+                "start_s": 15020.0,
+                "end_s": 15620.0,
+                "slope_k_min": -0.0009667615712258319,
+                "span_k": 0.010238750996194312,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -0.005272554487511748
+              },
+              {
+                "start_s": 15620.0,
+                "end_s": 16220.0,
+                "slope_k_min": -9.628801254274284e-05,
+                "span_k": 0.0010213856999286008,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -0.0005258001746940061
+              }
+            ],
+            "slope_k_min": 0.0009667615712258319,
+            "span_k": 0.010238750996194312,
+            "mean_delta_h_w": 0.005272554487511748,
+            "raw_span_k": 0.01151798599848064,
+            "block_counts_ok": true,
+            "enthalpy_available": true,
+            "slope_ok": true,
+            "span_ok": false,
+            "enthalpy_ok": false,
+            "ok": false
+          },
+          "stage2": {
+            "windows": [
+              {
+                "start_s": 15020.0,
+                "end_s": 15620.0,
+                "slope_k_min": -1.3365976868022157e-06,
+                "span_k": 4.5080365149718915e-05,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -9.485879030715862e-06
+              },
+              {
+                "start_s": 15620.0,
+                "end_s": 16220.0,
+                "slope_k_min": 1.1074759365039655e-06,
+                "span_k": 1.1289666295599687e-05,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": 3.3185994212324125e-06
+              }
+            ],
+            "slope_k_min": 1.3365976868022157e-06,
+            "span_k": 4.5080365149718915e-05,
+            "mean_delta_h_w": 9.485879030715862e-06,
+            "raw_span_k": 4.767307833475343e-05,
+            "block_counts_ok": true,
+            "enthalpy_available": true,
+            "slope_ok": true,
+            "span_ok": true,
+            "enthalpy_ok": true,
+            "ok": true
+          },
+          "fixture": {
+            "windows": [
+              {
+                "start_s": 15020.0,
+                "end_s": 15620.0,
+                "slope_k_min": -1.328359646190087e-06,
+                "span_k": 4.478379074157601e-05,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -2.867269016433394e-09
+              },
+              {
+                "start_s": 15620.0,
+                "end_s": 16220.0,
+                "slope_k_min": 1.0999928624772611e-06,
+                "span_k": 1.1213354234929085e-05,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": 1.0028018196313539e-09
+              }
+            ],
+            "slope_k_min": 1.328359646190087e-06,
+            "span_k": 4.478379074157601e-05,
+            "mean_delta_h_w": 2.867269016433394e-09,
+            "raw_span_k": 4.735927060250944e-05,
+            "block_counts_ok": true,
+            "enthalpy_available": true,
+            "slope_ok": true,
+            "span_ok": true,
+            "enthalpy_ok": true,
+            "ok": true
+          }
+        },
+        "physical_balance_w": [
+          0.00528204323381148,
+          0.0005291197769170581
+        ],
+        "physical_balance_ok": false,
+        "observer_claim": true,
+        "marginal": [
+          {
+            "node": "stage1",
+            "quantity": "slope_k_min",
+            "value": 0.0009667615712258319,
+            "limit": 0.001,
+            "passed": true
+          },
+          {
+            "node": "stage1",
+            "quantity": "span_k",
+            "value": 0.010238750996194312,
+            "limit": 0.01,
+            "passed": false
+          },
+          {
+            "node": "stage1",
+            "quantity": "mean_delta_h_w",
+            "value": 0.005272554487511748,
+            "limit": 0.005,
+            "passed": false
+          },
+          {
+            "node": "physical_sum",
+            "quantity": "balance_w",
+            "value": 0.00528204323381148,
+            "limit": 0.005,
+            "passed": false
+          }
+        ],
+        "reasons": [],
+        "notes": []
+      },
+      "prior_gauge": {
+        "q_prior_at_zero_W": 19.999999994004607,
+        "rms_mixed": {
+          "cool": 2.83331226160782,
+          "start": 0.511187601616667,
+          "tail": 80.27386286446104
+        },
+        "role": "prior-only constant prediction diagnostic; NOT the irreducible background gauge"
+      },
+      "prior_gauge_cool": 2.83331226160782,
+      "prior_gauge_start": 0.511187601616667,
+      "prior_gauge_tail": 80.27386286446104,
+      "flags": {
+        "start_source_code": 0,
+        "n_prior": 1,
+        "n_posterior": 8110,
+        "estimate_last_s": 16220.0,
+        "truth_last_s": 16220.0,
+        "tail_end_s": 16220.0,
+        "end_floored": false,
+        "tail_grid_points": 121,
+        "start_grid_points": 151,
+        "estimate_step_s": 2.0,
+        "ignored_summary_plateau": "full_plateau/virtual node is not used"
+      },
+      "external_gauge": {
+        "cool": {
+          "mean_posterior_variance_W2": 0.012148589538496188,
+          "RMS_posterior_sd_mixed": 0.018989156299714736,
+          "interpretation": "independent external-prior Bayes-risk component, not empirical lower bound on every trial"
+        },
+        "start": {
+          "mean_posterior_variance_W2": 9.586149758704569e-06,
+          "RMS_posterior_sd_mixed": 7.4759050343497e-05,
+          "interpretation": "independent external-prior Bayes-risk component, not empirical lower bound on every trial"
+        },
+        "tail": {
+          "mean_posterior_variance_W2": 0.013306099323021231,
+          "RMS_posterior_sd_mixed": 0.46875540317260994,
+          "interpretation": "independent external-prior Bayes-risk component, not empirical lower bound on every trial"
+        }
+      },
+      "gauge_bias_component": {
+        "cool": 0.0018537829707149112,
+        "start": 8.087019492211079e-06,
+        "tail": 0.0457613826428639
+      },
+      "physics_id": "dev-01",
+      "model": "M0",
+      "seed": 202611181,
+      "output_hashes": {
+        "observations.npz": "59da4f0e4968786c0e055a4eda82b4aab712a39ef3c8f1a7137bb43bfb7cafae",
+        "scored-curves.npz": "97198a75d75bd06d0cf9b5a2720e84a37c2abdbd6065938838a5833ce8e6bcc6",
+        "estimates.npz": "bc75182ab04cc58c8d235e83090d603fb2fd26ccd3de2cbacbc6becdf0ab0d6b",
+        "truth-scoring.npz": "e93a08ab269567d332c5dfe6ca29759f79a028861d2a2a4e8b52866ac4645eb5",
+        "commands.npz": "a83b73c99ac8a67bd5f2adab9dbcfdb1245e61bf76970d44f1a6218d83c42ef2",
+        "summary.json": "9ebea068cf5868161a1cd1063b961a6d34b19a73f12c07bbaaa767462d9ec170"
+      },
+      "signature": "69288312c801630fb6987def3324520b424ae2102ac1c91c1f17edfab5ee8054",
+      "cpu_s": 93.980480357,
+      "wall_s": 94.00092515349388,
+      "peak_rss_bytes": 385126400
+    },
+    {
+      "schema": "evaluate_case/1",
+      "case_id": "dev-02-M0-1",
+      "valid": true,
+      "status": "complete",
+      "reasons": [],
+      "error_form": "mixed_scale: e=(qhat-Q_true)/max(|Q_true|,0.1 W)",
+      "terminal_reason": "observed_steady",
+      "stop_time_s": 16230.0,
+      "zero_time_s": 13836.0,
+      "time_4k_s": 13854.800000000001,
+      "time_4k2_s": 13791.6,
+      "t_case_s": 16230.0,
+      "A": 1.6460666949108622,
+      "A_cool": 0.039664528965205434,
+      "A_cooldown": 0.039664528965205434,
+      "A_start": 0.06513522322151284,
+      "A_tail": 1.6460666949108622,
+      "phases": {
+        "cool": {
+          "n": 3201,
+          "rms_mixed": 0.039664528965205434,
+          "rmse_w": 0.6094670238340126,
+          "bias_w": 0.4094066032356926,
+          "p95_abs_w": 0.9931825645288228,
+          "max_abs_w": 19.81637879325613
+        },
+        "start": {
+          "n": 151,
+          "rms_mixed": 0.06513522322151284,
+          "rmse_w": 2.5991784958935913,
+          "bias_w": -1.1032961757730446,
+          "p95_abs_w": 2.007832621898288,
+          "max_abs_w": 19.81637879325613
+        },
+        "tail": {
+          "n": 121,
+          "rms_mixed": 1.6460666949108622,
+          "rmse_w": 0.1646066694910862,
+          "bias_w": 0.1634624027295595,
+          "p95_abs_w": 0.19475077682888675,
+          "max_abs_w": 0.2168767082483677
+        }
+      },
+      "coverage": {
+        "nominal": 0.95,
+        "z": 1.959963984540054,
+        "coverage": 0.9965635738831615,
+        "n": 3201,
+        "role": "diagnostic only"
+      },
+      "sensor_coord": {
+        "stage1": {
+          "rmse_k": 0.02459581383776631,
+          "bias_k": 0.02029731674926357,
+          "n": 8116
+        },
+        "stage2": {
+          "rmse_k": 0.005640666649643884,
+          "bias_k": 0.002365973910260118,
+          "n": 8116
+        },
+        "fixture": {
+          "rmse_k": 0.005238122152982046,
+          "bias_k": 0.0016862875668905495,
+          "n": 8116
+        }
+      },
+      "energy": {
+        "heater_energy_j": 276842.8529969716,
+        "peak_heater_w": 25.92,
+        "source": "truth heater_energy_j / heater_w"
+      },
+      "steady": {
+        "checked": true,
+        "passed": true,
+        "status": "pass",
+        "t_end_s": 16230.0,
+        "stop_time_s": 16230.0,
+        "end_floored": false,
+        "windows": [
+          [
+            15030.0,
+            15630.0
+          ],
+          [
+            15630.0,
+            16230.0
+          ]
+        ],
+        "window_length_s": [
+          600.0,
+          600.0
+        ],
+        "boundaries_exact": true,
+        "limits": {
+          "slope_k_min": 0.001,
+          "span_k": 0.01,
+          "mean_delta_h_w": 0.005,
+          "balance_span_s": 590.0,
+          "blocks_per_window": 60,
+          "samples_per_block": 25
+        },
+        "nodes": {
+          "stage1": {
+            "windows": [
+              {
+                "start_s": 15030.0,
+                "end_s": 15630.0,
+                "slope_k_min": -0.0008955770658259847,
+                "span_k": 0.009836516494473813,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -0.00468313924505202
+              },
+              {
+                "start_s": 15630.0,
+                "end_s": 16230.0,
+                "slope_k_min": -4.867893315783609e-05,
+                "span_k": 0.0005381844316332263,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -0.0002561570709230629
+              }
+            ],
+            "slope_k_min": 0.0008955770658259847,
+            "span_k": 0.009836516494473813,
+            "mean_delta_h_w": 0.00468313924505202,
+            "raw_span_k": 0.01064446557936094,
+            "block_counts_ok": true,
+            "enthalpy_available": true,
+            "slope_ok": true,
+            "span_ok": true,
+            "enthalpy_ok": true,
+            "ok": true
+          },
+          "stage2": {
+            "windows": [
+              {
+                "start_s": 15030.0,
+                "end_s": 15630.0,
+                "slope_k_min": -2.9287497466156165e-05,
+                "span_k": 0.00037368039599927627,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -0.00010582238559868504
+              },
+              {
+                "start_s": 15630.0,
+                "end_s": 16230.0,
+                "slope_k_min": 4.657829472295497e-07,
+                "span_k": 4.077803220869924e-06,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": 1.1541455984848784e-06
+              }
+            ],
+            "slope_k_min": 2.9287497466156165e-05,
+            "span_k": 0.00037368039599927627,
+            "mean_delta_h_w": 0.00010582238559868504,
+            "raw_span_k": 0.00038811743267430643,
+            "block_counts_ok": true,
+            "enthalpy_available": true,
+            "slope_ok": true,
+            "span_ok": true,
+            "enthalpy_ok": true,
+            "ok": true
+          },
+          "fixture": {
+            "windows": [
+              {
+                "start_s": 15030.0,
+                "end_s": 15630.0,
+                "slope_k_min": -2.897297059899956e-05,
+                "span_k": 0.00036966550160943967,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -3.44950990325292e-08
+              },
+              {
+                "start_s": 15630.0,
+                "end_s": 16230.0,
+                "slope_k_min": 4.6069940024985136e-07,
+                "span_k": 4.03318926389673e-06,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": 3.76140731441356e-10
+              }
+            ],
+            "slope_k_min": 2.897297059899956e-05,
+            "span_k": 0.00036966550160943967,
+            "mean_delta_h_w": 3.44950990325292e-08,
+            "raw_span_k": 0.00038394732942270693,
+            "block_counts_ok": true,
+            "enthalpy_available": true,
+            "slope_ok": true,
+            "span_ok": true,
+            "enthalpy_ok": true,
+            "ok": true
+          }
+        },
+        "physical_balance_w": [
+          0.004788996125749737,
+          0.00025731159266227926
+        ],
+        "physical_balance_ok": true,
+        "observer_claim": true,
+        "marginal": [
+          {
+            "node": "stage1",
+            "quantity": "span_k",
+            "value": 0.009836516494473813,
+            "limit": 0.01,
+            "passed": true
+          },
+          {
+            "node": "stage1",
+            "quantity": "mean_delta_h_w",
+            "value": 0.00468313924505202,
+            "limit": 0.005,
+            "passed": true
+          },
+          {
+            "node": "physical_sum",
+            "quantity": "balance_w",
+            "value": 0.004788996125749737,
+            "limit": 0.005,
+            "passed": true
+          }
+        ],
+        "reasons": [],
+        "notes": []
+      },
+      "prior_gauge": {
+        "q_prior_at_zero_W": 19.999999994004607,
+        "rms_mixed": {
+          "cool": 2.8273734271230455,
+          "start": 0.5113450098175754,
+          "tail": 199.15663937990092
+        },
+        "role": "prior-only constant prediction diagnostic; NOT the irreducible background gauge"
+      },
+      "prior_gauge_cool": 2.8273734271230455,
+      "prior_gauge_start": 0.5113450098175754,
+      "prior_gauge_tail": 199.15663937990092,
+      "flags": {
+        "start_source_code": 0,
+        "n_prior": 1,
+        "n_posterior": 8115,
+        "estimate_last_s": 16230.0,
+        "truth_last_s": 16230.0,
+        "tail_end_s": 16230.0,
+        "end_floored": false,
+        "tail_grid_points": 121,
+        "start_grid_points": 151,
+        "estimate_step_s": 2.0,
+        "ignored_summary_plateau": "full_plateau/virtual node is not used"
+      },
+      "external_gauge": {
+        "cool": {
+          "mean_posterior_variance_W2": 0.012148563721181066,
+          "RMS_posterior_sd_mixed": 0.018945645108786976,
+          "interpretation": "independent external-prior Bayes-risk component, not empirical lower bound on every trial"
+        },
+        "start": {
+          "mean_posterior_variance_W2": 8.943477173573228e-06,
+          "RMS_posterior_sd_mixed": 7.218211622763592e-05,
+          "interpretation": "independent external-prior Bayes-risk component, not empirical lower bound on every trial"
+        },
+        "tail": {
+          "mean_posterior_variance_W2": 0.01330609936945771,
+          "RMS_posterior_sd_mixed": 1.1535206703591274,
+          "interpretation": "independent external-prior Bayes-risk component, not empirical lower bound on every trial"
+        }
+      },
+      "gauge_bias_component": {
+        "cool": 0.02715966268203788,
+        "start": 0.00010330175819291381,
+        "tail": 1.6536376868192877
+      },
+      "physics_id": "dev-02",
+      "model": "M0",
+      "seed": 202611181,
+      "output_hashes": {
+        "observations.npz": "82d7847dc15962f029277c1fd24b5ca74e8d46c8762b3cfa2bd733c486fdc668",
+        "scored-curves.npz": "ddf60f8c70fd49e9c61bf211e854104506a114b9d469ad512168b8fa97b69fc4",
+        "estimates.npz": "793f59e8a85e59858d76eb82dfd72dd0189535e2b27a22102a56d54792bfb3c8",
+        "truth-scoring.npz": "99d4029bb527e86dacc0705371a01651682315e6a6789be29009ce0006ae3b88",
+        "commands.npz": "4ef478ac3933c577bb451e7f00310a95b5a6fd5b8187bbacef09b7bbb21405e0",
+        "summary.json": "fce984e7d6c8e1a79ce7dbddfdb80461d23f07ca080f26c8c3611775e00cb45b"
+      },
+      "signature": "f1b62a3aa2e920f2c90df1f135a03ff1a9b81e879d9a8db5e2a90aeff23899ad",
+      "cpu_s": 94.336935181,
+      "wall_s": 94.36969091929495,
+      "peak_rss_bytes": 380477440
+    },
+    {
+      "schema": "evaluate_case/1",
+      "case_id": "dev-00-M0-0",
+      "valid": true,
+      "status": "complete",
+      "reasons": [],
+      "error_form": "mixed_scale: e=(qhat-Q_true)/max(|Q_true|,0.1 W)",
+      "terminal_reason": "observed_steady",
+      "stop_time_s": 16040.0,
+      "zero_time_s": 13706.0,
+      "time_4k_s": 13726.0,
+      "time_4k2_s": 13666.0,
+      "t_case_s": 16040.0,
+      "A": 0.6774818935905424,
+      "A_cool": 0.03621497396023984,
+      "A_cooldown": 0.03621497396023984,
+      "A_start": 0.062274192819279706,
+      "A_tail": 0.6774818935905424,
+      "phases": {
+        "cool": {
+          "n": 3201,
+          "rms_mixed": 0.03621497396023984,
+          "rmse_w": 0.7444794625903568,
+          "bias_w": 0.5209945161339141,
+          "p95_abs_w": 1.3383079797519528,
+          "max_abs_w": 19.81637879325613
+        },
+        "start": {
+          "n": 151,
+          "rms_mixed": 0.062274192819279706,
+          "rmse_w": 2.4841539045930983,
+          "bias_w": 0.03573943803691354,
+          "p95_abs_w": 1.3645931846014108,
+          "max_abs_w": 19.81637879325613
+        },
+        "tail": {
+          "n": 121,
+          "rms_mixed": 0.6774818935905424,
+          "rmse_w": 0.0946848928586878,
+          "bias_w": 0.09306478817111782,
+          "p95_abs_w": 0.12062915517624012,
+          "max_abs_w": 0.1253255221045794
+        }
+      },
+      "coverage": {
+        "nominal": 0.95,
+        "z": 1.959963984540054,
+        "coverage": 0.9984379881287098,
+        "n": 3201,
+        "role": "diagnostic only"
+      },
+      "sensor_coord": {
+        "stage1": {
+          "rmse_k": 0.02723900956529494,
+          "bias_k": 0.022434246000734338,
+          "n": 8021
+        },
+        "stage2": {
+          "rmse_k": 0.007747579675531904,
+          "bias_k": -0.0039852196552592305,
+          "n": 8021
+        },
+        "fixture": {
+          "rmse_k": 0.007464497446801132,
+          "bias_k": -0.004544179260392515,
+          "n": 8021
+        }
+      },
+      "energy": {
+        "heater_energy_j": 274644.91898161,
+        "peak_heater_w": 25.92,
+        "source": "truth heater_energy_j / heater_w"
+      },
+      "steady": {
+        "checked": true,
+        "passed": true,
+        "status": "pass",
+        "t_end_s": 16040.0,
+        "stop_time_s": 16040.0,
+        "end_floored": false,
+        "windows": [
+          [
+            14840.0,
+            15440.0
+          ],
+          [
+            15440.0,
+            16040.0
+          ]
+        ],
+        "window_length_s": [
+          600.0,
+          600.0
+        ],
+        "boundaries_exact": true,
+        "limits": {
+          "slope_k_min": 0.001,
+          "span_k": 0.01,
+          "mean_delta_h_w": 0.005,
+          "balance_span_s": 590.0,
+          "blocks_per_window": 60,
+          "samples_per_block": 25
+        },
+        "nodes": {
+          "stage1": {
+            "windows": [
+              {
+                "start_s": 14840.0,
+                "end_s": 15440.0,
+                "slope_k_min": -0.0008346366939925915,
+                "span_k": 0.009197233679095973,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -0.003665301658734048
+              },
+              {
+                "start_s": 15440.0,
+                "end_s": 16040.0,
+                "slope_k_min": -4.375031919533853e-05,
+                "span_k": 0.00048472203515359524,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -0.0001931204049492793
+              }
+            ],
+            "slope_k_min": 0.0008346366939925915,
+            "span_k": 0.009197233679095973,
+            "mean_delta_h_w": 0.003665301658734048,
+            "raw_span_k": 0.009936418825482463,
+            "block_counts_ok": true,
+            "enthalpy_available": true,
+            "slope_ok": true,
+            "span_ok": true,
+            "enthalpy_ok": true,
+            "ok": true
+          },
+          "stage2": {
+            "windows": [
+              {
+                "start_s": 14840.0,
+                "end_s": 15440.0,
+                "slope_k_min": -2.836911906862697e-05,
+                "span_k": 0.00036187633715556444,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -9.817120673935502e-05
+              },
+              {
+                "start_s": 15440.0,
+                "end_s": 16040.0,
+                "slope_k_min": 1.7490957435062252e-07,
+                "span_k": 1.5348023647554498e-06,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": 3.1515604379754194e-07
+              }
+            ],
+            "slope_k_min": 2.836911906862697e-05,
+            "span_k": 0.00036187633715556444,
+            "mean_delta_h_w": 9.817120673935502e-05,
+            "raw_span_k": 0.00037633229817357616,
+            "block_counts_ok": true,
+            "enthalpy_available": true,
+            "slope_ok": true,
+            "span_ok": true,
+            "enthalpy_ok": true,
+            "ok": true
+          },
+          "fixture": {
+            "windows": [
+              {
+                "start_s": 14840.0,
+                "end_s": 15440.0,
+                "slope_k_min": -2.8238721198426398e-05,
+                "span_k": 0.000360212103610813,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -3.4682556092552753e-08
+              },
+              {
+                "start_s": 15440.0,
+                "end_s": 16040.0,
+                "slope_k_min": 1.7407312059939372e-07,
+                "span_k": 1.5275179556795138e-06,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": 1.1130746523103189e-10
+              }
+            ],
+            "slope_k_min": 2.8238721198426398e-05,
+            "span_k": 0.000360212103610813,
+            "mean_delta_h_w": 3.4682556092552753e-08,
+            "raw_span_k": 0.0003746016378789463,
+            "block_counts_ok": true,
+            "enthalpy_available": true,
+            "slope_ok": true,
+            "span_ok": true,
+            "enthalpy_ok": true,
+            "ok": true
+          }
+        },
+        "physical_balance_w": [
+          0.0037635075480294956,
+          0.00019343567230054205
+        ],
+        "physical_balance_ok": true,
+        "observer_claim": true,
+        "marginal": [
+          {
+            "node": "stage1",
+            "quantity": "span_k",
+            "value": 0.009197233679095973,
+            "limit": 0.01,
+            "passed": true
+          }
+        ],
+        "reasons": [],
+        "notes": []
+      },
+      "prior_gauge": {
+        "q_prior_at_zero_W": 19.999999994004607,
+        "rms_mixed": {
+          "cool": 2.8230509689771885,
+          "start": 0.5113900854950846,
+          "tail": 142.10146811861478
+        },
+        "role": "prior-only constant prediction diagnostic; NOT the irreducible background gauge"
+      },
+      "prior_gauge_cool": 2.8230509689771885,
+      "prior_gauge_start": 0.5113900854950846,
+      "prior_gauge_tail": 142.10146811861478,
+      "flags": {
+        "start_source_code": 0,
+        "n_prior": 1,
+        "n_posterior": 8020,
+        "estimate_last_s": 16040.0,
+        "truth_last_s": 16040.0,
+        "tail_end_s": 16040.0,
+        "end_floored": false,
+        "tail_grid_points": 121,
+        "start_grid_points": 151,
+        "estimate_step_s": 2.0,
+        "ignored_summary_plateau": "full_plateau/virtual node is not used"
+      },
+      "external_gauge": {
+        "cool": {
+          "mean_posterior_variance_W2": 0.01214863808738526,
+          "RMS_posterior_sd_mixed": 0.01889941167621736,
+          "interpretation": "independent external-prior Bayes-risk component, not empirical lower bound on every trial"
+        },
+        "start": {
+          "mean_posterior_variance_W2": 8.955935506109564e-06,
+          "RMS_posterior_sd_mixed": 7.22178145889588e-05,
+          "interpretation": "independent external-prior Bayes-risk component, not empirical lower bound on every trial"
+        },
+        "tail": {
+          "mean_posterior_variance_W2": 0.013306099339914506,
+          "RMS_posterior_sd_mixed": 0.8253525049339857,
+          "interpretation": "independent external-prior Bayes-risk component, not empirical lower bound on every trial"
+        }
+      },
+      "gauge_bias_component": {
+        "cool": 0.015080973631699201,
+        "start": 5.72905270896656e-05,
+        "tail": 0.6585982550548273
+      },
+      "physics_id": "dev-00",
+      "model": "M0",
+      "seed": 202611180,
+      "output_hashes": {
+        "observations.npz": "7436f3cf60c3850617e781fcbcf19b2a2111903305a1481f966f2c1dcfd45d12",
+        "scored-curves.npz": "652f6bb422b28cd6a39106e1648ba24663b8073995256c5a45b5bc9cf5ab5688",
+        "estimates.npz": "fab930a9f0b6451e312316405a50b90a64fbeb0ba6cead00dd264281a25930f0",
+        "truth-scoring.npz": "cb00e7d55458081aa84fbf2f9e78960f51f01f21cf3fcdebfd441aa6dc12dfb0",
+        "commands.npz": "9be6f93e2a337d108baa86e69cd4b0af2fed96a036f3cc18245f61fdb50e035b",
+        "summary.json": "1de0e476ef93b8fe2e194cfe539b3be40a44469f8397dd824d765f95a1a5271a"
+      },
+      "signature": "c8e1fd54d3a8815a8710f3d8ccdbc99a649b6403457366861e2e8ca84af24862",
+      "cpu_s": 94.896994834,
+      "wall_s": 94.91454941220582,
+      "peak_rss_bytes": 384241664
+    },
+    {
+      "schema": "evaluate_case/1",
+      "case_id": "dev-03-M0-0",
+      "valid": true,
+      "status": "complete",
+      "reasons": [],
+      "error_form": "mixed_scale: e=(qhat-Q_true)/max(|Q_true|,0.1 W)",
+      "terminal_reason": "observed_steady",
+      "stop_time_s": 16240.0,
+      "zero_time_s": 13572.0,
+      "time_4k_s": 13591.6,
+      "time_4k2_s": 13532.800000000001,
+      "t_case_s": 16240.0,
+      "A": 1.7816412107728172,
+      "A_cool": 0.04072504643410921,
+      "A_cooldown": 0.04072504643410921,
+      "A_start": 0.06396545552257009,
+      "A_tail": 1.7816412107728172,
+      "phases": {
+        "cool": {
+          "n": 3201,
+          "rms_mixed": 0.04072504643410921,
+          "rmse_w": 0.5814594913248069,
+          "bias_w": 0.3929974938535793,
+          "p95_abs_w": 0.8464362332316782,
+          "max_abs_w": 19.81637879325613
+        },
+        "start": {
+          "n": 151,
+          "rms_mixed": 0.06396545552257009,
+          "rmse_w": 2.550827971967602,
+          "bias_w": -0.4332380826204795,
+          "p95_abs_w": 1.3032993257604204,
+          "max_abs_w": 19.81637879325613
+        },
+        "tail": {
+          "n": 121,
+          "rms_mixed": 1.7816412107728172,
+          "rmse_w": 0.17816412107728172,
+          "bias_w": 0.17739518222249612,
+          "p95_abs_w": 0.20372838702266968,
+          "max_abs_w": 0.20965037648288687
+        }
+      },
+      "coverage": {
+        "nominal": 0.95,
+        "z": 1.959963984540054,
+        "coverage": 0.9975007810059356,
+        "n": 3201,
+        "role": "diagnostic only"
+      },
+      "sensor_coord": {
+        "stage1": {
+          "rmse_k": 0.026534246680596025,
+          "bias_k": 0.022160001647886608,
+          "n": 8121
+        },
+        "stage2": {
+          "rmse_k": 0.00686709510064584,
+          "bias_k": -0.0044182062503120845,
+          "n": 8121
+        },
+        "fixture": {
+          "rmse_k": 0.007134063338920015,
+          "bias_k": -0.0038909225666591673,
+          "n": 8121
+        }
+      },
+      "energy": {
+        "heater_energy_j": 274122.4310809693,
+        "peak_heater_w": 25.92,
+        "source": "truth heater_energy_j / heater_w"
+      },
+      "steady": {
+        "checked": true,
+        "passed": true,
+        "status": "pass",
+        "t_end_s": 16240.0,
+        "stop_time_s": 16240.0,
+        "end_floored": false,
+        "windows": [
+          [
+            15040.0,
+            15640.0
+          ],
+          [
+            15640.0,
+            16240.0
+          ]
+        ],
+        "window_length_s": [
+          600.0,
+          600.0
+        ],
+        "boundaries_exact": true,
+        "limits": {
+          "slope_k_min": 0.001,
+          "span_k": 0.01,
+          "mean_delta_h_w": 0.005,
+          "balance_span_s": 590.0,
+          "blocks_per_window": 60,
+          "samples_per_block": 25
+        },
+        "nodes": {
+          "stage1": {
+            "windows": [
+              {
+                "start_s": 15040.0,
+                "end_s": 15640.0,
+                "slope_k_min": -0.0008801165342239957,
+                "span_k": 0.009329824717887902,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -0.00478701293735466
+              },
+              {
+                "start_s": 15640.0,
+                "end_s": 16240.0,
+                "slope_k_min": -8.659812987997181e-05,
+                "span_k": 0.0009191488436144368,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -0.0004715284529731311
+              }
+            ],
+            "slope_k_min": 0.0008801165342239957,
+            "span_k": 0.009329824717887902,
+            "mean_delta_h_w": 0.00478701293735466,
+            "raw_span_k": 0.010484490217841369,
+            "block_counts_ok": true,
+            "enthalpy_available": true,
+            "slope_ok": true,
+            "span_ok": true,
+            "enthalpy_ok": true,
+            "ok": true
+          },
+          "stage2": {
+            "windows": [
+              {
+                "start_s": 15040.0,
+                "end_s": 15640.0,
+                "slope_k_min": 2.4549261679664758e-06,
+                "span_k": 2.4766876708159913e-05,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": 3.6323637795708025e-06
+              },
+              {
+                "start_s": 15640.0,
+                "end_s": 16240.0,
+                "slope_k_min": 1.0623164730471358e-06,
+                "span_k": 1.0994026355515274e-05,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": 3.0920716608891065e-06
+              }
+            ],
+            "slope_k_min": 2.4549261679664758e-06,
+            "span_k": 2.4766876708159913e-05,
+            "mean_delta_h_w": 3.6323637795708025e-06,
+            "raw_span_k": 3.62158844513516e-05,
+            "block_counts_ok": true,
+            "enthalpy_available": true,
+            "slope_ok": true,
+            "span_ok": true,
+            "enthalpy_ok": true,
+            "ok": true
+          },
+          "fixture": {
+            "windows": [
+              {
+                "start_s": 15040.0,
+                "end_s": 15640.0,
+                "slope_k_min": 2.4411459115992805e-06,
+                "span_k": 2.4630087073429507e-05,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": 1.0348509581818427e-09
+              },
+              {
+                "start_s": 15640.0,
+                "end_s": 16240.0,
+                "slope_k_min": 1.0565339270093588e-06,
+                "span_k": 1.0934168053644555e-05,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": 8.812703369740386e-10
+              }
+            ],
+            "slope_k_min": 2.4411459115992805e-06,
+            "span_k": 2.4630087073429507e-05,
+            "mean_delta_h_w": 1.0348509581818427e-09,
+            "raw_span_k": 3.6016714876296874e-05,
+            "block_counts_ok": true,
+            "enthalpy_available": true,
+            "slope_ok": true,
+            "span_ok": true,
+            "enthalpy_ok": true,
+            "ok": true
+          }
+        },
+        "physical_balance_w": [
+          0.004790646335985189,
+          0.00047462140590435716
+        ],
+        "physical_balance_ok": true,
+        "observer_claim": true,
+        "marginal": [
+          {
+            "node": "stage1",
+            "quantity": "span_k",
+            "value": 0.009329824717887902,
+            "limit": 0.01,
+            "passed": true
+          },
+          {
+            "node": "stage1",
+            "quantity": "mean_delta_h_w",
+            "value": 0.00478701293735466,
+            "limit": 0.005,
+            "passed": true
+          },
+          {
+            "node": "physical_sum",
+            "quantity": "balance_w",
+            "value": 0.004790646335985189,
+            "limit": 0.005,
+            "passed": true
+          }
+        ],
+        "reasons": [],
+        "notes": []
+      },
+      "prior_gauge": {
+        "q_prior_at_zero_W": 19.999999994004607,
+        "rms_mixed": {
+          "cool": 2.833350159843306,
+          "start": 0.5112830234505764,
+          "tail": 199.4694409202817
+        },
+        "role": "prior-only constant prediction diagnostic; NOT the irreducible background gauge"
+      },
+      "prior_gauge_cool": 2.833350159843306,
+      "prior_gauge_start": 0.5112830234505764,
+      "prior_gauge_tail": 199.4694409202817,
+      "flags": {
+        "start_source_code": 0,
+        "n_prior": 1,
+        "n_posterior": 8120,
+        "estimate_last_s": 16240.0,
+        "truth_last_s": 16240.0,
+        "tail_end_s": 16240.0,
+        "end_floored": false,
+        "tail_grid_points": 121,
+        "start_grid_points": 151,
+        "estimate_step_s": 2.0,
+        "ignored_summary_plateau": "full_plateau/virtual node is not used"
+      },
+      "external_gauge": {
+        "cool": {
+          "mean_posterior_variance_W2": 0.012148660103729858,
+          "RMS_posterior_sd_mixed": 0.01898942850425527,
+          "interpretation": "independent external-prior Bayes-risk component, not empirical lower bound on every trial"
+        },
+        "start": {
+          "mean_posterior_variance_W2": 9.297170976582733e-06,
+          "RMS_posterior_sd_mixed": 7.360205927401432e-05,
+          "interpretation": "independent external-prior Bayes-risk component, not empirical lower bound on every trial"
+        },
+        "tail": {
+          "mean_posterior_variance_W2": 0.013306099385457912,
+          "RMS_posterior_sd_mixed": 1.153520671052665,
+          "interpretation": "independent external-prior Bayes-risk component, not empirical lower bound on every trial"
+        }
+      },
+      "gauge_bias_component": {
+        "cool": 0.029080692635856185,
+        "start": 0.00011264483210745938,
+        "tail": 1.7665186750084179
+      },
+      "physics_id": "dev-03",
+      "model": "M0",
+      "seed": 202611180,
+      "output_hashes": {
+        "observations.npz": "467a4c9b7a82de5a24aacd6c1c01aed3b4110483c6640bf2c72fcad0b6333fee",
+        "scored-curves.npz": "8fcd1c93cb8e9859bcd9266f507f54f87b44d3ac99767e33cb6cbb136eb3263c",
+        "estimates.npz": "aeab8d83eeab4d4b14178859c80fe8101422e83df3a7a86ca3bcc9c23b259e3f",
+        "truth-scoring.npz": "50343b14fb6945f3cf0efb6afe90c450e8a66450c17e8ddab35ff37e621bfc28",
+        "commands.npz": "c4f0be8eb71daa6198e3388eeeb9f2c4967e5dd5e2592f468512d39a9dd7045b",
+        "summary.json": "60448b9bcf4f2211bb1561f4b235e67cfb126aac7dd9b2777a951c1dca3c0931"
+      },
+      "signature": "1ebfb17c620703397d123a9b032b2dc40cdea8ad7882abf66ee9c85ade28f25e",
+      "cpu_s": 95.20254226399999,
+      "wall_s": 95.22434034012258,
+      "peak_rss_bytes": 387690496
+    },
+    {
+      "schema": "evaluate_case/1",
+      "case_id": "dev-03-M0-1",
+      "valid": true,
+      "status": "complete",
+      "reasons": [],
+      "error_form": "mixed_scale: e=(qhat-Q_true)/max(|Q_true|,0.1 W)",
+      "terminal_reason": "observed_steady",
+      "stop_time_s": 16210.0,
+      "zero_time_s": 13528.0,
+      "time_4k_s": 13547.2,
+      "time_4k2_s": 13487.2,
+      "t_case_s": 16210.0,
+      "A": 1.7840775645113451,
+      "A_cool": 0.04061952856352981,
+      "A_cooldown": 0.04061952856352981,
+      "A_start": 0.06410990025786366,
+      "A_tail": 1.7840775645113451,
+      "phases": {
+        "cool": {
+          "n": 3201,
+          "rms_mixed": 0.04061952856352981,
+          "rmse_w": 0.5619158314880874,
+          "bias_w": 0.36431823838340777,
+          "p95_abs_w": 0.8253612678330811,
+          "max_abs_w": 19.81637879325613
+        },
+        "start": {
+          "n": 151,
+          "rms_mixed": 0.06410990025786366,
+          "rmse_w": 2.556356588886903,
+          "bias_w": -0.6589024918985217,
+          "p95_abs_w": 1.5748983341196414,
+          "max_abs_w": 19.81637879325613
+        },
+        "tail": {
+          "n": 121,
+          "rms_mixed": 1.7840775645113451,
+          "rmse_w": 0.17840775645113452,
+          "bias_w": 0.17735794960186782,
+          "p95_abs_w": 0.2079684617497505,
+          "max_abs_w": 0.23030578075026858
+        }
+      },
+      "coverage": {
+        "nominal": 0.95,
+        "z": 1.959963984540054,
+        "coverage": 0.9953139643861293,
+        "n": 3201,
+        "role": "diagnostic only"
+      },
+      "sensor_coord": {
+        "stage1": {
+          "rmse_k": 0.02443259796259954,
+          "bias_k": 0.020247073899200038,
+          "n": 8106
+        },
+        "stage2": {
+          "rmse_k": 0.004293715687460587,
+          "bias_k": 0.00046767443255809824,
+          "n": 8106
+        },
+        "fixture": {
+          "rmse_k": 0.003788071996439975,
+          "bias_k": 0.0003520413396501905,
+          "n": 8106
+        }
+      },
+      "energy": {
+        "heater_energy_j": 273392.7067678787,
+        "peak_heater_w": 25.92,
+        "source": "truth heater_energy_j / heater_w"
+      },
+      "steady": {
+        "checked": true,
+        "passed": true,
+        "status": "pass",
+        "t_end_s": 16210.0,
+        "stop_time_s": 16210.0,
+        "end_floored": false,
+        "windows": [
+          [
+            15010.0,
+            15610.0
+          ],
+          [
+            15610.0,
+            16210.0
+          ]
+        ],
+        "window_length_s": [
+          600.0,
+          600.0
+        ],
+        "boundaries_exact": true,
+        "limits": {
+          "slope_k_min": 0.001,
+          "span_k": 0.01,
+          "mean_delta_h_w": 0.005,
+          "balance_span_s": 590.0,
+          "blocks_per_window": 60,
+          "samples_per_block": 25
+        },
+        "nodes": {
+          "stage1": {
+            "windows": [
+              {
+                "start_s": 15010.0,
+                "end_s": 15610.0,
+                "slope_k_min": -0.0008329309190119528,
+                "span_k": 0.008830129615603255,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -0.004530567100138827
+              },
+              {
+                "start_s": 15610.0,
+                "end_s": 16210.0,
+                "slope_k_min": -8.192334722049749e-05,
+                "span_k": 0.0008695413290880083,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -0.0004460795229687839
+              }
+            ],
+            "slope_k_min": 0.0008329309190119528,
+            "span_k": 0.008830129615603255,
+            "mean_delta_h_w": 0.004530567100138827,
+            "raw_span_k": 0.009922609425146334,
+            "block_counts_ok": true,
+            "enthalpy_available": true,
+            "slope_ok": true,
+            "span_ok": true,
+            "enthalpy_ok": true,
+            "ok": true
+          },
+          "stage2": {
+            "windows": [
+              {
+                "start_s": 15010.0,
+                "end_s": 15610.0,
+                "slope_k_min": 2.6959747828484876e-06,
+                "span_k": 2.5427951684253713e-05,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": 4.679252668456679e-06
+              },
+              {
+                "start_s": 15610.0,
+                "end_s": 16210.0,
+                "slope_k_min": 1.0129672813761331e-06,
+                "span_k": 1.049528295382629e-05,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": 2.9517999998906276e-06
+              }
+            ],
+            "slope_k_min": 2.6959747828484876e-06,
+            "span_k": 2.5427951684253713e-05,
+            "mean_delta_h_w": 4.679252668456679e-06,
+            "raw_span_k": 3.636015364394396e-05,
+            "block_counts_ok": true,
+            "enthalpy_available": true,
+            "slope_ok": true,
+            "span_ok": true,
+            "enthalpy_ok": true,
+            "ok": true
+          },
+          "fixture": {
+            "windows": [
+              {
+                "start_s": 15010.0,
+                "end_s": 15610.0,
+                "slope_k_min": 2.6809233850579837e-06,
+                "span_k": 2.528747587460245e-05,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": 1.3332644750573985e-09
+              },
+              {
+                "start_s": 15610.0,
+                "end_s": 16210.0,
+                "slope_k_min": 1.007453760791669e-06,
+                "span_k": 1.0438144988800246e-05,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": 8.412919489157968e-10
+              }
+            ],
+            "slope_k_min": 2.6809233850579837e-06,
+            "span_k": 2.528747587460245e-05,
+            "mean_delta_h_w": 1.3332644750573985e-09,
+            "raw_span_k": 3.616019536645254e-05,
+            "block_counts_ok": true,
+            "enthalpy_available": true,
+            "slope_ok": true,
+            "span_ok": true,
+            "enthalpy_ok": true,
+            "ok": true
+          }
+        },
+        "physical_balance_w": [
+          0.004535247686071759,
+          0.0004490321642606234
+        ],
+        "physical_balance_ok": true,
+        "observer_claim": true,
+        "marginal": [
+          {
+            "node": "stage1",
+            "quantity": "mean_delta_h_w",
+            "value": 0.004530567100138827,
+            "limit": 0.005,
+            "passed": true
+          },
+          {
+            "node": "physical_sum",
+            "quantity": "balance_w",
+            "value": 0.004535247686071759,
+            "limit": 0.005,
+            "passed": true
+          }
+        ],
+        "reasons": [],
+        "notes": []
+      },
+      "prior_gauge": {
+        "q_prior_at_zero_W": 19.999999994004607,
+        "rms_mixed": {
+          "cool": 2.833389222103748,
+          "start": 0.5112820831053364,
+          "tail": 199.46944589036804
+        },
+        "role": "prior-only constant prediction diagnostic; NOT the irreducible background gauge"
+      },
+      "prior_gauge_cool": 2.833389222103748,
+      "prior_gauge_start": 0.5112820831053364,
+      "prior_gauge_tail": 199.46944589036804,
+      "flags": {
+        "start_source_code": 0,
+        "n_prior": 1,
+        "n_posterior": 8105,
+        "estimate_last_s": 16210.0,
+        "truth_last_s": 16210.0,
+        "tail_end_s": 16210.0,
+        "end_floored": false,
+        "tail_grid_points": 121,
+        "start_grid_points": 151,
+        "estimate_step_s": 2.0,
+        "ignored_summary_plateau": "full_plateau/virtual node is not used"
+      },
+      "external_gauge": {
+        "cool": {
+          "mean_posterior_variance_W2": 0.012148595983823037,
+          "RMS_posterior_sd_mixed": 0.018989670632019257,
+          "interpretation": "independent external-prior Bayes-risk component, not empirical lower bound on every trial"
+        },
+        "start": {
+          "mean_posterior_variance_W2": 9.263519266852355e-06,
+          "RMS_posterior_sd_mixed": 7.346708463533873e-05,
+          "interpretation": "independent external-prior Bayes-risk component, not empirical lower bound on every trial"
+        },
+        "tail": {
+          "mean_posterior_variance_W2": 0.013306099384895648,
+          "RMS_posterior_sd_mixed": 1.1535206710282935,
+          "interpretation": "independent external-prior Bayes-risk component, not empirical lower bound on every trial"
+        }
+      },
+      "gauge_bias_component": {
+        "cool": 0.029081063269113458,
+        "start": 0.00011240695369263262,
+        "tail": 1.7665186749662056
+      },
+      "physics_id": "dev-03",
+      "model": "M0",
+      "seed": 202611181,
+      "output_hashes": {
+        "observations.npz": "d090b8bccdc0869a31baaf197d70b3e7789763cdb5ee03a76b33d6d0bb2e7c51",
+        "scored-curves.npz": "b280a7e81088c68777e3e41c259aca914c75603877727bbdb7b1ada3587b8f39",
+        "estimates.npz": "8eba6d259a40e5b397696af2363d70fb903d7c7e1d7d2d56ff9f9a8b277f90e6",
+        "truth-scoring.npz": "851c0acfbe70c768b1cc994d5d9f8336384be7e8cf515c707e013b1648c5b945",
+        "commands.npz": "20d63c3d14308df63da171c4f3c70fe4bab0aca394499a871d243bd1b1299fc2",
+        "summary.json": "29de0c8b67941bf614268b4c1a6d43bbfdf09ccfce02729fede6595afd67b218"
+      },
+      "signature": "11c084a02d2e3095d16189544dbb304b4ccca08cfba33b193fc334237e1b6856",
+      "cpu_s": 95.865582359,
+      "wall_s": 95.88893670402467,
+      "peak_rss_bytes": 383766528
+    },
+    {
+      "schema": "evaluate_case/1",
+      "case_id": "dev-00-M0-1",
+      "valid": true,
+      "status": "complete",
+      "reasons": [],
+      "error_form": "mixed_scale: e=(qhat-Q_true)/max(|Q_true|,0.1 W)",
+      "terminal_reason": "observed_steady",
+      "stop_time_s": 16020.0,
+      "zero_time_s": 13694.0,
+      "time_4k_s": 13713.2,
+      "time_4k2_s": 13651.6,
+      "t_case_s": 16020.0,
+      "A": 0.6832900239275568,
+      "A_cool": 0.03485857651817484,
+      "A_cooldown": 0.03485857651817484,
+      "A_start": 0.061560049046907726,
+      "A_tail": 0.6832900239275568,
+      "phases": {
+        "cool": {
+          "n": 3201,
+          "rms_mixed": 0.03485857651817484,
+          "rmse_w": 0.6714448446208826,
+          "bias_w": 0.4590664652977403,
+          "p95_abs_w": 1.1466066050046635,
+          "max_abs_w": 19.81637879325613
+        },
+        "start": {
+          "n": 151,
+          "rms_mixed": 0.061560049046907726,
+          "rmse_w": 2.4543330013721856,
+          "bias_w": -0.28339991349248844,
+          "p95_abs_w": 1.0257835361956928,
+          "max_abs_w": 19.81637879325613
+        },
+        "tail": {
+          "n": 121,
+          "rms_mixed": 0.6832900239275568,
+          "rmse_w": 0.09550122348051972,
+          "bias_w": 0.09355873193118222,
+          "p95_abs_w": 0.1241750737569105,
+          "max_abs_w": 0.1464646527457681
+        }
+      },
+      "coverage": {
+        "nominal": 0.95,
+        "z": 1.959963984540054,
+        "coverage": 0.999687597625742,
+        "n": 3201,
+        "role": "diagnostic only"
+      },
+      "sensor_coord": {
+        "stage1": {
+          "rmse_k": 0.02513217011865802,
+          "bias_k": 0.020501241540329774,
+          "n": 8011
+        },
+        "stage2": {
+          "rmse_k": 0.006567393354201053,
+          "bias_k": 0.0012272964648752979,
+          "n": 8011
+        },
+        "fixture": {
+          "rmse_k": 0.0046967172969448545,
+          "bias_k": -0.00013282658377859025,
+          "n": 8011
+        }
+      },
+      "energy": {
+        "heater_energy_j": 274380.99430924916,
+        "peak_heater_w": 25.92,
+        "source": "truth heater_energy_j / heater_w"
+      },
+      "steady": {
+        "checked": true,
+        "passed": true,
+        "status": "pass",
+        "t_end_s": 16020.0,
+        "stop_time_s": 16020.0,
+        "end_floored": false,
+        "windows": [
+          [
+            14820.0,
+            15420.0
+          ],
+          [
+            15420.0,
+            16020.0
+          ]
+        ],
+        "window_length_s": [
+          600.0,
+          600.0
+        ],
+        "boundaries_exact": true,
+        "limits": {
+          "slope_k_min": 0.001,
+          "span_k": 0.01,
+          "mean_delta_h_w": 0.005,
+          "balance_span_s": 590.0,
+          "blocks_per_window": 60,
+          "samples_per_block": 25
+        },
+        "nodes": {
+          "stage1": {
+            "windows": [
+              {
+                "start_s": 14820.0,
+                "end_s": 15420.0,
+                "slope_k_min": -0.0008644172364295485,
+                "span_k": 0.009524268072290454,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -0.003795658520099959
+              },
+              {
+                "start_s": 15420.0,
+                "end_s": 16020.0,
+                "slope_k_min": -4.535036116987593e-05,
+                "span_k": 0.000502431492797939,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -0.00020017611395660887
+              }
+            ],
+            "slope_k_min": 0.0008644172364295485,
+            "span_k": 0.009524268072290454,
+            "mean_delta_h_w": 0.003795658520099959,
+            "raw_span_k": 0.010290118158906125,
+            "block_counts_ok": true,
+            "enthalpy_available": true,
+            "slope_ok": true,
+            "span_ok": true,
+            "enthalpy_ok": true,
+            "ok": true
+          },
+          "stage2": {
+            "windows": [
+              {
+                "start_s": 14820.0,
+                "end_s": 15420.0,
+                "slope_k_min": -3.0119370121069394e-05,
+                "span_k": 0.000383727588844085,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -0.00010409909847127846
+              },
+              {
+                "start_s": 15420.0,
+                "end_s": 16020.0,
+                "slope_k_min": 1.6967723132459577e-07,
+                "span_k": 1.5170415537113513e-06,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": 2.8846914055811715e-07
+              }
+            ],
+            "slope_k_min": 3.0119370121069394e-05,
+            "span_k": 0.000383727588844085,
+            "mean_delta_h_w": 0.00010409909847127846,
+            "raw_span_k": 0.00039908079061978796,
+            "block_counts_ok": true,
+            "enthalpy_available": true,
+            "slope_ok": true,
+            "span_ok": true,
+            "enthalpy_ok": true,
+            "ok": true
+          },
+          "fixture": {
+            "windows": [
+              {
+                "start_s": 14820.0,
+                "end_s": 15420.0,
+                "slope_k_min": -2.998091376562744e-05,
+                "span_k": 0.0003819627285710503,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": -3.67767868599595e-08
+              },
+              {
+                "start_s": 15420.0,
+                "end_s": 16020.0,
+                "slope_k_min": 1.6886387184317654e-07,
+                "span_k": 1.509842747271506e-06,
+                "blocks": 60,
+                "samples": [
+                  25,
+                  25
+                ],
+                "mean_delta_h_w": 1.0187838034056476e-10
+              }
+            ],
+            "slope_k_min": 2.998091376562744e-05,
+            "span_k": 0.0003819627285710503,
+            "mean_delta_h_w": 3.67767868599595e-08,
+            "raw_span_k": 0.00039724538263730125,
+            "block_counts_ok": true,
+            "enthalpy_available": true,
+            "slope_ok": true,
+            "span_ok": true,
+            "enthalpy_ok": true,
+            "ok": true
+          }
+        },
+        "physical_balance_w": [
+          0.0038997943953580972,
+          0.00020046468497554734
+        ],
+        "physical_balance_ok": true,
+        "observer_claim": true,
+        "marginal": [
+          {
+            "node": "stage1",
+            "quantity": "span_k",
+            "value": 0.009524268072290454,
+            "limit": 0.01,
+            "passed": true
+          }
+        ],
+        "reasons": [],
+        "notes": []
+      },
+      "prior_gauge": {
+        "q_prior_at_zero_W": 19.999999994004607,
+        "rms_mixed": {
+          "cool": 2.8230594261169175,
+          "start": 0.5113913217683989,
+          "tail": 142.0982802492218
+        },
+        "role": "prior-only constant prediction diagnostic; NOT the irreducible background gauge"
+      },
+      "prior_gauge_cool": 2.8230594261169175,
+      "prior_gauge_start": 0.5113913217683989,
+      "prior_gauge_tail": 142.0982802492218,
+      "flags": {
+        "start_source_code": 0,
+        "n_prior": 1,
+        "n_posterior": 8010,
+        "estimate_last_s": 16020.0,
+        "truth_last_s": 16020.0,
+        "tail_end_s": 16020.0,
+        "end_floored": false,
+        "tail_grid_points": 121,
+        "start_grid_points": 151,
+        "estimate_step_s": 2.0,
+        "ignored_summary_plateau": "full_plateau/virtual node is not used"
+      },
+      "external_gauge": {
+        "cool": {
+          "mean_posterior_variance_W2": 0.012148554806240826,
+          "RMS_posterior_sd_mixed": 0.018899465826188355,
+          "interpretation": "independent external-prior Bayes-risk component, not empirical lower bound on every trial"
+        },
+        "start": {
+          "mean_posterior_variance_W2": 8.924595209853311e-06,
+          "RMS_posterior_sd_mixed": 7.208906173873834e-05,
+          "interpretation": "independent external-prior Bayes-risk component, not empirical lower bound on every trial"
+        },
+        "tail": {
+          "mean_posterior_variance_W2": 0.013306099338753676,
+          "RMS_posterior_sd_mixed": 0.8253341183457088,
+          "interpretation": "independent external-prior Bayes-risk component, not empirical lower bound on every trial"
+        }
+      },
+      "gauge_bias_component": {
+        "cool": 0.015081015860356466,
+        "start": 5.708949035120916e-05,
+        "tail": 0.6585835832599071
+      },
+      "physics_id": "dev-00",
+      "model": "M0",
+      "seed": 202611181,
+      "output_hashes": {
+        "observations.npz": "52fd08f4115aa3720b4d2dce09728354bcd9c358d317e18cc74d6703522f44ac",
+        "scored-curves.npz": "4285afb1625366808de18cbfbc525f74d5578eb8d3ef359d919bd5424f4af749",
+        "estimates.npz": "a055b9b7a3eac3e6c4bef6829d465bb5f5e66185b43f8b21d54a3f0b39ffcf99",
+        "truth-scoring.npz": "31f1516b65bcb5a01f8d24c5ed09966d5c7cdaaa96ec258237f23ed2ef0a9f1c",
+        "commands.npz": "4464fa7ca6397d1308a776d10f6a165d1545fdd178ab402988e482d140094d26",
+        "summary.json": "11c7c9a2b105bd50ad75a4056985c80340f6f662bb269ee07a834c87baead21f"
+      },
+      "signature": "0ecd07173b6859114b3332042d31962d537dbbd871a1dcb06f965b2ce80e647b",
+      "cpu_s": 96.306021354,
+      "wall_s": 96.32530470564961,
+      "peak_rss_bytes": 379064320
+    }
+  ],
+  "wall_s": 96.66892549395561,
+  "worker_cpu_s": 757.381227613,
+  "max_worker_rss_bytes": 391004160,
+  "study_id": "stu_1eb89a9bc001zpIGVI0cGzgImK",
+  "native_tracking": true
+}

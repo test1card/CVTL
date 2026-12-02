@@ -1,0 +1,850 @@
+{
+  "version": "dual-1",
+  "status": "draft_not_approved_not_dispatched",
+  "common": {
+    "primary": "local truevsinstrumentQ2 onwhole300to4K,thenphysical/fullstationarity; no cells",
+    "start_k": 300,
+    "first_target_k": 4,
+    "horizon_h": 36,
+    "fixture_mass_kg": 0.972,
+    "heater_max_w": 30,
+    "command_period_s": 2,
+    "command_max_change_w": 4,
+    "observation_period_s": 0.4,
+    "window_lengths_s": [
+      6,
+      12,
+      24
+    ],
+    "primary_window_s": 12,
+    "measurement_and_truth": "Publicobservations+theta_hat only; truewindowintegrals andmidpointinstantQprivate; observedtemperatureX andtruecoordinatebothsaved",
+    "local_true_parameter_domain": {
+      "Gc_factor": "loguniform[2/3,1.5]",
+      "A1_factor": "uniform[.75,1.25]",
+      "A2_factor": "uniform[.75,1.25]",
+      "H1_factor": "uniform[.9,1.1]",
+      "H2_factor": "uniform[.9,1.1]",
+      "Hf_factor": "uniform[.9,1.1]",
+      "Af_m2": "uniform[0,1.09e-4]"
+    },
+    "nuisance_distribution": "Conditionalsyntheticbenchmark,notrealphysicalprior. Independentphysicalcoordinates; explicitcommon/individualsensorbias anddrift. iidnewtheta+noiseforeachfinalcase",
+    "target_classes_w": [
+      1.5,
+      2.0,
+      2.5
+    ],
+    "reference": {
+      "T1_k": 60,
+      "T2_k": 4,
+      "cooling_definition": "Q2 relativebackground;anchor mustbe inside originalsupport beforequalification"
+    },
+    "shape_A": "Q2=(classW/Q2ref(60,4))*Q2ref(T1,T2),Q1unchanged; syntheticcontrolledfamily",
+    "shape_B": "Q2A*exp(beta_w*tanh(log(T2/4)/log10)+beta_c*tanh((T1-60)/40));Q1=g1Q1ref. beta_w~U[-ln1.3,ln1.3],beta_c~U[-ln1.15,ln1.15],g1~logU[.85,1.15]. Requiresphysical/numericalqualification,notrealheadmap",
+    "memory_models": {
+      "M0": "currenteffectiveheatstorage",
+      "M1": "10%additionalcoldstorage at hidden node,exchange10s"
+    },
+    "numerical": "samebase/refined currentN2 solver/tablequalification:0.1mK,0.5mW,2s. Same criteria onbothmachines. Never lowerprecision toincreasecount",
+    "success": {
+      "status": "proposedengineeringcontract,ownerapprovalbeforetuning",
+      "local_tolerance": "max(.20W,.05abs(Qtrue_mid))",
+      "strict_005w": "secondarydiagnostic,notprimaryguarantee",
+      "reporting_ranges_k": [
+        [
+          150,
+          300
+        ],
+        [
+          50,
+          150
+        ],
+        [
+          30,
+          50
+        ],
+        [
+          20,
+          30
+        ],
+        [
+          10,
+          20
+        ],
+        [
+          6,
+          10
+        ],
+        [
+          4.2,
+          6
+        ],
+        [
+          4,
+          4.2
+        ]
+      ],
+      "per_range": ">=95%firstpassagevalidKmeasure within tolerance,maxerror<=2*tolerance; no oraclewindowselection",
+      "resolution_knot_T_k": [
+        300,
+        150,
+        50,
+        30,
+        20,
+        10,
+        6,
+        4.2,
+        4
+      ],
+      "resolution_delta_k": [
+        2,
+        2,
+        1,
+        0.5,
+        0.25,
+        0.15,
+        0.15,
+        0.1,
+        0.1
+      ],
+      "resolution": "linearlogT tolerancefunction;P95 actualT2span<=delta,P95 coordinateerror<=delta/4",
+      "gaps": "startgap<=1K; extraunestimatedtemperature<=.1K,below30K<=.05K; separatepermanentgaps",
+      "time4_h": 12,
+      "physical_plateau_h": 14,
+      "full_plateau_h": 36,
+      "power": "same30W/4Wpertick; violationsandnonrecoverednumericsfail",
+      "success_unit": "wholecaseconjunction; oneBernoulliperfulltrajectory,notperwindow"
+    },
+    "usefulness": {
+      "primary_comparator": "best simplereligiblemethod frozenbeforetransfer",
+      "rule": "Aqualitypasses AND (Bscientificfailure OR timebranch OR accuracybranch);tiescountasnonwins",
+      "timebranch": "time4A<=.8B,allzoneP95normalizederrors<=B+.05,physicaltimeA<=1.1B,energyto4A<=1.1B",
+      "accuracybranch": "worstzoneP95normalizederrorA<=.8B,nozoneincreases>.05,time4/physicaltime/energyA<=1.1B",
+      "zeroBenergy": "relativeenergybound isliteral,no posthocpositiveallowance"
+    },
+    "final_rules": "oneprimaryalgorithmA andonecomparatorB frozenbeforetransfer; alltestIIDcaseslocked; no re-tuning,success-peeking,or posthocwinner amongsecondaryarms",
+    "missing": "horizon/map/domain/solverfailure=scientificfailure. Infrastructureinterruption replayssameID;unresolvedrecordsblockcompleteverdict",
+    "data": "rawT/UI,commands,states,truthintegrals,all6/12/24s windowsorsignature-verifiedlosslessreplay; preservebadwindows andalltemperatures; no preview-onlyarchive",
+    "no_gpu_assumption": "CurrentSciPyRadau path isCPU. GPUrewrite isnewnumericalbackend requiringindependentFP64/oracle/convergencequalification",
+    "current_snapshot": "15Nov2026~02:08MSK; resourcecosts fromoriginalserver,notbenchmarkof9900X andnotcurrentfreecapacity"
+  },
+  "plans": {
+    "serv2": {
+      "trajectory_max": 99536,
+      "pre_final": 7376,
+      "final": 92160,
+      "phases": [
+        {
+          "phase": "S0",
+          "purpose": "Numerical,causal,map,andexportqualification",
+          "arms": 4,
+          "regimes": 6,
+          "physical_cases": 1,
+          "observation_seeds": 1,
+          "numerical_modes": 2,
+          "trajectories": 48,
+          "cumulative_trajectories": 48
+        },
+        {
+          "phase": "S1",
+          "purpose": "Saturation192 +tail96 +control112 +numeric16",
+          "arms": null,
+          "regimes": null,
+          "physical_cases": null,
+          "observation_seeds": null,
+          "numerical_modes": null,
+          "trajectories": 416,
+          "cumulative_trajectories": 464
+        },
+        {
+          "phase": "S2",
+          "purpose": "2W-onlytuning:4fixed +4PI +4observer",
+          "arms": 12,
+          "regimes": 4,
+          "physical_cases": 32,
+          "observation_seeds": 2,
+          "numerical_modes": 1,
+          "trajectories": 3072,
+          "cumulative_trajectories": 3536
+        },
+        {
+          "phase": "S3",
+          "purpose": "Frozen transfer diagnostic atall12regimes",
+          "arms": 6,
+          "regimes": 12,
+          "physical_cases": 16,
+          "observation_seeds": 2,
+          "numerical_modes": 1,
+          "trajectories": 2304,
+          "cumulative_trajectories": 5840
+        },
+        {
+          "phase": "S4",
+          "purpose": "Deterministic physical/structural stress",
+          "arms": 6,
+          "regimes": 12,
+          "physical_cases": 16,
+          "observation_seeds": 1,
+          "numerical_modes": 1,
+          "trajectories": 1152,
+          "cumulative_trajectories": 6992
+        },
+        {
+          "phase": "S5",
+          "purpose": "96cases,fixedpower/closedloop,base/refined",
+          "arms": 1,
+          "regimes": 96,
+          "physical_cases": 2,
+          "observation_seeds": 1,
+          "numerical_modes": 2,
+          "trajectories": 384,
+          "cumulative_trajectories": 7376
+        },
+        {
+          "phase": "S6",
+          "purpose": "Closed final comparison",
+          "arms": 6,
+          "regimes": 12,
+          "physical_cases": 1280,
+          "observation_seeds": 1,
+          "numerical_modes": 1,
+          "trajectories": 92160,
+          "cumulative_trajectories": 99536
+        }
+      ],
+      "statistics": {
+        "regimes": 12,
+        "independent_cases_per_regime": 1280,
+        "reliability_target": 0.95,
+        "familywise_alpha": 0.05,
+        "alpha_reliability": 0.025,
+        "alpha_utility": 0.025,
+        "alpha_per_claim": 0.0020833333333333333,
+        "maximum_failures_per_regime": 42,
+        "minimum_useful_wins_per_regime": 692,
+        "confidence_lower_at_fail_boundary": 0.9502794872296663,
+        "confidence_lower_one_extra_failure": 0.9493412294506304,
+        "winprob_lower_at_boundary": 0.5002103537534728,
+        "per_regime_power_if_true98pct": 0.9990770435390067,
+        "joint_regime_power_lower_if_true98pct": 0.9889245224680807,
+        "joint_regime_power_lower_if_true99pct": 0.999999999779944,
+        "per_regime_utility_power_if_true60pct": 0.999992743340422,
+        "joint_utility_power_lower_if_true60pct": 0.9999129200850638,
+        "meaning": "Exact one-sided Clopper-Pearson bounds withBonferroni overK reliability andK utilityclaims; oneprimaryA andoneB frozenbeforetest; iidcompletecase withinregime,pairedarms",
+        "power_assumptions": "98% qualitysuccess and60% usefulwins are planningalternatives,not estimatesfrompilot",
+        "no_claim": "No real-hardware probability without validatedphysicaldistribution; no forallcontinuousbox guarantee"
+      },
+      "primary_shape_families": [
+        "A",
+        "B"
+      ],
+      "regime_count": 12,
+      "final_compared_algorithms": 6,
+      "S2_arms": [
+        "F",
+        "T24",
+        "VTN_fixed",
+        "Pcal",
+        "PI_k.5_tau10",
+        "PI_k.5_tau20",
+        "PI_k1_tau10",
+        "PI_k1_tau20",
+        "ObsPI_k.5_tau10",
+        "ObsPI_k.5_tau20",
+        "ObsPI_k1_tau10",
+        "ObsPI_k1_tau20"
+      ],
+      "final_arms": [
+        "F",
+        "T24",
+        "VTN_fixed",
+        "Pcal",
+        "PI_selected",
+        "ObserverPI_selected"
+      ],
+      "resources": {
+        "workers": "admittedbymeasuredRSS/RAM/IO;64->128->256ifactualthroughputimproves",
+        "numerical_threads": 1,
+        "disk_reserve_gib": 30,
+        "benchmark_required": true
+      },
+      "training": "2Wonly,bothmaps+bothmemory;32spacefillingphysicsx2seed. Mapqualification doesnot tunecontroller onextremecapacities",
+      "S1_parts": {
+        "saturation": 192,
+        "tail": 96,
+        "adaptation": 112,
+        "numeric": 16
+      }
+    },
+    "omarchy": {
+      "trajectory_max": 12048,
+      "pre_final": 1296,
+      "final": 10752,
+      "phases": [
+        {
+          "phase": "L0",
+          "purpose": "2Wnominal/hardphysics,M0/M1,3controls,base/refined",
+          "arms": 3,
+          "regimes": 2,
+          "physical_cases": 2,
+          "observation_seeds": 1,
+          "numerical_modes": 2,
+          "trajectories": 24,
+          "cumulative_trajectories": 24
+        },
+        {
+          "phase": "L1",
+          "purpose": "10causalvariants,3physics,2models,2seeds",
+          "arms": 10,
+          "regimes": 2,
+          "physical_cases": 3,
+          "observation_seeds": 2,
+          "numerical_modes": 1,
+          "trajectories": 120,
+          "cumulative_trajectories": 144
+        },
+        {
+          "phase": "L2",
+          "purpose": "2WshapeA:8controls/gainoptions,12physics,M0/M1",
+          "arms": 8,
+          "regimes": 2,
+          "physical_cases": 12,
+          "observation_seeds": 2,
+          "numerical_modes": 1,
+          "trajectories": 384,
+          "cumulative_trajectories": 528
+        },
+        {
+          "phase": "L3",
+          "purpose": "FrozenA,B,reference across3capacities andM0/M1",
+          "arms": 3,
+          "regimes": 6,
+          "physical_cases": 8,
+          "observation_seeds": 2,
+          "numerical_modes": 1,
+          "trajectories": 288,
+          "cumulative_trajectories": 816
+        },
+        {
+          "phase": "L4",
+          "purpose": "ShapeB deterministic stress,4controls,3capacities,M0/M1",
+          "arms": 4,
+          "regimes": 6,
+          "physical_cases": 16,
+          "observation_seeds": 1,
+          "numerical_modes": 1,
+          "trajectories": 384,
+          "cumulative_trajectories": 1200
+        },
+        {
+          "phase": "L5",
+          "purpose": "24cases,fixedpower/closedloop,base/refined",
+          "arms": 1,
+          "regimes": 24,
+          "physical_cases": 2,
+          "observation_seeds": 1,
+          "numerical_modes": 2,
+          "trajectories": 96,
+          "cumulative_trajectories": 1296
+        },
+        {
+          "phase": "L6",
+          "purpose": "ClosedA/B only,shapeA,3capacities,M0/M1",
+          "arms": 2,
+          "regimes": 6,
+          "physical_cases": 896,
+          "observation_seeds": 1,
+          "numerical_modes": 1,
+          "trajectories": 10752,
+          "cumulative_trajectories": 12048
+        }
+      ],
+      "statistics": {
+        "regimes": 6,
+        "independent_cases_per_regime": 896,
+        "reliability_target": 0.95,
+        "familywise_alpha": 0.05,
+        "alpha_reliability": 0.025,
+        "alpha_utility": 0.025,
+        "alpha_per_claim": 0.004166666666666667,
+        "maximum_failures_per_regime": 28,
+        "minimum_useful_wins_per_regime": 488,
+        "confidence_lower_at_fail_boundary": 0.950052512681022,
+        "confidence_lower_one_extra_failure": 0.9486855698723908,
+        "winprob_lower_at_boundary": 0.5000403665546047,
+        "per_regime_power_if_true98pct": 0.9909172618303733,
+        "joint_regime_power_lower_if_true98pct": 0.9455035709822399,
+        "joint_regime_power_lower_if_true99pct": 0.9999995898439835,
+        "per_regime_utility_power_if_true60pct": 0.9996580367437593,
+        "joint_utility_power_lower_if_true60pct": 0.9979482204625558,
+        "meaning": "Exact one-sided Clopper-Pearson bounds withBonferroni overK reliability andK utilityclaims; oneprimaryA andoneB frozenbeforetest; iidcompletecase withinregime,pairedarms",
+        "power_assumptions": "98% qualitysuccess and60% usefulwins are planningalternatives,not estimatesfrompilot",
+        "no_claim": "No real-hardware probability without validatedphysicaldistribution; no forallcontinuousbox guarantee"
+      },
+      "primary_shape_families": [
+        "A"
+      ],
+      "stress_only_shape_families": [
+        "B"
+      ],
+      "regime_count": 6,
+      "final_compared_algorithms": 2,
+      "hardware_user": {
+        "cpu": "Ryzen9 9900X",
+        "ram": "64GB DDR5",
+        "gpu": "RTX5070Ti",
+        "os": "LinuxOmarchy"
+      },
+      "cpu_official": {
+        "physical_cores": 12,
+        "logical_threads": 24,
+        "url": "https://www.amd.com/en/products/processors/desktops/ryzen/9000-series/amd-ryzen-9-9900x.html"
+      },
+      "resources": {
+        "initial_workers": 8,
+        "default_target_workers": 10,
+        "maximum_workers_after_benchmark": 12,
+        "numerical_threads": 1,
+        "os_reserve_gib": 16,
+        "worker_memory_budget_gib": 42,
+        "disk_reserve_gib": 30,
+        "process_admission": "min(cpuworkerlimit,floor(min(42GiB,MemAvailable-16GiB)/(1.3*maxobservedworkerRSS)))",
+        "gpu_required": false,
+        "free_disk_unknown": true
+      },
+      "L0": "F,U1,prototypeObserver; nominal/hardphysics; M0/M1; two numerics;2WshapeA",
+      "L1_arms": [
+        "T24",
+        "U1",
+        "F174",
+        "U1_G2_150_50",
+        "U1_deliveredenergy30",
+        "F174_deliveredenergy30",
+        "U1_cap60",
+        "F174_cap60",
+        "U1_post4off",
+        "F174_post4off"
+      ],
+      "L1_physics": [
+        {
+          "Gc": 1,
+          "A1": 1,
+          "A2": 1
+        },
+        {
+          "Gc": 0.6666666666666666,
+          "A1": 1,
+          "A2": 1
+        },
+        {
+          "Gc": 1,
+          "A1": 1,
+          "A2": 1.25
+        }
+      ],
+      "L2_arms": [
+        "T24",
+        "U1",
+        "F174",
+        "Pcal_from_training_VTN",
+        "PI_k.5_tau20",
+        "PI_k1_tau20",
+        "ObsPI_k.5_tau20",
+        "ObsPI_k1_tau20"
+      ],
+      "L2_scope": "2WshapeA,M0/M1,12spacefillingphysics,2noise seeds",
+      "L3": "A,B,referenceVTN; ifduplicate chooseFthenT24;threeuniquealgorithms;shapeA3capacitiesM0M1,8newphysics,2seeds",
+      "L4": "A,B,F,VTNreference; ifduplicate useT24thenPcal; fouruniquealgorithms. shapeB3capacitiesM0M1,16namedstresses,one seed",
+      "L5": "4trainingcases ineach6capacity/memoryregimes:2shapeA,2shapeB; fixedpowerandclosedloop,base/refined=>96",
+      "final_design": "A/Bfrozen2Wtraining;896independentphysical+noise cases per6shapeAregimes,not64casesx14seeds",
+      "claim_limit": "No population reliability claim overmapshapeB; ifBstressesfail fulluniversalitynotestablished even ifL6passes"
+    }
+  },
+  "measured_archive_resources": {
+    "MECHANISM_N": {
+      "n": 102,
+      "outcomes": {
+        "steady": {
+          "n": 100,
+          "mean_cpu_s": 84.22118744888999,
+          "median_cpu_s": 93.2672748265,
+          "mean_export_bytes": 55961092.41
+        },
+        "horizon": {
+          "n": 2,
+          "mean_cpu_s": 260.3999630585,
+          "median_cpu_s": 260.3999630585,
+          "mean_export_bytes": 142932167.5
+        }
+      },
+      "cpu_s": {
+        "mean": 87.67567324515687,
+        "p50": 93.76281163600001,
+        "p90": 107.4450587948,
+        "max": 261.214386824,
+        "sum": 8942.918671006
+      },
+      "wall_s": {
+        "mean": 87.68212617305564,
+        "p50": 93.77003353927284,
+        "p90": 107.45162235908211,
+        "max": 261.2385750003159,
+        "sum": 8943.576869651675
+      },
+      "peak_rss_bytes": {
+        "mean": 399997450.0392157,
+        "p50": 406726656.0,
+        "p90": 437933260.8,
+        "max": 610136064.0,
+        "sum": 40799739904.0
+      },
+      "export_bytes": {
+        "mean": 57666407.60784314,
+        "p50": 59399036.0,
+        "p90": 77505848.2,
+        "max": 142934178.0,
+        "sum": 5881973576.0
+      }
+    },
+    "MECHANISM_X": {
+      "n": 1428,
+      "outcomes": {
+        "steady": {
+          "n": 1400,
+          "mean_cpu_s": 132.54996804548426,
+          "median_cpu_s": 151.44969371449997,
+          "mean_export_bytes": 55993772.56714286
+        },
+        "horizon": {
+          "n": 28,
+          "mean_cpu_s": 434.03656494174993,
+          "median_cpu_s": 470.7986342345,
+          "mean_export_bytes": 142940531.2857143
+        }
+      },
+      "cpu_s": {
+        "mean": 138.46146994541107,
+        "p50": 152.00306063050002,
+        "p90": 167.94695181350002,
+        "max": 499.88068938900005,
+        "sum": 197722.979082047
+      },
+      "wall_s": {
+        "mean": 163.49135758214257,
+        "p50": 164.11298937443644,
+        "p90": 226.9882099771872,
+        "max": 697.9059081394225,
+        "sum": 233465.6586272996
+      },
+      "peak_rss_bytes": {
+        "mean": 453998276.4817927,
+        "p50": 461299712.0,
+        "p90": 499666944.0,
+        "max": 614346752.0,
+        "sum": 648309538816.0
+      },
+      "export_bytes": {
+        "mean": 57698610.97338936,
+        "p50": 59028819.5,
+        "p90": 77839266.8,
+        "max": 143051347.0,
+        "sum": 82393616470.0
+      }
+    },
+    "N1_SCREEN": {
+      "n": 8580,
+      "outcomes": {
+        "steady": {
+          "n": 3922,
+          "mean_cpu_s": 243.00725351376977,
+          "median_cpu_s": 195.55963591949967,
+          "mean_export_bytes": 13072809.044620091
+        },
+        "horizon": {
+          "n": 4658,
+          "mean_cpu_s": 609.8068070588649,
+          "median_cpu_s": 579.3880065329995,
+          "mean_export_bytes": 30198001.571275227
+        }
+      },
+      "cpu_s": {
+        "mean": 442.1392255898832,
+        "p50": 464.7382171734996,
+        "p90": 694.3058850744998,
+        "max": 2584.572658615,
+        "sum": 3793554.555561198
+      },
+      "wall_s": {
+        "mean": 495.26520859795687,
+        "p50": 506.73980862647295,
+        "p90": 791.6132174447179,
+        "max": 3165.3158242758363,
+        "sum": 4249375.48977047
+      },
+      "peak_rss_bytes": {
+        "mean": 726592654.739394,
+        "p50": 720175104.0,
+        "p90": 877416448.0,
+        "max": 1112870912.0,
+        "sum": 6234164977664.0
+      },
+      "export_bytes": {
+        "mean": 22369912.4,
+        "p50": 29294127.0,
+        "p90": 30825596.8,
+        "max": 31460002.0,
+        "sum": 191933848392.0
+      }
+    },
+    "N2": {
+      "n": 2520,
+      "outcomes": {
+        "steady": {
+          "n": 1833,
+          "mean_cpu_s": 637.6564041097485,
+          "median_cpu_s": 475.909833162,
+          "mean_export_bytes": 26963056.07910529
+        },
+        "horizon": {
+          "n": 687,
+          "mean_cpu_s": 2209.4589117849478,
+          "median_cpu_s": 2145.028801017,
+          "mean_export_bytes": 94113907.19068414
+        }
+      },
+      "cpu_s": {
+        "mean": 1066.1597067973921,
+        "p50": 825.0895069690002,
+        "p90": 2230.0387531725996,
+        "max": 5837.390518177,
+        "sum": 2686722.461129428
+      },
+      "wall_s": {
+        "mean": 1181.5624818564288,
+        "p50": 924.2827463475987,
+        "p90": 2474.8769030865283,
+        "max": 6827.016026603058,
+        "sum": 2977537.454278201
+      },
+      "peak_rss_bytes": {
+        "mean": 1797406720.0,
+        "p50": 1797406720.0,
+        "p90": 1797406720.0,
+        "max": 1797406720.0,
+        "sum": 4529464934400.0
+      },
+      "export_bytes": {
+        "mean": 45269657.15595238,
+        "p50": 31784135.0,
+        "p90": 99592726.7,
+        "max": 104735524.0,
+        "sum": 114079536033.0
+      }
+    }
+  },
+  "cost_scenarios": [
+    {
+      "plan": "serv2",
+      "workers": 64,
+      "reference_cpu_s_per_run": 120.0,
+      "baseline": "hypothetical",
+      "full_ideal_hours": 51.84166666666667,
+      "first_two_phases_ideal_hours": 0.24166666666666667,
+      "pre_final_ideal_hours": 3.841666666666667
+    },
+    {
+      "plan": "serv2",
+      "workers": 64,
+      "reference_cpu_s_per_run": 600.0,
+      "baseline": "hypothetical",
+      "full_ideal_hours": 259.2083333333333,
+      "first_two_phases_ideal_hours": 1.2083333333333333,
+      "pre_final_ideal_hours": 19.208333333333332
+    },
+    {
+      "plan": "serv2",
+      "workers": 64,
+      "reference_cpu_s_per_run": 1066.1597067973921,
+      "baseline": "archivedN2mean",
+      "full_ideal_hours": 460.5958011101789,
+      "first_two_phases_ideal_hours": 2.1471271873003035,
+      "pre_final_ideal_hours": 34.131918391222065
+    },
+    {
+      "plan": "serv2",
+      "workers": 128,
+      "reference_cpu_s_per_run": 120.0,
+      "baseline": "hypothetical",
+      "full_ideal_hours": 25.920833333333334,
+      "first_two_phases_ideal_hours": 0.12083333333333333,
+      "pre_final_ideal_hours": 1.9208333333333334
+    },
+    {
+      "plan": "serv2",
+      "workers": 128,
+      "reference_cpu_s_per_run": 600.0,
+      "baseline": "hypothetical",
+      "full_ideal_hours": 129.60416666666666,
+      "first_two_phases_ideal_hours": 0.6041666666666666,
+      "pre_final_ideal_hours": 9.604166666666666
+    },
+    {
+      "plan": "serv2",
+      "workers": 128,
+      "reference_cpu_s_per_run": 1066.1597067973921,
+      "baseline": "archivedN2mean",
+      "full_ideal_hours": 230.29790055508946,
+      "first_two_phases_ideal_hours": 1.0735635936501517,
+      "pre_final_ideal_hours": 17.065959195611033
+    },
+    {
+      "plan": "serv2",
+      "workers": 256,
+      "reference_cpu_s_per_run": 120.0,
+      "baseline": "hypothetical",
+      "full_ideal_hours": 12.960416666666667,
+      "first_two_phases_ideal_hours": 0.06041666666666667,
+      "pre_final_ideal_hours": 0.9604166666666667
+    },
+    {
+      "plan": "serv2",
+      "workers": 256,
+      "reference_cpu_s_per_run": 600.0,
+      "baseline": "hypothetical",
+      "full_ideal_hours": 64.80208333333333,
+      "first_two_phases_ideal_hours": 0.3020833333333333,
+      "pre_final_ideal_hours": 4.802083333333333
+    },
+    {
+      "plan": "serv2",
+      "workers": 256,
+      "reference_cpu_s_per_run": 1066.1597067973921,
+      "baseline": "archivedN2mean",
+      "full_ideal_hours": 115.14895027754473,
+      "first_two_phases_ideal_hours": 0.5367817968250759,
+      "pre_final_ideal_hours": 8.532979597805516
+    },
+    {
+      "plan": "omarchy",
+      "workers": 8,
+      "reference_cpu_s_per_run": 120.0,
+      "baseline": "hypothetical",
+      "full_ideal_hours": 50.2,
+      "first_two_phases_ideal_hours": 0.6,
+      "pre_final_ideal_hours": 5.4
+    },
+    {
+      "plan": "omarchy",
+      "workers": 8,
+      "reference_cpu_s_per_run": 600.0,
+      "baseline": "hypothetical",
+      "full_ideal_hours": 251.0,
+      "first_two_phases_ideal_hours": 3.0,
+      "pre_final_ideal_hours": 27.0
+    },
+    {
+      "plan": "omarchy",
+      "workers": 8,
+      "reference_cpu_s_per_run": 1066.1597067973921,
+      "baseline": "archivedN2mean",
+      "full_ideal_hours": 446.0101440102424,
+      "first_two_phases_ideal_hours": 5.330798533986961,
+      "pre_final_ideal_hours": 47.97718680588264
+    },
+    {
+      "plan": "omarchy",
+      "workers": 10,
+      "reference_cpu_s_per_run": 120.0,
+      "baseline": "hypothetical",
+      "full_ideal_hours": 40.16,
+      "first_two_phases_ideal_hours": 0.48,
+      "pre_final_ideal_hours": 4.32
+    },
+    {
+      "plan": "omarchy",
+      "workers": 10,
+      "reference_cpu_s_per_run": 600.0,
+      "baseline": "hypothetical",
+      "full_ideal_hours": 200.8,
+      "first_two_phases_ideal_hours": 2.4,
+      "pre_final_ideal_hours": 21.6
+    },
+    {
+      "plan": "omarchy",
+      "workers": 10,
+      "reference_cpu_s_per_run": 1066.1597067973921,
+      "baseline": "archivedN2mean",
+      "full_ideal_hours": 356.8081152081939,
+      "first_two_phases_ideal_hours": 4.264638827189569,
+      "pre_final_ideal_hours": 38.38174944470612
+    },
+    {
+      "plan": "omarchy",
+      "workers": 12,
+      "reference_cpu_s_per_run": 120.0,
+      "baseline": "hypothetical",
+      "full_ideal_hours": 33.46666666666667,
+      "first_two_phases_ideal_hours": 0.4,
+      "pre_final_ideal_hours": 3.6
+    },
+    {
+      "plan": "omarchy",
+      "workers": 12,
+      "reference_cpu_s_per_run": 600.0,
+      "baseline": "hypothetical",
+      "full_ideal_hours": 167.33333333333334,
+      "first_two_phases_ideal_hours": 2.0,
+      "pre_final_ideal_hours": 18.0
+    },
+    {
+      "plan": "omarchy",
+      "workers": 12,
+      "reference_cpu_s_per_run": 1066.1597067973921,
+      "baseline": "archivedN2mean",
+      "full_ideal_hours": 297.3400960068283,
+      "first_two_phases_ideal_hours": 3.5538656893246405,
+      "pre_final_ideal_hours": 31.984791203921763
+    }
+  ],
+  "storage_scenarios": [
+    {
+      "plan": "serv2",
+      "assumed_MiB_per_run": 40.0,
+      "raw_TiB": 3.7969970703125,
+      "with30pct_workspace_TiB": 4.93609619140625,
+      "not_a_measured_prediction": true
+    },
+    {
+      "plan": "serv2",
+      "assumed_MiB_per_run": 100.0,
+      "raw_TiB": 9.49249267578125,
+      "with30pct_workspace_TiB": 12.340240478515625,
+      "not_a_measured_prediction": true
+    },
+    {
+      "plan": "omarchy",
+      "assumed_MiB_per_run": 40.0,
+      "raw_TiB": 0.4595947265625,
+      "with30pct_workspace_TiB": 0.59747314453125,
+      "not_a_measured_prediction": true
+    },
+    {
+      "plan": "omarchy",
+      "assumed_MiB_per_run": 100.0,
+      "raw_TiB": 1.14898681640625,
+      "with30pct_workspace_TiB": 1.493682861328125,
+      "not_a_measured_prediction": true
+    }
+  ],
+  "wall_time_model": "T=N*meanCPUreference/(workers*hardware_speed_ratio*effective_utilization);speedratio/utilization unmeasuredhere. Usepreflightperlaw/durationstrata",
+  "experiment_policy": "Chooseoneplan beforeclosedtest. IfPCfrozenversion subsequently testedonserver,never retrainusingPCtest; disjointfinalcases,predeclaredfamilycorrection. SafestmaxconfirmationusesfreshnewFINAL",
+  "retention": "Previousraw preserved; derivatives discardedonlyafter byte-exactor declarednumericallyverified recovery; immutableoriginalseals never silentlyreplaced",
+  "source_sha256": {
+    "published-snapshot.json.gz": "ef7c102216bc1289706c8f422f9e83d018cd5c09aa538c4a768b55fee6ba7845",
+    "build_confirmation_plan.py": "40434212b3c6d993323613f603acfed7076abc4cc38fc4546a97e84c0351a27d"
+  },
+  "script_sha256": "ad582c9e0d80e0896da80ed7f32b694eb01ac0f2973ac8f01a0267601926ce6c",
+  "phase_sha256": {
+    "serv2-max-phases.csv": "ddd377c0b9246384581163b72c2c4734ec4de0e1e3d994f0aa9b8000ad6ca64a",
+    "omarchy-pc-phases.csv": "932f1ba675e9978adc80fa78755469de0e80777095472d18b692cba7aa34142e"
+  }
+}

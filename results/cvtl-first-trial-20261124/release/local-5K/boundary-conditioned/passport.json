@@ -1,0 +1,19 @@
+{
+ "kind": "public_normalized_synthetic",
+ "qc_fields_present": false,
+ "method": "boundary-conditioned (T2 input, Tf likelihood)",
+ "designs": [
+  "U1",
+  "U4"
+ ],
+ "horizon_s": 60.0,
+ "profile": "test_only",
+ "environment_branch": "historical_dry_synthetic",
+ "units": {
+  "t": "s",
+  "T": "K",
+  "P": "W",
+  "q_c": "W"
+ },
+ "not_for": "real-data accuracy, coverage, field or 300 K extrapolation, copper-conductivity identifiability"
+}

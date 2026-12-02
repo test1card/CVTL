@@ -1,0 +1,37 @@
+<GraceChangePlan graceVersion="4.0" status="approved">
+  <C-CVTL-VTN-STATIONARITY-CONTINUATION>
+    <IntentSummary>Продлить horizon от сохранённой отметки. Сверить историю на стыке. Показывать полное модельное время и накопленное покрытие Q2.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>M-CVTL-ANALYSIS</Value><Value>V-M-CVTL-ANALYSIS</Value><Value>tools/virtual_experiment/coupled_cooldown/protocol_pilot.py</Value><Value>tools/virtual_experiment/coupled_cooldown/run_weekend_expansion.py</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/coupled_cooldown/vtn_continuation_engine.py</Value><Value>tools/virtual_experiment/coupled_cooldown/run_stationarity_continuation.py</Value><Value>docs/VIRTUAL_EXPERIMENT_STATIONARITY_CONTINUATION.md</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/coupled_cooldown/vtn_continuation_engine.py</Value><Value>tools/virtual_experiment/coupled_cooldown/run_stationarity_continuation.py</Value><Value>docs/VIRTUAL_EXPERIMENT_STATIONARITY_CONTINUATION.md</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/coupled_cooldown/vtn_continuation_engine.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/run_stationarity_continuation.py</File>
+      <File>docs/VIRTUAL_EXPERIMENT_STATIONARITY_CONTINUATION.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001><Title>Стык динамики и калориметрии</Title><DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Восстановить узловые энтальпии и накопленные потоки из сохранённого плотного или компактного эталона на точном тике за 600 с до исходной остановки. Воспроизвести окно по исходным наблюдениям и записанным командам. Сверить команды, конечные температуры и интегралы в численном допуске. Продолжить со старой моделью, теми же абсолютными часами, наблюдениями, независимыми потоками ошибок и состоянием ограничения подачи. Новые отрезки по 12 модельных ч допускают возобновление. Стационар проверять прежним общим окном для всех активных узлов. Показать непрерывный и разрезанный контроль с проверкой теплового состояния, наблюдений и критерия стационара.</Criterion>
+          <Criterion>Для Q2 в исходной опоре на 30–4 К сохранить подтверждённые и ложные первые заявки из исходных cells.csv. Обрабатывать ещё не заявленные ячейки по кандидатам с фактической доставкой после старой остановки. Взять 24 с перекрытия и запас для соседних наблюдений. Проверить истинное окно на плотном эталоне, применить прежние правила допуска и порядка. Проверить на синтетическом контроле стыка и тесте ложной заявки, что подтверждённое покрытие не уменьшается и одна ячейка не засчитывается дважды.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/run_stationarity_continuation.py --self-test --calibration CALIBRATION_JSON</Command></Verification>
+      </T-001>
+      <T-002><Title>Очередь и общий график</Title><DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Серв2. Дождаться окончания исходных 500 и 1800, сверить SHA манифестов, учесть отдельные ошибки исполнения и дождаться завершения процессов. Зафиксировать все записи horizon из обеих очередей. Использовать отдельный каталог, файловую блокировку, проверяемые отрезки, атомарные JSON статуса, один поток на задачу, до 128 процессов. Сохранить резерв 48 ГиБ памяти и 30 ГиБ места. Резерв на одну задачу увеличить до 4 ГиБ памяти. Сохранить результаты исходных очередей. Возобновление проверяет хэши и пропускает уже подтверждённые отрезки. Считать раундами 24, 36, 48 и далее через 12 модельных ч. После каждого раунда все оставшиеся horizon автоматически возвращаются в очередь. 48 ч — отчётная отметка. Продолжать до подтверждённого стационара, границы модели, сбоя решателя или остановки оператором. Ожидание ресурсов сохраняет контрольную точку. Хранить полные наблюдения, команды, интегралы и плотный хвост следующего стыка в последней подтверждённой контрольной точке. Более ранние выходные сводки и CSV сохранять. После проверки новой точки можно удалять только заменённые NPZ этого продолжения, сохраняя исходные очереди.</Criterion>
+          <Criterion>Один график для обеих очередей с временем от 300 К и числом подтверждённых ячеек из 34. Отмечать подтверждённый стационар и происхождение продолжённых точек. Для незавершённых время стационара неизвестно, разрешено отразить последний достигнутый момент отдельным знаком. Публиковать остаток после контрольной отметки и причины остановок.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest discover -s tools/virtual_experiment/coupled_cooldown</Command></Verification>
+      </T-002>
+    </ImplementationPlan>
+  </C-CVTL-VTN-STATIONARITY-CONTINUATION>
+</GraceChangePlan>

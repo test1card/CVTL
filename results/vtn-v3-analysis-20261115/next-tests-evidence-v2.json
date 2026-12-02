@@ -1,0 +1,507 @@
+{
+  "scope": "paired contrasts of already frozen32cases; no new server state read",
+  "pairs": [
+    {
+      "baseline": "F",
+      "variant": "U1-base",
+      "n_pairs": 32,
+      "n_lower_full_mae": 32,
+      "n_lower_cold_mae": 32,
+      "n_faster_to4": 0,
+      "delta_p10_p50_p90": {
+        "Q2_mae_w": [
+          -1.134073415714602,
+          -0.6105819771228651,
+          -0.11199941609704304
+        ],
+        "cold_mae_w": [
+          -1.1055369176548513,
+          -0.5630160376172166,
+          -0.37659692928062305
+        ],
+        "first4_h": [
+          4.300524779168816,
+          4.362097531727224,
+          4.423336960258706
+        ],
+        "physical_plateau_h": [
+          4.276666666666666,
+          4.34,
+          4.415
+        ],
+        "full_plateau_h": [
+          4.276666666666666,
+          4.34,
+          4.415
+        ],
+        "heater_kj": [
+          490.275274973457,
+          497.68833859148606,
+          508.3840374154292
+        ]
+      },
+      "cold_delta_by_physics": {
+        "N2-S000": [
+          -1.1309588677528064,
+          -1.1010231852261039,
+          -1.048453495410097
+        ],
+        "N2-S001": [
+          -0.43216570761320877,
+          -0.38185408769286805,
+          -0.35737772700759524
+        ],
+        "N2-S002": [
+          -0.46342779672603407,
+          -0.4347533834110495,
+          -0.3817283389364012
+        ],
+        "N2-S003": [
+          -0.7355649751478156,
+          -0.6866722177221314,
+          -0.6618915322482932
+        ]
+      }
+    },
+    {
+      "baseline": "T24",
+      "variant": "F174",
+      "n_pairs": 32,
+      "n_lower_full_mae": 32,
+      "n_lower_cold_mae": 32,
+      "n_faster_to4": 0,
+      "delta_p10_p50_p90": {
+        "Q2_mae_w": [
+          -0.21729551940809738,
+          -0.12636913323912155,
+          -0.052522087547725735
+        ],
+        "cold_mae_w": [
+          -0.18137720411978955,
+          -0.07482971105494668,
+          -0.03734529427725425
+        ],
+        "first4_h": [
+          0.6113855935135575,
+          0.9786352085500709,
+          1.0626743215937864
+        ],
+        "physical_plateau_h": [
+          0.5834999999999999,
+          0.9416666666666667,
+          1.0404444444444445
+        ],
+        "full_plateau_h": [
+          16.06738888888889,
+          16.498333333333335,
+          16.972222222222225
+        ],
+        "heater_kj": [
+          46.77727699651096,
+          80.44624186816219,
+          88.6303029175052
+        ]
+      },
+      "cold_delta_by_physics": {
+        "N2-S000": [
+          -0.18563013900889053,
+          -0.18126056771471938,
+          -0.18029784572159974
+        ],
+        "N2-S001": [
+          -0.09043567407432929,
+          -0.089221074667951,
+          -0.08593288815439086
+        ],
+        "N2-S002": [
+          -0.041533467035631044,
+          -0.03745414929863773,
+          -0.03654314260289686
+        ],
+        "N2-S003": [
+          -0.06394338991831139,
+          -0.06312873680738974,
+          -0.05961548994386351
+        ]
+      }
+    },
+    {
+      "baseline": "T24",
+      "variant": "U1-base",
+      "n_pairs": 32,
+      "n_lower_full_mae": 32,
+      "n_lower_cold_mae": 32,
+      "n_faster_to4": 0,
+      "delta_p10_p50_p90": {
+        "Q2_mae_w": [
+          -0.7495342746315893,
+          -0.37004021945848065,
+          -0.045364423596745695
+        ],
+        "cold_mae_w": [
+          -0.19289523280939797,
+          -0.08534176583763899,
+          -0.05163197476837727
+        ],
+        "first4_h": [
+          3.0296468158815135,
+          3.386913410712534,
+          3.4274779685475614
+        ],
+        "physical_plateau_h": [
+          3.0003333333333333,
+          3.339722222222222,
+          3.392611111111111
+        ],
+        "full_plateau_h": [
+          3.0003333333333333,
+          3.339722222222222,
+          3.392611111111111
+        ],
+        "heater_kj": [
+          377.932891990375,
+          406.56778702794315,
+          409.3427232693732
+        ]
+      },
+      "cold_delta_by_physics": {
+        "N2-S000": [
+          -0.1968817896462561,
+          -0.1928342640988841,
+          -0.19185329676519414
+        ],
+        "N2-S001": [
+          -0.08611657217435384,
+          -0.08474467839779487,
+          -0.07974373388859199
+        ],
+        "N2-S002": [
+          -0.057168180361234035,
+          -0.05177329137396662,
+          -0.05080603152735866
+        ],
+        "N2-S003": [
+          -0.0868381664093656,
+          -0.08600868479242532,
+          -0.08077368334018457
+        ]
+      }
+    },
+    {
+      "baseline": "U1-base",
+      "variant": "F174",
+      "n_pairs": 32,
+      "n_lower_full_mae": 6,
+      "n_lower_cold_mae": 8,
+      "n_faster_to4": 32,
+      "delta_p10_p50_p90": {
+        "Q2_mae_w": [
+          -0.007873489531266636,
+          0.24367108621935907,
+          0.5322387552234918
+        ],
+        "cold_mae_w": [
+          -0.004577030284775174,
+          0.012869605822320801,
+          0.02289316410959942
+        ],
+        "first4_h": [
+          -2.4548735734367195,
+          -2.391791747364681,
+          -2.3603428315652977
+        ],
+        "physical_plateau_h": [
+          -2.4482777777777778,
+          -2.384444444444444,
+          -2.347833333333334
+        ],
+        "full_plateau_h": [
+          12.91461111111111,
+          13.228333333333333,
+          13.596277777777779
+        ],
+        "heater_kj": [
+          -335.9264961783316,
+          -325.22893934652484,
+          -317.77389177659256
+        ]
+      },
+      "cold_delta_by_physics": {
+        "N2-S000": [
+          0.011263213047446834,
+          0.011578573634323644,
+          0.011733042320720314
+        ],
+        "N2-S001": [
+          -0.006185680056398063,
+          -0.004474082042838223,
+          -0.0043236558631053745
+        ],
+        "N2-S002": [
+          0.014008546934689012,
+          0.014415122159212049,
+          0.015634713325602994
+        ],
+        "N2-S003": [
+          0.021162065354893775,
+          0.022880921415756053,
+          0.022966976922198148
+        ]
+      }
+    },
+    {
+      "baseline": "F",
+      "variant": "R24-OLS24-K64",
+      "n_pairs": 32,
+      "n_lower_full_mae": 32,
+      "n_lower_cold_mae": 32,
+      "n_faster_to4": 0,
+      "delta_p10_p50_p90": {
+        "Q2_mae_w": [
+          -0.015947879153937326,
+          -0.008516360984653248,
+          -0.0021246094225180353
+        ],
+        "cold_mae_w": [
+          -0.10177421965454747,
+          -0.05409228368686281,
+          -0.013006077449296041
+        ],
+        "first4_h": [
+          0.013727450737177937,
+          0.014398270052865314,
+          0.016770731414380746
+        ],
+        "physical_plateau_h": [
+          0.01333333333333322,
+          0.01722222222222214,
+          0.018888888888888934
+        ],
+        "full_plateau_h": [
+          0.01333333333333322,
+          0.01722222222222214,
+          0.018888888888888934
+        ],
+        "heater_kj": [
+          0.5154920937467402,
+          0.5706680926283532,
+          0.6602367612654046
+        ]
+      },
+      "cold_delta_by_physics": {
+        "N2-S000": [
+          -0.10554953961027869,
+          -0.09738268469905864,
+          -0.08672690409699957
+        ],
+        "N2-S001": [
+          -0.021116630433184423,
+          -0.014710711011429622,
+          -0.009398301393033172
+        ],
+        "N2-S002": [
+          -0.05746210427306975,
+          -0.049910817925154144,
+          -0.04010401225260464
+        ],
+        "N2-S003": [
+          -0.06326818742686982,
+          -0.05626963132989482,
+          -0.0508768821506538
+        ]
+      }
+    }
+  ],
+  "controls": [
+    {
+      "law_id": "F",
+      "n": 32,
+      "n_steady": 32,
+      "n_target4": 32,
+      "median_energy_kj": 0.0,
+      "median_cold_mae_w": 0.7322456884646129,
+      "median_first4_h": 1.1431010558750452
+    },
+    {
+      "law_id": "T24",
+      "n": 32,
+      "n_steady": 32,
+      "n_target4": 32,
+      "median_energy_kj": 92.02504293888583,
+      "median_cold_mae_w": 0.26033481129562097,
+      "median_first4_h": 2.133940256036864
+    },
+    {
+      "law_id": "R06-OLS24-K32",
+      "n": 32,
+      "n_steady": 32,
+      "n_target4": 32,
+      "median_energy_kj": 0.3175776739585776,
+      "median_cold_mae_w": 0.7114842695763071,
+      "median_first4_h": 1.1508804268619282
+    },
+    {
+      "law_id": "R24-OLS24-K64",
+      "n": 32,
+      "n_steady": 32,
+      "n_target4": 32,
+      "median_energy_kj": 0.5706680926283532,
+      "median_cold_mae_w": 0.6968337606746089,
+      "median_first4_h": 1.157864130965344
+    },
+    {
+      "law_id": "U1-base",
+      "n": 32,
+      "n_steady": 32,
+      "n_target4": 32,
+      "median_energy_kj": 497.68833859148606,
+      "median_cold_mae_w": 0.13522077660281162,
+      "median_first4_h": 5.511429123461864
+    },
+    {
+      "law_id": "F174",
+      "n": 32,
+      "n_steady": 32,
+      "n_target4": 32,
+      "median_energy_kj": 172.4712867134285,
+      "median_cold_mae_w": 0.15048346063260504,
+      "median_first4_h": 3.112575464586935
+    },
+    {
+      "law_id": "F093",
+      "n": 32,
+      "n_steady": 0,
+      "n_target4": 32,
+      "median_energy_kj": 380.58030649928423,
+      "median_cold_mae_w": 0.14914964193142632,
+      "median_first4_h": 5.964792492492454
+    }
+  ],
+  "fixed_window_cold_storage_example": [
+    {
+      "run_id": "N-6201-U1-base-base",
+      "seed": 6201,
+      "scenario": "N",
+      "band": "6-4",
+      "mae_w": 0.038376989796491734,
+      "p95_abs_w": 0.09122366907386681,
+      "observed_span_p95_k": 0.12153932762273012,
+      "window_s": 12
+    },
+    {
+      "run_id": "N-6201-U1-C-cold-base",
+      "seed": 6201,
+      "scenario": "N",
+      "band": "6-4",
+      "mae_w": 0.04052410625029346,
+      "p95_abs_w": 0.09732449079177341,
+      "observed_span_p95_k": 0.03306984588270723,
+      "window_s": 12
+    }
+  ],
+  "interpretation": "matched-case whole-run summaries,not local same-temperature-window contrasts andnot population probabilities",
+  "next_test_design": {
+    "status": "proposal_not_authorized_or_run",
+    "stages": [
+      {
+        "id": "Saturation",
+        "laws": 4,
+        "variants": 3,
+        "physics": 4,
+        "models": 2,
+        "seeds": 2,
+        "new_trajectory_cap": 192
+      },
+      {
+        "id": "Tail",
+        "laws": 3,
+        "variants": 2,
+        "physics": 4,
+        "models": 2,
+        "seeds": 2,
+        "new_trajectory_cap": 96
+      },
+      {
+        "id": "AdaptiveControl",
+        "laws": 7,
+        "variants": 1,
+        "physics": 4,
+        "models": 2,
+        "seeds": 2,
+        "new_trajectory_cap": 112
+      },
+      {
+        "id": "Numerical",
+        "selected_cases": 8,
+        "settings": 2,
+        "new_trajectory_cap": 16
+      },
+      {
+        "id": "NewConfirmation",
+        "laws": 7,
+        "variants": 1,
+        "physics": 8,
+        "models": 2,
+        "seeds": 4,
+        "new_trajectory_cap": 448
+      }
+    ],
+    "total_max_new_trajectories": 864,
+    "training_physics": [
+      "S000",
+      "S001",
+      "S002",
+      "S003"
+    ],
+    "training_seeds": [
+      6301,
+      6302
+    ],
+    "structural_models": [
+      "M0",
+      "M1"
+    ],
+    "saturation_laws": [
+      "U1-base",
+      "U1-G2-150-50",
+      "F174",
+      "F093"
+    ],
+    "saturation_variants": [
+      "request_driven_virtual_energy_cap30",
+      "delivered_energy_tracking_cap30",
+      "request_driven_virtual_energy_cap60"
+    ],
+    "delivered_energy_tracking": "Use only timestamped observedUIenergy,maintainstateage and separately predictedunobservedtail. New virtual-state policy, not faithful original passive virtual body. Record all ledgers.",
+    "cap60": "synthetic causal controlonly; same4W/tick commandlimit; not approvalforrealheater",
+    "tail_laws": [
+      "U1-base",
+      "F174",
+      "F093"
+    ],
+    "tail_variants": [
+      "natural",
+      "causal_post4_off"
+    ],
+    "tail_off": "AfterupperboundofdeliveredT2andTf<=4K continuously30s, rampdownwithcommonslew. PreserveHv; reportphysicalexperimentend and hypotheticalfullvirtualstate separately; no artificial reset",
+    "adaptive_laws": [
+      "T24",
+      "U1-base",
+      "F174",
+      "Pcal_from_U1",
+      "Pcal_from_F174",
+      "causal_PI_speed",
+      "net_power_observer_plus_same_PI"
+    ],
+    "Pcal": "smooth temperatureprofile fitonlyfromtrainingobservedactualpowerofnamedparent; sameactuatorrules; heldout neverrefit",
+    "adaptive_fairness": "same targetv*(T2),observationprofile and filter for PI and observer+PI; unknown physics unchanged; gain choices lockedbeforeNewConfirmation",
+    "confirmation": "8newphysicspoints and4newseeds frozenaftertraining; distinct new comparison contract; currentcampaignHOLDOUT stays unopened",
+    "stop_rule": "Ifbaseline data+oracle recalculation shows external-background floorabove target,do not spend extra controlleroptimizationonthatfloor; calibrateinputsorrevise statedscope",
+    "costs": "uppercount includesrecomputedbaselinevariants; exactsamehash reuse reducescount; continuationsegments notincluded"
+  },
+  "source_sha256": {
+    "n2-balanced-runs.csv": "a9f231b7a442dd470bbeb98ff63cefd21540e48c4ebd1afbee2fc4174718d76a",
+    "replayed-regional-metrics.csv": "300636533331c236219e920f076ae5e8232827cb1bde5fd3ab7150bf576942f0"
+  },
+  "script_sha256": "a4ec93b12d79c5b40f6be13409b4649f57d147c9ae5d0c642e39752cc6a2a53f"
+}

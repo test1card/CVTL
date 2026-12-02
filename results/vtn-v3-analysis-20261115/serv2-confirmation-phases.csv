@@ -1,0 +1,8 @@
+phase,purpose,arms,regimes,cases,repeats,max_trajectories
+P0,"maps,causality,numerical,export qualification",4,6,1,2,48
+P1,"saturation,tail,adaptive mechanism; includes16numerical",,,,,416
+P2,tune only2W class,8,4,48,2,3072
+P3,frozen diagnostic transfer before costly confirmation,6,12,16,2,2304
+STRESS,far corners and structural falsification; deterministic not binomial,6,12,16,1,1152
+NUM,96decisive cases x2numerics xfixedpower/closedloop,1,96,2,2,384
+FINAL,closed conditional reliability and paired utility,6,12,1280,1,92160

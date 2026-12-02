@@ -1,0 +1,2900 @@
+{
+  "status": "passed",
+  "final": true,
+  "checks": [
+    {
+      "name": "payload_file_set_complete",
+      "passed": true
+    },
+    {
+      "name": "exists:READOUT.md",
+      "passed": true
+    },
+    {
+      "name": "exists:examples",
+      "passed": true
+    },
+    {
+      "name": "exists:checker-private",
+      "passed": true
+    },
+    {
+      "name": "exists:regression/windows.csv",
+      "passed": true
+    },
+    {
+      "name": "exists:local-5K",
+      "passed": true
+    },
+    {
+      "name": "exists:linux-rehearsal",
+      "passed": true
+    },
+    {
+      "name": "exists:physical-inputs.csv",
+      "passed": true
+    },
+    {
+      "name": "exists:OWNER_DATA_REQUEST.md",
+      "passed": true
+    },
+    {
+      "name": "exists:ANSYS_REQUEST.md",
+      "passed": true
+    },
+    {
+      "name": "exists:PHASE_B_PB01_09.md",
+      "passed": true
+    },
+    {
+      "name": "exists:FIRST_CRYO_PASS.md",
+      "passed": true
+    },
+    {
+      "name": "exists:reproduce.py",
+      "passed": true
+    },
+    {
+      "name": "exists:tools/contact_flow/analyze.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:ANSYS_REQUEST.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:FIRST_CRYO_PASS.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:OWNER_DATA_REQUEST.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:PHASE_B_PB01_09.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:READOUT.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:UNCERTAINTY_SCOPE.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:WIRE_ACCOUNTING.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:bench-regression/budget.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:bench-regression/receipt.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:bench-regression/windows.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:bench-regression/windows.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:campaign-manifests/bootstrap-manifest.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:campaign-manifests/output-install-v4-failure/shutdown-receipt.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:campaign-manifests/output-python310-import-failure/shutdown-receipt.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:campaign-manifests/overrides/manifest-v5.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:campaign-manifests/overrides/manifest-v6.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:campaign-manifests/overrides/manifest-v7.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:campaign-manifests/overrides/server_run-v5.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:campaign-manifests/overrides/server_run-v6.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:campaign-manifests/overrides/server_run-v7.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:campaign-manifests/pre-dispatch.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:campaign-manifests/source/tools/contact_flow/server_run.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:campaign-manifests/source-manifest-v4.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:campaign-manifests/source-manifest-v6.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:campaign-manifests/source-manifest.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:checker-private/S003/N2-S003-M0-O0-nominal-6301-F-base/windows-12s.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:checker-private/S003/N2-S003-M0-O0-nominal-6301-F174-base/windows-12s.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:checker-private/S003/N2-S003-M0-O0-nominal-6301-T24-base/windows-12s.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:checker-private/S003/N2-S003-M0-O0-nominal-6301-U1-base-base/windows-12s.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:checker-private/S003/N2-S003-M1-O0-nominal-6301-F-base/windows-12s.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:checker-private/S003/N2-S003-M1-O0-nominal-6301-F174-base/windows-12s.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:checker-private/S003/N2-S003-M1-O0-nominal-6301-T24-base/windows-12s.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:checker-private/S003/N2-S003-M1-O0-nominal-6301-U1-base-base/windows-12s.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:checker-private/S003/replay-index.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:checker-private/analytic-window-check-v2.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:checker-private/analytic-window-check.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:checker-private/linux-a1-phase-diagnostic.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:checker-private/truth.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:checker-private/verification-v2.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:checker-private/verification.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:environment.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:evidence/SOURCES.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:evidence/instrument-delays-excerpt.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:evidence/owner-statements.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:evidence/pride-excerpt.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:evidence/project-docs/AGENTS.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:evidence/project-docs/GOAL.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:evidence/project-docs/M8_ANALYSIS.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:evidence/project-docs/M9_A1_ACCEPTANCE.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:evidence/project-docs/M9_PHASE_B.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:evidence/project-docs/M9_PHASE_B_REPORT_TEMPLATE.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:evidence/project-docs/M9_RUN_ARTIFACTS.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:evidence/project-docs/OPEN_QUESTIONS.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:evidence/project-docs/TZ.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:evidence/project-docs/VTN_FIRST_TRIAL_AGENT_HANDOFF.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:evidence/project-docs/calibration-v3.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:evidence/project-docs/maisheng_mp3001cr2.yaml",
+      "passed": true
+    },
+    {
+      "name": "SHA:evidence/project-docs/manifest.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:evidence/project-docs/nist.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:evidence/project-docs/owner-algorithm-plan.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:evidence/project-docs/owner-physics.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:evidence/project-docs/owner-technical-reference.docx",
+      "passed": true
+    },
+    {
+      "name": "SHA:evidence/project-docs/vtn-run-requirements-v3.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:examples/a1-raw-passport.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:examples/analytic-journal.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:examples/analytic-passport.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:examples/bench-journal.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:examples/bench-passport.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:examples/gaussian-passport.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:examples/missing-journal.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:examples/phase-b-mapping.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:examples/phase-b-meta.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:examples/phase-b-passport.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:examples/phase-b-ticks.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:examples/unknown-passport.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:figures/a1-recorded-flow-preview.png",
+      "passed": true
+    },
+    {
+      "name": "SHA:figures/a1-recorded-flow-provenance.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:figures/a1-recorded-flow.pdf",
+      "passed": true
+    },
+    {
+      "name": "SHA:figures/a1-recorded-flow.svg",
+      "passed": true
+    },
+    {
+      "name": "SHA:figures/figstyle.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:figures/pilot-common-support-preview.png",
+      "passed": true
+    },
+    {
+      "name": "SHA:figures/pilot-common-support.pdf",
+      "passed": true
+    },
+    {
+      "name": "SHA:figures/pilot-common-support.svg",
+      "passed": true
+    },
+    {
+      "name": "SHA:figures/pilot-figure-provenance.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:figures/pilot-trajectories-preview.png",
+      "passed": true
+    },
+    {
+      "name": "SHA:figures/pilot-trajectories.pdf",
+      "passed": true
+    },
+    {
+      "name": "SHA:figures/pilot-trajectories.svg",
+      "passed": true
+    },
+    {
+      "name": "SHA:figures/plot_pilot.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:figures/plot_windows.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/.local/output/cvtl-first-trial-20261124/pilot-plan.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/.local/output/vtn-fisher-predictive-20261123/server-output-notimer/qualification/U1/checks.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/.local/output/vtn-fisher-predictive-20261123/server-output-notimer/qualification/U1/information.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/.local/output/vtn-fisher-predictive-20261123/server-output-notimer/qualification/U1/sensitivities.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/.local/output/vtn-fisher-predictive-20261123/server-output-notimer/qualification/U4/checks.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/.local/output/vtn-fisher-predictive-20261123/server-output-notimer/qualification/U4/information.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/.local/output/vtn-fisher-predictive-20261123/server-output-notimer/qualification/U4/sensitivities.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/AGENTS.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/Cargo.lock",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/Cargo.toml",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/config/simulator.yaml",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-analysis/Cargo.toml",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-analysis/src/lib.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-analysis/src/m8/uncertainty.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-analysis/src/m8/window.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-analysis/src/m8.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-analysis/src/stage_i.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-analysis/tests/m8.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-analysis/tests/stage_i.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-cli/Cargo.toml",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-cli/examples/a1_virtual_experiment_nominal.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-cli/examples/m8_a1_calibration.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-cli/examples/m9_a1_acceptance.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-cli/src/advisor.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-cli/src/analysis.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-cli/src/export/table.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-cli/src/export.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-cli/src/lib.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-cli/src/main.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-cli/src/replay/a1.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-cli/src/replay/modes.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-cli/src/replay/profile.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-cli/src/replay.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-cli/src/wire.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-cli/tests/fixtures/wire-test-only.yaml",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-cli/tests/m2_cli.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-cli/tests/m6_import.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-cli/tests/m6_replay.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-cli/tests/m7_a1_replay.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-cli/tests/m8_analysis.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-cli/tests/operator_modes.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-control/Cargo.toml",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-control/src/allocation.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-control/src/controller.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-control/src/lib.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-control/src/pi.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-control/tests/allocation.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-control/tests/controller.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-control/tests/limits_and_warnings.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-control/tests/pi.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-core/Cargo.toml",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-core/src/lib.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-core/src/units.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-daemon/Cargo.toml",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-daemon/src/archive.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-daemon/src/http.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-daemon/src/main.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-daemon/src/operator.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-daemon/src/scenario.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-daemon/tests/operator_http.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-envelope/Cargo.toml",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-envelope/src/lib.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-envelope/tests/analytic.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-instruments/Cargo.toml",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-instruments/src/keithley.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-instruments/src/lakeshore.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-instruments/src/lib.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-instruments/src/maisheng.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-instruments/src/transport.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-instruments/tests/loopback.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-instruments/tests/response_fuzz.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-materials/Cargo.toml",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-materials/src/lakeshore.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-materials/src/lib.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-materials/tests/curves.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-materials/tests/lakeshore_wire.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-physics/Cargo.toml",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-physics/src/lib.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-physics/src/scenario.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-physics/src/wire.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-physics/tests/nist_body.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-physics/tests/physical_references.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-physics/tests/scenario.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-physics/tests/wire_references.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-safety/Cargo.toml",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-safety/src/lib.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-safety/src/machine.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-safety/src/monitor.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-safety/src/supervisor.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-safety/tests/machine.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-safety/tests/monitor.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-safety/tests/supervisor.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/Cargo.toml",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/examples/m4_timing.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/examples/m6_recording.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/examples/m7_a1_loop.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/src/a1/contact.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/src/a1.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/src/head.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/src/historical_head.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/src/keithley.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/src/lakeshore.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/src/lib.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/src/loopback.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/src/maisheng.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/src/modes.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/src/power_loop.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/src/recording.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/tests/a1_head.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/tests/a1_loop.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/tests/historical_head.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/tests/keithley_integration.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/tests/lakeshore_protocol.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/tests/m4_keithley_review.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/tests/m4_loop.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/tests/m4_plant.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/tests/m5_deadman.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/tests/m5_fault_matrix.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/tests/m5_tcp_supervisor.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/tests/m6_recording.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/tests/maisheng.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-sim/tests/operator_modes.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-store/Cargo.toml",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-store/examples/m6_recording_io.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-store/src/lib.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-store/src/record.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-store/src/recovery.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-store/src/session.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-store/src/writer.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-store/tests/file_session.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-store/tests/records.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/crates/cvtl-store/tests/session.rs",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/data/machines/kde420sa_stage1_data.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/data/materials/README.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/data/materials/lakeshore-wire.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/data/materials/nist.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/data/old_tests/README.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/data/old_tests/kde420sa_stage_i_legacy.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/data/scenarios/m2-heater-candidates.yaml",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/data/scenarios/m2-wire-copper.yaml",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/docs/protocols/maisheng_mp3001cr2.yaml",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/contact_flow/__init__.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/contact_flow/a1_phase_diagnostic.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/contact_flow/adapters.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/contact_flow/analyze.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/contact_flow/boundary_information.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/contact_flow/examples.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/contact_flow/journal.schema.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/contact_flow/local_5k.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/contact_flow/missing_part_sensitivity.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/contact_flow/passport.schema.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/contact_flow/pilot.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/contact_flow/rehearsal.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/contact_flow/server_run.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/contact_flow/test_analyze.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/fisher_identifiability/information.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/fisher_identifiability/inputs.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/fisher_identifiability/launch.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/fisher_identifiability/model.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/fisher_identifiability/run.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/fisher_identifiability/test_fisher.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/fisher_identifiability/test_information.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/fisher_predictive/inference.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/fisher_predictive/inputs.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/fisher_predictive/launch.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/fisher_predictive/run.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/fisher_predictive/sensitivity.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/fisher_predictive/test_predictive.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/fisher_predictive/test_sensitivity.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/fisher_predictive/validation-bank.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/phase_b/example-meta.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/phase_b/example-ticks.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/phase_b/measure.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/phase_b/test_measure.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/analyze.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/blind_heat_step/README.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/blind_heat_step/compare.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/blind_heat_step/estimate.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/blind_heat_step/generate.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/blind_heat_step/kde420_reference.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/blind_heat_step/test_heat_step.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/blind_heat_step/thermal.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/README.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/apiezon_bridge.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/bridge_analysis.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/bridge_plot.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/compare_dynamics.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/contact_estimate.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/contact_heavy.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/contact_mass.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/contact_report.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/contact_split.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/contact_split_report.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/estimate.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/mass_steady.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/method_audit.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/method_audit_windows.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/method_profile_audit.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/model.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/plot_vtn_bench_choice.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/plot_vtn_continuation.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/plot_vtn_controls.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/protocol_pilot.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/rdk415dp_reference.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/report.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/run.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/run_stationarity_continuation.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/run_weekend_expansion.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/run_weekend_matrix.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/steady_tail.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/temperature_bridge.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/temperature_bridge_plot.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/test_apiezon_bridge.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/test_bridge_analysis.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/test_cold_dynamics.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/test_contact_mass.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/test_contact_split.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/test_coupled.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/test_mass_steady.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/test_method_audit.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/test_protocol_pilot.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/test_steady_tail.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/test_temperature_bridge.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/test_unlimited.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/unlimited.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/vtn_continuation_engine.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/wirths-table-3.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/coupled_cooldown/wirths.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/report.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/test_analysis.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/uncertainty.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/compact.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/laws.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/mechanism.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/n1.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/n1_screen.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/n2_archive_paths.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/n2_offload.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/n2_spool.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/post_models.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/post_n1.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/post_select.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/rate_rescue.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/steady_retention.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/test_compact.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/test_laws.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/test_mechanism.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/test_n1.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/test_n1_screen.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/test_n2_dual_archive.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/test_n2_offload.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/test_n2_spool.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/test_post_models.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/test_post_n1.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/test_post_select.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/test_rate_rescue.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/test_steady_retention.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_campaign/transfer_n2.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_v3/dynamics.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_v3/plots.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_v3/run.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_v3/test_dynamics.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_v3/test_run.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_v3/test_windows.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source/tools/virtual_experiment/vtn_v3/windows.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:frozen-source-manifest.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:gaussian-regression/budget.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:gaussian-regression/receipt.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:gaussian-regression/windows.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:gaussian-regression/windows.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/cooldown/comparison.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/cooldown/estimates.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/cooldown/observations.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/cooldown/replay.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/cooldown/run-01/completed.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/cooldown/run-01/config.snapshot.yaml",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/cooldown/run-01/events.ndjson",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/cooldown/run-01/meta.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/cooldown/run-01/raw.ndjson.zst",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/cooldown/run-01/references/nist_csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/cooldown/truth.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/dummy-kill-proof.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/failures/workspace-profile-v6-receipt.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/failures/workspace-profile-v6.log",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/RECEIPT.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/checker-only/boundary-check.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/checker-only/oracle-source.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/checker-only/summary.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/checker-only/truth-windows.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/journal-missing.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/mapping.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/out-sha.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/passport-gaussian.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/passport-scenario.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/public-journal.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/screen-supplement.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/verification.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/windows/budget.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/windows/receipt.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/windows/windows.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/windows/windows.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/windows-gaussian/budget.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/windows-gaussian/receipt.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/windows-gaussian/windows.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/windows-gaussian/windows.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/windows-missing/budget.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/windows-missing/receipt.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/windows-missing/windows.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/windows-missing/windows.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/windows-online/budget.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/windows-online/receipt.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/windows-online/windows.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/flow-rehearsal/windows-online/windows.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/guard.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/jobstatus.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/faults.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/inversion/completed.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/inversion/config.snapshot.yaml",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/inversion/events.ndjson",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/inversion/meta.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/inversion/raw.ndjson.zst",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/inversion/references/nist_csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/metrics.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/nominal/completed.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/nominal/config.snapshot.yaml",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/nominal/events.ndjson",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/nominal/meta.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/nominal/raw.ndjson.zst",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/nominal/references/nist_csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/nominal-host.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/saturation/completed.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/saturation/config.snapshot.yaml",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/saturation/events.ndjson",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/saturation/meta.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/saturation/raw.ndjson.zst",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/saturation/references/nist_csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/saturation-host.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/source_loss/completed.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/source_loss/config.snapshot.yaml",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/source_loss/events.ndjson",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/source_loss/meta.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/source_loss/raw.ndjson.zst",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/source_loss/references/nist_csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/stale/completed.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/stale/config.snapshot.yaml",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/stale/events.ndjson",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/stale/meta.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/stale/raw.ndjson.zst",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/stale/references/nist_csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/thermometer_loss/completed.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/thermometer_loss/config.snapshot.yaml",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/thermometer_loss/events.ndjson",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/thermometer_loss/meta.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/thermometer_loss/raw.ndjson.zst",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/thermometer_loss/references/nist_csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/writer/config.snapshot.yaml",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/writer/events.ndjson",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/writer/meta.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/writer/raw.ndjson.zst",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/linux-a1/writer/references/nist_csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/boundary_conditioned_information.completed.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/boundary_conditioned_information.log",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/contact_flow_rehearsal.completed.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/contact_flow_rehearsal.log",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/contact_flow_tests.completed.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/contact_flow_tests.log",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/cooldown_142s.completed.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/cooldown_142s.log",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/example_m9_release.completed.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/example_m9_release.log",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/example_m9_test.completed.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/example_m9_test.log",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/local_5K_control.completed.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/local_5K_control.log",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/missing_part_sensitivity.completed.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/missing_part_sensitivity.log",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/phase_b_measure.completed.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/phase_b_measure.log",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/pilot.log",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/py_windows.completed.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/py_windows.log",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/replay_cooldown.completed.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/replay_cooldown.log",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/restart.completed.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/restart.log",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/workspace_tests.completed.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/newleaf/workspace_tests.log",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/preflight.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/resource-contract.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/restart/a1-1795565138607490158-2865207-2/config.snapshot.yaml",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/restart/a1-1795565138607490158-2865207-2/events.ndjson",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/restart/a1-1795565138607490158-2865207-2/meta.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/restart/a1-1795565138607490158-2865207-2/raw.ndjson.zst",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/restart/a1-1795565138607490158-2865207-2/references/nist_csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/restart/a1-1795565138994030116-2865221-4/completed.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/restart/a1-1795565138994030116-2865221-4/config.snapshot.yaml",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/restart/a1-1795565138994030116-2865221-4/events.ndjson",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/restart/a1-1795565138994030116-2865221-4/meta.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/restart/a1-1795565138994030116-2865221-4/raw.ndjson.zst",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/restart/a1-1795565138994030116-2865221-4/references/nist_csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/restart/restart.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:linux-rehearsal/shutdown-receipt.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:local-5K/Jq.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:local-5K/Jy.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:local-5K/boundary-conditioned/boundary-inputs.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:local-5K/boundary-conditioned/boundary_jacobians.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:local-5K/boundary-conditioned/boundary_window_jacobians.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:local-5K/boundary-conditioned/journal.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:local-5K/boundary-conditioned/passport.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:local-5K/boundary-conditioned/prior-calibration.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:local-5K/boundary-conditioned/run.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:local-5K/boundary-conditioned/sources.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:local-5K/boundary-conditioned/windows.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:local-5K/cp_table.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:local-5K/gradient_units.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:local-5K/journal.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:local-5K/passport.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:local-5K/run.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:local-5K/windows.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:material-sensitivity/per-gram-budget.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:material-sensitivity/receipt.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:missing-regression/budget.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:missing-regression/receipt.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:missing-regression/windows.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:missing-regression/windows.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:phase-b-format/budget.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:phase-b-format/normalized-journal.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:phase-b-format/receipt.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:phase-b-format/windows.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:phase-b-format/windows.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:physical-inputs.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/manifest.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/manifest.sha256",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-F/analysis-command.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-F/case.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-F/checksums.sha256",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-F/commands.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-F/config.snapshot.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-F/law.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-F/observations.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-F/public/journal.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-F/public/passport.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-F/public-analysis/budget.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-F/public-analysis/receipt.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-F/public-analysis/windows.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-F/public-analysis/windows.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-F/theta_estimator.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-F/truth-private/resolved_model.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-F/truth-private/scenario.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-F/truth-private/states.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-F/truth-private/trajectory-summary.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-F/truth-private/window-check.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-F/truth-private/window-comparison.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-U1-base/analysis-command.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-U1-base/case.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-U1-base/checksums.sha256",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-U1-base/commands.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-U1-base/config.snapshot.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-U1-base/law.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-U1-base/observations.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-U1-base/public/journal.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-U1-base/public/passport.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-U1-base/public-analysis/budget.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-U1-base/public-analysis/receipt.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-U1-base/public-analysis/windows.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-U1-base/public-analysis/windows.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-U1-base/theta_estimator.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-U1-base/truth-private/resolved_model.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-U1-base/truth-private/scenario.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-U1-base/truth-private/states.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-U1-base/truth-private/trajectory-summary.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-U1-base/truth-private/window-check.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611241-U1-base/truth-private/window-comparison.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-F/analysis-command.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-F/case.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-F/checksums.sha256",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-F/commands.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-F/config.snapshot.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-F/law.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-F/observations.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-F/public/journal.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-F/public/passport.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-F/public-analysis/budget.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-F/public-analysis/receipt.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-F/public-analysis/windows.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-F/public-analysis/windows.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-F/theta_estimator.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-F/truth-private/resolved_model.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-F/truth-private/scenario.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-F/truth-private/states.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-F/truth-private/trajectory-summary.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-F/truth-private/window-check.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-F/truth-private/window-comparison.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-U1-base/analysis-command.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-U1-base/case.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-U1-base/checksums.sha256",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-U1-base/commands.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-U1-base/config.snapshot.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-U1-base/law.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-U1-base/observations.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-U1-base/public/journal.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-U1-base/public/passport.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-U1-base/public-analysis/budget.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-U1-base/public-analysis/receipt.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-U1-base/public-analysis/windows.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-U1-base/public-analysis/windows.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-U1-base/theta_estimator.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-U1-base/truth-private/resolved_model.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-U1-base/truth-private/scenario.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-U1-base/truth-private/states.npz",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-U1-base/truth-private/trajectory-summary.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-U1-base/truth-private/window-check.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/runs/S003-dry-202611242-U1-base/truth-private/window-comparison.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot/summary.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot-comparison/case-summary.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot-comparison/summary.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot-comparison/temperature-bin-comparison.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot-comparison/windows-with-reference.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot-comparison-common-support/case-summary.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot-comparison-common-support/common-grid-comparison.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot-comparison-common-support/summary.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot-comparison-common-support/temperature-bin-comparison.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:pilot-comparison-common-support/windows-with-reference.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/A1_PHASE_DIAGNOSTIC.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/ADAPTER_EVIDENCE.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/BALANCE_CODE_REVIEW-v2.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/BALANCE_CODE_REVIEW.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/BOUNDARY_CODE_REVIEW-v2.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/BOUNDARY_CODE_REVIEW.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/DECISIONS.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/FISHER-verification.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/LOCAL_QC_FINDINGS.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/PLAN_REVIEW-v2.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/PLAN_REVIEW.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/PYTHON310_COMPAT_REVIEW.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/RAW_PATH_FINDINGS.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/REHEARSAL_RECIPE.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/RESOURCE_CONTRACT.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/SERVER_INSTALL_FIX_REVIEW.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/SERVER_RUN_REVIEW-v1.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/SERVER_RUN_REVIEW-v2.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/SERVER_RUN_REVIEW-v3.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/SERVER_RUN_REVIEW-v4.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/SERVER_RUN_REVIEW.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/SPEC_REVIEW.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/WORKSPACE_PROFILE_REVIEW.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/a1-phase-command.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/assemble_results.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/assemble_sources.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/authorization-activation.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/base-inventory.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/baseline-approved.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/baseline-commands.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/delivery-source-manifest-final.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/delivery-verification-final.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/estimate_pilot.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/execution-receipt-v5.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/execution-receipt-v6.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/execution-receipt-v7.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/execution-receipt.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/final-core-qualification.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/finalize_manifest.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/inventory.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/phase-b-format-command.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/pilot-estimate.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/pilot-plan.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/plan.xml",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/prepare_pilot.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/previous-summarize_pilot.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/readout_metrics.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/refresh_regressions.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/server-stopped.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/source-manifest.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/spec.xml",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/verification-notes.md",
+      "passed": true
+    },
+    {
+      "name": "SHA:provenance/verify_package.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:readout-metrics.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:regression/budget.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:regression/receipt.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:regression/windows.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:regression/windows.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:reproduce.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:tools/contact_flow/__init__.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:tools/contact_flow/a1_phase_diagnostic.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:tools/contact_flow/adapters.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:tools/contact_flow/analyze.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:tools/contact_flow/check_examples.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:tools/contact_flow/examples.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:tools/contact_flow/journal.schema.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:tools/contact_flow/missing_part_sensitivity.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:tools/contact_flow/passport.schema.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:tools/contact_flow/rehearsal.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:tools/contact_flow/summarize_pilot.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:tools/contact_flow/test_analyze.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:tools/phase_b/example-meta.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:tools/phase_b/example-ticks.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:tools/phase_b/measure.py",
+      "passed": true
+    },
+    {
+      "name": "SHA:unknown-regression/budget.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:unknown-regression/receipt.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:unknown-regression/windows.csv",
+      "passed": true
+    },
+    {
+      "name": "SHA:unknown-regression/windows.json",
+      "passed": true
+    },
+    {
+      "name": "SHA:verify_package.py",
+      "passed": true
+    },
+    {
+      "name": "pinned_S003_index",
+      "passed": true
+    },
+    {
+      "name": "pinned_Fisher_receipt",
+      "passed": true
+    },
+    {
+      "name": "supplied_checker_8files_532873windows_exact",
+      "passed": true
+    },
+    {
+      "name": "physical_registry_47rows_10columns",
+      "passed": true
+    },
+    {
+      "name": "physical_registry_states",
+      "passed": true
+    },
+    {
+      "name": "all_saved_balances_covariance_and_invalid_reasons",
+      "passed": true
+    },
+    {
+      "name": "independent_analytic_and_asynchronous_step_truth",
+      "passed": true
+    },
+    {
+      "name": "missing_channel_gap_retained",
+      "passed": true
+    },
+    {
+      "name": "unknown_background_not_zero",
+      "passed": true
+    },
+    {
+      "name": "instantaneous_contact_qc_control_independently_recomputed",
+      "passed": true
+    },
+    {
+      "name": "boundary_only_likelihood_new_Jy_Jq_covariance_and_balance",
+      "passed": true
+    },
+    {
+      "name": "Linux_complete_resources_closed",
+      "passed": true
+    },
+    {
+      "name": "Linux_replay355_matched",
+      "passed": true
+    },
+    {
+      "name": "four_cases_completed_valid_and_steady",
+      "passed": true
+    },
+    {
+      "name": "strict_common_support_no_interpolated_gaps",
+      "passed": true
+    },
+    {
+      "name": "no_physical_admission_claim",
+      "passed": true
+    },
+    {
+      "name": "clean_process_same_command_deterministic",
+      "passed": true
+    }
+  ],
+  "evaluated_windows": 9260,
+  "invalid_windows_preserved": 5616,
+  "source_script_sha256": "c0b81286eeea23004f5f6e46a3758bdd38651f69999338fc01caf407c0a1e123",
+  "manifest_sha256": "58b1fa3495c98de934b21d1376bbb493d567de8bd4829db76df5bd2ab504fa2c",
+  "clean_reproduction_sha256": "ea6f288cebd0e5a352e45eee75ffc1b5bb4d04f2eac6b3bedf023a3657eca72f",
+  "scope": "offline synthetic chain and documented intake; not phaseB/C physical observations"
+}

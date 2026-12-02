@@ -1,0 +1,17 @@
+{
+  "baseline_captured": "2026-11-13T21:21:39.385694+03:00",
+  "continuation_captured": null,
+  "inputs": {
+    "baseline": {
+      "path": ".local/GRACE-VTN-STATIONARITY-CONTINUATION/visualization-handoff-20261113/run-index.json",
+      "sha256": "4b1a040b516690b9788fe938e6722bdeb233ff2d4a026f195e58963a7e02bb85"
+    },
+    "continuation": null
+  },
+  "n_runs": 2005,
+  "n_original_horizon": 857,
+  "n_steady": 1023,
+  "n_late_steady": 0,
+  "original_failures": [],
+  "continuation_failures": {}
+}

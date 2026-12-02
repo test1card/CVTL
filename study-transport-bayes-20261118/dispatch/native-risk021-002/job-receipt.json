@@ -1,0 +1,16 @@
+{
+  "plane": "native_study_command",
+  "candidate": "native-risk021-002",
+  "unit": "cvtl-bayes-320c52cf27.scope",
+  "started_utc_epoch": 1795034149.809917,
+  "cpu_affinity": "0-89",
+  "workers": 8,
+  "memory_max_GiB": 106,
+  "cpu_half_free_before_cap": 99.92170426853235,
+  "memory_available_bytes": 228749668352,
+  "completion": "complete",
+  "resource_limits_not_exclusive": true,
+  "exit_code": 0,
+  "elapsed_s": 96.06156566366553,
+  "guard_errors": []
+}

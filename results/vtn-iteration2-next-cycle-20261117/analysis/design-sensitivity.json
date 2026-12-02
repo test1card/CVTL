@@ -1,0 +1,44 @@
+{
+  "scope": "sensitivity of the old synthetic radiation multiplier only; hypothetical coefficient tolerances, not measured real priors",
+  "slope_W_per_absolute_multiplier_unit": 0.19979563563800484,
+  "absolute_multiplier_deviation_examples": [
+    {
+      "absolute_delta_A2_factor": 0.05,
+      "absolute_delta_Q_W": 0.009989781781900242
+    },
+    {
+      "absolute_delta_A2_factor": 0.1,
+      "absolute_delta_Q_W": 0.019979563563800484
+    },
+    {
+      "absolute_delta_A2_factor": 0.2,
+      "absolute_delta_Q_W": 0.03995912712760097
+    }
+  ],
+  "adaptive_over_fixed_rate_time_ratio": 2.076906580342073,
+  "same_19_cold_points": {
+    "copper": {
+      "reference": 12.48503496302722,
+      "nominal": 12.616609985160482,
+      "parameter_B2": 6.412111740583367,
+      "parameters_joint_colocated": 3.7177025913390076,
+      "states_flux_joint": 0.9552748142996232
+    },
+    "rate-5": {
+      "reference": 11.056893425377673,
+      "nominal": 10.833335173427498,
+      "parameter_B2": 2.0043560982809536,
+      "parameters_joint_colocated": 1.4410899809257434,
+      "states_flux_joint": 1.1350412172631614
+    },
+    "adaptive-5": {
+      "reference": 10.7915312882357,
+      "nominal": 10.884350634240137,
+      "parameter_B2": 1.4608919584648894,
+      "parameters_joint_colocated": 1.1736098119628862,
+      "states_flux_joint": 1.147273618505489
+    }
+  },
+  "adaptive_case_support_percent": 99.43767572633551,
+  "derivative_case_support_percent": 71.39956263667604
+}

@@ -65,9 +65,12 @@ use crate::{
     },
 };
 
-pub use crate::a1::{A1Calibration, A1OtherHeat, A1PreviewPoint};
+pub use crate::a1::{
+    A1Calibration, A1Contact, A1CooldownInput, A1OtherHeat, A1PreviewPoint, A1Truth,
+};
 pub use crate::modes::PERIOD;
 
+pub const COOLDOWN_PERIOD: Duration = Duration::from_millis(400);
 const COMMAND_LIMIT: Duration = Duration::from_millis(250);
 const CHANNELS: [Channel; 2] = [Channel::A, Channel::B];
 const RAW_CHANNELS: [raw::Channel; 2] = [raw::Channel::A, raw::Channel::B];
@@ -120,8 +123,10 @@ pub fn preview_a1(setup: &BodySetup, cap: Watts) -> Result<Vec<A1PreviewPoint>, 
 pub struct TickReport {
     pub started: Instant,
     pub missed: bool,
+    pub acquisition_latency: Option<Duration>,
     pub command_latency: Option<Duration>,
     pub measured_w: Option<f64>,
+    pub a1_truth: Option<A1Truth>,
 }
 
 #[derive(Default)]
@@ -225,6 +230,13 @@ enum Scenario {
     Operator(Box<OperatorMode>),
 }
 
+enum A1Selection<'a> {
+    Default,
+    Configured(&'a BodySetup),
+    Calibrated(&'a BodySetup, &'a A1Calibration),
+    Cooldown(A1CooldownInput),
+}
+
 struct OperatorMode {
     setup: ModeSnapshot,
     head: SyntheticHead,
@@ -303,6 +315,7 @@ pub struct RecordingLoop<'a> {
     journal: Session,
     trace: Rc<RefCell<Trace>>,
     epoch: Instant,
+    period: Duration,
     sequence: u64,
     last_schedule: Option<Instant>,
     last_control: Option<Duration>,
@@ -350,6 +363,7 @@ impl<'a> RecordingLoop<'a> {
             journal,
             trace: Rc::new(RefCell::new(Trace::default())),
             epoch,
+            period: PERIOD,
             sequence: 0,
             last_schedule: None,
             last_control: None,
@@ -365,6 +379,7 @@ impl<'a> RecordingLoop<'a> {
             "m6_recording_v1",
             Some(DEMAND_W),
             &ProtectionProfile::test_only_example(),
+            PERIOD,
         )
     }
 
@@ -381,7 +396,7 @@ impl<'a> RecordingLoop<'a> {
         path: PathBuf,
         epoch: Instant,
     ) -> Result<Self, Error> {
-        Self::new_a1_file(source, thermometer, run, path, epoch, None, None)
+        Self::new_a1_file(source, thermometer, run, path, epoch, A1Selection::Default)
     }
 
     /// Create a test-only session from validated initial body and bridge parameters.
@@ -393,7 +408,14 @@ impl<'a> RecordingLoop<'a> {
         epoch: Instant,
         setup: &BodySetup,
     ) -> Result<Self, Error> {
-        Self::new_a1_file(source, thermometer, run, path, epoch, Some(setup), None)
+        Self::new_a1_file(
+            source,
+            thermometer,
+            run,
+            path,
+            epoch,
+            A1Selection::Configured(setup),
+        )
     }
 
     /// Create a test-only session with explicitly applied calibration heat flows.
@@ -412,8 +434,44 @@ impl<'a> RecordingLoop<'a> {
             run,
             path,
             epoch,
-            Some(setup),
-            Some(calibration),
+            A1Selection::Calibrated(setup, calibration),
+        )
+    }
+
+    /// Create the test-only 300 K cooldown and retain its interval reference outside raw.
+    pub fn new_a1_cooldown(
+        source: &'a KeithleySimulator,
+        thermometer: &'a LakeShoreSim,
+        run: &str,
+        path: PathBuf,
+        epoch: Instant,
+    ) -> Result<Self, Error> {
+        Self::new_a1_cooldown_with_input(
+            source,
+            thermometer,
+            run,
+            path,
+            epoch,
+            A1CooldownInput::NOMINAL,
+        )
+    }
+
+    /// Create the same test-only cooldown with explicit synthetic mass and heat.
+    pub fn new_a1_cooldown_with_input(
+        source: &'a KeithleySimulator,
+        thermometer: &'a LakeShoreSim,
+        run: &str,
+        path: PathBuf,
+        epoch: Instant,
+        input: A1CooldownInput,
+    ) -> Result<Self, Error> {
+        Self::new_a1_file(
+            source,
+            thermometer,
+            run,
+            path,
+            epoch,
+            A1Selection::Cooldown(input),
         )
     }
 
@@ -433,8 +491,7 @@ impl<'a> RecordingLoop<'a> {
             source,
             thermometer,
             epoch,
-            None,
-            None,
+            A1Selection::Default,
             profile,
             |snapshot| {
                 writer::spawn_with_sink(run, 1, move || epoch.elapsed(), move || open(snapshot))
@@ -448,15 +505,13 @@ impl<'a> RecordingLoop<'a> {
         run: &str,
         path: PathBuf,
         epoch: Instant,
-        setup: Option<&BodySetup>,
-        calibration: Option<&A1Calibration>,
+        selection: A1Selection<'_>,
     ) -> Result<Self, Error> {
         Self::new_a1_with_journal(
             source,
             thermometer,
             epoch,
-            setup,
-            calibration,
+            selection,
             ProtectionProfile::test_only_example(),
             |snapshot| writer::spawn_file(run, 1, path, snapshot, move || epoch.elapsed()),
         )
@@ -466,29 +521,44 @@ impl<'a> RecordingLoop<'a> {
         source: &'a KeithleySimulator,
         thermometer: &'a LakeShoreSim,
         epoch: Instant,
-        setup: Option<&BodySetup>,
-        calibration: Option<&A1Calibration>,
+        selection: A1Selection<'_>,
         profile: ProtectionProfile,
         spawn: impl FnOnce(Snapshot) -> Result<Session, Failure>,
     ) -> Result<Self, Error> {
-        let (a1, scenario) = match (setup, calibration) {
-            (Some(setup), Some(calibration)) => (
+        let cooldown_setup;
+        let cooldown_calibration;
+        let (a1, scenario, setup, calibration, period) = match selection {
+            A1Selection::Calibrated(setup, calibration) => (
                 A1Scenario::calibrated(setup, calibration).map_err(Error::Scenario)?,
                 CONFIGURED_SCENARIO,
+                Some(setup),
+                Some(calibration),
+                PERIOD,
             ),
-            (Some(setup), None) => (
+            A1Selection::Configured(setup) => (
                 A1Scenario::configured(setup).map_err(Error::Scenario)?,
                 CONFIGURED_SCENARIO,
+                Some(setup),
+                None,
+                PERIOD,
             ),
-            (None, None) => (A1Scenario::new(), SCENARIO),
-            (None, Some(_)) => {
-                return Err(Error::Scenario(
-                    "Для калибровки требуется конфигурация A1".into(),
-                ))
+            A1Selection::Default => (A1Scenario::new(), SCENARIO, None, None, PERIOD),
+            A1Selection::Cooldown(input) => {
+                let (a1, setup, calibration) =
+                    A1Scenario::cooldown(input).map_err(Error::Scenario)?;
+                cooldown_setup = setup;
+                cooldown_calibration = calibration;
+                (
+                    a1,
+                    CONFIGURED_SCENARIO,
+                    Some(&cooldown_setup),
+                    Some(&cooldown_calibration),
+                    COOLDOWN_PERIOD,
+                )
             }
         };
-        let mut snapshot = Self::snapshot_for(scenario, scenario, None, &profile);
-        A1Scenario::snapshot_parameters(&mut snapshot, setup, calibration)
+        let mut snapshot = Self::snapshot_for(scenario, scenario, None, &profile, period);
+        a1.snapshot_parameters(&mut snapshot, setup, calibration)
             .map_err(Error::Scenario)?;
         let max_temperature_age = profile.max_temperature_age;
         let supervisor = Supervisor::new(profile)
@@ -505,6 +575,7 @@ impl<'a> RecordingLoop<'a> {
             supervisor,
             max_temperature_age,
         );
+        owner.period = period;
         owner.scenario = Scenario::A1(Box::new(a1));
         Ok(owner)
     }
@@ -527,7 +598,8 @@ impl<'a> RecordingLoop<'a> {
         let mut profile = ProtectionProfile::test_only_example();
         profile.max_temperature_age = setup.mode.temperature_age();
         let max_temperature_age = profile.max_temperature_age;
-        let mut snapshot = Self::snapshot_for(modes::PROFILE, modes::PROFILE, None, &profile);
+        let mut snapshot =
+            Self::snapshot_for(modes::PROFILE, modes::PROFILE, None, &profile, PERIOD);
         let supervisor = Supervisor::new(profile)
             .map_err(|_| Error::Scenario("Недопустимый профиль защит режима".into()))?;
         let yaml =
@@ -619,6 +691,7 @@ impl<'a> RecordingLoop<'a> {
         yaml_scenario: &str,
         requested_w: Option<f64>,
         profile: &ProtectionProfile,
+        period: Duration,
     ) -> Snapshot {
         let mut yaml = String::from("hardware_enabled: false\nphase_a_config:\n");
         for line in SETUP_YAML.lines() {
@@ -632,7 +705,7 @@ impl<'a> RecordingLoop<'a> {
         write!(
             &mut yaml,
             "test_only:\n  scenario: {yaml_scenario}\n  period_ms: {}\n",
-            PERIOD.as_millis()
+            period.as_millis()
         )
         .unwrap();
         if let Some(requested_w) = requested_w {
@@ -903,13 +976,18 @@ impl<'a> RecordingLoop<'a> {
         }
         self.last_schedule = Some(scheduled);
         let started = Instant::now();
-        let missed = started.saturating_duration_since(scheduled) >= PERIOD;
+        let missed = started.saturating_duration_since(scheduled) >= self.period;
         let id = self.next_id();
         let correlation = Correlation::Tick(id);
         self.require_journal(correlation)?;
-        let step = self.advance_a1();
+        let (step, a1_truth) = self
+            .advance_a1()
+            .map_or((None, None), |(step, truth)| (Some(step), truth));
         let mode_step = self.advance_operator_mode();
-        let mut frame = self.acquire(scheduled, PERIOD, missed);
+        let mut frame = self.acquire(scheduled, self.period, missed);
+        let acquisition_latency = frame
+            .measured_started
+            .and_then(|at| frame.monitor.monotonic.checked_sub(self.since_epoch(at)));
         let running = self.state() == MachineState::Running;
         let mut operator_held = None;
         let mut tf = None;
@@ -971,7 +1049,7 @@ impl<'a> RecordingLoop<'a> {
         };
         let dt = self
             .last_control
-            .map_or(PERIOD, |previous| frame.monitor.monotonic - previous);
+            .map_or(self.period, |previous| frame.monitor.monotonic - previous);
         frame.input.dt_ns = ns(dt);
         let input = self.record_inputs(correlation, frame.input, &frame.monitor)?;
         if let (Scenario::Operator(mode), Some(held)) = (&mut self.scenario, operator_held) {
@@ -1025,8 +1103,10 @@ impl<'a> RecordingLoop<'a> {
         Ok(TickReport {
             started,
             missed,
+            acquisition_latency,
             command_latency,
             measured_w,
+            a1_truth,
         })
     }
 
@@ -1044,7 +1124,7 @@ impl<'a> RecordingLoop<'a> {
         self.journal.poll_close()
     }
 
-    fn advance_a1(&mut self) -> Option<raw::A1StepV1> {
+    fn advance_a1(&mut self) -> Option<(raw::A1StepV1, Option<A1Truth>)> {
         let Scenario::A1(a1) = &mut self.scenario else {
             return None;
         };

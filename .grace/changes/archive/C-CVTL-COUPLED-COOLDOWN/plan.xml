@@ -1,0 +1,59 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-COUPLED-COOLDOWN>
+    <IntentSummary>На базе f408f42 и локально применённого C-CVTL-BLIND-HEAT-STEP повторить тепловой сценарий ВТН 10 кг с новой совместной картой, сохранив существующий рабочий каталог.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>.grace/changes/archive/C-CVTL-BLIND-HEAT-STEP/plan.xml</Value><Value>tools/virtual_experiment/blind_heat_step/kde420_reference.csv</Value><Value>data/materials/nist.csv</Value><Value>crates/cvtl-sim/src/a1/contact.rs</Value><Value>M-CVTL-ANALYSIS</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/coupled_cooldown/run.py</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/coupled_cooldown/wirths.py</Value><Value>tools/virtual_experiment/coupled_cooldown/wirths-table-3.csv</Value><Value>tools/virtual_experiment/coupled_cooldown/model.py</Value><Value>tools/virtual_experiment/coupled_cooldown/run.py</Value><Value>tools/virtual_experiment/coupled_cooldown/estimate.py</Value><Value>tools/virtual_experiment/coupled_cooldown/report.py</Value><Value>tools/virtual_experiment/coupled_cooldown/test_coupled.py</Value><Value>tools/virtual_experiment/coupled_cooldown/README.md</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+      <MustPassCommand><Command budgetSeconds="4">cargo fmt --all -- --check</Command><Command budgetSeconds="58">cargo test --workspace --locked</Command></MustPassCommand>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/coupled_cooldown/wirths.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/wirths-table-3.csv</File>
+      <File>tools/virtual_experiment/coupled_cooldown/model.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/run.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/estimate.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/report.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/test_coupled.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/README.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001>
+        <Title>Аналитические проверки, карта и тепловые функции</Title>
+        <DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Начать с аналитических тестов. Использовать все 57 исходных строк Table 3 DOI 10.1088/1757-899X/755/1/012042, усреднив только шесть повторов нулевого узла. Переиспользовать проверенную совместную интерполяцию Эрмита из локальной карты Виртса. Для быстрых обратных запросов строить треугольники из соседних клеток исходной сетки мощностей в температурной плоскости, сохраняя границы основного и разреженного верхнего участков. Отказ за пределами ячеек. Тестировать узлы, знаки, точку 300/300 К и контроль прямой невязки на траектории не выше 0,20 К.</Criterion>
+          <Criterion>Использовать кривые cp(T) и k(T) OFHC RRR100 из каталога NIST. Для насадки принять 0,30 кг OFHC в сценарии, для ВТН 10 кг. Мост ВТН через интеграл k(T) с нормировкой проводимости 0,006 Вт/К при 300 К. Стык Cu–Cu, четыре одинаковых винта SS304, табличные D(T), S(T) из существующей модели A1. Пересчитать преднатяг к 293 К, F293=2500 Н, F(Tj)=[F293·S(293)−(D(Tj)−D(293))]/S(Tj). Использовать Tj как среднее сторон. Продолжение модуля SS304 на 293–300 К и ниже 5 К удерживает краевые значения по источнику A1. При потере прижима отказ. R293=2,70 К/Вт для истины, расчётный диапазон 2,25–3,75 К/Вт, множитель проводимости k(Tj)/k(293)·sqrt(F/F293). Закон сценарный и не задаёт момент затяжки.</Criterion>
+          <Criterion>Тесты подтверждают F293 и F4,2 около 2357 Н, нормировку КТС, нулевые потоки при равенстве температур, знаки тепла и сокращение контактного потока при сумме холодных балансов.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest discover -s tools/virtual_experiment/coupled_cooldown</Command></Verification>
+      </T-001>
+      <T-002>
+        <Title>Калибровка и три виртуальных захолаживания</Title>
+        <DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Только по 20–35 мин оцифровки Chao KDE420 вычислить эффективные массы обеих ступеней как интеграл B_i вдоль измеренной траектории, делённый на потерю удельной энтальпии OFHC. Из холодной массы вычесть 0,30 кг отдельной насадки, проверяя положительность. Это калибровка теплового времени, не массы деталей. Для проверки сравнить T1 при одинаковых T2 на оставленных участках Chao, а времена выровнять один раз по первому T2=257,49 К. Ошибки формы и длительности явно показать.</Criterion>
+          <Criterion>Прогоны reference, vtn и vtn-radiation. Четыре начальных температуры 300 К. В первом ВТН отключена, внешние поправки нулевые. В двух других ВТН включена, холодный дифференциальный приток из стенки 300 К задаётся через σ·0,000435·(300^4−T2^4). В последнем добавляется известное изменение лучистого обмена stage1 σ·0,010·(300^4−T1^4) относительно фона Виртса. Проводящую связь между ступенями отдельно не добавлять. Запрос нагрева насадки равен знаковому потоку моста от ВТН к насадке. Производная энтальпии ВТН равна минус этому потоку. Насадка получает тот же запрос, ограниченный диапазоном 0–6 Вт test_only. Интегралы запрошенного и приложенного тепла сохраняются отдельно, при ограничении отмечается потеря эквивалентности.</Criterion>
+          <Criterion>Интегрировать энтальпии с шагом 0,4 с и повторить с шагом 0,2 с. Можно использовать RK4. Остановить на первом из событий T2≤4,2 К, 4500 с, выход за опору или потеря прижима, не подменяя недостающую модель. Проверить сходимость на общем интервале до 0,10 К по каждому узлу. В наблюдения идут времена, температуры с разрешением 1 мК и интеграл приложенной мощности. В эталон идут интеграл B2 и диагностические состояния. Интегралы генератора вычислять на его собственных узлах, не формулой оценивателя. Температурное сравнение и проверка карты не обязаны пройти там, где исходных точек нет.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/run.py КАТАЛОГ</Command></Verification>
+      </T-002>
+      <T-003>
+        <Title>Восстановление отвода, связь ступеней и отчёт</Title>
+        <DependsOn>T-002</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Оценка по оконному балансу stage2 и насадки использует только наблюдения, известные энтальпии и холодную внешнюю поправку. Окна по 12 с на одних границах, Q2 равен (E_heat + E_par − ΔH2 − ΔHf)/Δt. Интеграл E_par считать по наблюдениям. После фиксации SHA-256 оценки открыть эталон. Показать среднюю, RMS и максимальную ошибки на полном покрытом участке. Синтетический критерий ошибки max(0,10 Вт, 1% эталона) на каждом полном окне. Случаи за пределами отдельно отметить.</Criterion>
+          <Criterion>Построить T1 и T2 во времени, сопоставление T1 при равном T2 с оцифровкой, B2(T1) при фиксированных T2=100, 50 и 20 К там, где есть опора, и заданный и восстановленный B2 с остатком по времени. Для двух нагруженных траекторий показать разности T1 и B2 на одинаковых T2=100, 50 и 20 К при достижении. Указать наблюдаемые границы различимости, конечные температуры, статус остановки, изменение КТС и число ограничений мощности. Отдельно указать отсутствие сквозного A1 replay и физической калибровки.</Criterion>
+          <Criterion>Записать воспроизведение, сравнение и ограничения в README и STATUS. Выполнить аналитические тесты и утверждённый GRACE final. Точное дерево проверяет свежая Astra с гейтом простоты перед применением.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/estimate.py КАТАЛОГ</Command><Command>python3 tools/virtual_experiment/coupled_cooldown/report.py КАТАЛОГ</Command></Verification>
+      </T-003>
+    </ImplementationPlan>
+  </C-CVTL-COUPLED-COOLDOWN>
+</GraceChangePlan>

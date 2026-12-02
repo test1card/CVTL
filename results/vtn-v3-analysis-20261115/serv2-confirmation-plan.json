@@ -1,0 +1,419 @@
+{
+  "status": "draft_not_approved_or_dispatched",
+  "version": "confirm-1",
+  "primary_goal": "whole300to4K local true-vs-instrument characteristic plus declaredtime/resolution, no cellselection",
+  "maximum_new_initial_trajectories": 99536,
+  "not_included": "currentcampaignremainingruns,additionalcalibrationruns,continuationsegments,infrastructureretries",
+  "phases": [
+    {
+      "phase": "P0",
+      "purpose": "maps,causality,numerical,export qualification",
+      "arms": 4,
+      "regimes": 6,
+      "cases": 1,
+      "repeats": 2,
+      "max_trajectories": 48
+    },
+    {
+      "phase": "P1",
+      "purpose": "saturation,tail,adaptive mechanism; includes16numerical",
+      "arms": null,
+      "regimes": null,
+      "cases": null,
+      "repeats": null,
+      "max_trajectories": 416
+    },
+    {
+      "phase": "P2",
+      "purpose": "tune only2W class",
+      "arms": 8,
+      "regimes": 4,
+      "cases": 48,
+      "repeats": 2,
+      "max_trajectories": 3072
+    },
+    {
+      "phase": "P3",
+      "purpose": "frozen diagnostic transfer before costly confirmation",
+      "arms": 6,
+      "regimes": 12,
+      "cases": 16,
+      "repeats": 2,
+      "max_trajectories": 2304
+    },
+    {
+      "phase": "STRESS",
+      "purpose": "far corners and structural falsification; deterministic not binomial",
+      "arms": 6,
+      "regimes": 12,
+      "cases": 16,
+      "repeats": 1,
+      "max_trajectories": 1152
+    },
+    {
+      "phase": "NUM",
+      "purpose": "96decisive cases x2numerics xfixedpower/closedloop",
+      "arms": 1,
+      "regimes": 96,
+      "cases": 2,
+      "repeats": 2,
+      "max_trajectories": 384
+    },
+    {
+      "phase": "FINAL",
+      "purpose": "closed conditional reliability and paired utility",
+      "arms": 6,
+      "regimes": 12,
+      "cases": 1280,
+      "repeats": 1,
+      "max_trajectories": 92160
+    }
+  ],
+  "regimes": [
+    {
+      "regime_id": "C1p5-shape_A-M0",
+      "capacity_anchor_w": 1.5,
+      "map_family": "shape_A",
+      "storage_model": "M0"
+    },
+    {
+      "regime_id": "C1p5-shape_A-M1",
+      "capacity_anchor_w": 1.5,
+      "map_family": "shape_A",
+      "storage_model": "M1"
+    },
+    {
+      "regime_id": "C1p5-shape_B-M0",
+      "capacity_anchor_w": 1.5,
+      "map_family": "shape_B",
+      "storage_model": "M0"
+    },
+    {
+      "regime_id": "C1p5-shape_B-M1",
+      "capacity_anchor_w": 1.5,
+      "map_family": "shape_B",
+      "storage_model": "M1"
+    },
+    {
+      "regime_id": "C2p0-shape_A-M0",
+      "capacity_anchor_w": 2.0,
+      "map_family": "shape_A",
+      "storage_model": "M0"
+    },
+    {
+      "regime_id": "C2p0-shape_A-M1",
+      "capacity_anchor_w": 2.0,
+      "map_family": "shape_A",
+      "storage_model": "M1"
+    },
+    {
+      "regime_id": "C2p0-shape_B-M0",
+      "capacity_anchor_w": 2.0,
+      "map_family": "shape_B",
+      "storage_model": "M0"
+    },
+    {
+      "regime_id": "C2p0-shape_B-M1",
+      "capacity_anchor_w": 2.0,
+      "map_family": "shape_B",
+      "storage_model": "M1"
+    },
+    {
+      "regime_id": "C2p5-shape_A-M0",
+      "capacity_anchor_w": 2.5,
+      "map_family": "shape_A",
+      "storage_model": "M0"
+    },
+    {
+      "regime_id": "C2p5-shape_A-M1",
+      "capacity_anchor_w": 2.5,
+      "map_family": "shape_A",
+      "storage_model": "M1"
+    },
+    {
+      "regime_id": "C2p5-shape_B-M0",
+      "capacity_anchor_w": 2.5,
+      "map_family": "shape_B",
+      "storage_model": "M0"
+    },
+    {
+      "regime_id": "C2p5-shape_B-M1",
+      "capacity_anchor_w": 2.5,
+      "map_family": "shape_B",
+      "storage_model": "M1"
+    }
+  ],
+  "statistical_design": {
+    "independent_draws_per_regime": 1280,
+    "regimes": 12,
+    "closed_algorithms": 6,
+    "closed_trajectories": 92160,
+    "one_primary_algorithm": "Chosen once on2Wtraining; frozen beforeP3; not bestonFINAL",
+    "one_primary_comparator": "Strongest simpler eligible algorithm chosen on2Wtraining, frozenbeforeP3",
+    "familywise_alpha": 0.05,
+    "reliability_family_alpha": 0.025,
+    "utility_family_alpha": 0.025,
+    "alpha_each_claim": 0.0020833333333333333,
+    "reliability_target": 0.95,
+    "lower_bound_method": "one-sided exact Clopper-Pearson: beta.ppf(alpha_i,successes,failures+1)",
+    "maximum_failed_complete_experiments_per_regime": 42,
+    "lower_bound_at_boundary": 0.9502794872296663,
+    "lower_bound_one_extra_failure": 0.9493412294506304,
+    "zero_failure_required_n95": 121,
+    "zero_failure_required_n99": 615,
+    "joint_confidence": "at least95% for combined24predeclared claims byunionbound; no independence acrossregimes required",
+    "planning_power": {
+      "assumption_success_probability": 0.98,
+      "not_empirically_estimated": true,
+      "per_regime": 0.9990770435390067,
+      "all12_union_lower_bound": 0.9889245224680807
+    },
+    "practical_utility": {
+      "null_win_probability": 0.5,
+      "minimum_useful_wins": 692,
+      "lower_bound_at_boundary": 0.5002103537534728,
+      "power_if_true_win60pct": 0.999992743340422,
+      "all12_power_lower_bound_at60pct": 0.9999129200850638,
+      "power_if_true_win55pct": 0.7588921394907975,
+      "important": "These are design power assumptions, not power computed from the observed v3 winners"
+    },
+    "sample_sensitivity": [
+      {
+        "n_per_regime": 128,
+        "max_failures": 0,
+        "one_regime_power_if_true_success98pct": 0.07532474821329709,
+        "all12_regimes_power_union_lower_bound": 0,
+        "closed_trajectories_sixarms": 9216
+      },
+      {
+        "n_per_regime": 256,
+        "max_failures": 3,
+        "one_regime_power_if_true_success98pct": 0.24572372739359322,
+        "all12_regimes_power_union_lower_bound": 0,
+        "closed_trajectories_sixarms": 18432
+      },
+      {
+        "n_per_regime": 384,
+        "max_failures": 7,
+        "one_regime_power_if_true_success98pct": 0.4974540368862861,
+        "all12_regimes_power_union_lower_bound": 0,
+        "closed_trajectories_sixarms": 27648
+      },
+      {
+        "n_per_regime": 512,
+        "max_failures": 12,
+        "one_regime_power_if_true_success98pct": 0.770053796495889,
+        "all12_regimes_power_union_lower_bound": 0,
+        "closed_trajectories_sixarms": 36864
+      },
+      {
+        "n_per_regime": 768,
+        "max_failures": 21,
+        "one_regime_power_if_true_success98pct": 0.9372989550695335,
+        "all12_regimes_power_union_lower_bound": 0.24758746083440242,
+        "closed_trajectories_sixarms": 55296
+      },
+      {
+        "n_per_regime": 1024,
+        "max_failures": 31,
+        "one_regime_power_if_true_success98pct": 0.989683465813294,
+        "all12_regimes_power_union_lower_bound": 0.8762015897595283,
+        "closed_trajectories_sixarms": 73728
+      },
+      {
+        "n_per_regime": 1280,
+        "max_failures": 42,
+        "one_regime_power_if_true_success98pct": 0.9990770435390067,
+        "all12_regimes_power_union_lower_bound": 0.9889245224680807,
+        "closed_trajectories_sixarms": 92160
+      },
+      {
+        "n_per_regime": 1536,
+        "max_failures": 52,
+        "one_regime_power_if_true_success98pct": 0.9998613275000751,
+        "all12_regimes_power_union_lower_bound": 0.9983359300009007,
+        "closed_trajectories_sixarms": 110592
+      }
+    ]
+  },
+  "six_algorithms": [
+    "F",
+    "T24",
+    "VTN_fixed",
+    "Pcal_from_VTN_fixed",
+    "PI_speed_selected",
+    "observer_PI_selected"
+  ],
+  "VTN_fixed": "Freeze one fromU1 or completedtrainingv3 beforeP2; ifv3incomplete useU1 and label notglobaloptimum",
+  "primary_algorithm_selection": "Choose one eligible method amongsix on2Wtraining only; prioritise whole-routequality then declaredtime/energy. Freezeexactsource/gains/modelbeforeanyP3 extreme-capacityresult. Otherfiveare secondary,notfallbackconfirmatorywinners",
+  "P2_variants": {
+    "PI_speed": {
+      "kappa": [
+        0.5,
+        1.0
+      ],
+      "tau_multiplier": [
+        10,
+        20
+      ]
+    },
+    "observer_PI": {
+      "kappa": [
+        0.5,
+        1.0
+      ],
+      "tau_multiplier": [
+        10,
+        20
+      ]
+    },
+    "gain_definition": "Kp=kappa*Cnom_sum(T),Ki=Kp/tauI; tauI=max(30s,tau_multiplier*(data_age+nominal_contact_tau)); samevtarget/filter; validategainstabilitybeforeP2",
+    "observer": "common nominalC, causalnetpowerestimate, explicitage and prediction; no classlabel,truemap or trueC"
+  },
+  "training": {
+    "capacity_w": 2.0,
+    "scenarios": "48spacefillingP2,notindependentbinomialreplicates",
+    "seeds_per_physics": 2,
+    "P3": "16newspacefillingpointsatall12regimes,2seeds; diagnosticstopallowed,no refit if claimingzero-shotcapacitytransfer",
+    "N2existing": "read onlycompleteblocks; no alteration of existingN3/HOLDOUT"
+  },
+  "FINAL_draws": {
+    "scheme": "IID independent theta+observation draw percase,PCG64,one freshphysicalvector percase; common acrosssixarms and optional acrossregimes forpairedclassdifferences",
+    "seed_generation": "independent fromallv3andP0-P3;newrootseed committedbeforealgorithmfreeze;samplerheldbyevaluator; no FINAL case generated oropened duringthis planningturn",
+    "local_physical_domain": {
+      "Gc_scale": "loguniform[2/3,1.5]",
+      "A1_scale": "uniform[.75,1.25]",
+      "A2_scale": "uniform[.75,1.25]",
+      "H1_scale": "uniform[.9,1.1]",
+      "H2_scale": "uniform[.9,1.1]",
+      "Hf_scale": "uniform[.9,1.1]",
+      "Af_m2": "uniform[0,1.09e-4]"
+    },
+    "shape_B_parameters": {
+      "warm_beta": "uniform[-ln1.3,+ln1.3]",
+      "cross_beta": "uniform[-ln1.15,+ln1.15]",
+      "Q1_factor": "loguniform[.85,1.15]"
+    },
+    "correlation": "primarybenchmark inputs independent exceptsharedsensorbiasanddrift; this is an explicit syntheticbenchmark,not fittedphysicalprior",
+    "observations": "sameapprovedO0measurementmodel; common/channelerrorsredrawnpercase, fixedthroughtherun; no samephysicalcase counted againasnewcase"
+  },
+  "deterministic_stress": {
+    "sixaxis_cases": "Gc=.5or2;A1=0or2;A2=0or2,othercenter",
+    "eightcorners": "allGc.5/2,A1zero/2,A2zero/2; H2,Hf alternate.9/1.1 bycornerparity;Afzero or1.09e-4",
+    "twoextra": "(1)Gc coldshapehalf below20K,smoothreturnby40K,andA12=.01m2conservativeinternalradiation;(2)Cadd*1.20,commonTdrift20mKby150min,readnoise4mK; otherfactorsnominal",
+    "criterion": "falsification at namedcases,not binomialconfidence or proofbetweenpoints"
+  },
+  "acceptance_defaults": {
+    "status": "proposedengineeringtargets requirephysicsownerbefore FINAL",
+    "per_window_tolerance": "max(.20W,.05*abs(trueQ2_mid))",
+    "strict_secondary": "absolute .05W below30K, descriptive unless independently powered withallocatedalpha",
+    "regional_ranges_k": [
+      [
+        150,
+        300
+      ],
+      [
+        50,
+        150
+      ],
+      [
+        30,
+        50
+      ],
+      [
+        20,
+        30
+      ],
+      [
+        10,
+        20
+      ],
+      [
+        6,
+        10
+      ],
+      [
+        4.2,
+        6
+      ],
+      [
+        4,
+        4.2
+      ]
+    ],
+    "quality_event": "inEVERYrange >=95%first-passagevalidtemperaturemeasure hasnormalizedlocalabs_error<=1; maximum<=2; startupandgapsaccounted, no oraclefilter",
+    "resolution_knots_k": [
+      300,
+      150,
+      50,
+      30,
+      20,
+      10,
+      6,
+      4.2,
+      4
+    ],
+    "resolution_values_k": [
+      2,
+      2,
+      1,
+      0.5,
+      0.25,
+      0.15,
+      0.15,
+      0.1,
+      0.1
+    ],
+    "resolution_event": "P95 truewindowT2span<=continuousdeltaT(T); P95obs-truecoordinateabs<=deltaT(T)/4; scientificfullwindowsfixed12s",
+    "coverage_event": "reachtrue4K; initialstartgap<=1K; totalextraunmeasuredtemperature<=.1K andbelow30K<=.05K; no disconnectedgap silentlybridged",
+    "time4_max_h": 12,
+    "physical_plateau_max_h": 14,
+    "full_stationarity_max_h": 36,
+    "natural_tail": "samefull-statecriterion; no resetofvirtualenergy or artificialnode deletion. TailOFF diagnosticdoesnot redefineprimaryevent",
+    "failures": "quality/time/horizon/map/solver/modeldomainfailurecountsasfailure; pureinfrastructureinterrupt resumes samecase; unresolvedrowblockscompleteverdict",
+    "condition": "theentireconjunctionisONEBernoullisuccesspertrajectory,notseparateeightzoneprobabilities"
+  },
+  "utility_event": {
+    "primary_comparator": "frozenB chosenbeforeFINAL",
+    "rule": "Apassesquality and (Bfails scientifically OR either timebranch or accuracybranch). Tiesnotwins",
+    "timebranch": "Apointwise-normalizederrorP95ineachzone<=B+.05, time4A<=.8time4B,physicalplateauA<=1.10physicalplateauB,heaterenergyto4A<=1.10B",
+    "accuracybranch": "max_z normalizederrorP95_A<=.8*max_z normalizederrorP95_B; nozoneincreasesover.05normalized;time4A<=1.10B,physicalplateauA<=1.10B,energyto4A<=1.10B",
+    "zeroenergy": "ifBenergy=0 this strictrelativeconstraintrequiresAenergy=0; declarecomparativeutilitynotmet ratherthanaddadhoctolerance",
+    "interpretation": "useful-winprobability>50% in everyregime,notdominancefor100%ofsetups"
+  },
+  "maps": {
+    "reference": "common supportedT1*,T2=4K,andQrelativevsabsoluteconventionfixedatP0. CandidateT1*=60K subjecttoexistingmap supportcheck",
+    "shape_A": "currentcoupledmap withcoldQ2anchor multiplier, Q1unchanged; solelysyntheticcapacitycontrol",
+    "shape_B": "Q2B=Q2A*exp(beta_w*tanh(ln(T2/4)/ln10)+beta_c*tanh((T1-60)/40));Q1B=g1*Q1ref;sameanchoratT1=60,T2=4. Beta_w,beta_c,g1 varyIIDasperFINAL_draws. Positivefactorspreservenonnegativitybutcoupledmapmonotonicityandnumericsneedqualificationbeforeuse",
+    "qualification": "offlinegridcheckofsupport,finitevalues,anchor,positiveheatcapacity,correctmaporientation/uniqueinversewhereused; documentexclusionsbeforeFINALsampler. NoexcludehardFINALtrajectoryposthoc",
+    "capability_gap": "controllerobserver, newclassmapwrapper andnewexecutorare notimplementedbythisplanningfile"
+  },
+  "numerics": {
+    "cases": 96,
+    "definition": "8 cases ineach12regimes,selectedonlybeforeFINAL frombaselineplusstressandworsttrainingcomparisons",
+    "runs_per_case": 4,
+    "modes": [
+      "fixedrecordedpower",
+      "closedloop"
+    ],
+    "settings": [
+      "base",
+      "refined"
+    ],
+    "thresholds": "currentqualification0.1mKtemperature,.5mWQ2,2scrossing; localinstantoracleandobservedcoordinateadded",
+    "extension": "ifqualificationfails refinebefore FINAL; donotloosenthreshold"
+  },
+  "sequential_rule": "completeP0,P1,P2; freeze; P3+STRESS+NUM mayabortnegative/unsafeuninformativecampaign; no probabilityclaimfromstoppedpartialFINAL. No success-basedearlystop orposthocresample",
+  "bounds": "statistics conditionalon declared generators andsamplingdistribution. No guarantee forallcontinuousparameterbox orforrealunmodelledhead. Realstandvalidationseparate",
+  "compute_examples": {
+    "cores_assumed": 256,
+    "eight_hour_capacity_cpu_h": 2048,
+    "required_mean_cpu_s_for99536_in8h": 74.07169265391416,
+    "ideal_hours_if120_cpu_s_perrun": 12.960416666666667,
+    "ideal_hours_if600_cpu_s_perrun": 64.80208333333333,
+    "not_benchmark": true,
+    "memory_storage_io": "must be measured, currentserverstateunknown"
+  },
+  "source_sha256": "40434212b3c6d993323613f603acfed7076abc4cc38fc4546a97e84c0351a27d",
+  "phase_csv_sha256": "7d991728e5679c3e79a4f1af01c2a354f5437f7705acd669ae9b67842fa75d27"
+}

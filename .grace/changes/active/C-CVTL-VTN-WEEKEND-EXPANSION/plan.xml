@@ -1,0 +1,39 @@
+<GraceChangePlan graceVersion="4.0" status="approved">
+  <C-CVTL-VTN-WEEKEND-EXPANSION>
+    <IntentSummary>Очередь на 1800 дополнительных траекторий после текущих 500 с компактным хранением плотных данных.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>M-CVTL-ANALYSIS</Value><Value>V-M-CVTL-ANALYSIS</Value><Value>tools/virtual_experiment/coupled_cooldown/protocol_pilot.py</Value><Value>tools/virtual_experiment/coupled_cooldown/run_weekend_matrix.py</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/coupled_cooldown/run_weekend_expansion.py</Value><Value>docs/VIRTUAL_EXPERIMENT_WEEKEND_EXPANSION.md</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/coupled_cooldown/run_weekend_expansion.py</Value><Value>docs/VIRTUAL_EXPERIMENT_WEEKEND_EXPANSION.md</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/coupled_cooldown/run_weekend_expansion.py</File>
+      <File>docs/VIRTUAL_EXPERIMENT_WEEKEND_EXPANSION.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001>
+        <Title>Фиксированная матрица и проверяемые результаты</Title><DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>640 траекторий: десять протоколов первой матрицы × восемь углов Gc=0,5/2, A1=0/2, A2=0/2 × seed 4301–4308. 600 траекторий: массы 1/2/10/30/100 кг × мосты 1/5/20/50/100 Вт/К при 293 К × те же восемь углов × seed 4401–4403.</Criterion>
+          <Criterion>560 отложенных траекторий: те же десять исходных протоколов × семь промежуточных сочетаний (Gc,A1,A2) × seed 4501–4504 × номинальный генератор и скрытый запас 10% с характерным временем обмена 10 с. Сочетания (0,70;0,75;1,50), (1,40;1,50;0,50), (0,80;1,15;0,70), (1,30;0,65;1,60), (0,60;1,60;1,80), (1,60;1,25;0,20), (1,15;0,35;1,25). Все варианты сохраняют номинальные запасы и фон насадки кроме явного скрытого узла. Проверка относится только к фиксированным десяти протоколам. Победителя широкого скрининга она не валидирует.</Criterion>
+          <Criterion>Использовать модель наблюдений O0 пилота, одну номинальную опору оценивателя, прежнюю область 0–30 Вт, шаг 4 Вт, старт 300 К, срез 150 мин, окно стационара 600 с, горизонт 12 ч. Сохранить точные оценки окон 6/12/24 с или достаточные данные для их воспроизведения. Сохранить независимые эталоны всех этих окон, первичные и дополнительные причины потерь. Протоколы, сиды, источники и порядок заморозить в манифесте. Проверка --validate-only сверяет число, уникальность и парность.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/run_weekend_expansion.py --calibration CALIBRATION_JSON --output NEW_OUTPUT --prior PRIOR_JOB --workers 128 --validate-only</Command></Verification>
+      </T-001>
+      <T-002>
+        <Title>Изолированная последовательная очередь</Title><DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Продолжение ждёт подтверждённого завершения активных работников первой матрицы. Проверять точный предыдущий манифест, нулевые активную и ожидающую очереди, все 500 исходов и статус завершившегося процесса. Сохранять ошибки первой серии и прекращать ожидание с явным сообщением при повреждённом состоянии. Лимит 128, один поток вычислительной библиотеки, nice 15. Резерв 48 ГиБ RAM и 30 ГиБ диска, проверка перед выдачей задач. Запуск живёт после отключения SSH.</Criterion>
+          <Criterion>Все траектории сохраняют исходные наблюдения, оконный эталон, таблицу ячеек и сводку. Для шести аудитов, по два первых задания на блок, сохранять плотную траекторию и полную оценку. Для остальных сохранять разреженную траекторию, точные энергоинтегралы и окна согласно схеме исполнителя. Данные отображения не заменяют эталон. Проверять полноту и SHA артефактов перед повторным зачётом. Не трогать файлы первой серии. Публиковать машиночитаемый прогресс и исход каждой задачи.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest discover -s tools/virtual_experiment/coupled_cooldown</Command></Verification>
+      </T-002>
+    </ImplementationPlan>
+  </C-CVTL-VTN-WEEKEND-EXPANSION>
+</GraceChangePlan>

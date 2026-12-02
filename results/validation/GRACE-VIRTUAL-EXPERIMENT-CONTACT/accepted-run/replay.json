@@ -1,0 +1,17 @@
+{
+  "a1": {
+    "last_interval_end_ns": 142578948625,
+    "thermal_steps": 355
+  },
+  "first_diagnostic": null,
+  "generation": 1,
+  "historical_completion": "unknown",
+  "last_replayed_tick": 357,
+  "output_state_at_boundary": "off_verified",
+  "raw_tail": "frame_boundary",
+  "raw_verified_frames": 358,
+  "raw_verified_records": 16899,
+  "replayed_ticks": 355,
+  "run": "run-01",
+  "status": "matched"
+}

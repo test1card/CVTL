@@ -1,0 +1,10 @@
+{
+  "status": "verified",
+  "archive": "CVTL_first_trial_20261124.tar.gz",
+  "archive_bytes": 147709146,
+  "archive_sha256": "392a9f90c728683472a270d65f14e2d8289276f7b26852475e3190839d0d77ee",
+  "files": 695,
+  "manifest_sha256": "58b1fa3495c98de934b21d1376bbb493d567de8bd4829db76df5bd2ab504fa2c",
+  "verification_sha256": "ea5b1045b0c8d2c227d18b978e6901761f3829b14e1bd73229bbd4a3aa1f456a",
+  "all_archived_contents_match_final_tree": true
+}

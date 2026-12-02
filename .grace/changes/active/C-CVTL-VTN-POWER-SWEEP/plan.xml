@@ -1,0 +1,57 @@
+<GraceChangePlan graceVersion="4.0" status="approved">
+  <C-CVTL-VTN-POWER-SWEEP>
+    <IntentSummary>Изолированно выполнить42основных и4уточнённых опыта на доступномсерв2, посчитать условную цену проводки и обновить графики/сводку. Не изменять замороженные модули и старые результаты.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>M-CVTL-ANALYSIS</Value><Value>V-M-CVTL-ANALYSIS</Value><Value>.local/output/vtn-power-sweep-20261116/PROTOCOL.md</Value><Value>.local/output/vtn-v3-analysis-20261115/n2-reproducibility/N2.csv</Value><Value>.local/output/vtn-v3-analysis-20261115/n2-reproducibility/inputs/calibration.json</Value><Value>.local/experiments/vtn-snodgrass-20261116/run_series.py</Value></MustExist>
+      <MustNotExist><Value>.local/output/vtn-power-sweep-20261116/run_power_sweep.py</Value><Value>.local/output/vtn-power-sweep-20261116/results/pilot-summary.json</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+      <MustPassCommand><Command budgetSeconds="2">python3 .local/output/vtn-power-sweep-20261116/check_baseline.py</Command></MustPassCommand>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>.local/output/vtn-power-sweep-20261116/results/pilot-summary.json</Value><Value>.local/output/vtn-power-sweep-20261116/RESULTS.md</Value><Value>.local/output/vtn-power-sweep-20261116/wiring/README.md</Value><Value>.local/output/vtn-power-sweep-20261116/verification.json</Value></MustExist>
+      <MustExist><Value>.local/output/vtn-power-sweep-20261116/results/source-audit.json</Value><Value>.local/output/vtn-power-sweep-20261116/results/qualification.json</Value><Value>.local/output/vtn-power-sweep-20261116/results/series-manifest.json</Value><Value>.local/output/vtn-power-sweep-20261116/results/raw-checksums.json</Value><Value>.local/output/vtn-power-sweep-20261116/remote-location.json</Value><Value>.local/output/vtn-power-sweep-20261116/smoke-receipt.json</Value></MustExist>
+      <MustContain><File>.local/output/vtn-power-sweep-20261116/verification.json</File><Text>"status": "passed"</Text></MustContain>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <Glob>.local/output/vtn-power-sweep-20261116/**</Glob>
+      <File>docs/STATUS.md</File><File>docs/PLAN.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001><Title>Зафиксировать источники и новый адаптер</Title><DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>SPEC/PLAN независимы; owner reviewer exception записан. Выбранныйbaseline проходит до исполнения. Известные чужие ошибкиwhole-treeGRACE не скрываются и не исправляются этимпакетом; APPLY отдельно. Все источникиmodel/windows/inputs хэшируются.</Criterion>
+          <Criterion>Переиспользовать архивныйN2project+inputs из n2-reproducibility. Новый run_power_sweep.py импортирует его и копию завершённого Snodgrass-adapter. Исходникинеправятся. Через проверенные точные преобразования текста simulate создаётся отдельная функция с SOURCE.limit, отключённымSLEW, новымobsI/V и условиемfirst4+24s. Transform должен проверять единственность каждого заменяемого блока и записывать результирующийdiff/хэш. Попытка работы с неизвестной базой завершается дорасчёта.</Criterion>
+          <Criterion>Электрическая модель номинальных двух40Ом в серии: I=sqrt(P/80),U_A=−U_B=40I; I_A=−I_B=I. P_A+P_B=P,|Uchannel|≤40,|Ichannel|≤1. Наблюдения сохраняют старуютемпературу/шум и новыеU/I/канальные величины, суммарная PпоU/I согласована. R(T) константа80Ом обозначена проектнымноминалом. Проводныепотери не выдаются за включённые втепловуюдинамику этого контролируемого среза.</Criterion>
+          <Criterion>Профиль/сводка/командныепричины заполняются новыми cap40–80 иstepnull; неоставлять устаревшую30Втметадату. Энергетические и измерительныеграницы сохраняются. Длительностьдо36ч, first4+24s, status target4_tail отдельноотsteady.</Criterion>
+          <Criterion>Равныйполныйзапас проверяется интегрированием C_v на4–300К: абсолютное расхождение не более1e−6Дж на одинаковой разрешённой сетке. Квалификация4пар: maxΔT≤1e−4К,maxΔQestimate/truewindow≤5e−4Вт,maxΔcrossing≤2с, как вN2; ошибкизаобластьюкартысохраняются, нештампуютсяPASS. Симуляциядо first4+24s наблюдаетсяпоистине толькодляостановкиэкспорта,неуправления.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 .local/output/vtn-power-sweep-20261116/check_baseline.py</Command></Verification>
+      </T-001>
+      <T-002><Title>Проверить адаптер и подготовить удалённую доставку</Title><DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Тесты source.sign/envelope и jump0→80, unmodified source fingerprints, law total energies, одинаковыйзапрос при измененииcapдоlimit, двухканальнаямощность,идентичность старому30Вт/4Вт дляlegacycontrol,plus2smokeтраектории. Генераторпланов выдаёт ровно42+4jobs с уникальнымID. Доосновногозапуска8часовойтестне нужен: smoke измеряетскорость;использовать архивныйCPU+фактическийпробныйпоказатель.</Criterion>
+          <Criterion>dispatch.py создаёт новый каталог /mnt/disk3/cvtl-power-sweep-20261116-&lt;unique&gt; через mktemp, копируетнеизменяемыйproject и необходимыеinputs, доставляет только файлыпакета. SHAпроверяются наобеихсторонах. Существующиеproject/results/очереди только читаются. Контрольхоста черезизвестный work-connections.sh безхосткей-обхода.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python3 .local/output/vtn-power-sweep-20261116/test_power_sweep.py</Command></Verification>
+      </T-002>
+      <T-003><Title>Выполнить smoke и ограниченную серию на серв2</Title><DependsOn>T-002</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Durable localjob запускает blockingSSH через проверенный маршрут;удалённыйпроцесс остаётся foregroundвjob,никакогоshellpolling/nohup. Если brokerнедоступен,ограниченныйforegroundBash сявнымtimeoutдопустимтолькопри неизменномплане/ресурсах;необъявлять durability. Максимум24процесса,1потокBLAS,неболее120минwall бездополнительногобюджета.</Criterion>
+          <Criterion>Сначала2smoke по120с иканальныйаудит; затем42базовых+4уточнённых. Каждыйrunпубликуетсяатомарно сseals;resumeпропускаетпроверенные. Ошибки сохраняются какрезультат,неподставляютсянули. Поокончании локально доставляются summaries,metrics,curves,qualification иchecksummanifest,полныйrawостаётсянаserver сточнымадресом;бюджетлокальнойдоставки≤1ГБ.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 .local/output/vtn-power-sweep-20261116/dispatch.py</Command></Verification>
+      </T-003>
+      <T-004><Title>Проверить результаты, проводку и обновить краткий документ</Title><DependsOn>T-003</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Анализсохранённымскриптом: localpercentпоточечно,8диапазонов,медианы/парныеразности,пропуски,разрешение,время,energy,cap/saturation. По4уточнённымпарам проверитьчисленныйбюджет;провалнепрятать,исключить толькоутверждениеопобеде,не данные. Истинаприсоединяетсяпослеestimate-seal.</Criterion>
+          <Criterion>Ведущийсам проверяетлокальнуюдоставку/хэши/электрику/энергетику иотличиеcap, отсутствие4Втограничителя. Проводнойscript проверяетсяпоаналитическомунулевомуI ибалансу; геометрияопорная,невыдуманнаяреальная. Даётся Pareto мощность/ток/сечение/теплоприток иусловныйвыбор.</Criterion>
+          <Criterion>Новый Word/PDF используеттекущую40–80серии вместо нерелевантного30Втранжирования. Полнотекстовыеназвания,реальная/виртуальнаяфизика,отношение кстаромуконтролю иусловияэлектрическоймодели краткииоднозначны. Схемыисточника/нагревателей невыдаются зааппаратныйдопуск.</Criterion>
+          <Criterion>Проверкафинальныхфайлов ведущим,неworker: exactpage/figureview малымиpreview,числаизскриптов,пакетGRACEtarget/final;независимоеAPPLYпри cleanfinal. При чужихошибках finalзаписанкакblocked, результаты серииотдельноуказаны.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 .local/output/vtn-power-sweep-20261116/verify_results.py</Command></Verification>
+      </T-004>
+    </ImplementationPlan>
+  </C-CVTL-VTN-POWER-SWEEP>
+</GraceChangePlan>

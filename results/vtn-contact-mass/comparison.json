@@ -1,0 +1,716 @@
+{
+  "estimates_sha256": "777c5c844a65294b40527df936c385d53e593e5aa4d930e583df6a7e461c56b8",
+  "window_s": 12.0,
+  "scenario_band": "Четыре угла: амплитуда добавочной энтальпии от нуля до поправки по Chao, лучистая площадь stage2 от нуля до удвоенной номинальной. Наблюдения фиксированы.",
+  "cases": {
+    "loaded": {
+      "windows": 375,
+      "windows_within_limit": 375,
+      "mean_signed_w": -1.5541080338435858e-05,
+      "rmse_w": 0.008575338336295124,
+      "max_abs_w": 0.028447895337983198,
+      "covered_duration_s": 4500.0,
+      "uncovered_duration_s": 0.0,
+      "scenario_width_median_w": 0.418099436164999,
+      "scenario_width_max_w": 16.831892637833473,
+      "scenario_windows_containing_truth": 373
+    },
+    "passive": {
+      "windows": 256,
+      "windows_within_limit": 256,
+      "mean_signed_w": 2.8233401336866422e-05,
+      "rmse_w": 0.010367923035103541,
+      "max_abs_w": 0.02755976790466974,
+      "covered_duration_s": 3072.0,
+      "uncovered_duration_s": 7.600000000000364
+    }
+  },
+  "paired": [
+    {
+      "upper_k": 100.0,
+      "lower_k": 50.0,
+      "status": "matched",
+      "loaded": {
+        "begin_s": 1888.488888888889,
+        "end_s": 2264.335294117647,
+        "average_stage1_k": 109.90556851136174,
+        "heater_energy_j": 458.8678292113186,
+        "radiation_energy_j": 74.70455609307547,
+        "fixture_enthalpy_change_j": -4253.121934260073,
+        "duration_s": 375.84640522875816,
+        "truth_energy_j": 12633.258550097395,
+        "truth_average_cooling_w": 33.612822616750016
+      },
+      "passive": {
+        "begin_s": 1872.0608695652174,
+        "end_s": 2233.672222222222,
+        "average_stage1_k": 111.26150116894965,
+        "heater_energy_j": 0.0,
+        "radiation_energy_j": 71.87311130658604,
+        "fixture_enthalpy_change_j": -4214.649703467563,
+        "duration_s": 361.61135265700455,
+        "truth_energy_j": 12132.942746436063,
+        "truth_average_cooling_w": 33.55243870881564
+      },
+      "difference_energy_j": 500.1715047903184,
+      "truth_difference_energy_j": 500.3158036613313,
+      "difference_error_j": -0.14429887101289296,
+      "difference_duration_s": 14.235052571753613,
+      "difference_average_stage1_k": -1.355932657587914,
+      "difference_truth_average_cooling_w": 0.06038390793437287
+    },
+    {
+      "upper_k": 50.0,
+      "lower_k": 20.0,
+      "status": "matched",
+      "loaded": {
+        "begin_s": 2264.335294117647,
+        "end_s": 2487.018181818182,
+        "average_stage1_k": 93.7822395303041,
+        "heater_energy_j": 444.8491755370146,
+        "radiation_energy_j": 44.481875859422885,
+        "fixture_enthalpy_change_j": -1344.7722389439564,
+        "duration_s": 222.6828877005346,
+        "truth_energy_j": 5220.987635985221,
+        "truth_average_cooling_w": 23.445841258383712
+      },
+      "passive": {
+        "begin_s": 2233.672222222222,
+        "end_s": 2433.0307692307692,
+        "average_stage1_k": 95.96358180856619,
+        "heater_energy_j": 0.0,
+        "radiation_energy_j": 39.8226173429479,
+        "fixture_enthalpy_change_j": -1222.0775210690767,
+        "duration_s": 199.35854700854725,
+        "truth_energy_j": 4648.7666019636235,
+        "truth_average_cooling_w": 23.31862200903939
+      },
+      "difference_energy_j": 572.2031519283693,
+      "truth_difference_energy_j": 572.221034021597,
+      "difference_error_j": -0.01788209322774037,
+      "difference_duration_s": 23.324340691987345,
+      "difference_average_stage1_k": -2.1813422782620933,
+      "difference_truth_average_cooling_w": 0.12721924934432138
+    },
+    {
+      "upper_k": 20.0,
+      "lower_k": 10.0,
+      "status": "matched",
+      "loaded": {
+        "begin_s": 2487.018181818182,
+        "end_s": 2796.857142857143,
+        "average_stage1_k": 84.01335204605769,
+        "heater_energy_j": 827.8381225332857,
+        "radiation_energy_j": 61.90409060671439,
+        "fixture_enthalpy_change_j": -12.44203313734162,
+        "duration_s": 309.8389610389613,
+        "truth_energy_j": 3770.740560603197,
+        "truth_average_cooling_w": 12.17000130635294
+      },
+      "passive": {
+        "begin_s": 2433.0307692307692,
+        "end_s": 2678.181818181818,
+        "average_stage1_k": 87.40059116886064,
+        "heater_energy_j": 0.0,
+        "radiation_energy_j": 48.97979365613871,
+        "fixture_enthalpy_change_j": -10.260874033321787,
+        "duration_s": 245.15104895104878,
+        "truth_energy_j": 2927.8817425609013,
+        "truth_average_cooling_w": 11.943174443220654
+      },
+      "difference_energy_j": 842.9435785878812,
+      "truth_difference_energy_j": 842.8588180422958,
+      "difference_error_j": 0.08476054558548185,
+      "difference_duration_s": 64.68791208791254,
+      "difference_average_stage1_k": -3.387239122802953,
+      "difference_truth_average_cooling_w": 0.2268268631322865
+    },
+    {
+      "upper_k": 10.0,
+      "lower_k": 6.0,
+      "status": "matched",
+      "loaded": {
+        "begin_s": 2796.857142857143,
+        "end_s": 3301.2,
+        "average_stage1_k": 71.5385962901816,
+        "heater_energy_j": 1431.2940847847144,
+        "radiation_energy_j": 100.76546333826032,
+        "fixture_enthalpy_change_j": -0.8861214048595475,
+        "duration_s": 504.3428571428567,
+        "truth_energy_j": 2557.837034376309,
+        "truth_average_cooling_w": 5.071623396961868
+      },
+      "passive": {
+        "begin_s": 2678.181818181818,
+        "end_s": 2884.6400000000003,
+        "average_stage1_k": 79.75399144228675,
+        "heater_energy_j": 0.0,
+        "radiation_energy_j": 41.24942405957144,
+        "fixture_enthalpy_change_j": -0.5899487050084466,
+        "duration_s": 206.4581818181823,
+        "truth_energy_j": 1066.6406700990628,
+        "truth_average_cooling_w": 5.166376361089925
+      },
+      "difference_energy_j": 1491.1062967632542,
+      "truth_difference_energy_j": 1491.1963642772462,
+      "difference_error_j": -0.09006751399192581,
+      "difference_duration_s": 297.8846753246744,
+      "difference_average_stage1_k": -8.215395152105145,
+      "difference_truth_average_cooling_w": -0.09475296412805712
+    }
+  ],
+  "study": {
+    "profile": "test_only",
+    "chosen_mass_kg": 5.0,
+    "qualified_mass_kg": 5.0,
+    "isothermal_bias_limit_fraction": 0.01,
+    "cold_limit_k": 50.0,
+    "mass_summary": [
+      {
+        "mass_kg": 1.0,
+        "worst_isothermal_bias_fraction": 0.039609214407304305,
+        "contact_common_until_s": 4500.0,
+        "max_contact_spread_heater_w": 0.41172774495534137,
+        "final_contact_spread_heater_w": 0.021086069729436385,
+        "max_contact_spread_fixture_k": 21.536042159023744,
+        "final_contact_spread_fixture_k": 1.2542994001865084,
+        "max_contact_ratio": 0.02911186402366067,
+        "max_drift_k": 19.023234314558124,
+        "contact_cases": [
+          {
+            "reference_k_w": 2.25,
+            "status": "horizon",
+            "worst_isothermal_bias_fraction": 0.039609214407304305,
+            "cold_start_s": 2268.0,
+            "covered_until_s": 4500.0,
+            "min_stage2_k": 5.4150024622352175,
+            "max_drift_k": 19.023234314558124,
+            "max_contact_ratio": 0.01649808224079115,
+            "final_contact_ratio": 0.01649808224079115,
+            "max_feedback_difference_w": 0.19935677756845596,
+            "final_feedback_difference_w": 0.03863197899420482
+          },
+          {
+            "reference_k_w": 2.7,
+            "status": "horizon",
+            "worst_isothermal_bias_fraction": 0.03930108743414692,
+            "cold_start_s": 2264.4,
+            "covered_until_s": 4500.0,
+            "min_stage2_k": 5.409827119239271,
+            "max_drift_k": 18.826276391766726,
+            "max_contact_ratio": 0.020198409323571944,
+            "final_contact_ratio": 0.020198409323571944,
+            "max_feedback_difference_w": 0.26217229009644605,
+            "final_feedback_difference_w": 0.0462515114634523
+          },
+          {
+            "reference_k_w": 3.75,
+            "status": "horizon",
+            "worst_isothermal_bias_fraction": 0.0385791543195015,
+            "cold_start_s": 2248.0,
+            "covered_until_s": 4500.0,
+            "min_stage2_k": 5.397895723383851,
+            "max_drift_k": 18.369242888992915,
+            "max_contact_ratio": 0.02911186402366067,
+            "final_contact_ratio": 0.02911186402366067,
+            "max_feedback_difference_w": 0.4352951878801986,
+            "final_feedback_difference_w": 0.06387607823673484
+          }
+        ]
+      },
+      {
+        "mass_kg": 2.0,
+        "worst_isothermal_bias_fraction": 0.01998264300281338,
+        "contact_common_until_s": 4500.0,
+        "max_contact_spread_heater_w": 0.41290361188579205,
+        "final_contact_spread_heater_w": 0.02345366532975124,
+        "max_contact_spread_fixture_k": 21.5306343344862,
+        "final_contact_spread_fixture_k": 1.264819127604044,
+        "max_contact_ratio": 0.029120722658275613,
+        "max_drift_k": 9.60251724049209,
+        "contact_cases": [
+          {
+            "reference_k_w": 2.25,
+            "status": "horizon",
+            "worst_isothermal_bias_fraction": 0.01998264300281338,
+            "cold_start_s": 2268.0,
+            "covered_until_s": 4500.0,
+            "min_stage2_k": 5.456537456742507,
+            "max_drift_k": 9.60251724049209,
+            "max_contact_ratio": 0.016506729581680053,
+            "final_contact_ratio": 0.016506729581680053,
+            "max_feedback_difference_w": 0.19948793601929843,
+            "final_feedback_difference_w": 0.039402232045292813
+          },
+          {
+            "reference_k_w": 2.7,
+            "status": "horizon",
+            "worst_isothermal_bias_fraction": 0.019826455808843152,
+            "cold_start_s": 2264.4,
+            "covered_until_s": 4500.0,
+            "min_stage2_k": 5.450820148961515,
+            "max_drift_k": 9.502187798916225,
+            "max_contact_ratio": 0.02020804652508512,
+            "final_contact_ratio": 0.02020804652508512,
+            "max_feedback_difference_w": 0.26232915101315046,
+            "final_feedback_difference_w": 0.047163056124552766
+          },
+          {
+            "reference_k_w": 3.75,
+            "status": "horizon",
+            "worst_isothermal_bias_fraction": 0.01946062293737754,
+            "cold_start_s": 2248.4,
+            "covered_until_s": 4500.0,
+            "min_stage2_k": 5.437648158380134,
+            "max_drift_k": 9.269511813006034,
+            "max_contact_ratio": 0.029120722658275613,
+            "final_contact_ratio": 0.029120722658275613,
+            "max_feedback_difference_w": 0.4354917150563594,
+            "final_feedback_difference_w": 0.06510066529373212
+          }
+        ]
+      },
+      {
+        "mass_kg": 5.0,
+        "worst_isothermal_bias_fraction": 0.008038084978365757,
+        "contact_common_until_s": 4500.0,
+        "max_contact_spread_heater_w": 0.4136161104494571,
+        "final_contact_spread_heater_w": 0.024906759994383965,
+        "max_contact_spread_fixture_k": 21.52736688379356,
+        "final_contact_spread_fixture_k": 1.2711192211599798,
+        "max_contact_ratio": 0.0291255340836401,
+        "max_drift_k": 3.8639246939891336,
+        "contact_cases": [
+          {
+            "reference_k_w": 2.25,
+            "status": "horizon",
+            "worst_isothermal_bias_fraction": 0.008038084978365757,
+            "cold_start_s": 2268.0,
+            "covered_until_s": 4500.0,
+            "min_stage2_k": 5.481746998315416,
+            "max_drift_k": 3.8639246939891336,
+            "max_contact_ratio": 0.016511677733864687,
+            "final_contact_ratio": 0.016511677733864687,
+            "max_feedback_difference_w": 0.19956767286320118,
+            "final_feedback_difference_w": 0.03987059909257157
+          },
+          {
+            "reference_k_w": 2.7,
+            "status": "horizon",
+            "worst_isothermal_bias_fraction": 0.007975043854200267,
+            "cold_start_s": 2264.4,
+            "covered_until_s": 4500.0,
+            "min_stage2_k": 5.475685498587081,
+            "max_drift_k": 3.823315661377478,
+            "max_contact_ratio": 0.020213511096906025,
+            "final_contact_ratio": 0.020213511096906025,
+            "max_feedback_difference_w": 0.2624237455415733,
+            "final_feedback_difference_w": 0.04771726673433891
+          },
+          {
+            "reference_k_w": 3.75,
+            "status": "horizon",
+            "worst_isothermal_bias_fraction": 0.007827414793315411,
+            "cold_start_s": 2248.4,
+            "covered_until_s": 4500.0,
+            "min_stage2_k": 5.461726578021882,
+            "max_drift_k": 3.7291731831850257,
+            "max_contact_ratio": 0.0291255340836401,
+            "final_contact_ratio": 0.0291255340836401,
+            "max_feedback_difference_w": 0.43560976355974973,
+            "final_feedback_difference_w": 0.06584489503195264
+          }
+        ]
+      },
+      {
+        "mass_kg": 10.0,
+        "worst_isothermal_bias_fraction": 0.004026751544055361,
+        "contact_common_until_s": 4500.0,
+        "max_contact_spread_heater_w": 0.41385315884960416,
+        "final_contact_spread_heater_w": 0.025397093097798695,
+        "max_contact_spread_fixture_k": 21.526317085289143,
+        "final_contact_spread_fixture_k": 1.2732209364936669,
+        "max_contact_ratio": 0.02912704170643584,
+        "max_drift_k": 1.9358801016448979,
+        "contact_cases": [
+          {
+            "reference_k_w": 2.25,
+            "status": "horizon",
+            "worst_isothermal_bias_fraction": 0.004026751544055361,
+            "cold_start_s": 2268.0,
+            "covered_until_s": 4500.0,
+            "min_stage2_k": 5.490204661216916,
+            "max_drift_k": 1.9358801016448979,
+            "max_contact_ratio": 0.01651328495752473,
+            "final_contact_ratio": 0.01651328495752473,
+            "max_feedback_difference_w": 0.1995942940171638,
+            "final_feedback_difference_w": 0.04002785185117695
+          },
+          {
+            "reference_k_w": 2.7,
+            "status": "horizon",
+            "worst_isothermal_bias_fraction": 0.003995131402026659,
+            "cold_start_s": 2264.4,
+            "covered_until_s": 4500.0,
+            "min_stage2_k": 5.484027269288171,
+            "max_drift_k": 1.9154930256784155,
+            "max_contact_ratio": 0.02021527598908657,
+            "final_contact_ratio": 0.02021527598908657,
+            "max_feedback_difference_w": 0.26245563357066004,
+            "final_feedback_difference_w": 0.047903259430876186
+          },
+          {
+            "reference_k_w": 3.75,
+            "status": "horizon",
+            "worst_isothermal_bias_fraction": 0.003921089353635978,
+            "cold_start_s": 2248.4,
+            "covered_until_s": 4500.0,
+            "min_stage2_k": 5.469802639472815,
+            "max_drift_k": 1.8682363876279169,
+            "max_contact_ratio": 0.02912704170643584,
+            "final_contact_ratio": 0.02912704170643584,
+            "max_feedback_difference_w": 0.43564913087645224,
+            "final_feedback_difference_w": 0.06609465614807832
+          }
+        ]
+      },
+      {
+        "mass_kg": 20.0,
+        "worst_isothermal_bias_fraction": 0.0020153228147769832,
+        "contact_common_until_s": 4500.0,
+        "max_contact_spread_heater_w": 0.41397161667753357,
+        "final_contact_spread_heater_w": 0.0256434641063481,
+        "max_contact_spread_fixture_k": 21.525784846509517,
+        "final_contact_spread_fixture_k": 1.2742722694828306,
+        "max_contact_ratio": 0.029127777798658976,
+        "max_drift_k": 0.9689290037512137,
+        "contact_cases": [
+          {
+            "reference_k_w": 2.25,
+            "status": "horizon",
+            "worst_isothermal_bias_fraction": 0.0020153228147769832,
+            "cold_start_s": 2268.4,
+            "covered_until_s": 4500.0,
+            "min_stage2_k": 5.494443190686164,
+            "max_drift_k": 0.9689290037512137,
+            "max_contact_ratio": 0.016514081693533807,
+            "final_contact_ratio": 0.016514081693533807,
+            "max_feedback_difference_w": 0.19960761599015714,
+            "final_feedback_difference_w": 0.040106640769174424
+          },
+          {
+            "reference_k_w": 2.7,
+            "status": "horizon",
+            "worst_isothermal_bias_fraction": 0.0019994873872719067,
+            "cold_start_s": 2264.4,
+            "covered_until_s": 4500.0,
+            "min_stage2_k": 5.488208372402918,
+            "max_drift_k": 0.958714529637291,
+            "max_contact_ratio": 0.020216147242427034,
+            "final_contact_ratio": 0.020216147242427034,
+            "max_feedback_difference_w": 0.2624715885700821,
+            "final_feedback_difference_w": 0.04799654811828564
+          },
+          {
+            "reference_k_w": 3.75,
+            "status": "horizon",
+            "worst_isothermal_bias_fraction": 0.0019624083329575492,
+            "cold_start_s": 2248.4,
+            "covered_until_s": 4500.0,
+            "min_stage2_k": 5.473849638871848,
+            "max_drift_k": 0.9350392033365438,
+            "max_contact_ratio": 0.029127777798658976,
+            "final_contact_ratio": 0.029127777798658976,
+            "max_feedback_difference_w": 0.4356689203453151,
+            "final_feedback_difference_w": 0.06621984006293141
+          }
+        ]
+      },
+      {
+        "mass_kg": 50.0,
+        "worst_isothermal_bias_fraction": 0.0008065989929539668,
+        "contact_common_until_s": 4500.0,
+        "max_contact_spread_heater_w": 0.41404267225894165,
+        "final_contact_spread_heater_w": 0.025791638413258156,
+        "max_contact_spread_fixture_k": 21.52546271465313,
+        "final_contact_spread_fixture_k": 1.27490311242118,
+        "max_contact_ratio": 0.029128214339783357,
+        "max_drift_k": 0.387810185319438,
+        "contact_cases": [
+          {
+            "reference_k_w": 2.25,
+            "status": "horizon",
+            "worst_isothermal_bias_fraction": 0.0008065989929539668,
+            "cold_start_s": 2268.4,
+            "covered_until_s": 4500.0,
+            "min_stage2_k": 5.496990061556555,
+            "max_drift_k": 0.387810185319438,
+            "max_contact_ratio": 0.016514556832036616,
+            "final_contact_ratio": 0.016514556832036616,
+            "max_feedback_difference_w": 0.19961559802656512,
+            "final_feedback_difference_w": 0.040154013501607466
+          },
+          {
+            "reference_k_w": 2.7,
+            "status": "horizon",
+            "worst_isothermal_bias_fraction": 0.000800258663913223,
+            "cold_start_s": 2264.4,
+            "covered_until_s": 4500.0,
+            "min_stage2_k": 5.490720802980351,
+            "max_drift_k": 0.38371933237499434,
+            "max_contact_ratio": 0.02021666672651183,
+            "final_contact_ratio": 0.02021666672651183,
+            "max_feedback_difference_w": 0.26248115826538587,
+            "final_feedback_difference_w": 0.04805258621382436
+          },
+          {
+            "reference_k_w": 3.75,
+            "status": "horizon",
+            "worst_isothermal_bias_fraction": 0.0007854129636759862,
+            "cold_start_s": 2248.4,
+            "covered_until_s": 4500.0,
+            "min_stage2_k": 5.4762811567502805,
+            "max_drift_k": 0.3742378339944139,
+            "max_contact_ratio": 0.029128214339783357,
+            "final_contact_ratio": 0.029128214339783357,
+            "max_feedback_difference_w": 0.43568093011959713,
+            "final_feedback_difference_w": 0.06629505264394872
+          }
+        ]
+      },
+      {
+        "mass_kg": 100.0,
+        "worst_isothermal_bias_fraction": 0.00040337802559549857,
+        "contact_common_until_s": 4500.0,
+        "max_contact_spread_heater_w": 0.4140663307476036,
+        "final_contact_spread_heater_w": 0.02584111710521242,
+        "max_contact_spread_fixture_k": 21.525355506552273,
+        "final_contact_spread_fixture_k": 1.2751133748591652,
+        "max_contact_ratio": 0.029128358124867235,
+        "max_drift_k": 0.19394496060374422,
+        "contact_cases": [
+          {
+            "reference_k_w": 2.25,
+            "status": "horizon",
+            "worst_isothermal_bias_fraction": 0.00040337802559549857,
+            "cold_start_s": 2268.4,
+            "covered_until_s": 4500.0,
+            "min_stage2_k": 5.497839690657521,
+            "max_drift_k": 0.19394496060374422,
+            "max_contact_ratio": 0.0165147147262116,
+            "final_contact_ratio": 0.0165147147262116,
+            "max_feedback_difference_w": 0.199618261603072,
+            "final_feedback_difference_w": 0.04016980963949058
+          },
+          {
+            "reference_k_w": 2.7,
+            "status": "horizon",
+            "worst_isothermal_bias_fraction": 0.0004002068277308843,
+            "cold_start_s": 2264.4,
+            "covered_until_s": 4500.0,
+            "min_stage2_k": 5.491558525144582,
+            "max_drift_k": 0.19189868662664367,
+            "max_contact_ratio": 0.020216839221549984,
+            "final_contact_ratio": 0.020216839221549984,
+            "max_feedback_difference_w": 0.2624843495836296,
+            "final_feedback_difference_w": 0.048071279119448064
+          },
+          {
+            "reference_k_w": 3.75,
+            "status": "horizon",
+            "worst_isothermal_bias_fraction": 0.0003927816213136511,
+            "cold_start_s": 2248.4,
+            "covered_until_s": 4500.0,
+            "min_stage2_k": 5.4770922549718515,
+            "max_drift_k": 0.18715603571672546,
+            "max_contact_ratio": 0.029128358124867235,
+            "final_contact_ratio": 0.029128358124867235,
+            "max_feedback_difference_w": 0.4356849346784686,
+            "final_feedback_difference_w": 0.06632015784545665
+          }
+        ]
+      },
+      {
+        "mass_kg": null,
+        "worst_isothermal_bias_fraction": 0.0,
+        "contact_common_until_s": 4500.0,
+        "max_contact_spread_heater_w": 0.41408998708152245,
+        "final_contact_spread_heater_w": 0.02589062641438833,
+        "max_contact_spread_fixture_k": 21.525247682059508,
+        "final_contact_spread_fixture_k": 1.2753236218294095,
+        "max_contact_ratio": 0.029128501606308425,
+        "max_drift_k": 0.0,
+        "contact_cases": [
+          {
+            "reference_k_w": 2.25,
+            "status": "horizon",
+            "worst_isothermal_bias_fraction": 0.0,
+            "cold_start_s": 2268.4,
+            "covered_until_s": 4500.0,
+            "min_stage2_k": 5.498689683851746,
+            "max_drift_k": 0.0,
+            "max_contact_ratio": 0.016514872461529096,
+            "final_contact_ratio": 0.016514872461529096,
+            "max_feedback_difference_w": 0.19962093203330478,
+            "final_feedback_difference_w": 0.04018560862202908
+          },
+          {
+            "reference_k_w": 2.7,
+            "status": "horizon",
+            "worst_isothermal_bias_fraction": 0.0,
+            "cold_start_s": 2264.8,
+            "covered_until_s": 4500.0,
+            "min_stage2_k": 5.492396547776746,
+            "max_drift_k": 0.0,
+            "max_contact_ratio": 0.020217011563584637,
+            "final_contact_ratio": 0.020217011563584637,
+            "max_feedback_difference_w": 0.2624875394564113,
+            "final_feedback_difference_w": 0.04808997536586282
+          },
+          {
+            "reference_k_w": 3.75,
+            "status": "horizon",
+            "worst_isothermal_bias_fraction": 0.0,
+            "cold_start_s": 2248.4,
+            "covered_until_s": 4500.0,
+            "min_stage2_k": 5.477903672449212,
+            "max_drift_k": 0.0,
+            "max_contact_ratio": 0.029128501606308425,
+            "final_contact_ratio": 0.029128501606308425,
+            "max_feedback_difference_w": 0.4356889400149436,
+            "final_feedback_difference_w": 0.06634526733460988
+          }
+        ]
+      }
+    ],
+    "integration": {
+      "loaded": {
+        "status": "horizon",
+        "stop_detail": null,
+        "stage2_target_event": null,
+        "last_supported_time_s": 4500.0,
+        "sample_count": 11251,
+        "final_k": {
+          "stage1": 53.31285928695611,
+          "stage2": 5.475685498587081,
+          "fixture": 8.404901158577253,
+          "vtn": 296.1766843386225
+        },
+        "heater_energy_j": 7442.913090798787,
+        "requested_heat_energy_j": 7442.913090798787,
+        "peak_applied_heater_w": 2.86065172942868,
+        "limited_intervals": 0,
+        "contact_resistance_k_w_range": [
+          0.4517194769064286,
+          2.700525885578417
+        ],
+        "preload_n_range": [
+          2357.5161253733067,
+          2506.404117021139
+        ],
+        "refined_status": "horizon",
+        "refined_stage2_target_event": null,
+        "refined_last_supported_time_s": 4500.0,
+        "convergence": {
+          "common_until_s": 4500.0,
+          "max_abs_k": 1.004679308636014e-06,
+          "per_node_max_abs_k": {
+            "stage1": 1.9212166080251336e-07,
+            "stage2": 1.7331831969613631e-07,
+            "fixture": 1.004679308636014e-06,
+            "vtn": 3.8897951526450925e-10
+          },
+          "limit_k": 0.1,
+          "pass": true,
+          "nominal_step_s": 0.4,
+          "refined_step_s": 0.2,
+          "substeps": 8291,
+          "refined_substeps": 7517
+        },
+        "map_forward_residual": {
+          "checked_points": 41,
+          "max_abs_k": 0.042557712413540116,
+          "limit_k": 0.2,
+          "pass": true
+        }
+      },
+      "passive": {
+        "status": "stage2_target",
+        "stop_detail": null,
+        "stage2_target_event": {
+          "time_s": 3079.8026605218975,
+          "temperature_k": {
+            "stage1": 70.47920544046801,
+            "stage2": 4.199999997993458,
+            "fixture": 4.200323433996506,
+            "vtn": 300.0
+          }
+        },
+        "last_supported_time_s": 3079.6000000000004,
+        "sample_count": 7700,
+        "final_k": {
+          "stage1": 70.4853118312566,
+          "stage2": 4.201211176272404,
+          "fixture": 4.201534865274006,
+          "vtn": 300.0
+        },
+        "heater_energy_j": 0.0,
+        "requested_heat_energy_j": 0.0,
+        "peak_applied_heater_w": 0.0,
+        "limited_intervals": 0,
+        "contact_resistance_k_w_range": [
+          0.45171955070273456,
+          2.700525885578417
+        ],
+        "preload_n_range": [
+          2357.458594724651,
+          2506.404117021139
+        ],
+        "refined_status": "stage2_target",
+        "refined_stage2_target_event": {
+          "time_s": 3079.802660263798,
+          "temperature_k": {
+            "stage1": 70.4792054580339,
+            "stage2": 4.19999999665126,
+            "fixture": 4.200323432655747,
+            "vtn": 300.0
+          }
+        },
+        "refined_last_supported_time_s": 3079.8,
+        "convergence": {
+          "common_until_s": 3079.6000000000004,
+          "max_abs_k": 1.856163471813943e-06,
+          "per_node_max_abs_k": {
+            "stage1": 1.305984937971516e-07,
+            "stage2": 2.6131586849942323e-07,
+            "fixture": 1.856163471813943e-06,
+            "vtn": 0.0
+          },
+          "limit_k": 0.1,
+          "pass": true,
+          "nominal_step_s": 0.4,
+          "refined_step_s": 0.2,
+          "substeps": 4685,
+          "refined_substeps": 3947
+        },
+        "map_forward_residual": {
+          "checked_points": 41,
+          "max_abs_k": 0.044248553593249085,
+          "limit_k": 0.2,
+          "pass": true
+        }
+      }
+    },
+    "loaded_diagnostics": {
+      "worst_isothermal_bias_fraction": 0.007975043854200267,
+      "cold_start_s": 2264.4,
+      "covered_until_s": 4500.0,
+      "min_stage2_k": 5.475685498587081,
+      "max_drift_k": 3.823315661377478,
+      "max_contact_ratio": 0.020213511096906025,
+      "final_contact_ratio": 0.020213511096906025,
+      "max_feedback_difference_w": 0.2624237455415733,
+      "final_feedback_difference_w": 0.04771726673433891
+    }
+  }
+}

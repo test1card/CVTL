@@ -1,0 +1,16 @@
+scenario_id,Gc_factor,A1_factor,A2_factor,H2_scale,Hf_scale,Af_m2,screen_model,contact_shape
+N,1.0,1.0,1.0,1,1,0,none,nominal
+Cminus,0.6666666666666666,1.0,1.0,1,1,0,none,nominal
+Cplus,1.5,1.0,1.0,1,1,0,none,nominal
+A1minus,1.0,0.75,1.0,1,1,0,none,nominal
+A1plus,1.0,1.25,1.0,1,1,0,none,nominal
+A2minus,1.0,1.0,0.75,1,1,0,none,nominal
+A2plus,1.0,1.0,1.25,1,1,0,none,nominal
+J01,0.6666666666666666,0.75,0.75,1,1,0,none,nominal
+J02,0.6666666666666666,0.75,1.25,1,1,0,none,nominal
+J03,0.6666666666666666,1.25,0.75,1,1,0,none,nominal
+J04,0.6666666666666666,1.25,1.25,1,1,0,none,nominal
+J05,1.5,0.75,0.75,1,1,0,none,nominal
+J06,1.5,0.75,1.25,1,1,0,none,nominal
+J07,1.5,1.25,0.75,1,1,0,none,nominal
+J08,1.5,1.25,1.25,1,1,0,none,nominal

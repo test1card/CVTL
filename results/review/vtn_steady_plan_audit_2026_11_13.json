@@ -1,0 +1,164 @@
+{
+  "scope": "Revised plan audit: supplied model numbers and constructed selection-rule example",
+  "heat_capacity": [
+    {
+      "temperature_k": 20.0,
+      "copper_cp_j_kg_k": 7.506072904506202,
+      "extra_capacity_j_k": 257.01939108977604,
+      "total_capacity_j_k": 270.6470151143577,
+      "extra_fraction": 0.9496479796061171,
+      "extra_percent": 94.9647979606117
+    },
+    {
+      "temperature_k": 10.0,
+      "copper_cp_j_kg_k": 0.8566038066102074,
+      "extra_capacity_j_k": 275.2938987545137,
+      "total_capacity_j_k": 276.84910275573,
+      "extra_fraction": 0.994382484950336,
+      "extra_percent": 99.4382484950336
+    }
+  ],
+  "fixture_radiation": {
+    "area_m2": 0.000109,
+    "temperature_k": 4.2,
+    "power_w": 0.05006373382210253
+  },
+  "zones": [
+    {
+      "upper_k": 300.0,
+      "lower_k": 150.0,
+      "width_k": 10.0,
+      "cells": 15,
+      "target_70pct": 11
+    },
+    {
+      "upper_k": 150.0,
+      "lower_k": 50.0,
+      "width_k": 5.0,
+      "cells": 20,
+      "target_70pct": 14
+    },
+    {
+      "upper_k": 50.0,
+      "lower_k": 30.0,
+      "width_k": 2.0,
+      "cells": 10,
+      "target_70pct": 7
+    },
+    {
+      "upper_k": 30.0,
+      "lower_k": 20.0,
+      "width_k": 2.0,
+      "cells": 5,
+      "target_70pct": 4
+    },
+    {
+      "upper_k": 20.0,
+      "lower_k": 10.0,
+      "width_k": 1.0,
+      "cells": 10,
+      "target_70pct": 7
+    },
+    {
+      "upper_k": 10.0,
+      "lower_k": 6.0,
+      "width_k": 0.5,
+      "cells": 8,
+      "target_70pct": 6
+    },
+    {
+      "upper_k": 6.0,
+      "lower_k": 4.2,
+      "width_k": 0.2,
+      "cells": 9,
+      "target_70pct": 7
+    },
+    {
+      "upper_k": 4.2,
+      "lower_k": 4.0,
+      "width_k": 0.1,
+      "cells": 2,
+      "target_70pct": 2
+    },
+    {
+      "upper_k": 4.0,
+      "lower_k": 2.8,
+      "width_k": 0.1,
+      "cells": 12,
+      "target_70pct": 9
+    }
+  ],
+  "first_window_example": {
+    "status": "Constructed mathematical example; not pilot observations",
+    "cell_k": [
+      48.0,
+      50.0
+    ],
+    "upper_boundary_exclusive": true,
+    "constant_bias_k": -0.01,
+    "sampling_s": 0.4,
+    "window_s": 6.0,
+    "derivation": "For descending T and negative bias b, first observed entry precedes true entry; if |b| > v*sampling_s, even the latest next grid sample precedes true entry",
+    "critical_speed_k_s": 0.024999999999999998,
+    "cases": {
+      "fast_no_guard": {
+        "speed_k_s": 0.04,
+        "guard_k": 0,
+        "start_s": 1.2000000000000002,
+        "end_s": 7.2,
+        "delivery_s": 7.407,
+        "observed_start_k": 49.986,
+        "true_start_k": 49.995999999999995,
+        "truth_in_declared_cell": true
+      },
+      "slow_no_guard": {
+        "speed_k_s": 0.003,
+        "guard_k": 0,
+        "start_s": 11.600000000000001,
+        "end_s": 17.6,
+        "delivery_s": 17.807000000000002,
+        "observed_start_k": 49.9992,
+        "true_start_k": 50.0092,
+        "truth_in_declared_cell": false
+      },
+      "fast_guard": {
+        "speed_k_s": 0.04,
+        "guard_k": 0.01,
+        "start_s": 1.2000000000000002,
+        "end_s": 7.2,
+        "delivery_s": 7.407,
+        "observed_start_k": 49.986,
+        "true_start_k": 49.995999999999995,
+        "truth_in_declared_cell": true
+      },
+      "slow_guard": {
+        "speed_k_s": 0.003,
+        "guard_k": 0.01,
+        "start_s": 14.8,
+        "end_s": 20.8,
+        "delivery_s": 21.007,
+        "observed_start_k": 49.989599999999996,
+        "true_start_k": 49.999599999999994,
+        "truth_in_declared_cell": true
+      }
+    },
+    "limitations": "No noise, aperture, map or calorimetry gate. Demonstrates the cell rule alone; a .010 K guard here is illustrative, not a proposed sensor confidence interval."
+  },
+  "archive_summary": {
+    "path": ".local/output/vtn-unlimited/summary.json",
+    "valid_strict_json": true,
+    "placeholder_paths": [],
+    "unchanged_from_previous_review": true,
+    "sha256": "9b173160df73d2dc9a59b893b89686e371d0f699389c4c72fba9cac0ae14ef96"
+  },
+  "input_sha256": {
+    ".grace/changes/active/C-CVTL-VTN-PROTOCOL-STEADY/spec.xml": "6d3a9ea8593985ee4c706ed90ef42c46f6071c878adb5f971b04dcb5ce572f03",
+    ".grace/changes/active/C-CVTL-VTN-PROTOCOL-STEADY/plan.xml": "8cb2077f938609fcdafc1eb55410ed97417e7d4673aeff1eb4661ff701396b13",
+    "docs/VTN_SERV2_MATRIX_PLAN.md": "502d12e88d53293e5557095e8a9134c9ee3d247d056cfd6b94490d688a8331a5",
+    ".local/GRACE-VTN-CONTACT-MASS/run/calibration.json": "e84dbacdd98da2d83c60dcc34224f95e536f0e406de6b8373e97c6cf80c52bdb",
+    "data/materials/nist.csv": "8fc2db9ac619476918fc8ac51fc9ca201763f64d7350da0e20d6b35c61757801",
+    "tools/virtual_experiment/coupled_cooldown/model.py": "65262e4e534f5d154e0c5d236f8e71d241f1cda55defa608563026c9e2060f3a",
+    "tools/virtual_experiment/coupled_cooldown/steady_tail.py": "14202cac5fb3cf73317582a2e03cc5df69232d2b60098745ac475d2b817dc196",
+    ".local/output/review/vtn_steady_plan_audit_2026_11_13.py": "462c74ce3dc4de25d3ba2d6004234e9d527d909a1d1ae6767e728fb1a3c67b85"
+  }
+}

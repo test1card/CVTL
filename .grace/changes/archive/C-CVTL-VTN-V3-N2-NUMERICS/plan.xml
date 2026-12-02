@@ -1,0 +1,40 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-V3-N2-NUMERICS>
+    <IntentSummary>Два вложенных численных профиля с прежним Radau и плотнее табулированной энтальпией; непрерывный запуск до стационара или 36 модельных часов.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>M-CVTL-ANALYSIS</Value><Value>V-M-CVTL-ANALYSIS</Value><Value>tools/virtual_experiment/vtn_campaign/post_n1.py</Value></MustExist>
+      <MustContain><File>tools/virtual_experiment/vtn_campaign/post_n1.py</File><Text>HORIZON_S = 43200</Text></MustContain>
+      <MustContain><File>tools/virtual_experiment/vtn_v3/run.py</File><Text>"max_temperature_change_k": .0001</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustContain><File>tools/virtual_experiment/vtn_campaign/post_n1.py</File><Text>HORIZON_S = 36 * 3600</Text></MustContain>
+      <MustContain><File>tools/virtual_experiment/vtn_v3/run.py</File><Text>"max_temperature_change_k": .0001</Text></MustContain>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/vtn_v3/dynamics.py</File>
+      <File>tools/virtual_experiment/vtn_v3/run.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/laws.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/post_models.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/post_n1.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/test_post_models.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/test_post_n1.py</File>
+      <File>docs/VTN_V3_POST_N1.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001><Title>Численная причина, профили и горизонт</Title><DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Старый протокол для F093 M0/M1 воспроизводится из артефактов, отдельно оценены эффекты сетки и Radau. Для пост-N1 базовая сетка 0,005 К, уточнённая 0,0025 К; Radau соответственно 1 с, rtol 1e-8, atol 1e-10 и 0,5 с, rtol 1e-9, atol 1e-11. Наследуемые пути сохраняют старые профили. Снимок и сводка содержат фактические параметры, включая плотность виртуальной таблицы; экспорт использует ту же таблицу. Сохраняются оба независимых уровня.</Criterion>
+          <Criterion>Новая ветка считает одним непрерывным проходом от 300 К до прежнего полного стационара или 36 модельных часов, с непрерывными индексами, шумом, командами и окнами. Старые 12-часовые архивы самостоятельны. Непрерывный проход не воспроизводит сегментное возобновление и применяется только к новой ветке с разрешённым горизонтом.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest tools.virtual_experiment.vtn_campaign.test_post_models tools.virtual_experiment.vtn_campaign.test_post_n1</Command></Verification>
+      </T-001>
+      <T-002><Title>Новая поставка на серв2</Title><DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria><Criterion>GRACE target/final, регрессии, независимый APPLY/RUN. В новый каталог копируются проверенные входы, включая запечатанный HOLDOUT без чтения в расчёте, и точный исходник старой ветки с ревью изменений. Старый отказ и N1 остаются доступными. Новый запуск повторно сверяет N1 и M1, замораживает прежний состав и выполняет те же F093 M0/M1 на 36 ч. Только обе PASS при прежних предельных 0,100 мК, 0,5 мВт и 2 с открывают N2. Записать потребление, реальный статус и оценку места. Фоновый перенос не затрагивается.</Criterion></AcceptanceCriteria>
+        <Verification><Command>python3 -m tools.virtual_experiment.vtn_campaign.post_n1 --help</Command><Scenario>Серверный отчёт квалификации и N2 status с hash принятой квалификации.</Scenario></Verification>
+      </T-002>
+    </ImplementationPlan>
+  </C-CVTL-VTN-V3-N2-NUMERICS>
+</GraceChangePlan>

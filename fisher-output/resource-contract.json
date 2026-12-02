@@ -1,0 +1,17 @@
+{
+  "status": "diagnostic",
+  "absolute_deadline_epoch": 1795445863.641213,
+  "CPU_limit": 16,
+  "RAM_limit_GiB": 32,
+  "workers": 16,
+  "half_free_CPU_estimate": 116.374267578125,
+  "half_MemAvailable_GiB": 158.8695888519287,
+  "CPU_affinity": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15",
+  "threads_per_worker": 1,
+  "GPU_count": 0,
+  "max_new_output_GiB": 2,
+  "recover_after_deadline": false,
+  "restart_policy": "no",
+  "unit": "cvtl-fisher-f387188941.scope",
+  "grant_basis": "user16CPU32GiBandno more than half measured free"
+}

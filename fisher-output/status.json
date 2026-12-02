@@ -1,0 +1,9 @@
+{
+  "state": "finished",
+  "completion": "partial",
+  "completed": 15,
+  "total": 15,
+  "forward_calls": 970,
+  "elapsed_wall_s": 63.929437847808,
+  "deadline": 1795445863.641213
+}

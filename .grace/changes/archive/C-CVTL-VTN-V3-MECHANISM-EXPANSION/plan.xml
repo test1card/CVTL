@@ -1,0 +1,30 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-V3-MECHANISM-EXPANSION>
+    <IntentSummary>Обёртка существующего неизменяемого исполнителя, отдельный каталог на свободном разделе серв2, без правок работающих заданий.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>M-CVTL-ANALYSIS</Value><Value>V-M-CVTL-ANALYSIS</Value><Value>tools/virtual_experiment/vtn_v3/run.py</Value><Value>.grace/changes/archive/C-CVTL-VTN-V3-WEEKEND-RESOURCES/plan.xml</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/vtn_campaign/mechanism.py</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/vtn_campaign/mechanism.py</Value><Value>tools/virtual_experiment/vtn_campaign/test_mechanism.py</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/vtn_campaign/mechanism.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/test_mechanism.py</File>
+      <File>docs/VTN_V3_MECHANISM.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001><Title>Расширение манифеста и отдельный запуск</Title><DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Точный отчёт квалификации, полная проверка software identity и неизменяемые входы. 28 полных групп по 51, без N, в порядке физического случая и seed. Большой пул использует доступные CPU без квот RAM. Резерв диска 30 ГиБ плюс двукратный максимальный измеренный экспорт на активную задачу. Раздельные манифест, архивы, статус и публикации прежнего исполнителя. Проверка возобновления и схемы состава.</Criterion>
+          <Criterion>Локальный тест; свежие GRACE target и final; независимый APPLY/RUN. На серв2 отдельный каталог /mnt/disk3, предварительные хэши и тест, отсоединённый запуск и логи. Не менять прежние очереди и их исходники.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest tools.virtual_experiment.vtn_campaign.test_mechanism</Command></Verification>
+      </T-001>
+    </ImplementationPlan>
+  </C-CVTL-VTN-V3-MECHANISM-EXPANSION>
+</GraceChangePlan>

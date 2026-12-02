@@ -1,0 +1,16 @@
+{
+  "plane": "native_study_command",
+  "candidate": "cycle2-simple-003",
+  "unit": "cvtl-bayes-a94d2283dc.scope",
+  "started_utc_epoch": 1795071155.274538,
+  "cpu_affinity": "0-89",
+  "workers": 8,
+  "memory_max_GiB": 107,
+  "cpu_half_free_before_cap": 99.8193359375,
+  "memory_available_bytes": 230956617728,
+  "completion": "complete",
+  "resource_limits_not_exclusive": true,
+  "exit_code": 0,
+  "elapsed_s": 102.45737999305129,
+  "guard_errors": []
+}

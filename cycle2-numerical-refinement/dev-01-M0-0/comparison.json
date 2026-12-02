@@ -1,0 +1,18 @@
+{
+  "case_id": "dev-01-M0-0",
+  "coarse_status": "complete",
+  "fine_status": "complete",
+  "coarse_A": 0.0961726822586514,
+  "fine_A": 0.0962392429483583,
+  "coarse_A_cool": 0.01574487353005957,
+  "fine_A_cool": 0.01577607736421799,
+  "grid_relative_difference": 0.08212078092104265,
+  "max_time_aligned_Q_change_W": 0.01333164525376418,
+  "grid_pass": false,
+  "prediction_and_ODE_pass": false,
+  "full_horizon_check": true,
+  "full_horizon_rule": "both start at0, refined observed stop no earlier than coarse (conservative no-truncation guard)",
+  "coarse_stop_s": 15480.0,
+  "fine_stop_s": 15480.0,
+  "wall_s": 223.7272838074714
+}

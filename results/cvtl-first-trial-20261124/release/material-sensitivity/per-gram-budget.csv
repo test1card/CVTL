@@ -1,0 +1,16 @@
+material_scenario,Tf_start_K,Tf_end_K,mass_normalization_g,window_s,delta_H_part_J,qc_est_minus_true_if_part_omitted_mW,scale_rule,status,catalog_fit_error_note
+ofhc_rrr100,5.0,4.0,1.0,12.0,-0.0001258598506760168,-0.010488320889668066,multiply by actual omitted mass in grams; sign is low bias during cooling,test_only_material_scenario_not_a_real_assembly_bound,10 (<15 K); 5 (>=15 K)
+ofhc_rrr100,10.0,9.0,1.0,12.0,-0.0007424053972234504,-0.061867116435287535,multiply by actual omitted mass in grams; sign is low bias during cooling,test_only_material_scenario_not_a_real_assembly_bound,10 (<15 K); 5 (>=15 K)
+ofhc_rrr100,30.0,29.0,1.0,12.0,-0.025206340501271976,-2.100528375105998,multiply by actual omitted mass in grams; sign is low bias during cooling,test_only_material_scenario_not_a_real_assembly_bound,10 (<15 K); 5 (>=15 K)
+ofhc_rrr100,100.0,99.0,1.0,12.0,-0.25428492323664625,-21.19041026972052,multiply by actual omitted mass in grams; sign is low bias during cooling,test_only_material_scenario_not_a_real_assembly_bound,10 (<15 K); 5 (>=15 K)
+ofhc_rrr100,300.0,299.0,1.0,12.0,-0.38938944380985085,-32.44912031748757,multiply by actual omitted mass in grams; sign is low bias during cooling,test_only_material_scenario_not_a_real_assembly_bound,10 (<15 K); 5 (>=15 K)
+al6061_t6,5.0,4.0,1.0,12.0,-0.000344633635494658,-0.028719469624554832,multiply by actual omitted mass in grams; sign is low bias during cooling,test_only_material_scenario_not_a_real_assembly_bound,5
+al6061_t6,10.0,9.0,1.0,12.0,-0.0014313211151277187,-0.11927675959397656,multiply by actual omitted mass in grams; sign is low bias during cooling,test_only_material_scenario_not_a_real_assembly_bound,5
+al6061_t6,30.0,29.0,1.0,12.0,-0.031660082965424156,-2.6383402471186796,multiply by actual omitted mass in grams; sign is low bias during cooling,test_only_material_scenario_not_a_real_assembly_bound,5
+al6061_t6,100.0,99.0,1.0,12.0,-0.48938517025220496,-40.78209752101708,multiply by actual omitted mass in grams; sign is low bias during cooling,test_only_material_scenario_not_a_real_assembly_bound,5
+al6061_t6,300.0,299.0,1.0,12.0,-0.9530361800783427,-79.41968167319523,multiply by actual omitted mass in grams; sign is low bias during cooling,test_only_material_scenario_not_a_real_assembly_bound,5
+ss304,5.0,4.0,1.0,12.0,-0.002143358560133241,-0.17861321334443678,multiply by actual omitted mass in grams; sign is low bias during cooling,test_only_material_scenario_not_a_real_assembly_bound,5
+ss304,10.0,9.0,1.0,12.0,-0.004980509897068237,-0.4150424914223531,multiply by actual omitted mass in grams; sign is low bias during cooling,test_only_material_scenario_not_a_real_assembly_bound,5
+ss304,30.0,29.0,1.0,12.0,-0.029425562342293283,-2.4521301951911068,multiply by actual omitted mass in grams; sign is low bias during cooling,test_only_material_scenario_not_a_real_assembly_bound,5
+ss304,100.0,99.0,1.0,12.0,-0.27422675963879384,-22.852229969899486,multiply by actual omitted mass in grams; sign is low bias during cooling,test_only_material_scenario_not_a_real_assembly_bound,5
+ss304,300.0,299.0,1.0,12.0,-0.46955954768719854,-39.129962307266545,multiply by actual omitted mass in grams; sign is low bias during cooling,test_only_material_scenario_not_a_real_assembly_bound,5

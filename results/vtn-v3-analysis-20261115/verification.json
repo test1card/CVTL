@@ -1,0 +1,23 @@
+{
+  "status": "passed",
+  "summaries": 12690,
+  "paired_mechanism": 1440,
+  "balanced_N2": 2304,
+  "replayed": 16,
+  "viewer_views": 16,
+  "all_plot_values_within_axes": true,
+  "qualification": "report describes stored qualifications,does not replace finalNUMERIC",
+  "holdout_opened": false,
+  "remote_trajectories_started": false,
+  "files_sha256": {
+    "RESULTS.md": "d9c371da64c16c09712e457fecbb62596c965f6a9db253e5de479d54dc387cf3",
+    "summary-analysis.json": "2a22441d870a11c0beb0d431ef967f0891d57029e1a28b4e0d427f4cd539bb01",
+    "window-analysis.json": "3cb69c0c80a30568782c1fb9cece0d4803a997360436d7a1866e55f7c04ee73d",
+    "figure-manifest.json": "a8ecbd38709c764b98280f1621a43c25055ac34315db6117b549adb121c205e8",
+    "universality-design.json": "13c9a0cc91244d084250359b2e33a6967761087b059ccc24a014ddc6980ee955",
+    "analyze_summaries.py": "0218532f0d0ab308a84c88422cfb6ad4b25f51838d05e3b72afd2ec97aca786e",
+    "analyze_windows.py": "125e304a7b441eb72f9f6186f38ea46916c77cde25f0f2d2efe3b25c59e7df32",
+    "plot_results.py": "5dad1dabec5a886e93db4157d14d98bed608ec34b4455505521f36c8291c1e3b",
+    "verify_analysis.py": "032f370077f8da6f4646f4829852a2c331fa85a9809f937dc80bd958556f47cc"
+  }
+}

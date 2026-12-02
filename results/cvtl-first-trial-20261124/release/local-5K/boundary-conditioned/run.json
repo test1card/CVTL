@@ -1,0 +1,330 @@
+{
+ "scope": "boundary-conditioned object model, T2 as measured input, Tf-only likelihood, dry synthetic 5 K test_only, conditional on the old nominal T2 curve; no real-data claim, no coverage, no k_Cu claim",
+ "table_column_scope": {
+  "u_post_mW": "conditional width of this boundary-conditioned model: T2 an input, Tf-only likelihood, its own prior including 150 T2 hat modes",
+  "u_old_control_mW": "the old two-node model's width at the same window, kept as a control only",
+  "delta_vs_control_mW": "u_post_mW - u_old_control_mW; different object, different parameter set, different likelihood -- it is not a comparison of data and not a statement that one model is better",
+  "no_real_data": true
+ },
+ "is_distinct_method": "not a second opinion on local_5k.py: different object, different observation vector, different parameter set",
+ "frozen_library_sha256": {
+  "tools/fisher_identifiability/model.py": "7dda13a56b1ed294db4ceb77a196fb0024bc366abaafc0d0947937b71fd54f03",
+  "tools/fisher_identifiability/information.py": "53933f73ca1732282ff9aa9ce3fd48ebe97a0864d08756de4eee4a59c189a6d0",
+  "tools/fisher_predictive/sensitivity.py": "78fb16fd13d34bfae864d61d0d34a6ce92985b4320d7785b62b1a642594aa9de",
+  "tools/fisher_predictive/inputs.json": "13af464dbfaed1477627426dc792431390e442df9f85be3f68b428d4a0a9e190"
+ },
+ "theta_active": [
+  "af",
+  "log_G",
+  "Bf_W",
+  "gain_P",
+  "Tf0_K",
+  "bias_Tf_K",
+  "bias_T2_K"
+ ],
+ "theta_inactive": [
+  "a2",
+  "N0_W",
+  "NT_W",
+  "h_W",
+  "T20_K"
+ ],
+ "no_C2_N0_NT_in_likelihood": true,
+ "t2_role": "input; 150 hat nodes at 0 and the 0.4 s Tf sample times, white prior sd = white_sd_K; bias_T2 common offset correlated with bias_Tf at 0.005^2 K^2",
+ "t2_rows_in_likelihood": 0,
+ "tf_rows_in_likelihood": 149,
+ "ode_accounting": {
+  "old_model_solves_for_t2_curve": 2,
+  "object_solves": 4,
+  "object_budget": 4,
+  "fd_scalar_solves": 64,
+  "note": "scalar mean-only solves are diagnostics, not variational; local_5k.py keeps its own 4"
+ },
+ "checks": {
+  "object_solves": {
+   "U1/coarse": {
+    "step_s": 0.01,
+    "n_times": 1728,
+    "n_state": 158,
+    "n_hat": 150
+   },
+   "U1/refine": {
+    "step_s": 0.005,
+    "n_times": 1728,
+    "n_state": 158,
+    "n_hat": 150
+   },
+   "U4/coarse": {
+    "step_s": 0.01,
+    "n_times": 1728,
+    "n_state": 158,
+    "n_hat": 150
+   },
+   "U4/refine": {
+    "step_s": 0.005,
+    "n_times": 1728,
+    "n_state": 158,
+    "n_hat": 150
+   }
+  },
+  "fd": {
+   "U1/af": {
+    "steps": [
+     0.005773502691896259,
+     0.0011547005383792516,
+     0.00023094010767585034
+    ],
+    "max_rel_err_by_step": [
+     7.250809215668523e-05,
+     7.421257106792398e-06,
+     3.736552634545386e-05
+    ],
+    "converged_rel_err": 7.421257106792398e-06,
+    "converged_step": 0.0011547005383792516,
+    "max_abs_analytic": 2.251699881059825e-07
+   },
+   "U1/Bf_W": {
+    "steps": [
+     0.0014452154539472879,
+     0.00028904309078945755,
+     5.780861815789151e-05
+    ],
+    "max_rel_err_by_step": [
+     8.221956351656636e-10,
+     8.387115642739645e-11,
+     2.7066040367817745e-10
+    ],
+    "converged_rel_err": 8.387115642739645e-11,
+    "converged_step": 0.00028904309078945755,
+    "max_abs_analytic": 0.09978168902103673
+   },
+   "U1/log_G": {
+    "steps": [
+     0.04001887112843146,
+     0.00800377422568629,
+     0.0016007548451372582
+    ],
+    "max_rel_err_by_step": [
+     0.0002104609034223086,
+     8.418564376854895e-06,
+     3.3674520113713564e-07
+    ],
+    "converged_rel_err": 3.3674520113713564e-07,
+    "converged_step": 0.0016007548451372582,
+    "max_abs_analytic": 0.2590799338002701
+   },
+   "U1/bias_Tf_K": {
+    "steps": [
+     0.0010692676621563628,
+     0.00021385353243127253,
+     4.277070648625451e-05
+    ],
+    "max_rel_err_by_step": [
+     2.6645352591003757e-13,
+     1.3946621635341216e-12,
+     9.701128789174618e-12
+    ],
+    "converged_rel_err": 2.6645352591003757e-13,
+    "converged_step": 0.0010692676621563628,
+    "max_abs_analytic": 1.0
+   },
+   "U1/bias_T2_K": {
+    "steps": [
+     0.0010692676621563628,
+     0.00021385353243127253,
+     4.277070648625451e-05
+    ],
+    "max_rel_err_by_step": [
+     3.750271860541594e-09,
+     1.604227278295454e-10,
+     5.54696664186461e-11
+    ],
+    "converged_rel_err": 5.54696664186461e-11,
+    "converged_step": 4.277070648625451e-05,
+    "max_abs_analytic": 0.9217808689167475
+   },
+   "U1/boundary_white_hat": {
+    "converged_rel_err": 4.3817790960304605e-11,
+    "converged_step": 0.0001,
+    "boundary_node": 75
+   },
+   "U4/af": {
+    "steps": [
+     0.005773502691896259,
+     0.0011547005383792516,
+     0.00023094010767585034
+    ],
+    "max_rel_err_by_step": [
+     3.5893529393162415e-08,
+     2.9207996978839777e-09,
+     1.3906808478210768e-08
+    ],
+    "converged_rel_err": 2.9207996978839777e-09,
+    "converged_step": 0.0011547005383792516,
+    "max_abs_analytic": 0.0004492131392177897
+   },
+   "U4/Bf_W": {
+    "steps": [
+     0.0014452154539472879,
+     0.00028904309078945755,
+     5.780861815789151e-05
+    ],
+    "max_rel_err_by_step": [
+     8.334495477351329e-10,
+     8.035462066858754e-11,
+     3.30308840439989e-10
+    ],
+    "converged_rel_err": 8.035462066858754e-11,
+    "converged_step": 0.00028904309078945755,
+    "max_abs_analytic": 0.10056698538882665
+   },
+   "U4/log_G": {
+    "steps": [
+     0.04001887112843146,
+     0.00800377422568629,
+     0.0016007548451372582
+    ],
+    "max_rel_err_by_step": [
+     0.00020603907225384466,
+     8.241479603843383e-06,
+     3.296577926374205e-07
+    ],
+    "converged_rel_err": 3.296577926374205e-07,
+    "converged_step": 0.0016007548451372582,
+    "max_abs_analytic": 0.2826595477799543
+   },
+   "U4/bias_Tf_K": {
+    "steps": [
+     0.0010692676621563628,
+     0.00021385353243127253,
+     4.277070648625451e-05
+    ],
+    "max_rel_err_by_step": [
+     2.6645352591003757e-13,
+     1.3946621635341216e-12,
+     9.701128789174618e-12
+    ],
+    "converged_rel_err": 2.6645352591003757e-13,
+    "converged_step": 0.0010692676621563628,
+    "max_abs_analytic": 1.0
+   },
+   "U4/bias_T2_K": {
+    "steps": [
+     0.0010692676621563628,
+     0.00021385353243127253,
+     4.277070648625451e-05
+    ],
+    "max_rel_err_by_step": [
+     1.0943925100260125e-08,
+     4.993809184253587e-10,
+     5.11737594842e-11
+    ],
+    "converged_rel_err": 5.11737594842e-11,
+    "converged_step": 4.277070648625451e-05,
+    "max_abs_analytic": 0.9288219724043811
+   },
+   "U4/boundary_white_hat": {
+    "converged_rel_err": 2.851616610312312e-11,
+    "converged_step": 0.0001,
+    "boundary_node": 75
+   }
+  },
+  "resolution": {
+   "U1": 6.661338147750939e-12,
+   "U4": 4.884981308350689e-11
+  },
+  "tf_reproduction": {
+   "U1": 3.5438318946034997e-13,
+   "U4": 3.97317734268654e-11
+  },
+  "balance": {},
+  "gauge": {
+   "U1": {
+    "least_shrunk_ratio": 0.9999999999999997,
+    "prior_sd_along_it": 0.02,
+    "post_sd_along_it": 0.019999999999999993,
+    "Bf_component": -6.757556291158335e-12,
+    "log_G_component": -1.608998496281154e-11,
+    "Bf_over_logG_normalised": -0.3872209210073748,
+    "logG_over_logG_normalised": -0.9219869621280988,
+    "interpretation": "prior-dominated: the Tf-only likelihood barely shrinks this combination of background Bf and contact log_G",
+    "bg_vs_contact": {
+     "shrink_factors": [
+      0.11744551388549586,
+      0.9999999999999512
+     ],
+     "least_shrunk": 0.9999999999999512,
+     "prior_dominated": true,
+     "direction_logG_over_Bf": [
+      0.9331819299074524,
+      0.3594043484631234
+     ],
+     "post_corr_Bf_logG": 0.11598220283157985,
+     "note": "background offset and contact conductance are degenerate in the steady balance G(Tf-T2)=P+Bf*phi, so their combination survives at prior width; this is not a copper-conductivity measurement"
+    }
+   },
+   "U4": {
+    "least_shrunk_ratio": 0.9999999999999976,
+    "prior_sd_along_it": 0.02000000000000004,
+    "post_sd_along_it": 0.019999999999999993,
+    "Bf_component": -1.4161158593377945e-10,
+    "log_G_component": -3.2192831647613745e-09,
+    "Bf_over_logG_normalised": -0.043946049026999466,
+    "logG_over_logG_normalised": -0.9990339057183778,
+    "interpretation": "prior-dominated: the Tf-only likelihood barely shrinks this combination of background Bf and contact log_G",
+    "bg_vs_contact": {
+     "shrink_factors": [
+      0.05327190320535078,
+      0.994028877289669
+     ],
+     "least_shrunk": 0.994028877289669,
+     "prior_dominated": true,
+     "direction_logG_over_Bf": [
+      0.9979412263140575,
+      0.06413508262094487
+     ],
+     "post_corr_Bf_logG": 0.04314229402920156,
+     "note": "background offset and contact conductance are degenerate in the steady balance G(Tf-T2)=P+Bf*phi, so their combination survives at prior width; this is not a copper-conductivity measurement"
+    }
+   }
+  }
+ },
+ "instant_60s": {
+  "U1": {
+   "q_c_W": 2.596468382366475,
+   "u_prior_mW": 15.41487958932421,
+   "u_post_mW": 15.400587010968612
+  },
+  "U4": {
+   "q_c_W": 2.596468347581265,
+   "u_prior_mW": 15.414878280724873,
+   "u_post_mW": 15.321448941322828
+  }
+ },
+ "full_trajectory_forecast": {
+  "status": "cannot_price_from_local_toy",
+  "why": "this is a 60 s two-state pilot; a full-length trajectory changes horizon and stiffness, so per-trajectory cost does not follow from these numbers. No extrapolation is offered.",
+  "measured": "resource.wall_s and object solves below",
+  "would_price_it": "an old full-length run's recorded per-trajectory cost metadata; that is the lead's A1 ask, not this file"
+ },
+ "resource": {
+  "wall_s": 450.33516341261566,
+  "rss_max_bytes": 121748,
+  "threads": {
+   "OMP_NUM_THREADS": "1",
+   "OPENBLAS_NUM_THREADS": "1",
+   "MKL_NUM_THREADS": "1",
+   "VECLIB_MAXIMUM_THREADS": "1"
+  }
+ },
+ "old_control_60s_mW": {
+  "U1": {
+   "u_old_control_mW": 15.374121402947656,
+   "q_W": 2.596468382366475
+  },
+  "U4": {
+   "u_old_control_mW": 15.280396070868045,
+   "q_W": 2.5964683475812738
+  }
+ }
+}

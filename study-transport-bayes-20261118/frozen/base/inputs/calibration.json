@@ -1,0 +1,33 @@
+{
+  "mass_kg": {
+    "stage1": 2.6454177672142625,
+    "stage2": 0.8435464512475555,
+    "fixture": 0.3,
+    "vtn": 5.0
+  },
+  "combined_cold_mass_kg": 1.1435464512475555,
+  "calibration_rows": 16,
+  "calibration_interval_min": [
+    20,
+    35
+  ],
+  "calibration_net_cooling_energy_j": [
+    72769.83572931215,
+    36901.22859156542
+  ],
+  "chao_reference_sha256": "49f9b94cb5240de7ea2257ac40658ed4ef8e291f3cacd00305dd2c72ce63dff9",
+  "cases": {
+    "loaded": {
+      "stage1_area_m2": 0.01,
+      "stage2_area_m2": 0.000435,
+      "vtn_enabled": true
+    },
+    "passive": {
+      "stage1_area_m2": 0.01,
+      "stage2_area_m2": 0.000435,
+      "vtn_enabled": false
+    }
+  },
+  "profile": "test_only",
+  "stage2_extra_capacity_j_k": 392.5185336406133
+}

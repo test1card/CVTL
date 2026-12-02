@@ -1,0 +1,15 @@
+{
+  "manager": "systemd user transient service",
+  "unit": "cvtl-ideal-20261116-22f2e554ec.service",
+  "remote_directory": "/mnt/disk3/cvtl-ideal-launch-20261116-22f2e554ec",
+  "runner_sha256": "242d8aa44bc5c67ec5e8bb0ded7d2a695262de75433ffb4f17c6300fe3be2ace",
+  "launcher_sha256": "8cdc8e6020614214add595ec6eecf1d39c4570addf3eeb0a7aa4d52f0e8afb14",
+  "exit_code": 0,
+  "stdout": "RuntimeMaxUSec=14h\nMainPID=261280\nCPUQuotaPerSecUSec=2min 8s\nMemoryMax=128849018880\nActiveState=active\nSubState=running\n",
+  "stderr": "Running as unit: cvtl-ideal-20261116-22f2e554ec.service\n",
+  "command": "tar -xzf - -C /mnt/disk3/cvtl-ideal-launch-20261116-22f2e554ec && cd /mnt/disk3/cvtl-ideal-launch-20261116-22f2e554ec && test \"$(sha256sum run_ideal.py | cut -d\" \" -f1)\" = 242d8aa44bc5c67ec5e8bb0ded7d2a695262de75433ffb4f17c6300fe3be2ace && test \"$(sha256sum launch.sh | cut -d\" \" -f1)\" = 8cdc8e6020614214add595ec6eecf1d39c4570addf3eeb0a7aa4d52f0e8afb14 && systemd-run --user --unit=cvtl-ideal-20261116-22f2e554ec --description=\"CVTL ideal-source first search block\" --property=WorkingDirectory=/mnt/disk3/cvtl-ideal-launch-20261116-22f2e554ec --property=CPUQuota=12800% --property=MemoryMax=120G --property=RuntimeMaxSec=14h --property=TasksMax=512 --property=KillMode=control-group --property=StandardOutput=append:/mnt/disk3/cvtl-ideal-launch-20261116-22f2e554ec/run.log --property=StandardError=append:/mnt/disk3/cvtl-ideal-launch-20261116-22f2e554ec/run.log /bin/bash /mnt/disk3/cvtl-ideal-launch-20261116-22f2e554ec/launch.sh && systemctl --user show cvtl-ideal-20261116-22f2e554ec.service --property=ActiveState --property=SubState --property=MainPID --property=CPUQuotaPerSecUSec --property=MemoryMax --property=RuntimeMaxUSec",
+  "broker_start": "refused corrupt jobs.json; no broker job created",
+  "limit_workers": 128,
+  "limit_wall_hours": 14,
+  "main_unique_runs": 142
+}

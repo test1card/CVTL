@@ -1,0 +1,10 @@
+2d533e187dbb8de41bed49a144346225847bf392ba04292ecada556ea9cc57a7  .local/GRACE-VIRTUAL-EXPERIMENT-CONTACT/accepted-run/comparison.json
+945f7d8244c6069fb3c0c6cb4d60fd8d42b681195e0696399b977ed944c3b352  .local/GRACE-VIRTUAL-EXPERIMENT-CONTACT/accepted-run/estimates.json
+59f522d4b7a73b3f34947e578bfa674b299da0babbeb7908312b600e208fac36  .local/GRACE-VIRTUAL-EXPERIMENT-CONTACT/accepted-run/replay.json
+0c73ebced22d2d54f36df67efbc0087cb453ae102a2a9d1a514763e9b464ea39  .local/GRACE-VIRTUAL-EXPERIMENT-CONTACT/accepted-run/run-01/completed.json
+1ca898c5fba6e6e6aa3316f4ecc17a0b167dcddef2bc63004e4843aadb13121b  .local/GRACE-VIRTUAL-EXPERIMENT-CONTACT/accepted-run/run-01/config.snapshot.yaml
+57ceb23f3cd6893724425518c7b1823edf107fac77e2a46ccc2dc8f9aa3753fc  .local/GRACE-VIRTUAL-EXPERIMENT-CONTACT/accepted-run/run-01/events.ndjson
+9c40b7c8936bddbd3bae1ec603c5615e2d927e562be7a815a3f1e45d1130c1e4  .local/GRACE-VIRTUAL-EXPERIMENT-CONTACT/accepted-run/run-01/meta.json
+74efc472f1024ce3224f31bcb7365765d32b33db28461365b0fa201812fe66cc  .local/GRACE-VIRTUAL-EXPERIMENT-CONTACT/accepted-run/run-01/raw.ndjson.zst
+8fc2db9ac619476918fc8ac51fc9ca201763f64d7350da0e20d6b35c61757801  .local/GRACE-VIRTUAL-EXPERIMENT-CONTACT/accepted-run/run-01/references/nist_csv
+986ae433ca7b5318fb4e90ca4b41c5eb31ffe55a079c02ee0d84a4d729f9404d  .local/GRACE-VIRTUAL-EXPERIMENT-CONTACT/accepted-run/truth.json

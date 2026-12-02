@@ -110,6 +110,11 @@ pub struct KeithleySimulator {
 }
 impl KeithleySimulator {
     pub fn start() -> io::Result<Self> {
+        Self::start_with_iv_delay(Duration::ZERO)
+    }
+
+    /// Add a response delay to each normal I/V reading on the loopback server.
+    pub fn start_with_iv_delay(iv_delay: Duration) -> io::Result<Self> {
         let state = Arc::new(Mutex::new(State {
             loads: [10., 10.],
             ..State::default()
@@ -169,6 +174,10 @@ impl KeithleySimulator {
                 }
                 if rest == "measure.iv()" {
                     let (current, voltage) = s.iv(idx);
+                    drop(s);
+                    if !iv_delay.is_zero() {
+                        std::thread::sleep(iv_delay);
+                    }
                     return Reply::Bytes(format!("{current:.12e}\t{voltage:.12e}\n").into_bytes());
                 }
                 return Reply::Bytes(

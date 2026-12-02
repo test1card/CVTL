@@ -1,0 +1,11 @@
+{
+  "input_sha256": {
+    "windows-with-reference.csv": "5dc7f4f7785815ffa2ce55d4a829381366bee60c969f532b1cbe74c393710079",
+    "common-grid-comparison.csv": "fe85660891a64319634b106cd2af33f98add97ed4c8182922548058cd361478e"
+  },
+  "smoothing": "none",
+  "gap_policy": "NaN at missing common grid nodes; no interpolation",
+  "physical_assemblies": 1,
+  "error_tapes": 2,
+  "script_sha256": "c2f415f6dfa21348c2e612712a806016d83020dd313f23b49b607b58cb0e32ce"
+}

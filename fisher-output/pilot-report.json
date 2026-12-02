@@ -1,0 +1,30 @@
+{
+  "status": "passed",
+  "forward_calls": 14,
+  "finite_difference_pilot_calls": 13,
+  "solver_refinement_charged_to_validation_calls": 1,
+  "solver_max_mean_temperature_change_K": 1.2395862114544798e-10,
+  "solver_change_threshold_K": 1e-06,
+  "regime": "T5",
+  "design": "U2",
+  "relative_column_changes": {
+    "af": 0.0024815283685995044,
+    "log_G": 2.4594217168912634e-07,
+    "N0_W": 2.436943403808957e-07
+  },
+  "absolute_whitened_scaled_column_changes": {
+    "af": 5.3584094997309566e-05,
+    "log_G": 0.00011042827412586782,
+    "N0_W": 0.00010837611574543894
+  },
+  "pilot_selection": "maximum nominal G/Cf, stiffest contact relaxation",
+  "pilot_tau_c_s": 0.01628960908204609,
+  "pilot_stiffness_per_s": 61.3455008068181,
+  "max_solve_wall_s": 0.2232039701193571,
+  "sum_solve_wall_s": 2.1591916978359222,
+  "wall_s": 2.1608168352395296,
+  "peak_RSS_bytes": 97845248,
+  "projected_remaining_wall_s_16": 151.77866524574347,
+  "serial_profile_critical_path_est_s": 8.928158804774284,
+  "cost_scope": "same-host measured worst selected pilot; other regimes remain checkpointed, not proven equal cost"
+}

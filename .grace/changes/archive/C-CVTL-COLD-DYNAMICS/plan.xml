@@ -1,0 +1,55 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-COLD-DYNAMICS>
+    <IntentSummary>Повторить локально применённый C-CVTL-COUPLED-COOLDOWN на базе f408f42 и рабочего дерева с двумя архивными пакетами. Сохранить точное воспроизведение исходного режима и добавить офлайн сравнение сценариев.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>tools/virtual_experiment/coupled_cooldown/run.py</Value><Value>tools/virtual_experiment/coupled_cooldown/estimate.py</Value><Value>tools/virtual_experiment/blind_heat_step/kde420_reference.csv</Value><Value>.grace/changes/archive/C-CVTL-COUPLED-COOLDOWN/plan.xml</Value><Value>M-CVTL-ANALYSIS</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/coupled_cooldown/compare_dynamics.py</Value><Value>tools/virtual_experiment/coupled_cooldown/test_cold_dynamics.py</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/coupled_cooldown/compare_dynamics.py</Value><Value>tools/virtual_experiment/coupled_cooldown/test_cold_dynamics.py</Value><Value>docs/VIRTUAL_EXPERIMENT_COLD_DYNAMICS.md</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+      <MustPassCommand><Command budgetSeconds="20">python3 -m unittest discover -s tools/virtual_experiment/coupled_cooldown</Command><Command budgetSeconds="4">cargo fmt --all -- --check</Command><Command budgetSeconds="58">cargo test --workspace --locked</Command></MustPassCommand>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/coupled_cooldown/model.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/run.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/estimate.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/compare_dynamics.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/test_cold_dynamics.py</File>
+      <File>docs/VIRTUAL_EXPERIMENT_COLD_DYNAMICS.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001>
+        <Title>Зафиксировать исходный прогон и проверить добавочную энтальпию</Title>
+        <DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Зафиксировать хэши исходных файлов, воспроизвести исходный результат и начать с аналитических тестов. Использовать Cadd(T)=A·w(T) на stage2 с w(T)=[T/(T+4,2 К)]/[1+(T/25 К)^6]. Форма сценарная, 25 К выбрано по предварительному анализу начала расхождения, 4,2 К задаёт холодный масштаб, степень 6 локализует поправку. A имеет размерность Дж/К. Поправка применяется в генераторе и в независимом оценивателе через одну табличную функцию энтальпии с обратным преобразованием и производной. В расчёте устойчивости контактного шага учитывать полную теплоёмкость stage2. При нулевой добавке исходный режим эквивалентен побайтно по сравнению и оценке.</Criterion>
+          <Criterion>В старой тёплой калибровке массы неизменны. Для единственного A на первом охлаждающем участке Chao 20→10 К интегрировать исходный B2 по оцифрованной паре температур с линейной интерполяцией границ и трапециями. Вычесть потерю энтальпии исходной stage2 и насадки при приближении T_насадки=T2 только для этой калибровки. Разделить на интеграл w(T) от 10 до 20 К. При A ≤ 0 или выходе за опору отказ. Участок 10→4,2 К и его конечная пара температур исключены из оценки A. Это калибровка сценария на одном прогоне и проверка на другом участке того же прогона. Проверить монотонность, обращение, известную потерю энтальпии и сокращение контактного потока.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest discover -s tools/virtual_experiment/coupled_cooldown</Command></Verification>
+      </T-001>
+      <T-002>
+        <Title>Повторить захолаживания и изолировать влияние отвода</Title>
+        <DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Повторить исходные три сценария и те же три с поправкой, шаги 0,4 и 0,2 с, точные события и старый критерий сходимости. Во всех случаях старт 300 К, прежние массы, контакт, ВТН, лучистые притоки и горизонт. Карта без изменений. Отдельно повторить без ВТН с прежними энтальпиями и B2×4/3 на T2≤20 К с плавным переходом от исходного значения на 40 К. Это проверка знака, исходный B2 используется для проверки прямой невязки карты, число 4/3 не описывает карту KDE420.</Criterion>
+          <Criterion>Проверить воспроизводимость старого SHA, раздельные наблюдения и истину, запуск оценивателя в копии только с моделями материала, калибровкой и наблюдениями. Повторно оценить исправленные наблюдения с исходной энтальпией, изменив только A. Проверить хэши до чтения генераторных эталонов.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/run.py КАТАЛОГ</Command><Command>python3 tools/virtual_experiment/coupled_cooldown/run.py КАТАЛОГ --cold-storage</Command><Command>python3 estimate.py КАТАЛОГ --catalog nist.csv</Command></Verification>
+      </T-002>
+      <T-003>
+        <Title>Сопоставить динамику и оконные оценки</Title>
+        <DependsOn>T-002</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Сравнить T1(T2) и интервалы 20→4,2 и 10→4,2 К с Chao по первым достижениям. На временном графике без ВТН использовать одну опору начала по T2=257,49 К, а время модели от 300 К приводить отдельно. Сопоставить T1 и T2 нагруженной пары на общем времени, включая последнюю общую точку. Показать время окончания или причину остановки и проверить, что разница не вызвана пересечением границы карты.</Criterion>
+          <Criterion>Для ВТН с лучистыми притоками показать эталон и оценку B2 в одинаковых полных 12-секундных окнах, знак ошибки, RMSE, максимум и старый порог max(0,10 Вт, 1% эталона). Показать ошибку при старой энтальпии на новой трассе. Использовать раздельную шкалу ошибки несовпадающей модели, чтобы сохранить читаемость мВт-ошибок. Сохранить графики, JSON, протокол, версию и результаты проверок.</Criterion>
+          <Criterion>Источники Wirths и Chao характеризуют разные машины, экраны и режимы. Зафиксировать условный интеграл карты Wirths вдоль холодной трассы Chao и старую энтальпию как проверку порядка величин. Обсудить неидентифицируемость истинных мощностей и теплоёмкостей, точность оцифровки, ограничения 12-секундной оценки и отсутствие стендового подтверждения.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/compare_dynamics.py BEFORE AFTER OLD_ENTHALPY OUTPUT</Command></Verification>
+      </T-003>
+    </ImplementationPlan>
+  </C-CVTL-COLD-DYNAMICS>
+</GraceChangePlan>

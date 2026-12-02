@@ -1,0 +1,9 @@
+{
+  "kind": "diagnostic_project_prior_moments",
+  "source": {
+    "source_run": "copper-N2-S000-9401-base",
+    "observations_sha256": "667a872bf6c5c4e9c6f324b62863b31825c632451745fa98b16650ae04b0b3b9",
+    "private_truth_read": false
+  },
+  "source_sha256": "e2d7092c10ac3464bfdf10450e3450860187aead1268477a9885cf5d6104ef8c"
+}

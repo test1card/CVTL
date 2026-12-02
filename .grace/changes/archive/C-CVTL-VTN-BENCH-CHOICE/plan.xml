@@ -1,0 +1,36 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-BENCH-CHOICE>
+    <IntentSummary>Локальная сводка выбора режимов опыта, пояснение настроек и температурных ограничений.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>M-CVTL-ANALYSIS</Value><Value>V-M-CVTL-ANALYSIS</Value><Value>docs/VTN_GRAPHS_READING_GUIDE.md</Value><Value>docs/VIRTUAL_EXPERIMENT_PROTOCOL_PILOT.md</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/coupled_cooldown/plot_vtn_bench_choice.py</Value><Value>docs/VTN_BENCH_CHOICE.md</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/coupled_cooldown/plot_vtn_bench_choice.py</Value><Value>docs/VTN_BENCH_CHOICE.md</Value><Value>docs/VTN_GRAPHS_READING_GUIDE.md</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/coupled_cooldown/plot_vtn_bench_choice.py</File>
+      <File>docs/VTN_BENCH_CHOICE.md</File>
+      <File>docs/VTN_GRAPHS_READING_GUIDE.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001><Title>Воспроизводимая сводка</Title><DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Один локальный генератор читает run-index, проверяет полноту и парность CORNER, сохраняет PNG, PDF, SVG и JSON с зональными числителями, знаменателями, причинами и временем событий. Рисунок показывает покрытие, время до 4 К, время стационара и число событий. Если показан профиль T24, он явно обозначен как запрос.</Criterion>
+          <Criterion>Сверить исходы и причины потерь с независимым пересчётом. Просмотреть PNG и проверить PDF.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/plot_vtn_bench_choice.py --help</Command></Verification>
+      </T-001>
+      <T-002><Title>Пояснение выбора и пробелов в данных</Title><DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Документ связывает настройки и температурные зоны с первым контролем, условиями перехода к нагруженному прогону, пределами синтетической рекомендации и ссылками на данные. Предыдущее руководство указывает на сводку, STATUS фиксирует доказательства и пробелы.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>git diff --check</Command></Verification>
+      </T-002>
+    </ImplementationPlan>
+  </C-CVTL-VTN-BENCH-CHOICE>
+</GraceChangePlan>

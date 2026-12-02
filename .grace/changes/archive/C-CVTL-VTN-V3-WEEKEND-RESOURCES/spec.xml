@@ -1,0 +1,14 @@
+<GraceChangeSpec graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-V3-WEEKEND-RESOURCES>
+    <Summary>Запуск согласованной синтетической серии ВТН v3 в свободные выходные без дополнительного лимита CPU и RAM.</Summary>
+    <Goals><Goal>Снять программный порог RAM и общий лимит количества работников, по умолчанию дать исполнителю все задачи этапа. Фактический RSS измерять.</Goal></Goals>
+    <Constraints>
+      <Constraint>По прямому указанию владельца лимиты CPU и RAM отсутствуют. Дисковая защита, изоляция рабочих каталогов, один вычислительный поток на траекторию и существующие численные гейты сохраняются. Длинные процессы запускаются с обычным приоритетом.</Constraint>
+      <Constraint>Старая очередь и первая диагностическая попытка v3 не изменяются. Нельзя начать 102 без PASS PREFLIGHT и отдельного RUN. Подготовленный совместимый экспорт v3 остаётся в поставке.</Constraint>
+    </Constraints>
+    <NonGoals><NonGoal>Расширение области физического эксперимента или изменение численных допусков.</NonGoal></NonGoals>
+    <AcceptanceCriteria><Criterion>Все 16 задачеобразов PREFLIGHT или 102 задачи первого MECHANISM могут выполняться одновременно при достаточном диске; публикации и ресурсные измерения сохраняются.</Criterion></AcceptanceCriteria>
+    <AffectedAreas><M-CVTL-ANALYSIS /></AffectedAreas>
+    <VerificationIntent><ExpectedEvidence>Проверка входов, регрессия, тест фактического дискового ограничителя и ревью команды запуска.</ExpectedEvidence></VerificationIntent>
+  </C-CVTL-VTN-V3-WEEKEND-RESOURCES>
+</GraceChangeSpec>

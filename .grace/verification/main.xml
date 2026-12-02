@@ -22,12 +22,14 @@
       <Command>cargo test --locked -p cvtl-physics</Command>
       <Scenario>Остывание одноузлового тела, тепловые мосты и потоки по проводке.</Scenario>
       <TestFiles>
+        <File>crates/cvtl-physics/src/lib.rs</File>
         <File>crates/cvtl-physics/tests/physical_references.rs</File>
         <File>crates/cvtl-physics/tests/scenario.rs</File>
         <File>crates/cvtl-physics/tests/wire_references.rs</File>
       </TestFiles>
       <TraceAssertion>Аналитические эталоны проверяют потоки и энергобаланс, включая dH_event.</TraceAssertion>
       <TraceAssertion>Четыре типа мостов сравниваются с действующей моделью. Совместная смена массы и scale сохраняет температуру и вычисляет один знаковый dH_event.</TraceAssertion>
+      <TraceAssertion>Точный максимум полной энтальпии OFHC при 1,65 кг возвращает 300 К. Соседние значения по обе стороны границы и атомарность отказа проверяются без численного допуска.</TraceAssertion>
     </V-M-CVTL-PHYSICS>
     <V-M-CVTL-ENVELOPE>
       <Command>cargo test --locked -p cvtl-envelope</Command>
@@ -74,6 +76,9 @@
       <Scenario>Обмен по loopback, инъекции отказов и проверка OFF обеих ветвей.</Scenario>
       <TestFiles>
         <File>crates/cvtl-sim/tests/keithley_integration.rs</File>
+        <File>crates/cvtl-sim/src/a1/contact.rs</File>
+        <File>crates/cvtl-sim/src/a1.rs</File>
+        <File>crates/cvtl-sim/src/head.rs</File>
         <File>crates/cvtl-sim/tests/lakeshore_protocol.rs</File>
         <File>crates/cvtl-sim/tests/m5_fault_matrix.rs</File>
         <File>crates/cvtl-sim/tests/m5_tcp_supervisor.rs</File>
@@ -88,6 +93,7 @@
       <TraceAssertion>Симуляторы воспроизводят отклик нагрузки и отказы. TCP-сценарии проверяют реакцию и подтверждения OFF.</TraceAssertion>
       <TraceAssertion>В записанном прогоне входы и intent предшествуют отправке. Отказ raw блокирует обе ветви, восстановление требует действий оператора.</TraceAssertion>
       <TraceAssertion>Синтетический шаг совпадает с численными эталонами. Головка получает фактическое U × I эмулятора, её температуры читаются по соответствующим каналам Lake Shore.</TraceAssertion>
+      <TraceAssertion>Старт с 300 К, усилие прижима, температурная форма проводимости, знаковый контактный поток и его предел шага проверяются аналитически. Температуры и истина отвода разделены.</TraceAssertion>
       <TraceAssertion>Фактическая энергия сохраняется при потере чтения. Замкнутый A1 фиксирует шаг головы, удержанное tf, изменение scale и моста. Просроченное tf блокирует модельный шаг и Drive. Для повторного пуска после потери связи нужны подтверждённый OFF и действия оператора.</TraceAssertion>
       <TraceAssertion>Номинальный A1 v1 сохраняет сценарий 20 кг и исходный формат снимка. Настраиваемый A1 v2 проходит файловые проверки в CLI.</TraceAssertion>
       <TraceAssertion>Короткий прогноз совпадает с эталоном первого теплового шага. Знаковый поток сохраняется, идеальный нагрев ограничен.</TraceAssertion>
@@ -114,13 +120,16 @@
     <V-M-CVTL-ANALYSIS>
       <Command>cargo test --locked -p cvtl-analysis --test stage_i</Command>
       <Command>cargo test --locked -p cvtl-analysis --test m8</Command>
+      <Command>python3 -m unittest discover -s tools/virtual_experiment</Command>
       <Scenario>Импорт фактической транскрипции ТЗ, проверка строк и проекция штатных опор.</Scenario>
       <TestFiles>
         <File>crates/cvtl-analysis/tests/stage_i.rs</File>
         <File>crates/cvtl-analysis/tests/m8.rs</File>
+        <File>tools/virtual_experiment/test_analysis.py</File>
       </TestFiles>
       <TraceAssertion>Ступени сопоставляются явно, неизвестный ток остаётся неизвестным, производный CSV совпадает с опорами 1–6.</TraceAssertion>
       <TraceAssertion>Энергетический баланс, наклоны на неравномерных временах и неопределённость сверяются с аналитикой. Парная оценка требует различимости, скрытый приток оставляет Q2 неопределённым.</TraceAssertion>
+      <TraceAssertion>В виртуальной серии холодный баланс сохраняет два аналитических вырождения. Проверяются SVD, гауссовское обновление, ковариация смежных окон и удержанный прогноз. Повторные синтетические реализации выявляют некалиброванные интервалы совместной инверсии при шумной матрице.</TraceAssertion>
     </V-M-CVTL-ANALYSIS>
     <V-M-CVTL-DAEMON>
       <Command>cargo run --locked -p cvtl-daemon -- config/simulator.yaml</Command>
@@ -147,6 +156,7 @@
     <V-M-CVTL-CLI>
       <Command>cargo test --locked -p cvtl-cli</Command>
       <Command>cargo test --locked -p cvtl-cli --example m9_a1_acceptance</Command>
+      <Command>cargo test --locked -p cvtl-cli --example a1_virtual_experiment_nominal</Command>
       <Command>python3 -m unittest discover -s tools/phase_b</Command>
       <Scenario>Команды wire и heater-advisor на тестовых входах.</Scenario>
       <Scenario>Офлайн-реплей файлового журнала, пересчёт M4/M5, проверка происхождения и неполного префикса.</Scenario>
@@ -160,6 +170,7 @@
         <File>crates/cvtl-cli/tests/m6_import.rs</File>
         <File>crates/cvtl-cli/tests/operator_modes.rs</File>
         <File>crates/cvtl-cli/examples/m9_a1_acceptance.rs</File>
+        <File>crates/cvtl-cli/examples/a1_virtual_experiment_nominal.rs</File>
         <File>tools/phase_b/test_measure.py</File>
       </TestFiles>
       <TraceAssertion>Проверяются расчёт проводки, вывод области нагревателя и обработка отсутствующих данных.</TraceAssertion>
@@ -169,6 +180,8 @@
       <TraceAssertion>Библиотечный реплей ограничивает окно сверенных тактов. Оба прежних CLI-отчёта v1 совпадают побайтно.</TraceAssertion>
       <TraceAssertion>Четыре отдельные синтетические записи проверяют два известных уровня, дифференциальную пару и неизмеренный приток. Анализ воспроизводим, хэши архива совпадают.</TraceAssertion>
       <TraceAssertion>Release-пример M9 сверяет строки хоста с raw, проверяет целевые метрики §8.4, насыщение и четыре завершённых отказных прогона. При отказе writer сохраняются проверенный префикс и отдельное свидетельство обеих ветвей.</TraceAssertion>
+      <TraceAssertion>Первый виртуальный опыт взвешивает полные интервалы, отклоняет неверный эталон и разрыв. Синтетический контакт сохраняет общую нормировку внутри окна. Прогон с 300 К сравнивает M8 и одноузловую оценку с отдельным эталоном после OFF и реплея.</TraceAssertion>
+      <TraceAssertion>Серия использует закрытые архивы A1, наблюдаемую проекцию полного raw, архивный каталог, хэш источника и отдельно сохранённую истину. Явные масса и приток не изменяют исходный номинальный вызов.</TraceAssertion>
       <TraceAssertion>Тесты разделяют численное округление пересчитанных тепловых полей и точную сверку удержанного tf, решений M4/M5 и команд. Реплей и оценка M8 сверяются на macOS и Ubuntu на одних архивных байтах.</TraceAssertion>
       <TraceAssertion>Экспорт записывает полный семантически проверенный ряд в согласованные CSV и Parquet. Префикс, квитанция и оценка M8 различаются. Повтор и сбой публикации сохраняют первичные файлы и связность HTML с набором.</TraceAssertion>
       <TraceAssertion>Файловые прогоны и реплей проверяют профиль мощности, удержание, оба порта тела, компенсацию, насыщение и OFF. CSV и Parquet выбирают схему по проверенному профилю и сохраняют разные значения потока и запроса.</TraceAssertion>

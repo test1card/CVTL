@@ -1,0 +1,14 @@
+<GraceChangeSpec graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-V3-N2-DUAL-SSD>
+    <Summary>Хранить полные проверенные блоки N2 на HomeData и внутреннем SSD Mac mini.</Summary>
+    <Goals><Goal>Подключить второй том без смены вычислительного исполнителя, доказать восстановление с обоих томов и сохранить вход N3.</Goal></Goals>
+    <Constraints>
+      <Constraint>Резерв 30 ГиБ обеспечивается отдельно на каждом физическом томе. Один блок целиком находится на одном томе. Существующие квитанции HomeData и work-pc остаются читаемыми. Проверить SHA, принадлежность тома, долговечную публикацию и восстановление до первого рабочего вывода на внутренний SSD.</Constraint>
+      <Constraint>Рабочий N2, численная серия, данные, отбор, ограничения, исходники и доступ к HOLDOUT не меняются. Переключать только архиваторы и наблюдатель возобновления. Использовать локальный SSH к Mac mini и существующий рабочий маршрут без Vultr.</Constraint>
+    </Constraints>
+    <NonGoals><NonGoal>Изменение симуляции, переезд старых архивов между томами, гарантия ёмкости всей очереди.</NonGoal></NonGoals>
+    <AcceptanceCriteria><Criterion>Реальный блок восстановлен и сверён с каждого SSD, сохранены строки N3 и рестарт без пересчёта на отдельной копии, фактическая квитанция внутреннего SSD проверена, N2 продолжает работать.</Criterion></AcceptanceCriteria>
+    <AffectedAreas><M-CVTL-ANALYSIS /></AffectedAreas>
+    <VerificationIntent><ExpectedEvidence>GRACE, Astra, тесты двух путей и резерва, серверная проверка и журнал фактической выгрузки.</ExpectedEvidence></VerificationIntent>
+  </C-CVTL-VTN-V3-N2-DUAL-SSD>
+</GraceChangeSpec>

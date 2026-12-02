@@ -1,0 +1,63 @@
+{
+  "verification_passed": true,
+  "completion": "partial",
+  "native_candidates": 12,
+  "valid_candidates": 10,
+  "paired_cases": 8,
+  "joint_recomputed": true,
+  "source_hashes_verified": 12,
+  "worker_cpu_h": 2.5732816150588884,
+  "total_scientific_wall_s": 1182.578692611307,
+  "paired_descriptive_contrasts": [
+    {
+      "metric": "t_case_s",
+      "mean_difference_best_minus_baseline": -4932.5,
+      "ci95_percentile": [
+        -5010.0,
+        -4830.0
+      ],
+      "improved_physics": 4,
+      "n_physics": 4,
+      "scope": "post-selection descriptive development contrast; four clusters/two shared seeds, not independent confirmation"
+    },
+    {
+      "metric": "A_cool",
+      "mean_difference_best_minus_baseline": -0.013570992848506883,
+      "ci95_percentile": [
+        -0.02045685779057254,
+        -0.00809628205894989
+      ],
+      "improved_physics": 4,
+      "n_physics": 4,
+      "scope": "post-selection descriptive development contrast; four clusters/two shared seeds, not independent confirmation"
+    },
+    {
+      "metric": "A_start",
+      "mean_difference_best_minus_baseline": -7.192519749319847e-05,
+      "ci95_percentile": [
+        -0.0007461175749726816,
+        0.0006022671799862846
+      ],
+      "improved_physics": 2,
+      "n_physics": 4,
+      "scope": "post-selection descriptive development contrast; four clusters/two shared seeds, not independent confirmation"
+    },
+    {
+      "metric": "A_tail",
+      "mean_difference_best_minus_baseline": -0.0328618126812788,
+      "ci95_percentile": [
+        -0.0756164196168291,
+        -0.002940036715074427
+      ],
+      "improved_physics": 3,
+      "n_physics": 4,
+      "scope": "post-selection descriptive development contrast; four clusters/two shared seeds, not independent confirmation"
+    }
+  ],
+  "numerical_refinement": "not_completed",
+  "fresh_native_confirmation": "SSH operation timed out before scientific execution, no artifacts",
+  "global_optimality_certificate": false,
+  "no_further_improvement_proved": false,
+  "study_metric_floor": "tail phase gauge-dominated; A is mixed scale not universal relative percentage",
+  "script_sha256": "eff1e3d2f2f6095cea4b5564ee937701d870a0290128b48ed3279ce5e6b3a15b"
+}

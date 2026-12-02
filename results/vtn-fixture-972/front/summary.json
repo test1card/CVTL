@@ -1,0 +1,87 @@
+{
+  "profile": "test_only",
+  "mass_kg": {
+    "stage1": 2.6454177672142625,
+    "stage2": 0.8435464512475555,
+    "fixture": 0.972,
+    "vtn": 5.0
+  },
+  "convergence": {
+    "observation_grid": {
+      "step_s": 0.4,
+      "fine_step_s": 0.2,
+      "compared_until_s": 4437.6,
+      "temperature_error_k": 8.658208159317837e-07,
+      "request_error_w": 3.452602322795428e-05,
+      "energy_error_j": 0.0007860578909912874,
+      "crossing_error_s": 4.273446756997146e-05,
+      "same_crossings": true,
+      "coarse_status": "map_boundary",
+      "fine_status": "map_boundary",
+      "passed": true
+    },
+    "halved_internal_limit": {
+      "step_s": 0.4,
+      "fine_step_s": 0.4,
+      "compared_until_s": 4437.6,
+      "temperature_error_k": 2.348453875811174e-08,
+      "request_error_w": 7.913124591141241e-07,
+      "energy_error_j": 7.808033842593431e-06,
+      "crossing_error_s": 4.0745362639427185e-09,
+      "same_crossings": true,
+      "coarse_status": "map_boundary",
+      "fine_status": "map_boundary",
+      "passed": true
+    }
+  },
+  "apiezon": {
+    "status": "map_boundary",
+    "stop_detail": "(54.0517, 29.6675) К вне опоры карты Виртса",
+    "crossings_s": {
+      "200": 1162.42925224779,
+      "150": 2008.5578941321114,
+      "100": 2935.169746015239,
+      "80": 3314.5677654833216,
+      "50": 3889.005439602216,
+      "40": 4175.306627215886,
+      "30": 4433.116527025675,
+      "20": null,
+      "15": null,
+      "10": null,
+      "8": null,
+      "6": null,
+      "5": null,
+      "4.5": null,
+      "4.2": null,
+      "4.0": null
+    },
+    "warm_duration_s": null,
+    "last_stage2_k": 29.69109131132252,
+    "last_time_s": 4437.6,
+    "peak_applied_w": 6.0,
+    "peak_request_w": 106.12720438365614,
+    "min_request_w": 0.0,
+    "limited_intervals": 10659,
+    "heater_energy_j": 26102.30361607971,
+    "stop_event": null,
+    "temperature_end_k": {
+      "stage1": 54.04652707949626,
+      "stage2": 29.69109131132252,
+      "fixture": 39.44127363844815,
+      "vtn": 41.50495460456377
+    },
+    "peak_request_time_s": 4007.2000000000003,
+    "peak_request_temperatures_k": {
+      "stage1": 51.41907051685298,
+      "stage2": 45.23436474145464,
+      "fixture": 92.07412603638225,
+      "vtn": 93.85582735886456
+    },
+    "first_limited_end_s": 174.4,
+    "last_limited_end_s": 4437.6,
+    "sampled_peak_contact_w": 26.61363502578203,
+    "requested_energy_j": 398191.64268820314,
+    "energy_deficit_j": 372089.3390721234,
+    "sample_count": 11095
+  }
+}

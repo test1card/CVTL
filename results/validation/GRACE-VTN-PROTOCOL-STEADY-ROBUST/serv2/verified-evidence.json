@@ -1,0 +1,15 @@
+{
+  "freeze_sha256": "69b928069ff6f040e656e283382cf9ed1b6a464489bbbb9ec3113d23756f5ed1",
+  "statuses": {
+    "steady": 12,
+    "horizon": 24
+  },
+  "max_control_energy_residual_j": 1.7639831639826298e-07,
+  "cell_records_verified": 26208,
+  "counts": {
+    "tuning": 20,
+    "compatibility": 40,
+    "control": 36,
+    "refined": 18
+  }
+}

@@ -1,0 +1,565 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cvtl.local/schemas/contact_flow/passport.schema.json",
+  "title": "C-CVTL first-trial contact-flow assembly passport v1",
+  "description": "Physical inventory and priors for one assembly_id. A structural unknown is null, never a zero or a placeholder: mass_kg=null and model=null are legal and must surface as not_determined.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "assembly_id",
+    "status",
+    "boundary",
+    "parts",
+    "branches",
+    "temperatures",
+    "background",
+    "field_correction",
+    "uncertainty",
+    "window_lengths_s",
+    "step_s",
+    "start_s",
+    "end_s"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "assembly_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "enum": [
+        "test_only",
+        "owner_accepted",
+        "unconfirmed"
+      ]
+    },
+    "boundary": {
+      "const": "object_to_stage2"
+    },
+    "parts": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "temperature_channel",
+          "source"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "mass_kg": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "exclusiveMinimum": 0
+          },
+          "temperature_channel": {
+            "type": "string",
+            "minLength": 1
+          },
+          "model": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "kind",
+                  "cp_J_kg_K",
+                  "T_min_K",
+                  "T_max_K"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "constant_cp"
+                  },
+                  "cp_J_kg_K": {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  },
+                  "T_min_K": {
+                    "type": "number"
+                  },
+                  "T_max_K": {
+                    "type": "number"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "kind",
+                  "T_K",
+                  "cp_J_kg_K"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "cp_table"
+                  },
+                  "T_K": {
+                    "type": "array",
+                    "minItems": 2,
+                    "items": {
+                      "type": "number"
+                    }
+                  },
+                  "cp_J_kg_K": {
+                    "type": "array",
+                    "minItems": 2,
+                    "items": {
+                      "type": "number",
+                      "exclusiveMinimum": 0
+                    }
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "kind",
+                  "T_K",
+                  "H_J_kg"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "H_table"
+                  },
+                  "T_K": {
+                    "type": "array",
+                    "minItems": 2,
+                    "items": {
+                      "type": "number"
+                    }
+                  },
+                  "H_J_kg": {
+                    "type": "array",
+                    "minItems": 2,
+                    "items": {
+                      "type": "number"
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "branches": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "voltage_channel",
+          "current_channel",
+          "current_sign",
+          "physical_boundary"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "voltage_channel": {
+            "type": "string",
+            "minLength": 1
+          },
+          "current_channel": {
+            "type": "string",
+            "minLength": 1
+          },
+          "current_sign": {
+            "enum": [
+              -1,
+              1
+            ]
+          },
+          "physical_boundary": {
+            "const": "heater_sense"
+          }
+        }
+      }
+    },
+    "temperatures": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "Tf",
+        "T2",
+        "T1",
+        "screens"
+      ],
+      "properties": {
+        "Tf": {
+          "type": "string",
+          "minLength": 1
+        },
+        "T2": {
+          "type": "string",
+          "minLength": 1
+        },
+        "T1": {
+          "type": "string",
+          "minLength": 1
+        },
+        "screens": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "background": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "constant_W",
+            "source"
+          ],
+          "properties": {
+            "status": {
+              "const": "known"
+            },
+            "constant_W": {
+              "type": "number"
+            },
+            "radiation": {
+              "$ref": "#/$defs/radiation"
+            },
+            "conduction": {
+              "$ref": "#/$defs/conduction"
+            },
+            "source": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "constant_W",
+            "source"
+          ],
+          "properties": {
+            "status": {
+              "const": "unknown"
+            },
+            "constant_W": {
+              "type": "null"
+            },
+            "radiation": {
+              "$ref": "#/$defs/radiation"
+            },
+            "conduction": {
+              "$ref": "#/$defs/conduction"
+            },
+            "source": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ]
+    },
+    "field_correction": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "constant_W",
+            "source"
+          ],
+          "properties": {
+            "status": {
+              "enum": [
+                "validated",
+                "test_only"
+              ]
+            },
+            "constant_W": {
+              "type": "number"
+            },
+            "source": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "constant_W",
+            "source"
+          ],
+          "properties": {
+            "status": {
+              "enum": [
+                "unknown",
+                "unvalidated"
+              ]
+            },
+            "constant_W": {
+              "type": "null"
+            },
+            "source": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ]
+    },
+    "uncertainty": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "parameters"
+          ],
+          "properties": {
+            "kind": {
+              "const": "unknown"
+            },
+            "parameters": {
+              "type": "array",
+              "maxItems": 0
+            },
+            "covariance": {
+              "type": "array"
+            },
+            "samples": {
+              "type": "integer"
+            },
+            "seed": {
+              "type": "integer"
+            },
+            "coverage": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "exclusiveMaximum": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "parameters"
+          ],
+          "properties": {
+            "kind": {
+              "const": "scenario"
+            },
+            "parameters": {
+              "type": "array",
+              "maxItems": 8,
+              "items": {
+                "$ref": "#/$defs/parameter"
+              }
+            },
+            "covariance": {
+              "type": "array"
+            },
+            "samples": {
+              "type": "integer"
+            },
+            "seed": {
+              "type": "integer"
+            },
+            "coverage": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "exclusiveMaximum": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "parameters",
+            "covariance"
+          ],
+          "properties": {
+            "kind": {
+              "const": "gaussian"
+            },
+            "parameters": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/parameter"
+              }
+            },
+            "covariance": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                }
+              }
+            },
+            "samples": {
+              "type": "integer",
+              "minimum": 64,
+              "maximum": 8192
+            },
+            "seed": {
+              "type": "integer"
+            },
+            "coverage": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "exclusiveMaximum": 1
+            }
+          }
+        }
+      ]
+    },
+    "window_lengths_s": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "number",
+        "exclusiveMinimum": 0
+      }
+    },
+    "step_s": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "start_s": {
+      "type": "number"
+    },
+    "end_s": {
+      "type": "number"
+    }
+  },
+  "$defs": {
+    "radiation": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "screen",
+          "coefficient_W_K4"
+        ],
+        "properties": {
+          "screen": {
+            "type": "string",
+            "minLength": 1
+          },
+          "coefficient_W_K4": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    "conduction": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "warm_channel",
+          "conductance_W_K"
+        ],
+        "properties": {
+          "warm_channel": {
+            "type": "string",
+            "minLength": 1
+          },
+          "conductance_W_K": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    "parameter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "source"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1
+        },
+        "targets": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "sd": {
+          "type": "number",
+          "minimum": 0
+        },
+        "half_width": {
+          "type": "number",
+          "minimum": 0
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "sd"
+          ]
+        },
+        {
+          "required": [
+            "half_width"
+          ]
+        }
+      ]
+    }
+  }
+}

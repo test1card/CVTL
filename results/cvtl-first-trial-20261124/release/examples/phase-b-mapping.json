@@ -1,0 +1,14 @@
+{
+  "assembly_id": "PHASE-B-FORMAT-EXAMPLE",
+  "run_id": "phase-b-five-synthetic-ticks",
+  "origin": {
+    "kind": "test_only",
+    "description": "Existing five synthetic Phase B rows; no cryogenic channels fabricated"
+  },
+  "aperture": {
+    "kind": "point",
+    "point": "read_finished",
+    "source": "Only the synthetic table-format qualification uses this point approximation",
+    "test_only": true
+  }
+}

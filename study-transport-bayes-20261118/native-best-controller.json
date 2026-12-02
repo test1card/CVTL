@@ -1,0 +1,16 @@
+{
+  "controller": "posterior_rate",
+  "probe": false,
+  "parameters": {
+    "rate_nodes_K_s": [
+      0.002,
+      0.006,
+      0.025,
+      0.04
+    ],
+    "risk_fraction": 0.021,
+    "power_tau_s": 28.5714285714,
+    "feedback_gain": 0.2,
+    "probe_fraction": 0.1
+  }
+}

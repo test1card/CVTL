@@ -1,0 +1,40 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-V3-POST-N1>
+    <IntentSummary>Один возобновляемый диспетчер с фиксированными манифестами, отделённым holdout и компактным архивом.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>M-CVTL-ANALYSIS</Value><Value>V-M-CVTL-ANALYSIS</Value><Value>tools/virtual_experiment/vtn_campaign/n1_screen.py</Value><Value>tools/virtual_experiment/vtn_campaign/rate_rescue.py</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/vtn_campaign/post_n1.py</Value><Value>tools/virtual_experiment/vtn_campaign/post_select.py</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/vtn_campaign/post_n1.py</Value><Value>tools/virtual_experiment/vtn_campaign/post_select.py</Value><Value>tools/virtual_experiment/vtn_campaign/post_models.py</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/vtn_v3/dynamics.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/post_models.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/test_post_models.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/post_select.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/test_post_select.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/post_n1.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/test_post_n1.py</File>
+      <File>docs/VTN_V3_POST_N1.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001><Title>Чистый отбор и геометрия</Title><DependsOn></DependsOn>
+        <AcceptanceCriteria><Criterion>Сверить завершённые N1 Screen 8580 и rescue 60 по точным манифестам и всем 30 блокам каждой серии. Отбор только 256 функциональных законов. Вектор §10.6 с медианой по seed, максимумом по физике и модели, полной видимостью пропусков. Полнота по достижению 4 К и валидному первому прохождению без внутренних пропусков; начальный участок без окна отдельно. Недоминируемые фронты, crowding, хэш закона. Точные 64,16,8 верхние границы, восемь соседей по §10.5, dedup, контрольный набор из восьми с именованными OLS24. Отбор не читает HOLDOUT. Проверить перестановку, ничью, неполные группы и отсутствие награды за null.</Criterion></AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest tools.virtual_experiment.vtn_campaign.test_post_select</Command></Verification>
+      </T-001>
+      <T-002><Title>Физические и наблюдательные варианты</Title><DependsOn></DependsOn>
+        <AcceptanceCriteria><Criterion>Малая точка расширения в новом снимке dynamics.py. Модели M0/M1 с α 0,1 и τ 10 с. Раздельный скрытый узел с масштабированием полного запаса без двойного применения, сохранение карты и окон. Подтвердить архивную опору M1 20/20 по хэшу b6c07480536fbf183c72503acc16d0f2291c67fe799ed27ba1ddbed0cfa94df1 и новый фиксированный прогон на ней (зональный RMS 0,10 К, совпадение опоры и пересечения max(5 с, 2%) по архивной процедуре). DOBS из §10.7, синхронизационный остаток фиксируется 0 в пределах допуска 0,010 с, оцениватель сохраняет общий бюджет O0 с явной пометкой. DSTRUCT: гладкий кубический переход по средней температуре контакта 20–40 К, Cadd×1,2, q12 с парными знаками и отдельным частным интегралом, секущая из 30–50 Вт. V16, причинность и прежний O0 неизменны по тесту. Полные численные квалификации перефазно с пределами v3.</Criterion></AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest tools.virtual_experiment.vtn_campaign.test_post_models</Command></Verification>
+      </T-002>
+      <T-003><Title>Развёртывание зависимой очереди</Title><DependsOn>T-001, T-002</DependsOn>
+        <AcceptanceCriteria><Criterion>Один блокировщик и атомарный статус. N2 64 физики 4 seed 2 модели, N3 32 физики 4 seed 2 модели, DOBS/DSTRUCT с заявленными пятью вариантами, затем HOLDOUT 64 физики 8 seed 2 модели после заморозки law/estimator/software. Шарды входов раздельны, проверены SHA и числа, HOLDOUT открыт только самим исполнительным режимом после заморозки. NUMERIC до 256 по предписанным до HOLDOUT тренировочным N3 сравнениям: штатное уточнение и два повтора с одной записанной подачей; без изменения отбора. Диск 30 ГиБ плюс двойной измеренный максимум активного экспорта. При отсутствии места ждать с сохранением полных блоков. Пул по всем доступным CPU, один поток на прогон. Без изменений старых очередей. Отдельные APPLY/RUN для точного диспетчера с проверяемыми научными гейтами.</Criterion></AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest tools.virtual_experiment.vtn_campaign.test_post_n1</Command></Verification>
+      </T-003>
+    </ImplementationPlan>
+  </C-CVTL-VTN-V3-POST-N1>
+</GraceChangePlan>

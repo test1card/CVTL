@@ -1,0 +1,74 @@
+{
+  "profile": "test_only",
+  "status": "steady",
+  "stop_detail": null,
+  "restart_time_s": 3440.8,
+  "stop_time_s": 5660.8,
+  "equilibrium_k": {
+    "stage1": 51.3232607360825,
+    "stage2": 3.0361566933900797,
+    "fixture": 3.0361566933900797,
+    "vtn": 3.0361566933900797
+  },
+  "final_k": {
+    "stage1": 51.32338955797685,
+    "stage2": 3.0361516648803946,
+    "fixture": 3.036151663874085,
+    "vtn": 3.0361516621375184
+  },
+  "final_distance_k": 0.00012882189435003966,
+  "crossings_s": {
+    "4.2": 3441.181228818336,
+    "4.0": 3473.4278597679217
+  },
+  "window": {
+    "start_s": 5060.8,
+    "end_s": 5660.8,
+    "max_abs_rate_k_min": [
+      0.0009962743080918724,
+      2.390100187680973e-05,
+      2.389480985885895e-05,
+      2.3901456606819517e-05
+    ],
+    "range_k": [
+      0.0030043826574441823,
+      8.447250624943337e-05,
+      8.44873750454056e-05,
+      8.451303257350773e-05
+    ],
+    "max_abs_balance_w": [
+      0.004461269337247664,
+      6.562399987866674e-05,
+      7.01296534485168e-09,
+      1.1691526680124298e-07
+    ]
+  },
+  "final_powers_w": {
+    "stage1_cooling_w": 4.589253542656705,
+    "stage2_cooling_w": 0.19979148029419863,
+    "fixture_contact_w": -4.445583911609328e-10,
+    "requested_heat_w": -7.411812497082337e-09,
+    "heater_w": 0.0,
+    "stage1_radiation_w": 4.589068928776224,
+    "stage2_radiation_w": 0.1997956405574478
+  },
+  "energy_checks": {
+    "stage2_fixture_residual_j": -1.7109869077103212e-10,
+    "virtual_residual_j": -7.223889264551531e-10,
+    "radiative_stage2_j": 443.54632136271334
+  },
+  "convergence": {
+    "temperature_k": 5.097274824450437e-07,
+    "energy_j": 1.242093276232481e-06,
+    "balance_w": 2.0304629134645924e-06,
+    "stop_time_s": 0.0,
+    "same_status": true,
+    "passed": true
+  },
+  "thresholds": {
+    "window_s": 600,
+    "rate_k_min": 0.001,
+    "range_k": 0.01,
+    "balance_w": 0.005
+  }
+}

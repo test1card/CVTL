@@ -1,0 +1,41 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-RDK415DP-REFERENCE>
+    <IntentSummary>Сопоставить прежние опорные прогоны C-CVTL-COLD-DYNAMICS с доступными первичными данными RDK-415DP. По результатам предварительного поиска синхронная переходная трасса не найдена, доступны стационарные узлы точной модели.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>.grace/changes/archive/C-CVTL-COLD-DYNAMICS/spec.xml</Value><Value>tools/virtual_experiment/coupled_cooldown/compare_dynamics.py</Value><Value>tools/virtual_experiment/coupled_cooldown/wirths-table-3.csv</Value><Value>M-CVTL-ANALYSIS</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/coupled_cooldown/rdk415dp_reference.py</Value><Value>docs/VIRTUAL_EXPERIMENT_RDK415DP.md</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/coupled_cooldown/rdk415dp_reference.py</Value><Value>docs/VIRTUAL_EXPERIMENT_RDK415DP.md</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+      <MustPassCommand><Command budgetSeconds="4">python3 -m unittest discover -s tools/virtual_experiment/coupled_cooldown</Command></MustPassCommand>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/coupled_cooldown/rdk415dp_reference.py</File>
+      <File>docs/VIRTUAL_EXPERIMENT_RDK415DP.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001>
+        <Title>Разобрать первичные данные и область сравнимости</Title>
+        <DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Зафиксировать проверенные точную головку, компрессор, режим и геометрию по Wirths, приложить источники с номерами разделов и отличить установившиеся точки от синхронных переходных измерений. Поиск охватывает авторский доклад, отчёт проекта и опубликованные установки с этой головкой. Если обнаружится пригодная трасса, до изменения состава работ уточнить план через Astra.</Criterion>
+          <Criterion>Подтвердить строки таблицы 3 с P1 = 20 и 30 Вт, P2 = 0 и повторные измерения без приложенного нагрева. Рассчитать пересечение T2 = 4,2 К по линейной интерполяции двух строк и по действующей прямой карте на том же ограниченном интервале. Получить эквивалентные B1 и B2 карты для двух смоделированных конечных пар. Указать разреженность узлов, заявленные расхождения датчиков и что оценки мощностей отсчитываются от фона конкретной установки.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest discover -s tools/virtual_experiment/coupled_cooldown</Command></Verification>
+      </T-001>
+      <T-002>
+        <Title>Воспроизвести сравнение по сохранённым траекториям</Title>
+        <DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Один скрипт читает исходный и скорректированный reference, повторно использует существующие функции чтения, добавления точно локализованного события и пересечения, без пересчёта прогонов. До и после показаны T1(t) и T2(t) на общей оси от изотермического старта 300 К. Измеренные точки и поддержанная интерполяция показаны в отдельной температурной плоскости рядом с модельными траекториями, без временной координаты у статических данных. Сохранить PNG и JSON в отдельном локальном каталоге.</Criterion>
+          <Criterion>Проверить хэши всех входов и неизменность прежних результатов и аппаратной конфигурации. Независимо сверить статический расчёт и температурные отметки, просмотреть итоговый график, обновить протокол и STATUS. GRACE target, final, ревью точного дерева и авторизация применения завершают пакет.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/rdk415dp_reference.py BEFORE AFTER OUTPUT</Command></Verification>
+      </T-002>
+    </ImplementationPlan>
+  </C-CVTL-RDK415DP-REFERENCE>
+</GraceChangePlan>

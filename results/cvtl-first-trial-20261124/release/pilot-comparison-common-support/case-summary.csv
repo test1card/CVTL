@@ -1,0 +1,5 @@
+case_id,seed,law_name,status,scientific_valid,target4_reached,steady,stop_time_s,wall_s,peak_RSS_bytes,bytes,windows_all_lengths,valid_with_reference,invalid_or_no_reference
+S003-dry-202611241-F,202611241,Свободное охлаждение,completed,True,True,True,6108.0,39.92857444472611,473337856,23887234,1526,942,584
+S003-dry-202611241-U1-base,202611241,Медная виртуальная тепловая нагрузка,completed,True,True,True,21954.0,177.1632585581392,877539328,90227647,5486,3394,2092
+S003-dry-202611242-F,202611242,Свободное охлаждение,completed,True,True,True,6108.0,38.793162900954485,877539328,23888184,1526,942,584
+S003-dry-202611242-U1-base,202611242,Медная виртуальная тепловая нагрузка,completed,True,True,True,21952.0,174.4087593946606,877539328,90227533,5486,3394,2092

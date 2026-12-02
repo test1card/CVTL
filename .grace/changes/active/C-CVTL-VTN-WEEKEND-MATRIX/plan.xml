@@ -1,0 +1,39 @@
+<GraceChangePlan graceVersion="4.0" status="approved">
+  <C-CVTL-VTN-WEEKEND-MATRIX>
+    <IntentSummary>Зафиксировать 500 сценарных траекторий и исполнить их в отдельном каталоге серв2. Переиспользовать расчёт, наблюдения и оценку пилота.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>M-CVTL-ANALYSIS</Value><Value>V-M-CVTL-ANALYSIS</Value><Value>tools/virtual_experiment/coupled_cooldown/protocol_pilot.py</Value><Value>docs/VTN_MATRIX_TRIAGE_REQUEST.md</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/coupled_cooldown/run_weekend_matrix.py</Value><Value>docs/VIRTUAL_EXPERIMENT_WEEKEND_MATRIX.md</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/coupled_cooldown/run_weekend_matrix.py</Value><Value>docs/VIRTUAL_EXPERIMENT_WEEKEND_MATRIX.md</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/coupled_cooldown/run_weekend_matrix.py</File>
+      <File>docs/VIRTUAL_EXPERIMENT_WEEKEND_MATRIX.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001>
+        <Title>Замороженный дизайн и проверка независимости входов</Title><DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>140 исходных строк OpenScience из CSV с SHA-256 635bc3d4e0120cef399446856102b47a39905cd8de5999fdcb515ad8ba88ddfa. Режимы F, T06/T24, R06/R24, ВТН (1,1), (1,80), (10,1), (10,80), (5,40). Семь сценариев: номинал и по одному изменение Gc 0,5/2, A1 0/2, A2 0/2. Seed 4101 и 4102. Затем 160 строк: эти же 10 протоколов на всех 8 углах Gc 0,5/2 × A1 0/2 × A2 0/2 с теми же двумя seed. Физические значения относятся к сценарию, множители излучения применяются к добавочным притокам.</Criterion>
+          <Criterion>200 дополнительных строк: массы 1, 2, 10, 30, 100 кг × нормировки моста 1, 5, 20, 50, 100 Вт/К при 293 К × четыре физические конфигурации (номинал, Gc×0,5, A1×2, A2×2) × seed 4201/4202. Всего 500. Все траектории стартуют при 300 К. Использовать замороженные параметры пилота, профиль наблюдений O0 с пропусками и стрессом доставки для всех строк и детерминированный генератор ошибок пилота. Переиспользовать один вычислительный тракт и адаптер областей излучения, передаваемый только генератору. Номинальный оцениватель и критерии пилота сохраняются. Проверить A1×2/A2×1 и A1×1/A2×2 численно в тесте преобразования, а также номинал обратной задачи. Обязательная команда --validate-only выполняет эти численные проверки и проверку манифеста без интегрирования и записи результатов.</Criterion>
+          <Criterion>Манифест включает 500 уникальных идентификаторов, физические входы, сведения о парности, SHA входных файлов, версию кода и сценарные пределы. Не изменять после запуска. Повторная оценка 0,05 Вт и подбор холодного управления могут использовать сохранённые наблюдения отдельным этапом. Сценарии с нулевым добавочным притоком могут остановиться у границы карты. Такие исходы остаются в знаменателе.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/run_weekend_matrix.py --input STAGE1_CSV --calibration CALIBRATION_JSON --output NEW_OUTPUT --workers 128 --validate-only</Command></Verification>
+      </T-001>
+      <T-002>
+        <Title>Изолированный запуск и сбор свидетельств</Title><DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>На серв2 закрытый каталог задания, контроль SHA перед импортом, системный Python с изолированными библиотеками, один поток BLAS/OpenMP на процесс, nice 15. Не более 128 активных задач. Считать доступную память с резервом 48 ГиБ и оценкой 2,5 ГиБ на дополнительного работника, свободное место с резервом 30 ГиБ. При нехватке ресурсов ждать перед новыми отправками. Отдельно контролировать наличие полезной работы, статусы, свободный диск и память. Состояние существующего пилота и других работ сохраняется.</Criterion>
+          <Criterion>Хранить per-run результаты, код остановки, первичную и дополнительные причины потерь, раздельные журналы и истину. Отмечать запуск, прогресс и окончание атомарно. Возобновление после сбоя использует тот же манифест и пропускает корректно завершённые работы. Сохранять частичные файлы и журнал ошибок. Финальный отчёт покажет покрытие и ошибки по зонам, стационар и цензурирование. Выбор лучшего протокола по этой серии остаётся гипотезой для нового контроля.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest discover -s tools/virtual_experiment/coupled_cooldown</Command></Verification>
+      </T-002>
+    </ImplementationPlan>
+  </C-CVTL-VTN-WEEKEND-MATRIX>
+</GraceChangePlan>

@@ -1,0 +1,46 @@
+flowchart TB
+    wirths["Wirths · стационарная карта Sumitomo"]
+    simulated["Две симуляции от 300 К · до и после поправки"]
+    chao["Chao · T₁ и T₂ во времени, два компрессора"]
+    log["Собрать · свободный пуск нашей KDE420SA"]
+    compare["1 · Сверить обе температуры, времена и плато"]
+
+    wirths --> simulated
+    wirths ~~~ chao
+    wirths ~~~ log
+    simulated --> compare
+    chao -.->|"Внешний ориентир"| compare
+    log ==>|"Время, T₁, T₂"| compare
+
+    inventory["Массы и материалы · ΔH₂ и ΔHф"]
+    radiation["Стенка, экран, провода · внешнее тепло"]
+    heat["U, I и метки времени · энергия нагрева"]
+    estimate["2 · Получить отвод в ваттах за окно"]
+    compare ~~~ inventory
+    compare ~~~ radiation
+    compare ~~~ heat
+    compare -->|"Измеренная траектория"| estimate
+    inventory --> estimate
+    radiation --> estimate
+    heat --> estimate
+
+    check["Сверить отвод и интервал на повторах"]
+    pride["PRIDE · типовая холодная карта 50 Гц"]
+    history["Свой этап I · 6 точек, T₂ от 4,95 до 23,4 К"]
+    estimate ~~~ pride
+    estimate ~~~ history
+    estimate --> check
+    pride -.-> check
+    history -.-> check
+
+    modes["Дополнительные условия stage1"]
+    output["3 · Построить Q₂(T₁,T₂) в измеренной области"]
+    modes --> output
+    check --> output
+
+    classDef existing fill:#EDF3F8,stroke:#55728D,color:#182938
+    classDef collect fill:#FFF1D7,stroke:#946726,color:#32271A
+    classDef result fill:#E6F3EC,stroke:#386D54,color:#192D24
+    class chao,wirths,simulated,pride,history existing
+    class log,inventory,radiation,heat,modes collect
+    class compare,estimate,check,output result

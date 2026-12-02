@@ -1,0 +1,35 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-V3-STEADY-RETENTION>
+    <IntentSummary>Один архивный инструмент для проверки, обратимой очистки и восстановления окон завершённых MECHANISM.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>M-CVTL-ANALYSIS</Value><Value>V-M-CVTL-ANALYSIS</Value><Value>tools/virtual_experiment/vtn_v3/windows.py</Value><Value>tools/virtual_experiment/vtn_campaign/compact.py</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/vtn_campaign/steady_retention.py</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/vtn_campaign/steady_retention.py</Value><Value>tools/virtual_experiment/vtn_campaign/test_steady_retention.py</Value><Value>docs/VTN_V3_STEADY_RETENTION.md</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/vtn_campaign/steady_retention.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/test_steady_retention.py</File>
+      <File>docs/VTN_V3_STEADY_RETENTION.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001><Title>Проверка завершённой группы и обратимая очистка</Title><DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>На серв2 ровно /home/rrandy/.local/share/cvtl-pilots/vtn-v3-mechanism.gpNqciA3/mechanism и /mnt/disk3/cvtl-v3-mechanism-expanded.F8VP74wl/results, с исходными SHA манифестов, числами 102 и 1428 и без активного потребителя. Держать существующий lock серии, сверить finished и членство групп, исходный config_hash, summary/checksums, файлы и калибровку, положительные метрики полного окна 600 с всех узлов и время его конца. Обрабатывать только два пути derived/windows-estimated.npz и derived/windows-comparison.npz. Сначала воспроизвести и сверить SHA оценки и seal, затем открыть эталон и сверить SHA сравнения. Сохранить исходные манифесты, чеки, данные и доказательство. До unlink атомарно записать и fsync квитанцию с идентификатором, SHA и ожидаемым размером освобождения. Сбой между двумя unlink и повторный запуск безопасны. Восстановление атомарно записывает только точные файлы по прежним путям, затем проверяет полный архив. Имеется режим отчёта без удаления.</Criterion>
+          <Criterion>Проверить точные SHA, отказ на повреждении, незавершённые серии и неполные группы, пропуск horizon, стационар и пороги, прерванную очистку, повторный запуск, побайтное восстановление и исходный архив. Без правок вычислителей и действующих каталогов кампаний.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest tools.virtual_experiment.vtn_campaign.test_steady_retention</Command></Verification>
+      </T-001>
+      <T-002><Title>Канарейка и автономный проход на серв2</Title><DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria><Criterion>Свежие final и независимый APPLY/RUN. Установить модуль отдельно, использовать собственное Python-окружение и код поставки каждой серии, сверить его по манифесту. Для одного полного стационарного прогона выполнить проверку, очистку, восстановление и штатный checked_result. После успешной канарейки запустить автономный проход по обоим разрешённым корням, счётчики и квитанции проверяемы, ошибки видны. Допускается один фоновый поток с низким приоритетом. Для N1 и следующих стадий уже применяется компактная запись, без дополнительной очистки.</Criterion></AcceptanceCriteria>
+        <Verification><Command>python3 -m tools.virtual_experiment.vtn_campaign.steady_retention --help</Command><Scenario>На серв2 выполнить полный цикл проверки, очистки, восстановления и checked_result; подтвердить прогресс автономного прохода.</Scenario></Verification>
+
+      </T-002>
+    </ImplementationPlan>
+  </C-CVTL-VTN-V3-STEADY-RETENTION>
+</GraceChangePlan>

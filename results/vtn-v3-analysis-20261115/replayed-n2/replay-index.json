@@ -1,0 +1,162 @@
+[
+  {
+    "run_id": "N2-S003-M0-O0-nominal-6301-F-base",
+    "source": "/mnt/disk3/cvtl-v3-post-n1-numerics.6tT9xzXC/results/N2/runs/N2-S003-M0-O0-nominal-6301-F-base",
+    "manifest_sha256": "2d089fc0c22db6ef10f4863eab83722cf28a90c0cad1e6760fe63ce3336e0e7a",
+    "windows_exact_seals_passed": true,
+    "recomputed_metrics_match": true,
+    "window_count": 15241,
+    "files_sha256": {
+      "windows-12s.npz": "4e351f4ebd151dda6a0579a774b3e12dcbe42b6024c03217597e742f7c001087",
+      "summary.json": "35b6cdc36823be38c9fb22748b38f12bb71a48f12f7404e33e86d670da108cea",
+      "law.json": "e988301a89fcff9d486dca9618bd3647a787d53aa7b2f6522f7304bd974b37f3",
+      "config.snapshot.json": "69132fc29a70f6e7c64927b237bce77cf37d2ba02c23a5105f0f27d12dc0cffc",
+      "theta_estimator.json": "4bb18dd098156662ef717a680031902674992d9ea6981af2ebb38a13a453e9f5",
+      "truth-private/theta_true.json": "3c98a80e83ae3122fccbc4cca30f8810b2de542e9089d01d4df62746068bf574",
+      "trace-preview.npz": "15d8d5ecc3b7cb3f10b52b3d59f44d36d00717ce19ff1702b977beb91b0fc2cf"
+    },
+    "python": "3.10.12 (main, Aug 31 2026, 10:18:17) [GCC 11.4.0]",
+    "numpy": "2.2.6",
+    "kind": "N2"
+  },
+  {
+    "run_id": "N2-S003-M0-O0-nominal-6301-T24-base",
+    "source": "/mnt/disk3/cvtl-v3-post-n1-numerics.6tT9xzXC/results/N2/runs/N2-S003-M0-O0-nominal-6301-T24-base",
+    "manifest_sha256": "2d089fc0c22db6ef10f4863eab83722cf28a90c0cad1e6760fe63ce3336e0e7a",
+    "windows_exact_seals_passed": true,
+    "recomputed_metrics_match": true,
+    "window_count": 25091,
+    "files_sha256": {
+      "windows-12s.npz": "d36ff1c9fb08b4cfbc018d92aa92c4326bf34e9a0bd786ddfbb053e14976fb8d",
+      "summary.json": "a6421fbfc6d3f5a2d502ab41a8f3ad453c30205ad670bcea119ae92d851933cd",
+      "law.json": "70c1b704f68b53f629f60ae6e8bba5830871dff08870fbad6bf5693a8afc2791",
+      "config.snapshot.json": "be0833980c15ecf4add3be4571c1ae06c435fdbb325b0060587fdf99ff9a627e",
+      "theta_estimator.json": "4bb18dd098156662ef717a680031902674992d9ea6981af2ebb38a13a453e9f5",
+      "truth-private/theta_true.json": "3c98a80e83ae3122fccbc4cca30f8810b2de542e9089d01d4df62746068bf574",
+      "trace-preview.npz": "3e888462e9993501f756f3a3b54a648cfc32d797f72052fe6270955c723bbcee"
+    },
+    "python": "3.10.12 (main, Aug 31 2026, 10:18:17) [GCC 11.4.0]",
+    "numpy": "2.2.6",
+    "kind": "N2"
+  },
+  {
+    "run_id": "N2-S003-M0-O0-nominal-6301-U1-base-base",
+    "source": "/mnt/disk3/cvtl-v3-post-n1-numerics.6tT9xzXC/results/N2/runs/N2-S003-M0-O0-nominal-6301-U1-base-base",
+    "manifest_sha256": "2d089fc0c22db6ef10f4863eab83722cf28a90c0cad1e6760fe63ce3336e0e7a",
+    "windows_exact_seals_passed": true,
+    "recomputed_metrics_match": true,
+    "window_count": 54846,
+    "files_sha256": {
+      "windows-12s.npz": "f73e80bca8ce39eb0e103361c437af337cb18dce88af003f7518b51c20b144c8",
+      "summary.json": "c94a371949c357a07e7bd995c6b74669eb7969afbae960feb721568da6c9d91a",
+      "law.json": "bde73121c65954a8f504c80ea79639c6c439c3100a79f29aa33130b6b499c7d0",
+      "config.snapshot.json": "15e1ec1c4100c40d87e1a10727fec1eded0ecc3498afe48596d5527336a4a51a",
+      "theta_estimator.json": "4bb18dd098156662ef717a680031902674992d9ea6981af2ebb38a13a453e9f5",
+      "truth-private/theta_true.json": "3c98a80e83ae3122fccbc4cca30f8810b2de542e9089d01d4df62746068bf574",
+      "trace-preview.npz": "a01e8733ac0be3a8b1764d8c701faa4d8714cba4d883b9fd8505a91d5c9c1f7e"
+    },
+    "python": "3.10.12 (main, Aug 31 2026, 10:18:17) [GCC 11.4.0]",
+    "numpy": "2.2.6",
+    "kind": "N2"
+  },
+  {
+    "run_id": "N2-S003-M0-O0-nominal-6301-F174-base",
+    "source": "/mnt/disk3/cvtl-v3-post-n1-numerics.6tT9xzXC/results/N2/runs/N2-S003-M0-O0-nominal-6301-F174-base",
+    "manifest_sha256": "2d089fc0c22db6ef10f4863eab83722cf28a90c0cad1e6760fe63ce3336e0e7a",
+    "windows_exact_seals_passed": true,
+    "recomputed_metrics_match": true,
+    "window_count": 171251,
+    "files_sha256": {
+      "windows-12s.npz": "0fa8e7dcdf7f3a900282e04a2c366715540a63b594693a93f9971526ff64dfca",
+      "summary.json": "bb38eb2a350b01e0081497407f00fc25dff0673f49b5b7835e5bc11bbd442d0e",
+      "law.json": "6fa681cad3de3d22b0e1bff424dd3dcf7a6ae94a2671b95793b2a8f8a74e630d",
+      "config.snapshot.json": "1a68a5c3b5e6aebd1509045c638aafe078e6dc4a0fad8e8cf70c16ae33de3f93",
+      "theta_estimator.json": "4bb18dd098156662ef717a680031902674992d9ea6981af2ebb38a13a453e9f5",
+      "truth-private/theta_true.json": "3c98a80e83ae3122fccbc4cca30f8810b2de542e9089d01d4df62746068bf574",
+      "trace-preview.npz": "2a30b0273ce41e91de93523c63d1d3c13a6c9ff3e7989a2b19e272791da1e3a1"
+    },
+    "python": "3.10.12 (main, Aug 31 2026, 10:18:17) [GCC 11.4.0]",
+    "numpy": "2.2.6",
+    "kind": "N2"
+  },
+  {
+    "run_id": "N2-S003-M1-O0-nominal-6301-F-base",
+    "source": "/mnt/disk3/cvtl-v3-post-n1-numerics.6tT9xzXC/results/N2/runs/N2-S003-M1-O0-nominal-6301-F-base",
+    "manifest_sha256": "2d089fc0c22db6ef10f4863eab83722cf28a90c0cad1e6760fe63ce3336e0e7a",
+    "windows_exact_seals_passed": true,
+    "recomputed_metrics_match": true,
+    "window_count": 15246,
+    "files_sha256": {
+      "windows-12s.npz": "3db05209a3e49d1da1ec41fb2cbed73f461111d770e12f9564bf208d3de13016",
+      "summary.json": "91785f5ad41b7276408fc5e02b79b54421fd79d47b39000666a54bc26013d0b2",
+      "law.json": "e988301a89fcff9d486dca9618bd3647a787d53aa7b2f6522f7304bd974b37f3",
+      "config.snapshot.json": "2acc77cbf37e290726e8494f8e835eec1e979d39e807fb47048264be27b07745",
+      "theta_estimator.json": "4bb18dd098156662ef717a680031902674992d9ea6981af2ebb38a13a453e9f5",
+      "truth-private/theta_true.json": "4e3c467d538466d96ee88d2f9324f55e512727ae24f16f201d0c712ef9505927",
+      "trace-preview.npz": "99dba8ae5595128ffe3ca5dcdba30eadd59b6f31f7e049ee92658d726390abbb"
+    },
+    "python": "3.10.12 (main, Aug 31 2026, 10:18:17) [GCC 11.4.0]",
+    "numpy": "2.2.6",
+    "kind": "N2"
+  },
+  {
+    "run_id": "N2-S003-M1-O0-nominal-6301-T24-base",
+    "source": "/mnt/disk3/cvtl-v3-post-n1-numerics.6tT9xzXC/results/N2/runs/N2-S003-M1-O0-nominal-6301-T24-base",
+    "manifest_sha256": "2d089fc0c22db6ef10f4863eab83722cf28a90c0cad1e6760fe63ce3336e0e7a",
+    "windows_exact_seals_passed": true,
+    "recomputed_metrics_match": true,
+    "window_count": 25096,
+    "files_sha256": {
+      "windows-12s.npz": "29f33ccb5966a44663370f9f1da3fcc40fe2866900a319882451d376dd72d1ce",
+      "summary.json": "e5d3514474b1b2cf5c581e0a11722ca2e57b17ca1cacb684eb1e40ed77fa6936",
+      "law.json": "70c1b704f68b53f629f60ae6e8bba5830871dff08870fbad6bf5693a8afc2791",
+      "config.snapshot.json": "3d32408d8af59dc81a708ecff41ce9ba911e8c2c0341f48666140da97e8fb8cd",
+      "theta_estimator.json": "4bb18dd098156662ef717a680031902674992d9ea6981af2ebb38a13a453e9f5",
+      "truth-private/theta_true.json": "4e3c467d538466d96ee88d2f9324f55e512727ae24f16f201d0c712ef9505927",
+      "trace-preview.npz": "70436b7de527adbc5baf06322d5c5ee975b9019890e60c2f6f8418cdcd8c3a8c"
+    },
+    "python": "3.10.12 (main, Aug 31 2026, 10:18:17) [GCC 11.4.0]",
+    "numpy": "2.2.6",
+    "kind": "N2"
+  },
+  {
+    "run_id": "N2-S003-M1-O0-nominal-6301-U1-base-base",
+    "source": "/mnt/disk3/cvtl-v3-post-n1-numerics.6tT9xzXC/results/N2/runs/N2-S003-M1-O0-nominal-6301-U1-base-base",
+    "manifest_sha256": "2d089fc0c22db6ef10f4863eab83722cf28a90c0cad1e6760fe63ce3336e0e7a",
+    "windows_exact_seals_passed": true,
+    "recomputed_metrics_match": true,
+    "window_count": 54851,
+    "files_sha256": {
+      "windows-12s.npz": "e391597d05e305cb36a0ada2d6fb7176b398bf5eb6598fd06bcc3b0da3dcc1d1",
+      "summary.json": "95c5a6a6fd77ba9c5b8f1f461f383d3891ec31e5dea7cf8b65f3e96327f207ba",
+      "law.json": "bde73121c65954a8f504c80ea79639c6c439c3100a79f29aa33130b6b499c7d0",
+      "config.snapshot.json": "60fecc6041ac1b066630823c398f1a7f2a5d7584dc1af006faf4e11fb265d21f",
+      "theta_estimator.json": "4bb18dd098156662ef717a680031902674992d9ea6981af2ebb38a13a453e9f5",
+      "truth-private/theta_true.json": "4e3c467d538466d96ee88d2f9324f55e512727ae24f16f201d0c712ef9505927",
+      "trace-preview.npz": "1a395c0b2b1d07aaeba477fda03b39043a3e293d8b8a13ea67eb4a83cd68fc73"
+    },
+    "python": "3.10.12 (main, Aug 31 2026, 10:18:17) [GCC 11.4.0]",
+    "numpy": "2.2.6",
+    "kind": "N2"
+  },
+  {
+    "run_id": "N2-S003-M1-O0-nominal-6301-F174-base",
+    "source": "/mnt/disk3/cvtl-v3-post-n1-numerics.6tT9xzXC/results/N2/runs/N2-S003-M1-O0-nominal-6301-F174-base",
+    "manifest_sha256": "2d089fc0c22db6ef10f4863eab83722cf28a90c0cad1e6760fe63ce3336e0e7a",
+    "windows_exact_seals_passed": true,
+    "recomputed_metrics_match": true,
+    "window_count": 171251,
+    "files_sha256": {
+      "windows-12s.npz": "e79ccf0ec346a2ad7f9f118e99181dd24285ad5399af498eb603fe8669f000cd",
+      "summary.json": "bd85d640b17ebb6afa499ebdfad91c2f911c8bf33fdd0f6a391ac7647fe80e34",
+      "law.json": "6fa681cad3de3d22b0e1bff424dd3dcf7a6ae94a2671b95793b2a8f8a74e630d",
+      "config.snapshot.json": "36b60e3cdb1bdbdce3211f9e606984905fecb240442565278873ab2c97705429",
+      "theta_estimator.json": "4bb18dd098156662ef717a680031902674992d9ea6981af2ebb38a13a453e9f5",
+      "truth-private/theta_true.json": "4e3c467d538466d96ee88d2f9324f55e512727ae24f16f201d0c712ef9505927",
+      "trace-preview.npz": "612da086356a460753bcca52c83dc0ae7392afb651a2b62b841ee5910a03a524"
+    },
+    "python": "3.10.12 (main, Aug 31 2026, 10:18:17) [GCC 11.4.0]",
+    "numpy": "2.2.6",
+    "kind": "N2"
+  }
+]

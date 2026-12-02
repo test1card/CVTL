@@ -1,0 +1,14 @@
+{
+  "status": "diagnostic",
+  "source_unchanged": true,
+  "completed_conditions": 10,
+  "total_conditions": 15,
+  "completion": "partial",
+  "forward_calls": 970,
+  "integrity_passed": true,
+  "pilot_passed": true,
+  "main_complete": true,
+  "validation_complete": false,
+  "verification_passed": false,
+  "scope": "separate integrity/accounting/completion, not real-system accuracy or posterior coverage"
+}

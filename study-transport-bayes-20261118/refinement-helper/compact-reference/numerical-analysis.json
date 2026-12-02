@@ -1,0 +1,131 @@
+{
+  "scope": "compact derived reference, NOT original full-file hashes",
+  "cases": [
+    {
+      "case_id": "dev-00-M0-0",
+      "input_hashes": {
+        "coarse-estimates.npz": "a62143881a9f1d0e8fff830990d08d0b365c9a1721f0efc63d9df0f1d20e8633",
+        "coarse-summary.json": "bca6c1fe8b0eef4314a3de07f2be6b6d8cfb587969aed934d139edad8f5be0bd",
+        "fine-estimates.npz": "088403597ade16666eed6a33c2bd52b2d04398ebc5e95ae96081fc5b78981e9c",
+        "fine-summary.json": "7bbdafbc82f7f7180669f16510204a4efff3330e867de9cd3f85c818252b267c"
+      },
+      "derivation": {
+        "coarse-estimates.npz": {
+          "original_full_file_sha256": "9e29715bc1f7f2678b8ad03eb3a12ebeb8d1a2e770977e5b848f19c9a1ba7675",
+          "derived_compact_file_sha256": "a62143881a9f1d0e8fff830990d08d0b365c9a1721f0efc63d9df0f1d20e8633",
+          "fields": [
+            "time_s",
+            "q_mean_W"
+          ],
+          "derivation": "exact array projection, no interpolation or rounding",
+          "original_fields_not_carried": "all other estimator fields; not needed for Q/time contrasts"
+        },
+        "fine-estimates.npz": {
+          "original_full_file_sha256": "30fc07601c0d726d803631a56d53a2a2a3ff539d57d774be03699f64b460320c",
+          "derived_compact_file_sha256": "088403597ade16666eed6a33c2bd52b2d04398ebc5e95ae96081fc5b78981e9c",
+          "fields": [
+            "time_s",
+            "q_mean_W"
+          ],
+          "derivation": "exact array projection, no interpolation or rounding",
+          "original_fields_not_carried": "all other estimator fields; not needed for Q/time contrasts"
+        }
+      }
+    },
+    {
+      "case_id": "dev-01-M0-0",
+      "input_hashes": {
+        "coarse-estimates.npz": "7513b9eb900402bc91ecebb4bc6a40545f41ba31c992d12ebae3d333485711fa",
+        "coarse-summary.json": "c4cc392820c3b1c17f0096b4d8f5ff5a67f6f51861f0bd8019bf775521c82dfb",
+        "fine-estimates.npz": "3f14b38cdc5d1a90499318c02c5ad0d933b0bdc98a478265c0ba790286189ff1",
+        "fine-summary.json": "3d98c4328954bca178138239b072579287a44f2e12d1b89ddf3f420fcaaa59a1"
+      },
+      "derivation": {
+        "coarse-estimates.npz": {
+          "original_full_file_sha256": "c3f6ae9be084ba67f880d50582a45c1cd422049ead9f49744b4ba8ccbb517f9b",
+          "derived_compact_file_sha256": "7513b9eb900402bc91ecebb4bc6a40545f41ba31c992d12ebae3d333485711fa",
+          "fields": [
+            "time_s",
+            "q_mean_W"
+          ],
+          "derivation": "exact array projection, no interpolation or rounding",
+          "original_fields_not_carried": "all other estimator fields; not needed for Q/time contrasts"
+        },
+        "fine-estimates.npz": {
+          "original_full_file_sha256": "9834aa658c4d5f868950f13cbca7f8a56434d649bde7f3bf68c73ca80bfb2f3b",
+          "derived_compact_file_sha256": "3f14b38cdc5d1a90499318c02c5ad0d933b0bdc98a478265c0ba790286189ff1",
+          "fields": [
+            "time_s",
+            "q_mean_W"
+          ],
+          "derivation": "exact array projection, no interpolation or rounding",
+          "original_fields_not_carried": "all other estimator fields; not needed for Q/time contrasts"
+        }
+      }
+    },
+    {
+      "case_id": "dev-02-M0-0",
+      "input_hashes": {
+        "coarse-estimates.npz": "1104bad7d055c6f02b6ee3a87f59228993fc20ace7eff4e5e4f0b65df2433567",
+        "coarse-summary.json": "77a3bdaec5ffa6bc45b3bf5ca6efa30738141a787e1229b7adbb29e439eb219d",
+        "fine-estimates.npz": "d6461a092b7fd2a0247dd5a8fb7584bdd2ab5eb109c2bfcb76f6e8c018320ba1",
+        "fine-summary.json": "9952fbac7a94ccdbdb40d7a4fc2610800d861b65ca0d4ed0df735528154161a8"
+      },
+      "derivation": {
+        "coarse-estimates.npz": {
+          "original_full_file_sha256": "6ffcbb00199c27512e215154cd2b100ea2e5bc1502f09415263b29c08760ef88",
+          "derived_compact_file_sha256": "1104bad7d055c6f02b6ee3a87f59228993fc20ace7eff4e5e4f0b65df2433567",
+          "fields": [
+            "time_s",
+            "q_mean_W"
+          ],
+          "derivation": "exact array projection, no interpolation or rounding",
+          "original_fields_not_carried": "all other estimator fields; not needed for Q/time contrasts"
+        },
+        "fine-estimates.npz": {
+          "original_full_file_sha256": "547ae0e0dd5033f82007428cd4f961cbfa735671ccb05715e52c1c5c214c4f72",
+          "derived_compact_file_sha256": "d6461a092b7fd2a0247dd5a8fb7584bdd2ab5eb109c2bfcb76f6e8c018320ba1",
+          "fields": [
+            "time_s",
+            "q_mean_W"
+          ],
+          "derivation": "exact array projection, no interpolation or rounding",
+          "original_fields_not_carried": "all other estimator fields; not needed for Q/time contrasts"
+        }
+      }
+    },
+    {
+      "case_id": "dev-03-M0-0",
+      "input_hashes": {
+        "coarse-estimates.npz": "7427ec0986b2361e073c4b190cbfbe2735ef83bac59437200e6acd4c91c10536",
+        "coarse-summary.json": "7a18d5af31a4f8bba19b1dff775577c4a3a7194203c0799e20fb897404df1f07",
+        "fine-estimates.npz": "ea6e5756c1caed9f27c4063c8d60610bfebf5fc60a75422b252e441cdc0d48e6",
+        "fine-summary.json": "132e160d1ccf4e9c0c43626fe0ee6ad901b5f4fb1c8e6ca95432456185b112f0"
+      },
+      "derivation": {
+        "coarse-estimates.npz": {
+          "original_full_file_sha256": "4ed5235ed80dedcd2abb946d7cd750216e54fdcf23e78af82550a396ce903410",
+          "derived_compact_file_sha256": "7427ec0986b2361e073c4b190cbfbe2735ef83bac59437200e6acd4c91c10536",
+          "fields": [
+            "time_s",
+            "q_mean_W"
+          ],
+          "derivation": "exact array projection, no interpolation or rounding",
+          "original_fields_not_carried": "all other estimator fields; not needed for Q/time contrasts"
+        },
+        "fine-estimates.npz": {
+          "original_full_file_sha256": "02430f2a988715307f787735e51d31190f0fd8f36107a15116c6da11ae58eed9",
+          "derived_compact_file_sha256": "ea6e5756c1caed9f27c4063c8d60610bfebf5fc60a75422b252e441cdc0d48e6",
+          "fields": [
+            "time_s",
+            "q_mean_W"
+          ],
+          "derivation": "exact array projection, no interpolation or rounding",
+          "original_fields_not_carried": "all other estimator fields; not needed for Q/time contrasts"
+        }
+      }
+    }
+  ],
+  "original_refinement_sha256": "cc6fa2c0339dbf521b5cdce52e57ce62902bf9c9114a5d438991c6e12488950e",
+  "source_analysis_sha256": "1fbc7efe8aa19a18c63c077ae92fe2a5ef57166d525e2de9fde4ec77b39afdd6"
+}

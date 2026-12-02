@@ -1,0 +1,54 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-UNCERTAINTY-SPLIT>
+    <IntentSummary>Продолжить применённый C-CVTL-VTN-CONTACT-MASS. Взять прежний архив 5 кг, добавить полные траектории 50 и 100 кг, отдельно оценить вклады на наблюдениях и проверить по закрытому эталону.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>.grace/changes/archive/C-CVTL-VTN-CONTACT-MASS/spec.xml</Value><Value>tools/virtual_experiment/coupled_cooldown/contact_mass.py</Value><Value>tools/virtual_experiment/coupled_cooldown/contact_estimate.py</Value><Value>M-CVTL-ANALYSIS</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/coupled_cooldown/contact_split.py</Value><Value>tools/virtual_experiment/coupled_cooldown/contact_heavy.py</Value><Value>tools/virtual_experiment/coupled_cooldown/contact_split_report.py</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/coupled_cooldown/contact_split.py</Value><Value>tools/virtual_experiment/coupled_cooldown/contact_heavy.py</Value><Value>tools/virtual_experiment/coupled_cooldown/contact_split_report.py</Value><Value>tools/virtual_experiment/coupled_cooldown/test_contact_split.py</Value><Value>docs/VIRTUAL_EXPERIMENT_UNCERTAINTY_SPLIT.md</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+      <MustPassCommand><Command budgetSeconds="6">python3 -m unittest discover -s tools/virtual_experiment/coupled_cooldown</Command></MustPassCommand>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/coupled_cooldown/contact_split.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/contact_heavy.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/contact_split_report.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/test_contact_split.py</File>
+      <File>docs/VIRTUAL_EXPERIMENT_UNCERTAINTY_SPLIT.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001>
+        <Title>Оценки из наблюдений и аналитические проверки</Title>
+        <DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Начать с аналитических тестов. На фиксированных 12-секундных окнах исходного оценивателя разложить огибающую на знак и модуль Q(A=0)−Q(A=A_Chao) и на полный размах от нулевой до двойной площади излучения на stage2. Сумму сравнить с прежней огибающей 5 кг. Привести номинальную ошибку, температуру и время отдельно для окна максимальной ширины.</Criterion>
+          <Criterion>Для баланса только stage2 при тех же температурах рассчитать размах средних контактных потоков для нормировок 2,25/2,70/3,75 К/Вт при 293 К. В объединённой формуле прямой вклад КТС равен нулю. Из баланса насадки оценить q_c=(E_h−ΔH_f)/Δt при нулевом внешнем притоке на насадку в данном сценарии. Оценить R_eff=среднее(T_f−T2)/q_c только для окон с положительной разностью температур по всем отсчётам, средней разностью от 0,02 К и q_c≥0,5 Вт. Пороги диагностические. Сравнить с тем же определением по эталонным температурам и потоку.</Criterion>
+          <Criterion>CLI оценивателя читает только копии наблюдений и калибровки с материалами, сохраняет JSON и SHA-256 до открытия истины. Сохранить прежний изолированный путь и условный характер оценки при известных H_f и внешнем притоке насадки.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest discover -s tools/virtual_experiment/coupled_cooldown</Command><Command>python3 contact_split.py PUBLIC OUTPUT --catalog nist.csv</Command></Verification>
+      </T-001>
+      <T-002>
+        <Title>Полные траектории для 50 и 100 кг</Title>
+        <DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Переиспользовать интегратор и сценарный контакт. Рассчитать 50 и 100 кг при трёх прежних нормировках, шаге 0,4 с, стартовом состоянии 300 К, прежних площадях, пределах и горизонте 4500 с. Номинальные прогоны повторить с шагом 0,2 с. Сохранить раздельные наблюдения номинала, эталоны трёх контактов и сходимость. Сверить показатели массы с предыдущей сеткой.</Criterion>
+          <Criterion>Сопоставить 5, 50 и 100 кг по временам первого T2=50/20/10/6 К, дрейфу виртуального тела, смещению запроса от изотермического предела, фактическому нагреву, RMSE и ширине полосы. Динамическое изменение отвода по трём контактам показать отдельно от прямого вклада в оцениватель. Для выбора массы обозначить 0,1% как иллюстративный критерий стабильности запроса при T2≤50 К. Отдельный оптимум точности не утверждать, если изменение массы не уменьшает доминирующие неизвестные.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/contact_heavy.py BASE OUTPUT</Command></Verification>
+      </T-002>
+      <T-003>
+        <Title>Графики и выводы одного прогона</Title>
+        <DependsOn>T-002</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Показать раздельные вклады энтальпии, излучения и контакта, контактный поток и R_eff одного прогона, тяжёлые траектории и разности времени и мощности. Использовать разные масштабы, чтобы вклад излучения был читаем. Пояснить, какие комбинации Q2, H2 и притоков остаются неразличимы по одному прогону, включая случай неизвестной H_f и притока насадки.</Criterion>
+          <Criterion>Привести численные результаты, воспроизведение и границы в протоколе и STATUS. Проверить входные хэши, отчёт и GRACE target/final, получить допуск Astra к применению точного дерева.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/contact_split_report.py BASE HEAVY SEALED OUTPUT</Command></Verification>
+      </T-003>
+    </ImplementationPlan>
+  </C-CVTL-VTN-UNCERTAINTY-SPLIT>
+</GraceChangePlan>

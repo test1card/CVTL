@@ -1,0 +1,8 @@
+{
+  "forecast_s": 151.77866524574347,
+  "remaining_s": 4085.183815717697,
+  "workers": 16,
+  "pilot_measured_RSS_bytes": 97845248,
+  "worker_RSS_margin_factor": 1.5,
+  "RAM_limit_GiB": 32
+}

@@ -1,0 +1,35 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-V3-RATE-RESCUE>
+    <IntentSummary>Изолированная диагностика исходных контролей и проверка причинных R06-OLS24-K32/R24-OLS24-K64.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>M-CVTL-ANALYSIS</Value><Value>V-M-CVTL-ANALYSIS</Value><Value>tools/virtual_experiment/vtn_campaign/laws.py</Value><Value>tools/virtual_experiment/vtn_campaign/n1_screen.py</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/vtn_campaign/rate_rescue.py</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/vtn_campaign/rate_rescue.py</Value><Value>tools/virtual_experiment/vtn_campaign/test_rate_rescue.py</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/vtn_campaign/rate_rescue.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/test_rate_rescue.py</File>
+      <File>docs/VTN_V3_RATE_RESCUE.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001><Title>Причинный регулятор и численные проверки</Title><DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Точный причинный наклон OLS за последние 24 с по времени измерений. Не менее 30 доставленных измерений с размахом времени не менее 20 с и прежний контроль свежести до 2 с. До набора истории запрос нулевой. Запрос min(a/v_ref,Kmax)·max(0,v_hat−v_ref−0,00012 К/с), a=6/24 Вт, Kmax=32/64 Вт/(К/с). Исходная v_ref, мощность, подача, свойства и критерий стационара сохранены.</Criterion>
+          <Criterion>Повторить исходную записанную подачу R24 на полном 12-часовом горизонте при исходном и уточнённом решателе. Для закрытого контура исходных R06/R24 отдельно проверить пару более строгих настроек 0,5/0,25 с и rtol 10⁻⁹/10⁻¹⁰ с atol 10⁻¹¹/10⁻¹². Это локальная диагностика, результаты не приравниваются к штатным архивам. Варианты квалифицировать полными парами штатного и уточнённого решателя.</Criterion>
+          <Criterion>Детерминированный выбор: исходный закон допускается при устойчивости на принятой штатной схеме, иначе проверенный вариант с новым ID. Для вариантов шесть пар: оба закона, номинал с 6201/6202 и неблагоприятный J04 с 6201. Общие времена, числа окон, истинный/восстановленный Q₂, температуры, пересечения, совпадение причины и времени остановки ≤2 с. Публиковать температуру/время исхода и достигнутый диапазон отдельно от численного допуска. Для запуска 60 необходим общий PASS 6/6 и отдельный RUN.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest tools.virtual_experiment.vtn_campaign.test_rate_rescue</Command></Verification>
+      </T-001>
+      <T-002><Title>Сохранение и запуск на прежней матрице</Title><DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria><Criterion>Неизменный N1 Screen. Сверка его источников, хэшей экспорта, проверенного отчёта. Отдельный каталог, отдельные 60 траекторий, матрица 15×2, по два закона в каждой группе. Сохранить причинные наблюдения, окно и эталон в прежнем компактном формате, рисунки квалификации. Независимый final и серверный журнал. Траектории замен не смешивать с прежними контролями или с N2.</Criterion></AcceptanceCriteria>
+        <Verification><Command>python3 -m tools.virtual_experiment.vtn_campaign.rate_rescue --help</Command></Verification>
+      </T-002>
+    </ImplementationPlan>
+  </C-CVTL-VTN-V3-RATE-RESCUE>
+</GraceChangePlan>

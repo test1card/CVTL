@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "assembly_id": "SYN-ANALYTIC-001",
+  "status": "test_only",
+  "boundary": "object_to_stage2",
+  "parts": [
+    {
+      "id": "object",
+      "mass_kg": 1.0,
+      "temperature_channel": "Tf",
+      "model": {
+        "kind": "constant_cp",
+        "cp_J_kg_K": 10.0,
+        "T_min_K": 250.0,
+        "T_max_K": 350.0
+      },
+      "source": "closed-form fixture"
+    }
+  ],
+  "branches": [
+    {
+      "id": "heater",
+      "voltage_channel": "U_sense",
+      "current_channel": "I_sense",
+      "current_sign": 1,
+      "physical_boundary": "heater_sense"
+    }
+  ],
+  "temperatures": {
+    "Tf": "Tf",
+    "T2": "T2",
+    "T1": "T1",
+    "screens": [
+      "screen"
+    ]
+  },
+  "background": {
+    "status": "known",
+    "constant_W": 0.2,
+    "radiation": [],
+    "conduction": [],
+    "source": "closed-form fixture: constant object-side leak"
+  },
+  "field_correction": {
+    "status": "validated",
+    "constant_W": 0.0,
+    "source": "no transient field term in the closed-form fixture"
+  },
+  "uncertainty": {
+    "kind": "gaussian",
+    "parameters": [
+      {
+        "name": "background",
+        "targets": [
+          "background:constant"
+        ],
+        "sd": 0.03,
+        "source": "fixture: 1 sigma leak uncertainty"
+      },
+      {
+        "name": "cp_object",
+        "targets": [
+          "cp:object"
+        ],
+        "sd": 0.01,
+        "source": "fixture: 1 sigma relative heat-capacity uncertainty"
+      }
+    ],
+    "covariance": [
+      [
+        0.0009,
+        0.0
+      ],
+      [
+        0.0,
+        0.0001
+      ]
+    ],
+    "samples": 512,
+    "seed": 20261124,
+    "coverage": 0.95
+  },
+  "window_lengths_s": [
+    6,
+    12,
+    24
+  ],
+  "step_s": 6.0,
+  "start_s": 0.0,
+  "end_s": 36.0
+}

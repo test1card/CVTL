@@ -1,0 +1,11 @@
+{
+  "regime": "T30",
+  "design": "U0",
+  "status": "outside_model_domain",
+  "reason": "nominal excursion exceeds declared local-temperature envelope",
+  "traceback": "Traceback (most recent call last):\n  File \"/home/rrandy/.openscience/jobs/8cbdbc3d-2f1/work/tools/fisher_identifiability/run.py\", line 53, in one_condition\n    if not nom['local_domain_ok']:raise DomainError('nominal excursion exceeds declared local-temperature envelope')\nmodel.DomainError: nominal excursion exceeds declared local-temperature envelope\n",
+  "calls": 1,
+  "wall_s": 0.08099589683115482,
+  "sum_forward_wall_s": 0.08030877821147442,
+  "max_forward_wall_s": 0.08030877821147442
+}

@@ -1,0 +1,616 @@
+{
+  "scope": "Diagnostic using true scenario parameters after completion; these are NOT controller inputs and NOT a new fitted correction for deployment",
+  "formula": "(area2_nominal*(1-A2_factor)-Af_m2)*sigma*(300^4-4.1^4)",
+  "approximation": "Cold T2≈Tf≈4.1K; compares signed physical-scenario mean curve errors, not the P95 absolute metrics; hidden dynamics, calibration and coordinate error remain in residual",
+  "programs": [
+    {
+      "program": "copper",
+      "name": "Виртуальная медь 10 кг",
+      "physical_mean_error_RMS_W": 0.15665842300040012,
+      "background_prediction_RMS_W": 0.14588780666205448,
+      "remaining_RMS_W": 0.06276900364500936,
+      "correlation_error_with_background": 0.9004004311934103,
+      "remaining_abs_max_W": 0.09816765371991748
+    },
+    {
+      "program": "fixed_shape",
+      "name": "Новая фиксированная C",
+      "physical_mean_error_RMS_W": 0.1566408542299052,
+      "background_prediction_RMS_W": 0.14588780666205448,
+      "remaining_RMS_W": 0.06262901487304474,
+      "correlation_error_with_background": 0.9002891504062044,
+      "remaining_abs_max_W": 0.09634709151521528
+    },
+    {
+      "program": "derivative-1",
+      "name": "Фильтрованный производный",
+      "physical_mean_error_RMS_W": 0.15656073960534264,
+      "background_prediction_RMS_W": 0.14588780666205448,
+      "remaining_RMS_W": 0.06298236543813322,
+      "correlation_error_with_background": 0.8993686041236915,
+      "remaining_abs_max_W": 0.09639593792853035
+    },
+    {
+      "program": "rate-5",
+      "name": "Постоянный темп",
+      "physical_mean_error_RMS_W": 0.13992348918303438,
+      "background_prediction_RMS_W": 0.14588780666205448,
+      "remaining_RMS_W": 0.01649331644697661,
+      "correlation_error_with_background": 0.996443651245554,
+      "remaining_abs_max_W": 0.03421357643330816
+    },
+    {
+      "program": "adaptive-5",
+      "name": "Адаптивный темп",
+      "physical_mean_error_RMS_W": 0.13223394455422594,
+      "background_prediction_RMS_W": 0.14588780666205448,
+      "remaining_RMS_W": 0.0464394669509474,
+      "correlation_error_with_background": 0.9998772713165646,
+      "remaining_abs_max_W": 0.04952256301880628
+    }
+  ],
+  "cases": [
+    {
+      "program": "copper",
+      "physics": "NIGHT-TEST-00",
+      "mean_signed_curve_error_4to4p2_W": -0.010421008342440967,
+      "asymptotic_background_estimation_error_W": -0.05577794526354608,
+      "remaining_after_background_W": 0.045356936921105116
+    },
+    {
+      "program": "copper",
+      "physics": "NIGHT-TEST-01",
+      "mean_signed_curve_error_4to4p2_W": 0.017593581442655715,
+      "asymptotic_background_estimation_error_W": 0.04263525803274219,
+      "remaining_after_background_W": -0.02504167659008648
+    },
+    {
+      "program": "copper",
+      "physics": "NIGHT-TEST-02",
+      "mean_signed_curve_error_4to4p2_W": 0.19929029855403585,
+      "asymptotic_background_estimation_error_W": 0.16397289717840635,
+      "remaining_after_background_W": 0.0353174013756295
+    },
+    {
+      "program": "copper",
+      "physics": "NIGHT-TEST-03",
+      "mean_signed_curve_error_4to4p2_W": 0.09446115050365844,
+      "asymptotic_background_estimation_error_W": 0.12225947345159249,
+      "remaining_after_background_W": -0.02779832294793405
+    },
+    {
+      "program": "copper",
+      "physics": "NIGHT-TEST-04",
+      "mean_signed_curve_error_4to4p2_W": -0.26772418002075027,
+      "asymptotic_background_estimation_error_W": -0.2000878787314432,
+      "remaining_after_background_W": -0.06763630128930706
+    },
+    {
+      "program": "copper",
+      "physics": "NIGHT-TEST-05",
+      "mean_signed_curve_error_4to4p2_W": -0.08045790772852177,
+      "asymptotic_background_estimation_error_W": -0.17862556144843925,
+      "remaining_after_background_W": 0.09816765371991748
+    },
+    {
+      "program": "copper",
+      "physics": "NIGHT-TEST-06",
+      "mean_signed_curve_error_4to4p2_W": -0.16095986700711654,
+      "asymptotic_background_estimation_error_W": -0.23631350248143182,
+      "remaining_after_background_W": 0.07535363547431528
+    },
+    {
+      "program": "copper",
+      "physics": "NIGHT-TEST-07",
+      "mean_signed_curve_error_4to4p2_W": -0.20073890843858275,
+      "asymptotic_background_estimation_error_W": -0.1588361908930473,
+      "remaining_after_background_W": -0.041902717545535456
+    },
+    {
+      "program": "copper",
+      "physics": "NIGHT-TEST-08",
+      "mean_signed_curve_error_4to4p2_W": -0.21424937126816557,
+      "asymptotic_background_estimation_error_W": -0.13706033081236785,
+      "remaining_after_background_W": -0.07718904045579772
+    },
+    {
+      "program": "copper",
+      "physics": "NIGHT-TEST-09",
+      "mean_signed_curve_error_4to4p2_W": -0.0011008301120669774,
+      "asymptotic_background_estimation_error_W": 0.059988143058171864,
+      "remaining_after_background_W": -0.06108897317023884
+    },
+    {
+      "program": "copper",
+      "physics": "NIGHT-TEST-10",
+      "mean_signed_curve_error_4to4p2_W": -0.10000004479971303,
+      "asymptotic_background_estimation_error_W": -0.1211761824971027,
+      "remaining_after_background_W": 0.02117613769738967
+    },
+    {
+      "program": "copper",
+      "physics": "NIGHT-TEST-11",
+      "mean_signed_curve_error_4to4p2_W": 0.021302678024655734,
+      "asymptotic_background_estimation_error_W": 0.08147237070380664,
+      "remaining_after_background_W": -0.060169692679150906
+    },
+    {
+      "program": "copper",
+      "physics": "NIGHT-TEST-12",
+      "mean_signed_curve_error_4to4p2_W": 0.03412186739209794,
+      "asymptotic_background_estimation_error_W": 0.12098945638749349,
+      "remaining_after_background_W": -0.08686758899539555
+    },
+    {
+      "program": "copper",
+      "physics": "NIGHT-TEST-13",
+      "mean_signed_curve_error_4to4p2_W": -0.21983650468064417,
+      "asymptotic_background_estimation_error_W": -0.1350905741555519,
+      "remaining_after_background_W": -0.08474593052509227
+    },
+    {
+      "program": "copper",
+      "physics": "NIGHT-TEST-14",
+      "mean_signed_curve_error_4to4p2_W": -0.241383592022726,
+      "asymptotic_background_estimation_error_W": -0.15208320585781468,
+      "remaining_after_background_W": -0.08930038616491132
+    },
+    {
+      "program": "copper",
+      "physics": "NIGHT-TEST-15",
+      "mean_signed_curve_error_4to4p2_W": -0.18746192588242677,
+      "asymptotic_background_estimation_error_W": -0.20256012238306628,
+      "remaining_after_background_W": 0.01509819650063951
+    },
+    {
+      "program": "fixed_shape",
+      "physics": "NIGHT-TEST-00",
+      "mean_signed_curve_error_4to4p2_W": -0.005553156604028029,
+      "asymptotic_background_estimation_error_W": -0.05577794526354608,
+      "remaining_after_background_W": 0.05022478865951806
+    },
+    {
+      "program": "fixed_shape",
+      "physics": "NIGHT-TEST-01",
+      "mean_signed_curve_error_4to4p2_W": 0.015332327582868165,
+      "asymptotic_background_estimation_error_W": 0.04263525803274219,
+      "remaining_after_background_W": -0.02730293044987403
+    },
+    {
+      "program": "fixed_shape",
+      "physics": "NIGHT-TEST-02",
+      "mean_signed_curve_error_4to4p2_W": 0.20049933149259716,
+      "asymptotic_background_estimation_error_W": 0.16397289717840635,
+      "remaining_after_background_W": 0.03652643431419081
+    },
+    {
+      "program": "fixed_shape",
+      "physics": "NIGHT-TEST-03",
+      "mean_signed_curve_error_4to4p2_W": 0.10162729807804234,
+      "asymptotic_background_estimation_error_W": 0.12225947345159249,
+      "remaining_after_background_W": -0.020632175373550152
+    },
+    {
+      "program": "fixed_shape",
+      "physics": "NIGHT-TEST-04",
+      "mean_signed_curve_error_4to4p2_W": -0.26851337418072,
+      "asymptotic_background_estimation_error_W": -0.2000878787314432,
+      "remaining_after_background_W": -0.06842549544927681
+    },
+    {
+      "program": "fixed_shape",
+      "physics": "NIGHT-TEST-05",
+      "mean_signed_curve_error_4to4p2_W": -0.08227846993322396,
+      "asymptotic_background_estimation_error_W": -0.17862556144843925,
+      "remaining_after_background_W": 0.09634709151521528
+    },
+    {
+      "program": "fixed_shape",
+      "physics": "NIGHT-TEST-06",
+      "mean_signed_curve_error_4to4p2_W": -0.16032180919938835,
+      "asymptotic_background_estimation_error_W": -0.23631350248143182,
+      "remaining_after_background_W": 0.07599169328204347
+    },
+    {
+      "program": "fixed_shape",
+      "physics": "NIGHT-TEST-07",
+      "mean_signed_curve_error_4to4p2_W": -0.20788855639590584,
+      "asymptotic_background_estimation_error_W": -0.1588361908930473,
+      "remaining_after_background_W": -0.04905236550285855
+    },
+    {
+      "program": "fixed_shape",
+      "physics": "NIGHT-TEST-08",
+      "mean_signed_curve_error_4to4p2_W": -0.21065273510184757,
+      "asymptotic_background_estimation_error_W": -0.13706033081236785,
+      "remaining_after_background_W": -0.07359240428947972
+    },
+    {
+      "program": "fixed_shape",
+      "physics": "NIGHT-TEST-09",
+      "mean_signed_curve_error_4to4p2_W": 0.0034005295750924687,
+      "asymptotic_background_estimation_error_W": 0.059988143058171864,
+      "remaining_after_background_W": -0.0565876134830794
+    },
+    {
+      "program": "fixed_shape",
+      "physics": "NIGHT-TEST-10",
+      "mean_signed_curve_error_4to4p2_W": -0.09682832456115038,
+      "asymptotic_background_estimation_error_W": -0.1211761824971027,
+      "remaining_after_background_W": 0.024347857935952316
+    },
+    {
+      "program": "fixed_shape",
+      "physics": "NIGHT-TEST-11",
+      "mean_signed_curve_error_4to4p2_W": 0.0204529959993883,
+      "asymptotic_background_estimation_error_W": 0.08147237070380664,
+      "remaining_after_background_W": -0.061019374704418344
+    },
+    {
+      "program": "fixed_shape",
+      "physics": "NIGHT-TEST-12",
+      "mean_signed_curve_error_4to4p2_W": 0.03041103699839334,
+      "asymptotic_background_estimation_error_W": 0.12098945638749349,
+      "remaining_after_background_W": -0.09057841938910015
+    },
+    {
+      "program": "fixed_shape",
+      "physics": "NIGHT-TEST-13",
+      "mean_signed_curve_error_4to4p2_W": -0.21908999630247983,
+      "asymptotic_background_estimation_error_W": -0.1350905741555519,
+      "remaining_after_background_W": -0.08399942214692793
+    },
+    {
+      "program": "fixed_shape",
+      "physics": "NIGHT-TEST-14",
+      "mean_signed_curve_error_4to4p2_W": -0.23660155274170636,
+      "asymptotic_background_estimation_error_W": -0.15208320585781468,
+      "remaining_after_background_W": -0.08451834688389168
+    },
+    {
+      "program": "fixed_shape",
+      "physics": "NIGHT-TEST-15",
+      "mean_signed_curve_error_4to4p2_W": -0.18684767739072827,
+      "asymptotic_background_estimation_error_W": -0.20256012238306628,
+      "remaining_after_background_W": 0.01571244499233801
+    },
+    {
+      "program": "derivative-1",
+      "physics": "NIGHT-TEST-00",
+      "mean_signed_curve_error_4to4p2_W": -0.008267338410663013,
+      "asymptotic_background_estimation_error_W": -0.05577794526354608,
+      "remaining_after_background_W": 0.04751060685288307
+    },
+    {
+      "program": "derivative-1",
+      "physics": "NIGHT-TEST-01",
+      "mean_signed_curve_error_4to4p2_W": 0.014092445171150166,
+      "asymptotic_background_estimation_error_W": 0.04263525803274219,
+      "remaining_after_background_W": -0.028542812861592028
+    },
+    {
+      "program": "derivative-1",
+      "physics": "NIGHT-TEST-02",
+      "mean_signed_curve_error_4to4p2_W": 0.1973318845729214,
+      "asymptotic_background_estimation_error_W": 0.16397289717840635,
+      "remaining_after_background_W": 0.03335898739451504
+    },
+    {
+      "program": "derivative-1",
+      "physics": "NIGHT-TEST-03",
+      "mean_signed_curve_error_4to4p2_W": 0.09581740423983985,
+      "asymptotic_background_estimation_error_W": 0.12225947345159249,
+      "remaining_after_background_W": -0.026442069211752642
+    },
+    {
+      "program": "derivative-1",
+      "physics": "NIGHT-TEST-04",
+      "mean_signed_curve_error_4to4p2_W": -0.26492181231644146,
+      "asymptotic_background_estimation_error_W": -0.2000878787314432,
+      "remaining_after_background_W": -0.06483393358499825
+    },
+    {
+      "program": "derivative-1",
+      "physics": "NIGHT-TEST-05",
+      "mean_signed_curve_error_4to4p2_W": -0.0822296235199089,
+      "asymptotic_background_estimation_error_W": -0.17862556144843925,
+      "remaining_after_background_W": 0.09639593792853035
+    },
+    {
+      "program": "derivative-1",
+      "physics": "NIGHT-TEST-06",
+      "mean_signed_curve_error_4to4p2_W": -0.15895227130824208,
+      "asymptotic_background_estimation_error_W": -0.23631350248143182,
+      "remaining_after_background_W": 0.07736123117318974
+    },
+    {
+      "program": "derivative-1",
+      "physics": "NIGHT-TEST-07",
+      "mean_signed_curve_error_4to4p2_W": -0.20359862759002806,
+      "asymptotic_background_estimation_error_W": -0.1588361908930473,
+      "remaining_after_background_W": -0.04476243669698077
+    },
+    {
+      "program": "derivative-1",
+      "physics": "NIGHT-TEST-08",
+      "mean_signed_curve_error_4to4p2_W": -0.21877348218836248,
+      "asymptotic_background_estimation_error_W": -0.13706033081236785,
+      "remaining_after_background_W": -0.08171315137599464
+    },
+    {
+      "program": "derivative-1",
+      "physics": "NIGHT-TEST-09",
+      "mean_signed_curve_error_4to4p2_W": -0.00011361361149426856,
+      "asymptotic_background_estimation_error_W": 0.059988143058171864,
+      "remaining_after_background_W": -0.060101756669666134
+    },
+    {
+      "program": "derivative-1",
+      "physics": "NIGHT-TEST-10",
+      "mean_signed_curve_error_4to4p2_W": -0.09710341178139018,
+      "asymptotic_background_estimation_error_W": -0.1211761824971027,
+      "remaining_after_background_W": 0.024072770715712524
+    },
+    {
+      "program": "derivative-1",
+      "physics": "NIGHT-TEST-11",
+      "mean_signed_curve_error_4to4p2_W": 0.02450108702552588,
+      "asymptotic_background_estimation_error_W": 0.08147237070380664,
+      "remaining_after_background_W": -0.05697128367828076
+    },
+    {
+      "program": "derivative-1",
+      "physics": "NIGHT-TEST-12",
+      "mean_signed_curve_error_4to4p2_W": 0.035187104182348806,
+      "asymptotic_background_estimation_error_W": 0.12098945638749349,
+      "remaining_after_background_W": -0.08580235220514468
+    },
+    {
+      "program": "derivative-1",
+      "physics": "NIGHT-TEST-13",
+      "mean_signed_curve_error_4to4p2_W": -0.21797775101114386,
+      "asymptotic_background_estimation_error_W": -0.1350905741555519,
+      "remaining_after_background_W": -0.08288717685559197
+    },
+    {
+      "program": "derivative-1",
+      "physics": "NIGHT-TEST-14",
+      "mean_signed_curve_error_4to4p2_W": -0.24386977663966206,
+      "asymptotic_background_estimation_error_W": -0.15208320585781468,
+      "remaining_after_background_W": -0.09178657078184738
+    },
+    {
+      "program": "derivative-1",
+      "physics": "NIGHT-TEST-15",
+      "mean_signed_curve_error_4to4p2_W": -0.18442565076490128,
+      "asymptotic_background_estimation_error_W": -0.20256012238306628,
+      "remaining_after_background_W": 0.018134471618165005
+    },
+    {
+      "program": "rate-5",
+      "physics": "NIGHT-TEST-00",
+      "mean_signed_curve_error_4to4p2_W": -0.03375300253635474,
+      "asymptotic_background_estimation_error_W": -0.05577794526354608,
+      "remaining_after_background_W": 0.02202494272719134
+    },
+    {
+      "program": "rate-5",
+      "physics": "NIGHT-TEST-01",
+      "mean_signed_curve_error_4to4p2_W": 0.05321628808479803,
+      "asymptotic_background_estimation_error_W": 0.04263525803274219,
+      "remaining_after_background_W": 0.010581030052055837
+    },
+    {
+      "program": "rate-5",
+      "physics": "NIGHT-TEST-02",
+      "mean_signed_curve_error_4to4p2_W": 0.18801898776999387,
+      "asymptotic_background_estimation_error_W": 0.16397289717840635,
+      "remaining_after_background_W": 0.02404609059158752
+    },
+    {
+      "program": "rate-5",
+      "physics": "NIGHT-TEST-03",
+      "mean_signed_curve_error_4to4p2_W": 0.13168661793681158,
+      "asymptotic_background_estimation_error_W": 0.12225947345159249,
+      "remaining_after_background_W": 0.009427144485219086
+    },
+    {
+      "program": "rate-5",
+      "physics": "NIGHT-TEST-04",
+      "mean_signed_curve_error_4to4p2_W": -0.19136658694834097,
+      "asymptotic_background_estimation_error_W": -0.2000878787314432,
+      "remaining_after_background_W": 0.008721291783102242
+    },
+    {
+      "program": "rate-5",
+      "physics": "NIGHT-TEST-05",
+      "mean_signed_curve_error_4to4p2_W": -0.14441198501513108,
+      "asymptotic_background_estimation_error_W": -0.17862556144843925,
+      "remaining_after_background_W": 0.03421357643330816
+    },
+    {
+      "program": "rate-5",
+      "physics": "NIGHT-TEST-06",
+      "mean_signed_curve_error_4to4p2_W": -0.20424306715292923,
+      "asymptotic_background_estimation_error_W": -0.23631350248143182,
+      "remaining_after_background_W": 0.032070435328502594
+    },
+    {
+      "program": "rate-5",
+      "physics": "NIGHT-TEST-07",
+      "mean_signed_curve_error_4to4p2_W": -0.15641120957084073,
+      "asymptotic_background_estimation_error_W": -0.1588361908930473,
+      "remaining_after_background_W": 0.0024249813222065597
+    },
+    {
+      "program": "rate-5",
+      "physics": "NIGHT-TEST-08",
+      "mean_signed_curve_error_4to4p2_W": -0.1340653395880268,
+      "asymptotic_background_estimation_error_W": -0.13706033081236785,
+      "remaining_after_background_W": 0.002994991224341048
+    },
+    {
+      "program": "rate-5",
+      "physics": "NIGHT-TEST-09",
+      "mean_signed_curve_error_4to4p2_W": 0.06354675054943887,
+      "asymptotic_background_estimation_error_W": 0.059988143058171864,
+      "remaining_after_background_W": 0.0035586074912670046
+    },
+    {
+      "program": "rate-5",
+      "physics": "NIGHT-TEST-10",
+      "mean_signed_curve_error_4to4p2_W": -0.1003700399807668,
+      "asymptotic_background_estimation_error_W": -0.1211761824971027,
+      "remaining_after_background_W": 0.020806142516335904
+    },
+    {
+      "program": "rate-5",
+      "physics": "NIGHT-TEST-11",
+      "mean_signed_curve_error_4to4p2_W": 0.0902713144717062,
+      "asymptotic_background_estimation_error_W": 0.08147237070380664,
+      "remaining_after_background_W": 0.008798943767899553
+    },
+    {
+      "program": "rate-5",
+      "physics": "NIGHT-TEST-12",
+      "mean_signed_curve_error_4to4p2_W": 0.12347497685804615,
+      "asymptotic_background_estimation_error_W": 0.12098945638749349,
+      "remaining_after_background_W": 0.0024855204705526573
+    },
+    {
+      "program": "rate-5",
+      "physics": "NIGHT-TEST-13",
+      "mean_signed_curve_error_4to4p2_W": -0.13494605933274123,
+      "asymptotic_background_estimation_error_W": -0.1350905741555519,
+      "remaining_after_background_W": 0.0001445148228106652
+    },
+    {
+      "program": "rate-5",
+      "physics": "NIGHT-TEST-14",
+      "mean_signed_curve_error_4to4p2_W": -0.1561978710217924,
+      "asymptotic_background_estimation_error_W": -0.15208320585781468,
+      "remaining_after_background_W": -0.00411466516397771
+    },
+    {
+      "program": "rate-5",
+      "physics": "NIGHT-TEST-15",
+      "mean_signed_curve_error_4to4p2_W": -0.18667846406487154,
+      "asymptotic_background_estimation_error_W": -0.20256012238306628,
+      "remaining_after_background_W": 0.01588165831819474
+    },
+    {
+      "program": "adaptive-5",
+      "physics": "NIGHT-TEST-00",
+      "mean_signed_curve_error_4to4p2_W": -0.011345204950502515,
+      "asymptotic_background_estimation_error_W": -0.05577794526354608,
+      "remaining_after_background_W": 0.04443274031304357
+    },
+    {
+      "program": "adaptive-5",
+      "physics": "NIGHT-TEST-01",
+      "mean_signed_curve_error_4to4p2_W": 0.0871571369794075,
+      "asymptotic_background_estimation_error_W": 0.04263525803274219,
+      "remaining_after_background_W": 0.0445218789466653
+    },
+    {
+      "program": "adaptive-5",
+      "physics": "NIGHT-TEST-02",
+      "mean_signed_curve_error_4to4p2_W": 0.20690083949545657,
+      "asymptotic_background_estimation_error_W": 0.16397289717840635,
+      "remaining_after_background_W": 0.042927942317050216
+    },
+    {
+      "program": "adaptive-5",
+      "physics": "NIGHT-TEST-03",
+      "mean_signed_curve_error_4to4p2_W": 0.1715760293198582,
+      "asymptotic_background_estimation_error_W": 0.12225947345159249,
+      "remaining_after_background_W": 0.049316555868265693
+    },
+    {
+      "program": "adaptive-5",
+      "physics": "NIGHT-TEST-04",
+      "mean_signed_curve_error_4to4p2_W": -0.15193042756336103,
+      "asymptotic_background_estimation_error_W": -0.2000878787314432,
+      "remaining_after_background_W": 0.04815745116808218
+    },
+    {
+      "program": "adaptive-5",
+      "physics": "NIGHT-TEST-05",
+      "mean_signed_curve_error_4to4p2_W": -0.13128365891412158,
+      "asymptotic_background_estimation_error_W": -0.17862556144843925,
+      "remaining_after_background_W": 0.047341902534317665
+    },
+    {
+      "program": "adaptive-5",
+      "physics": "NIGHT-TEST-06",
+      "mean_signed_curve_error_4to4p2_W": -0.18679093946262554,
+      "asymptotic_background_estimation_error_W": -0.23631350248143182,
+      "remaining_after_background_W": 0.04952256301880628
+    },
+    {
+      "program": "adaptive-5",
+      "physics": "NIGHT-TEST-07",
+      "mean_signed_curve_error_4to4p2_W": -0.11358484947429989,
+      "asymptotic_background_estimation_error_W": -0.1588361908930473,
+      "remaining_after_background_W": 0.0452513414187474
+    },
+    {
+      "program": "adaptive-5",
+      "physics": "NIGHT-TEST-08",
+      "mean_signed_curve_error_4to4p2_W": -0.08841225051991505,
+      "asymptotic_background_estimation_error_W": -0.13706033081236785,
+      "remaining_after_background_W": 0.048648080292452794
+    },
+    {
+      "program": "adaptive-5",
+      "physics": "NIGHT-TEST-09",
+      "mean_signed_curve_error_4to4p2_W": 0.10759382036715419,
+      "asymptotic_background_estimation_error_W": 0.059988143058171864,
+      "remaining_after_background_W": 0.047605677308982325
+    },
+    {
+      "program": "adaptive-5",
+      "physics": "NIGHT-TEST-10",
+      "mean_signed_curve_error_4to4p2_W": -0.07311938528310666,
+      "asymptotic_background_estimation_error_W": -0.1211761824971027,
+      "remaining_after_background_W": 0.04805679721399604
+    },
+    {
+      "program": "adaptive-5",
+      "physics": "NIGHT-TEST-11",
+      "mean_signed_curve_error_4to4p2_W": 0.12519640384799735,
+      "asymptotic_background_estimation_error_W": 0.08147237070380664,
+      "remaining_after_background_W": 0.04372403314419071
+    },
+    {
+      "program": "adaptive-5",
+      "physics": "NIGHT-TEST-12",
+      "mean_signed_curve_error_4to4p2_W": 0.16627108842542176,
+      "asymptotic_background_estimation_error_W": 0.12098945638749349,
+      "remaining_after_background_W": 0.045281632037928274
+    },
+    {
+      "program": "adaptive-5",
+      "physics": "NIGHT-TEST-13",
+      "mean_signed_curve_error_4to4p2_W": -0.09276396109973778,
+      "asymptotic_background_estimation_error_W": -0.1350905741555519,
+      "remaining_after_background_W": 0.042326613055814116
+    },
+    {
+      "program": "adaptive-5",
+      "physics": "NIGHT-TEST-14",
+      "mean_signed_curve_error_4to4p2_W": -0.10399274368348044,
+      "asymptotic_background_estimation_error_W": -0.15208320585781468,
+      "remaining_after_background_W": 0.04809046217433424
+    },
+    {
+      "program": "adaptive-5",
+      "physics": "NIGHT-TEST-15",
+      "mean_signed_curve_error_4to4p2_W": -0.15560077350182158,
+      "asymptotic_background_estimation_error_W": -0.20256012238306628,
+      "remaining_after_background_W": 0.0469593488812447
+    }
+  ],
+  "script_sha256": "1b03b009a70b9ead663e8524a95d5b6461a428224688c872865f0ea9019856fc",
+  "manifest_sha256": "e062556d2a34a7c9fed9756384d36a63f1119e5fadd06420fb4e1341885d7326"
+}

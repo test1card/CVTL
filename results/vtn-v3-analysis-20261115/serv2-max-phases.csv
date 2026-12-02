@@ -1,0 +1,8 @@
+phase,purpose,arms,regimes,physical_cases,observation_seeds,numerical_modes,trajectories,cumulative_trajectories
+S0,"Numerical,causal,map,andexportqualification",4,6,1,1,2,48,48
+S1,Saturation192 +tail96 +control112 +numeric16,,,,,,416,464
+S2,2W-onlytuning:4fixed +4PI +4observer,12,4,32,2,1,3072,3536
+S3,Frozen transfer diagnostic atall12regimes,6,12,16,2,1,2304,5840
+S4,Deterministic physical/structural stress,6,12,16,1,1,1152,6992
+S5,"96cases,fixedpower/closedloop,base/refined",1,96,2,1,2,384,7376
+S6,Closed final comparison,6,12,1280,1,1,92160,99536

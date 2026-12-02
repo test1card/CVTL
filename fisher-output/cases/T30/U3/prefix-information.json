@@ -1,0 +1,344 @@
+[
+  {
+    "available_at_s": 10.0,
+    "target_statistics": {
+      "N_fixed_state_W": {
+        "gradient": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          1.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "variance_prior": 53.366897523334195,
+        "variance_local": 0.0027110179364281868,
+        "variance_before": 53.366897523334195,
+        "variance_after": 0.0027110179364281868,
+        "u_prior": 7.305265054967834,
+        "u_local": 0.05206743643034662,
+        "sd_before": 7.305265054967834,
+        "sd_after": 0.05206743643034662,
+        "variance_factor": 5.079961665830056e-05,
+        "sd_reduction_factor": 0.007127384980362752
+      },
+      "Q_fixed_state_W": {
+        "gradient": [
+          0.0,
+          0.0,
+          0.0,
+          1.0,
+          1.0,
+          0.0,
+          1.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "variance_prior": 53.3804097848873,
+        "variance_local": 0.01622363670753704,
+        "variance_before": 53.3804097848873,
+        "variance_after": 0.01622363670753704,
+        "u_prior": 7.30618982677615,
+        "u_local": 0.1273720405251366,
+        "sd_before": 7.30618982677615,
+        "sd_after": 0.1273720405251366,
+        "variance_factor": 0.0003039249187654263,
+        "sd_reduction_factor": 0.017433442539137995
+      }
+    }
+  },
+  {
+    "available_at_s": 20.0,
+    "target_statistics": {
+      "N_fixed_state_W": {
+        "gradient": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          1.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "variance_prior": 53.366897523334195,
+        "variance_local": 0.002507840280247314,
+        "variance_before": 53.366897523334195,
+        "variance_after": 0.002507840280247314,
+        "u_prior": 7.305265054967834,
+        "u_local": 0.05007834142867867,
+        "sd_before": 7.305265054967834,
+        "sd_after": 0.05007834142867867,
+        "variance_factor": 4.699243157522476e-05,
+        "sd_reduction_factor": 0.006855102594069965
+      },
+      "Q_fixed_state_W": {
+        "gradient": [
+          0.0,
+          0.0,
+          0.0,
+          1.0,
+          1.0,
+          0.0,
+          1.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "variance_prior": 53.3804097848873,
+        "variance_local": 0.016020215643241572,
+        "variance_before": 53.3804097848873,
+        "variance_after": 0.016020215643241572,
+        "u_prior": 7.30618982677615,
+        "u_local": 0.1265709905280099,
+        "sd_before": 7.30618982677615,
+        "sd_after": 0.1265709905280099,
+        "variance_factor": 0.0003001141375234835,
+        "sd_reduction_factor": 0.01732380262885385
+      }
+    }
+  },
+  {
+    "available_at_s": 30.0,
+    "target_statistics": {
+      "N_fixed_state_W": {
+        "gradient": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          1.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "variance_prior": 53.366897523334195,
+        "variance_local": 0.0024904485432733514,
+        "variance_before": 53.366897523334195,
+        "variance_after": 0.0024904485432733514,
+        "u_prior": 7.305265054967834,
+        "u_local": 0.04990439402771415,
+        "sd_before": 7.305265054967834,
+        "sd_after": 0.04990439402771415,
+        "variance_factor": 4.6666541598833344e-05,
+        "sd_reduction_factor": 0.006831291356605524
+      },
+      "Q_fixed_state_W": {
+        "gradient": [
+          0.0,
+          0.0,
+          0.0,
+          1.0,
+          1.0,
+          0.0,
+          1.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "variance_prior": 53.3804097848873,
+        "variance_local": 0.01600280572888075,
+        "variance_before": 53.3804097848873,
+        "variance_after": 0.01600280572888075,
+        "u_prior": 7.30618982677615,
+        "u_local": 0.12650219653777064,
+        "sd_before": 7.30618982677615,
+        "sd_after": 0.12650219653777064,
+        "variance_factor": 0.00029978798951467314,
+        "sd_reduction_factor": 0.01731438677847625
+      }
+    }
+  },
+  {
+    "available_at_s": 40.0,
+    "target_statistics": {
+      "N_fixed_state_W": {
+        "gradient": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          1.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "variance_prior": 53.366897523334195,
+        "variance_local": 0.002487067019074405,
+        "variance_before": 53.366897523334195,
+        "variance_after": 0.002487067019074405,
+        "u_prior": 7.305265054967834,
+        "u_local": 0.049870502494705274,
+        "sd_before": 7.305265054967834,
+        "sd_after": 0.049870502494705274,
+        "variance_factor": 4.6603177896690686e-05,
+        "sd_reduction_factor": 0.006826652026922911
+      },
+      "Q_fixed_state_W": {
+        "gradient": [
+          0.0,
+          0.0,
+          0.0,
+          1.0,
+          1.0,
+          0.0,
+          1.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "variance_prior": 53.3804097848873,
+        "variance_local": 0.015999423750646367,
+        "variance_before": 53.3804097848873,
+        "variance_after": 0.015999423750646367,
+        "u_prior": 7.30618982677615,
+        "u_local": 0.1264888285606534,
+        "sd_before": 7.30618982677615,
+        "sd_after": 0.1264888285606534,
+        "variance_factor": 0.00029972463334622087,
+        "sd_reduction_factor": 0.017312557100157704
+      }
+    }
+  },
+  {
+    "available_at_s": 50.0,
+    "target_statistics": {
+      "N_fixed_state_W": {
+        "gradient": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          1.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "variance_prior": 53.366897523334195,
+        "variance_local": 0.0024859926341817213,
+        "variance_before": 53.366897523334195,
+        "variance_after": 0.0024859926341817213,
+        "u_prior": 7.305265054967834,
+        "u_local": 0.049859729583920945,
+        "sd_before": 7.305265054967834,
+        "sd_after": 0.049859729583920945,
+        "variance_factor": 4.6583045849625106e-05,
+        "sd_reduction_factor": 0.006825177349316655
+      },
+      "Q_fixed_state_W": {
+        "gradient": [
+          0.0,
+          0.0,
+          0.0,
+          1.0,
+          1.0,
+          0.0,
+          1.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "variance_prior": 53.3804097848873,
+        "variance_local": 0.015998350351346776,
+        "variance_before": 53.3804097848873,
+        "variance_after": 0.015998350351346776,
+        "u_prior": 7.30618982677615,
+        "u_local": 0.12648458542979368,
+        "sd_before": 7.30618982677615,
+        "sd_after": 0.12648458542979368,
+        "variance_factor": 0.00029970452485878293,
+        "sd_reduction_factor": 0.01731197634179249
+      }
+    }
+  },
+  {
+    "available_at_s": 60.0,
+    "target_statistics": {
+      "N_fixed_state_W": {
+        "gradient": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          1.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "variance_prior": 53.366897523334195,
+        "variance_local": 0.002485587467714439,
+        "variance_before": 53.366897523334195,
+        "variance_after": 0.002485587467714439,
+        "u_prior": 7.305265054967834,
+        "u_local": 0.049855666355133985,
+        "sd_before": 7.305265054967834,
+        "sd_after": 0.049855666355133985,
+        "variance_factor": 4.657545375628475e-05,
+        "sd_reduction_factor": 0.006824621143791408
+      },
+      "Q_fixed_state_W": {
+        "gradient": [
+          0.0,
+          0.0,
+          0.0,
+          1.0,
+          1.0,
+          0.0,
+          1.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "variance_prior": 53.3804097848873,
+        "variance_local": 0.015997946039684432,
+        "variance_before": 53.3804097848873,
+        "variance_after": 0.015997946039684432,
+        "u_prior": 7.30618982677615,
+        "u_local": 0.12648298715512862,
+        "sd_before": 7.30618982677615,
+        "sd_after": 0.12648298715512862,
+        "variance_factor": 0.00029969695070069814,
+        "sd_reduction_factor": 0.01731175758554567
+      }
+    }
+  }
+]

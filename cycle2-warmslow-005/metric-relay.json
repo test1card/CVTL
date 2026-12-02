@@ -1,0 +1,7 @@
+{
+  "source_sha256": "2a5066c927619484cca0f5dc61eaead209ff10be6f1698ddd85d1274b8e2b439",
+  "value": 1001000.0,
+  "status": "invalid",
+  "metric_modified": false,
+  "purpose": "explicit final tracking delivery, not rerun or synthetic metric"
+}

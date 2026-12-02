@@ -1,0 +1,144 @@
+{
+  "population": {
+    "runs": 320,
+    "programs": [
+      "copper",
+      "fixed_shape",
+      "derivative-1",
+      "rate-5",
+      "adaptive-5"
+    ],
+    "physics": 16,
+    "replicates_per_physics": 4,
+    "M0": 8,
+    "M1": 8
+  },
+  "scope": "post-hoc fixed-window diagnostic; previous confirmation reused as development, no new holdout claim",
+  "support_summary": {
+    "copper": {
+      "n_cases": 64,
+      "n_physics": 16,
+      "median_time4_h": 7.358910387028421,
+      "common_grid_points": 3195,
+      "median_case_grid_points": 3197.0,
+      "min_case_grid_points": 3196,
+      "max_case_grid_points": 3197,
+      "grid_points_below_half_cases": 4,
+      "grid_points_at_least95pct_cases": 3197,
+      "full_grid_points": 3201,
+      "common_low_K": 4.0162233915418915,
+      "common_high_K": 298.7881606703409,
+      "B2_sensitivity_median_W_per_factor_cold": 0.19979563563721475,
+      "B2_sensitivity_range_W_per_factor_cold": [
+        0.19979563498323863,
+        0.1997956362355045
+      ]
+    },
+    "fixed_shape": {
+      "n_cases": 64,
+      "n_physics": 16,
+      "median_time4_h": 8.190182419817717,
+      "common_grid_points": 3150,
+      "median_case_grid_points": 3196.0,
+      "min_case_grid_points": 3193,
+      "max_case_grid_points": 3197,
+      "grid_points_below_half_cases": 4,
+      "grid_points_at_least95pct_cases": 3197,
+      "full_grid_points": 3201,
+      "common_low_K": 4.005400502542288,
+      "common_high_K": 298.7881606703409,
+      "B2_sensitivity_median_W_per_factor_cold": 0.19979563565624786,
+      "B2_sensitivity_range_W_per_factor_cold": [
+        0.19979563498330502,
+        0.19979563630443667
+      ]
+    },
+    "derivative-1": {
+      "n_cases": 64,
+      "n_physics": 16,
+      "median_time4_h": 3.713430455617345,
+      "common_grid_points": 2191,
+      "median_case_grid_points": 2285.5,
+      "min_case_grid_points": 2232,
+      "max_case_grid_points": 2345,
+      "grid_points_below_half_cases": 917,
+      "grid_points_at_least95pct_cases": 2220,
+      "full_grid_points": 3201,
+      "common_low_K": 4.0162233915418915,
+      "common_high_K": 298.7881606703409,
+      "B2_sensitivity_median_W_per_factor_cold": 0.19979563563726593,
+      "B2_sensitivity_range_W_per_factor_cold": [
+        0.19979563498330294,
+        0.1997956362354884
+      ]
+    },
+    "rate-5": {
+      "n_cases": 64,
+      "n_physics": 16,
+      "median_time4_h": 8.600236847990827,
+      "common_grid_points": 3106,
+      "median_case_grid_points": 3190.0,
+      "min_case_grid_points": 3181,
+      "max_case_grid_points": 3197,
+      "grid_points_below_half_cases": 4,
+      "grid_points_at_least95pct_cases": 3158,
+      "full_grid_points": 3201,
+      "common_low_K": 4.005400502542288,
+      "common_high_K": 298.7881606703409,
+      "B2_sensitivity_median_W_per_factor_cold": 0.19979563567543873,
+      "B2_sensitivity_range_W_per_factor_cold": [
+        0.19979563498412864,
+        0.19979563630446665
+      ]
+    },
+    "adaptive-5": {
+      "n_cases": 64,
+      "n_physics": 16,
+      "median_time4_h": 17.86188850209252,
+      "common_grid_points": 3045,
+      "median_case_grid_points": 3183.0,
+      "min_case_grid_points": 3177,
+      "max_case_grid_points": 3191,
+      "grid_points_below_half_cases": 4,
+      "grid_points_at_least95pct_cases": 3124,
+      "full_grid_points": 3201,
+      "common_low_K": 4.010808296441502,
+      "common_high_K": 298.7881606703409,
+      "B2_sensitivity_median_W_per_factor_cold": 0.19979563563800484,
+      "B2_sensitivity_range_W_per_factor_cold": [
+        0.19979563518869112,
+        0.19979563627041194
+      ]
+    }
+  },
+  "bootstrap": {
+    "draws": 9999,
+    "seed": 20261117,
+    "unit": "physics after mean over four fixed seeds",
+    "method": "percentile on median paired physics effect",
+    "interpretation": "conditional on common fixed instrument seeds; descriptive"
+  },
+  "all_programs_common_grid_points": 2001,
+  "input_sha256": {
+    "inputs/batch-000/confirmation-curves.npz": "a2ee0f927cdf2ba57e88f9e753299216300dd2503ac2ed9b21d356e3fbcfc446",
+    "inputs/batch-000/case-metadata.json": "3f03ff94b690eca02f02e791d9ba262a19a6f8f1e74406c2e3989282c3b36a23",
+    "inputs/batch-000/job-manifest.json": "1a74c35c2f6c4829350cb95c6a933e60deb81264859767b3037966248fa9a2c8",
+    "inputs/batch-080/confirmation-curves.npz": "5363f621167b4f35aa7aa3fa0c9785d59ba645a54c640d68ab87c56cbd1c1352",
+    "inputs/batch-080/case-metadata.json": "533d070402f3d9f47d92e53f417fee0dc247e6e97f10890c1f451cf58563e41f",
+    "inputs/batch-080/job-manifest.json": "1a74c35c2f6c4829350cb95c6a933e60deb81264859767b3037966248fa9a2c8",
+    "inputs/batch-160/confirmation-curves.npz": "3de4191254b68ee795777c37713bd2b41ac912814348fc17fb8abaed2090b898",
+    "inputs/batch-160/case-metadata.json": "413c3ce5c32ff43c2a989c597522f559b1299e8c28720eeb943ea5ab14d48c9f",
+    "inputs/batch-160/job-manifest.json": "1a74c35c2f6c4829350cb95c6a933e60deb81264859767b3037966248fa9a2c8",
+    "inputs/batch-240/confirmation-curves.npz": "f2b1fbc7a72bc8986e4bc10bcf33ce18013a27b7be3278902de8e66118cc1c70",
+    "inputs/batch-240/case-metadata.json": "6918054aa7b7d7c2b26b2b3652bec60a704a9a05bf5d3aac307233185e22cabd",
+    "inputs/batch-240/job-manifest.json": "1a74c35c2f6c4829350cb95c6a933e60deb81264859767b3037966248fa9a2c8"
+  },
+  "script_sha256": "503aa3b9e9787d41db6d0944e87227c22058d450af0329e76cad7a61555ae6e9",
+  "checks": [
+    "320 unique metadata-aligned records",
+    "64cases perprogram",
+    "old RMS arrays independently reproduced",
+    "f=0 reproduces nominal; f=1 reproduces oracle",
+    "paired comparisons on common fixed temperature mask"
+  ]
+}

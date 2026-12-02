@@ -1,0 +1,146 @@
+[
+  {
+    "case_id": "qualification-00-M0-0",
+    "scenario": {
+      "physics_id": "qualification-00",
+      "scenario_id": "qualification-00-M0",
+      "Gc_factor": 0.567482501332214,
+      "Hf_scale": 0.9581427259599132,
+      "H2_scale": 1.0140716239951386,
+      "A1_factor": 0.4811434588760166,
+      "A2_factor": 0.6061494857293523,
+      "Af_m2": 5.566927655444159e-05,
+      "structure": "nominal",
+      "observation": "O0",
+      "model": "M0"
+    },
+    "seed": 202611190,
+    "refined": false
+  },
+  {
+    "case_id": "qualification-00-M0-1",
+    "scenario": {
+      "physics_id": "qualification-00",
+      "scenario_id": "qualification-00-M0",
+      "Gc_factor": 0.567482501332214,
+      "Hf_scale": 0.9581427259599132,
+      "H2_scale": 1.0140716239951386,
+      "A1_factor": 0.4811434588760166,
+      "A2_factor": 0.6061494857293523,
+      "Af_m2": 5.566927655444159e-05,
+      "structure": "nominal",
+      "observation": "O0",
+      "model": "M0"
+    },
+    "seed": 202611191,
+    "refined": false
+  },
+  {
+    "case_id": "qualification-00-M1-0",
+    "scenario": {
+      "physics_id": "qualification-00",
+      "scenario_id": "qualification-00-M1",
+      "Gc_factor": 0.567482501332214,
+      "Hf_scale": 0.9581427259599132,
+      "H2_scale": 1.0140716239951386,
+      "A1_factor": 0.4811434588760166,
+      "A2_factor": 0.6061494857293523,
+      "Af_m2": 5.566927655444159e-05,
+      "structure": "nominal",
+      "observation": "O0",
+      "model": "M1"
+    },
+    "seed": 202611190,
+    "refined": false
+  },
+  {
+    "case_id": "qualification-00-M1-1",
+    "scenario": {
+      "physics_id": "qualification-00",
+      "scenario_id": "qualification-00-M1",
+      "Gc_factor": 0.567482501332214,
+      "Hf_scale": 0.9581427259599132,
+      "H2_scale": 1.0140716239951386,
+      "A1_factor": 0.4811434588760166,
+      "A2_factor": 0.6061494857293523,
+      "Af_m2": 5.566927655444159e-05,
+      "structure": "nominal",
+      "observation": "O0",
+      "model": "M1"
+    },
+    "seed": 202611191,
+    "refined": false
+  },
+  {
+    "case_id": "qualification-01-M0-0",
+    "scenario": {
+      "physics_id": "qualification-01",
+      "scenario_id": "qualification-01-M0",
+      "Gc_factor": 1.9710992066176372,
+      "Hf_scale": 1.036754297876926,
+      "H2_scale": 0.97533675367421,
+      "A1_factor": 1.8682057401080052,
+      "A2_factor": 0.0662846917921569,
+      "Af_m2": 3.9349556911110766e-05,
+      "structure": "nominal",
+      "observation": "O0",
+      "model": "M0"
+    },
+    "seed": 202611190,
+    "refined": false
+  },
+  {
+    "case_id": "qualification-01-M0-1",
+    "scenario": {
+      "physics_id": "qualification-01",
+      "scenario_id": "qualification-01-M0",
+      "Gc_factor": 1.9710992066176372,
+      "Hf_scale": 1.036754297876926,
+      "H2_scale": 0.97533675367421,
+      "A1_factor": 1.8682057401080052,
+      "A2_factor": 0.0662846917921569,
+      "Af_m2": 3.9349556911110766e-05,
+      "structure": "nominal",
+      "observation": "O0",
+      "model": "M0"
+    },
+    "seed": 202611191,
+    "refined": false
+  },
+  {
+    "case_id": "qualification-01-M1-0",
+    "scenario": {
+      "physics_id": "qualification-01",
+      "scenario_id": "qualification-01-M1",
+      "Gc_factor": 1.9710992066176372,
+      "Hf_scale": 1.036754297876926,
+      "H2_scale": 0.97533675367421,
+      "A1_factor": 1.8682057401080052,
+      "A2_factor": 0.0662846917921569,
+      "Af_m2": 3.9349556911110766e-05,
+      "structure": "nominal",
+      "observation": "O0",
+      "model": "M1"
+    },
+    "seed": 202611190,
+    "refined": false
+  },
+  {
+    "case_id": "qualification-01-M1-1",
+    "scenario": {
+      "physics_id": "qualification-01",
+      "scenario_id": "qualification-01-M1",
+      "Gc_factor": 1.9710992066176372,
+      "Hf_scale": 1.036754297876926,
+      "H2_scale": 0.97533675367421,
+      "A1_factor": 1.8682057401080052,
+      "A2_factor": 0.0662846917921569,
+      "Af_m2": 3.9349556911110766e-05,
+      "structure": "nominal",
+      "observation": "O0",
+      "model": "M1"
+    },
+    "seed": 202611191,
+    "refined": false
+  }
+]

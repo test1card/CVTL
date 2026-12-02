@@ -1,0 +1,43 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-UNLIMITED>
+    <IntentSummary>Переиспользовать rates, Radau, энтальпии, КТС и окно стационара. Без верхнего ограничения только в отдельной синтетике. Дополнить карту одной тёплой полосой и оценить вклад погрешностей по независимым температурным и энергетическим наблюдениям.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>tools/virtual_experiment/coupled_cooldown/mass_steady.py</Value><Value>.grace/changes/archive/C-CVTL-VTN-MASS-STEADY/plan.xml</Value><Value>M-CVTL-ANALYSIS</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/coupled_cooldown/unlimited.py</Value><Value>docs/VIRTUAL_EXPERIMENT_UNLIMITED.md</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/coupled_cooldown/unlimited.py</Value><Value>tools/virtual_experiment/coupled_cooldown/test_unlimited.py</Value><Value>docs/VIRTUAL_EXPERIMENT_UNLIMITED.md</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/coupled_cooldown/run.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/mass_steady.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/unlimited.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/test_unlimited.py</File>
+      <File>docs/VIRTUAL_EXPERIMENT_UNLIMITED.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001><Title>Подача и тёплая область</Title><DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Сначала аналитические тесты. Для rates опция heater_ceiling_w=None даёт max(0, P_req), старый режим по умолчанию 6 Вт. Параметры горизонта и периода наблюдения вводятся только для синтетики. Сверить старый режим с архивом.</Criterion>
+          <Criterion>Продолжение Wirths только test_only: к измеренной области добавить две полосы P1=0–70 Вт, P2=50–70 Вт и P1=100–200 Вт, P2=50–60 Вт. При P2=50 и на сторонах P1=70 или P1=100 совпадать с существующими полилиниями на их узлах. Тёплый прирост по P2 при P1=0 или 200 — секущая 40–50 Вт, чувствительность 30–50 Вт. При P1=70 или 100 — штатный край. Линейно смешивать приросты по P1 и переиспользовать _TemperatureGrid. Строгая карта имеет приоритет. Слева продолжать прежней секущей P1=0/1 Вт с расширенными рядами и нижним пределом B1=−13 Вт, B2 в области опор. Различать использование тёплого продолжения и продолжения P1. Описать измеренные точки и экстраполяции, проверить швы и отказ вне коридора.</Criterion>
+        </AcceptanceCriteria><Verification><Command>python3 -m unittest discover -s tools/virtual_experiment/coupled_cooldown</Command></Verification>
+      </T-001>
+      <T-002><Title>Стационар и динамика</Title><DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Насадка 0,972 кг, медная ВТН 1/10/100 кг, оба стыка Ø73 мм, старт 300 К, прежняя физика. Сопоставить с исходными CSV 6 Вт. Radau, наблюдения 6 с, горизонт 168 ч, пороги SteadyWindow прежние и одно окно 600 с. Уточнить шаг и точность основного прогона (max_step 30/15 с, rtol 1e-7/1e-8, atol 1e-9/1e-10). Критерии 0,01 К по температурам, 0,02 Вт по балансу, 10 Дж по интегралам, 12 с по времени остановки, общий исход. Проверить стационар отдельным уравнением. Сохранить фактическую подачу, запрос, отрицательные запросы, баланс энергии и маску продолжений. Пики по сетке помечать как выборочные.</Criterion>
+          <Criterion>Для трёх масс сравнить альтернативную тёплую секущую. Для 10 кг отдельно изменить только физическую проводимость в 0,5 и 2 раза, виртуальный мост прежний. Сравнить времена, перепад и истинный отвод в окнах одинаковых T2 с указанием T1. Динамические отличия не включать в бюджет фиксированного журнала.</Criterion>
+        </AcceptanceCriteria><Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/unlimited.py BASE OLD OUTPUT</Command></Verification>
+      </T-002>
+      <T-003><Title>Бюджет ошибки и графики</Title><DependsOn>T-002</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Окна 12 с для трёх масс в обоих режимах. Номинальная оценка по наблюдениям время, T1/T2/Tf, фактическая энергия нагрева и модели запасов и притоков; истинный интеграл Q2 используется только после фиксации оценки. Дать численный остаток отдельно. По фиксированному журналу варьировать масштабы H2 и Hf ±10 процентов каждый, холодный лучистый приток 0–2× номинала, нагрев ±0,5 процента, систематические смещения T2 и Tf ±10 мК по каналу, общую относительную привязку температур к энергии нагрева ±0,373 с. Эти диапазоны сценарные; задержка прибора мотивирует пример, не подтверждает смещение. Неизвестный иной приток показать в расчёте на 0,1 Вт. Для аффинных вкладов и крайних вариантов указать полосу и доли в сумме ширин, без вероятностной трактовки. КТС 0,5–2× отдельно показать в балансе одной stage2; объединённый баланс прямого КТС не содержит.</Criterion>
+          <Criterion>Сохранить таблицы и графики температуры, мощности, времени и вклада неизвестных по T2, с фактическим T1. Объяснить, какие входы известны, что измерять для уменьшения влияния и почему совместная подгонка не заменяет независимую калибровку. Итоговое ревью Astra, GRACE target/final.</Criterion>
+        </AcceptanceCriteria><Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/unlimited.py BASE OLD OUTPUT</Command></Verification>
+      </T-003>
+    </ImplementationPlan>
+  </C-CVTL-VTN-UNLIMITED>
+</GraceChangePlan>

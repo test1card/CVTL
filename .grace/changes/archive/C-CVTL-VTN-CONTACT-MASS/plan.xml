@@ -1,0 +1,54 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-CONTACT-MASS>
+    <IntentSummary>Новый офлайн анализ поверх локально применённого C-CVTL-COLD-DYNAMICS. Прежние исходники, калибровка и эталоны остаются входными опорами.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>.grace/changes/archive/C-CVTL-COLD-DYNAMICS/spec.xml</Value><Value>tools/virtual_experiment/coupled_cooldown/run.py</Value><Value>tools/virtual_experiment/coupled_cooldown/estimate.py</Value><Value>M-CVTL-ANALYSIS</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/coupled_cooldown/contact_mass.py</Value><Value>tools/virtual_experiment/coupled_cooldown/contact_estimate.py</Value><Value>tools/virtual_experiment/coupled_cooldown/contact_report.py</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/coupled_cooldown/contact_mass.py</Value><Value>tools/virtual_experiment/coupled_cooldown/contact_estimate.py</Value><Value>tools/virtual_experiment/coupled_cooldown/contact_report.py</Value><Value>tools/virtual_experiment/coupled_cooldown/test_contact_mass.py</Value><Value>docs/VIRTUAL_EXPERIMENT_CONTACT_MASS.md</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+      <MustPassCommand><Command budgetSeconds="6">python3 -m unittest discover -s tools/virtual_experiment/coupled_cooldown</Command></MustPassCommand>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/coupled_cooldown/contact_mass.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/contact_estimate.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/contact_report.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/test_contact_mass.py</File>
+      <File>docs/VIRTUAL_EXPERIMENT_CONTACT_MASS.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001>
+        <Title>Контакт, масса и сопоставимые прогоны</Title>
+        <DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Начать с аналитических тестов. Переиспользовать существующий интегратор, Wirths, Copper, ColdStorage и номинальную тёплую калибровку. Старт четырёх узлов 300 К, максимальный горизонт 4500 с, прежний останов при 4,2 К, шаг 0,4 с. Пассивный прогон с выключенной ВТН использует те же эффективные лучистые площади, материалы и номинальный контакт, что нагруженный. Радиация считается по собственной температуре каждой траектории. Прочие притоки в этом сценарии не моделируются.</Criterion>
+          <Criterion>Сетка масс 1, 2, 5, 10, 20, 50, 100 кг и отдельный предел постоянной T_v=300 К. Для каждой массы проверить сценарные нормировки КТС при 293 К 2,25, 2,70 и 3,75 К/Вт. При одинаковых T_f сравнивать запрос ВТН с P∞=P(300 К,T_f). Минимум из проверенных масс считать достаточным только по сценарному критерию отклонения запроса от P∞ не более 1% на всех отсчётах с T2≤50 К у всех трёх контактов. Указать покрытый интервал и дрейф T_v. Если подходящей массы нет, прямо сообщить и показать представитель 10 кг.</Criterion>
+          <Criterion>Отдельно показать размах мощности и T_f по трём контактам на общем времени, в конце общего интервала и в изотермическом пределе. Вычислить локальное R_конт·0,006·k(T_f)/k(300) и точную разность P(T_v,T2)−P(T_v,T_f) при тех же температурах. Оба показателя диагностические. Номинальный выбранный и пассивный прогоны повторить на шаге 0,2 с, применить прежний предел сходимости 0,1 К и прямой невязки карты 0,2 К.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest discover -s tools/virtual_experiment/coupled_cooldown</Command><Command>python3 tools/virtual_experiment/coupled_cooldown/contact_mass.py OUTPUT</Command></Verification>
+      </T-001>
+      <T-002>
+        <Title>Две оценки и условная полоса</Title>
+        <DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Переиспользовать estimate_case на 12-секундных окнах для пассивного и нагруженного прогонов. Оценку выполнить в отдельном каталоге только с наблюдениями, калибровкой и функциями материала, без карты или истины. Для нагруженного прогона построить огибающую на фиксированных наблюдениях по четырём углам: амплитуда добавочной энтальпии от нуля до поправки по Chao, эффективная лучистая площадь stage2 от нуля до удвоенной номинальной. Показать диапазон условных оценок, а не вероятностное покрытие. Остальные входы фиксированы. Контактная огибающая по разным траекториям приводится отдельно.</Criterion>
+          <Criterion>По первым пересечениям границ T2 100, 50, 20, 10 и 6 К сопоставить доступные интервалы. У интерполированных концов взять фактические температуры насадки и энергию, отдельно интегрировать внешнее тепло. Для разности нагруженный минус пассивный вычислить ΔE_out=ΔE_h+ΔE_rad−Δ(ΔH_f), так как изменения H2 при одинаковых границах сокращаются. Пропустить неполные интервалы явно. После фиксации оценки проверить по интегралам генератора на тех же временах и показать разницу длительностей, средних T1, средних Q2. Равенство средних Q2 не предполагать.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 contact_estimate.py OBSERVATIONS</Command></Verification>
+      </T-002>
+      <T-003>
+        <Title>Графики, воспроизведение и приёмка</Title>
+        <DependsOn>T-002</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Показать обе траектории головки и насадки во времени, температуру виртуального тела, запрос, факт и поток контакта, лучистый приток на обе ступени. Отдельно показать истинный и оценённый отвод с подписанной полосой по времени и вдоль T2 с указанием того, что T1 меняется, оконную ошибку и сравнение ΔE_out. Показать кривые массы и контактного разброса. Зафиксировать источники, численные допущения, ограничение диапазона и отсутствие стендовой калибровки.</Criterion>
+          <Criterion>Проверить герметичность входов оценивателя, сохранность прежних файлов, хэши, результаты сходимости и графики. GRACE target и final, отдельное ревью точного дерева и допуск Astra к применению.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/contact_report.py TRUTH ESTIMATES OUTPUT</Command></Verification>
+      </T-003>
+    </ImplementationPlan>
+  </C-CVTL-VTN-CONTACT-MASS>
+</GraceChangePlan>

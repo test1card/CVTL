@@ -1,0 +1,365 @@
+{
+  "contract_version": "3.0",
+  "status": "draft_for_physics_and_GRACE_approval",
+  "execution_authorized": false,
+  "purpose": "True and instrument-reconstructed Q2 along complete300K to4K trajectory; robust temperature-law design",
+  "primary_domain_k": [
+    4,
+    300
+  ],
+  "start_all_nodes_k": 300,
+  "no_temperature_bin_selection": true,
+  "fixture_mass_kg": 0.972,
+  "initial_horizon_s": 43200,
+  "continuation_segment_s": 43200,
+  "analysis_cuts_s": [
+    9000,
+    43200
+  ],
+  "comparison_windows_s": [
+    6,
+    12,
+    24
+  ],
+  "primary_window_s": 12,
+  "window_stride_s": 0.4,
+  "temperature_sample_period_s": 0.4,
+  "controller_tick_s": 2,
+  "power_cap_w": 30,
+  "command_increment_cap_w": 4,
+  "default_tail_policy": "natural",
+  "plateau": {
+    "duration_s": 600,
+    "abs_slope_k_min": 0.001,
+    "range_k": 0.01,
+    "abs_mean_balance_w": 0.005,
+    "physical_nodes": [
+      "stage1",
+      "stage2",
+      "fixture"
+    ],
+    "full_nodes": "all active,including vtn and hidden",
+    "diagnostic_slope_mode": "linear regression of trueT over common600s; not instantaneous derivative"
+  },
+  "functions": {
+    "capacity": "Cv=E*sum_b f_b*w_b(Tv)*cpCu(Tv)/Z_b; Z_b=integral4..300 w_b*cpCu dT; ww=1/(1+(30/Tv)^8),wc=1/(1+(Tv/10)^8),wm=1-ww-wc",
+    "enthalpy": "Hv(Tv)=integral2.8..Tv Cv(T)dT,positive Cv,monotone inversion. H300-H4=E. No state reset on gain changes",
+    "bridge": "qv=G293(T2_observed_held)/G0(293)*integralTf_observed_held..Tv G0(u)du",
+    "capacity_energy_j_range": [
+      10000.0,
+      1000000.0
+    ],
+    "cold_fraction_range": [
+      0,
+      0.6
+    ],
+    "gain_knots_T2_k": [
+      300,
+      150,
+      50,
+      30,
+      20,
+      10,
+      6,
+      4
+    ],
+    "gain_range_w_k": [
+      0.05,
+      100
+    ],
+    "interpolation": "piecewise linear(logG,logT2); constant endpoint gain between2.8and4; out-of-domain observed sample never silently clamped",
+    "virtual_integration": "continuous dHv/dt=-qv with last delivered port values held. Request sampled only at ticks; separate continuous-flow and held-request ledgers",
+    "local_bridge_modifier": "exp(log(f)*b(logT2)),f=.5or2; b=0outside interval,1on middle80%,cosine ramps on outer10%",
+    "local_capacity_modifier": "Cnew=.97Cbase+.03Ebase*w_target*cpCu/Z_target; targetmid/cold; energy preserved"
+  },
+  "stages": [
+    {
+      "id": "PREFLIGHT",
+      "laws": 4,
+      "physics": 2,
+      "seeds": 1,
+      "models": 1,
+      "numerics": 2,
+      "max_trajectories": 16
+    },
+    {
+      "id": "MECHANISM",
+      "laws": 51,
+      "physics": 15,
+      "seeds": 2,
+      "models": 1,
+      "numerics": 1,
+      "max_trajectories": 1530
+    },
+    {
+      "id": "N1",
+      "laws": 288,
+      "physics": 15,
+      "seeds": 2,
+      "models": 1,
+      "numerics": 1,
+      "max_trajectories": 8640
+    },
+    {
+      "id": "N2",
+      "laws": 72,
+      "physics": 64,
+      "seeds": 4,
+      "models": 2,
+      "numerics": 1,
+      "max_trajectories": 36864
+    },
+    {
+      "id": "N3",
+      "laws": 136,
+      "physics": 32,
+      "seeds": 4,
+      "models": 2,
+      "numerics": 1,
+      "max_trajectories": 34816
+    },
+    {
+      "id": "DOBS",
+      "laws": 16,
+      "physics": 4,
+      "seeds": 2,
+      "models": 1,
+      "numerics": 1,
+      "observation_profiles": 5,
+      "max_trajectories": 640
+    },
+    {
+      "id": "DSTRUCT",
+      "laws": 16,
+      "physics": 4,
+      "seeds": 2,
+      "models": 5,
+      "numerics": 1,
+      "max_trajectories": 640
+    },
+    {
+      "id": "HOLDOUT",
+      "laws": 16,
+      "physics": 64,
+      "seeds": 8,
+      "models": 2,
+      "numerics": 1,
+      "max_trajectories": 16384
+    },
+    {
+      "id": "NUMERIC",
+      "max_trajectories": 256
+    }
+  ],
+  "maximum_initial_trajectories": 99786,
+  "budget_excludes": "continuation segments,new optional physics approval blocks and retries",
+  "first_nominal_mechanism_runs": 102,
+  "first_nominal_global_runs": 576,
+  "seeds": {
+    "MECHANISM_N1": [
+      6201,
+      6202
+    ],
+    "N2": [
+      6301,
+      6302,
+      6303,
+      6304
+    ],
+    "N3": [
+      6401,
+      6402,
+      6403,
+      6404
+    ],
+    "HOLDOUT": [
+      6501,
+      6502,
+      6503,
+      6504,
+      6505,
+      6506,
+      6507,
+      6508
+    ],
+    "DOBS_DSTRUCT": [
+      6601,
+      6602
+    ]
+  },
+  "scenario_physics": "true factors are evaluator-private; common fixed theta_hat remains estimator/controller input",
+  "observation_profiles": [
+    "O0",
+    "ideal",
+    "temperature_scales_div4",
+    "timing_improved",
+    "electrical_scales_div4"
+  ],
+  "DSTRUCT_models": [
+    "contact_cold_half",
+    "contact_cold_double",
+    "Cadd_plus20pct",
+    "stage1_stage2_radiation",
+    "warm_map_secant30_50"
+  ],
+  "D_scenarios": [
+    {
+      "id": "D0",
+      "Gc_factor": 1,
+      "A1_factor": 1,
+      "A2_factor": 1
+    },
+    {
+      "id": "D1",
+      "Gc_factor": 0.6666666666666666,
+      "A1_factor": 1,
+      "A2_factor": 1
+    },
+    {
+      "id": "D2",
+      "Gc_factor": 1,
+      "A1_factor": 1,
+      "A2_factor": 1.25
+    },
+    {
+      "id": "D3",
+      "Gc_factor": 1.5,
+      "A1_factor": 1.25,
+      "A2_factor": 0.75
+    }
+  ],
+  "primary_metric": "true-vs-observed window curve at own interval; observed and true temperature coordinates retained",
+  "ranking": "nondominated sorting on missing_temperature_extent,paired temperature-weighted errors,temperature span,time4K and heater energy; deterministic crowding and law_hash ties; see prose for missingness and complete-block rules",
+  "numerical_acceptance": {
+    "window_Q2_abs_change_w": 0.0005,
+    "state_temperature_change_k": 0.0001,
+    "crossing_time_change_s": 2,
+    "analytic_energy_relative": 1e-06,
+    "float_quantization_Q2_budget_w": 5e-05,
+    "solver": "Radau or validated equivalent; command/observation/aperture event boundaries split explicitly"
+  },
+  "immutable_paths_required": [
+    "config.snapshot.json",
+    "law.json",
+    "theta_estimator.json",
+    "provenance.json",
+    "observations.npz",
+    "commands.npz",
+    "controller.npz",
+    "truth-private/states.npz",
+    "truth-private/window_reference.npz",
+    "truth-private/theta_true.json",
+    "derived/windows-estimated.npz",
+    "derived/windows-comparison.npz",
+    "events.ndjson",
+    "summary.json",
+    "checksums.sha256"
+  ],
+  "observation_contract": {
+    "long_arrays": "one row per actual channel acquisition,explicit channel+sample_id and missing rows",
+    "fields": [
+      "sample_id",
+      "channel_id",
+      "quantity",
+      "value",
+      "unit",
+      "measurement_start_s",
+      "measurement_end_s",
+      "read_start_s",
+      "read_end_s",
+      "delivery_s",
+      "valid",
+      "reason_code"
+    ],
+    "energy": "two declared branches or explicit lumped-source approximation; never pretend one equivalent UI pair is two branch measurements"
+  },
+  "window_fields": [
+    "window_id",
+    "begin_s",
+    "end_s",
+    "duration_s",
+    "delivery_s",
+    "quality_valid",
+    "quality_reason_bits",
+    "Q2_est_w",
+    "qc_est_w",
+    "Q2_lower_w",
+    "Q2_upper_w",
+    "qc_lower_w",
+    "qc_upper_w",
+    "heater_observed_energy_j",
+    "delta_Hstage2_est_j",
+    "delta_Hfixture_est_j",
+    "fixture_bg_est_energy_j",
+    "stage2_delta_bg_est_energy_j",
+    "stage1_observed_mean_k",
+    "stage2_observed_mean_k",
+    "fixture_observed_mean_k",
+    "stage1_observed_min_k",
+    "stage1_observed_max_k",
+    "stage2_observed_min_k",
+    "stage2_observed_max_k",
+    "fixture_observed_min_k",
+    "fixture_observed_max_k",
+    "stage1_true_mean_k",
+    "stage2_true_mean_k",
+    "fixture_true_mean_k",
+    "stage1_true_min_k",
+    "stage1_true_max_k",
+    "stage2_true_min_k",
+    "stage2_true_max_k",
+    "fixture_true_min_k",
+    "fixture_true_max_k",
+    "Q2_true_window_w",
+    "qc_true_window_w",
+    "true_heater_energy_j",
+    "true_stage2_delta_bg_energy_j",
+    "true_fixture_bg_energy_j",
+    "virtual_mean_k",
+    "virtual_energy_begin_j",
+    "virtual_energy_end_j",
+    "original_map_fraction",
+    "map_extension_codes",
+    "inside_material_domain",
+    "command_transition_count",
+    "temperature_aperture_valid",
+    "electrical_aperture_valid",
+    "max_temperature_age_s",
+    "max_electrical_age_s",
+    "error_Q2_w",
+    "error_qc_w",
+    "temperature_coordinate_error_k"
+  ],
+  "public_private_separation": "estimated window schema contains only estimated/observed fields; comparison table joins truth after estimate hash sealed",
+  "json_missing": "null plus reason only for undefined values; never NaN/Infinity/placeholder. NPZ NaN requires valid mask and reason.",
+  "supersedes_proposals": [
+    "vtn-night-v2-plan.json",
+    "vtn-night-v2-local-ablations.csv",
+    "vtn-night-v2-functional-laws.csv"
+  ],
+  "changes_from_v2": [
+    "full-route explicit300->4",
+    "split300->50at150",
+    "51instead45mechanistic laws",
+    "8instead6gainknots,11-Dglobaldesign",
+    "natural primary tail;OFF diagnostic only",
+    "separate observation and structural stress blocks",
+    "observedX mandatory"
+  ],
+  "verification_scope": "design schema,energy normalization,positivity and counts only; no physics run or server benchmark performed",
+  "script_sha256": "1d98b36d827bdac6de2d5cb5afd1ec13da96d6b0045fbb276e694ea1fd6298c7",
+  "generated_files_sha256": {
+    "vtn-v3-local-laws.csv": "7ac53958e7e8ea102e18ec6189e0fc318698ed6d2a8a12b82cbbf9e561611975",
+    "vtn-v3-functional-laws.csv": "24e216671022030f3862a9fd0708feb71def7251283ada89f13c8d36f4401295",
+    "vtn-v3-local-physics.csv": "5a7aa46cbf8a3c0bf492188c245badf2b528912b780bc5af4e20003284301460",
+    "vtn-v3-wide-physics.csv": "1246dc88da49cc5ffcc726dba940d1f095272d2de9323613847d54f9dffc9ef6"
+  },
+  "source_sha256": {
+    "AGENTS.md": "b7f1dad5823b79a4872ef4187a89f5ece9c82b4bbfaddb3c8c8ff136cc157cda",
+    "TZ.md": "148e14e006218fd4480584315a6872b222b5acdffb6d795cd55b9a13ab9631d5",
+    "GOAL.md": "ce2c45298f94b9eea4d8b7aebc5685671a729d82df844a6964d8240bad3d3d1c",
+    ".local/GRACE-VTN-METHOD-AUDIT/public/fixed/calibration.json": "e84dbacdd98da2d83c60dcc34224f95e536f0e406de6b8373e97c6cf80c52bdb",
+    "tools/virtual_experiment/coupled_cooldown/protocol_pilot.py": "a18f0287a4dd6c9c9ca5e2d91e9f079fbcd6b2f904fc2026fa83ddf35b8e4ddd",
+    "data/materials/nist.csv": "8fc2db9ac619476918fc8ac51fc9ca201763f64d7350da0e20d6b35c61757801"
+  }
+}

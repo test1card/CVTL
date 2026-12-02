@@ -1,0 +1,285 @@
+{
+  "fixed_state_N": [
+    {
+      "stratum": "matched_structure",
+      "functional": "N",
+      "temperature_K": 4.9,
+      "requested_truths": 16,
+      "U1_valid": 16,
+      "U4_valid": 16,
+      "paired_valid": 16,
+      "paired_RMSE_U1_W": 0.013233105982603653,
+      "paired_RMSE_U4_W": 0.013889400424024157,
+      "mean_abs_error_difference_U4_minus_U1_W": 0.0005599149178150131,
+      "descriptive_paired_percentile_ci95_W": [
+        -0.0021357907460778274,
+        0.0031704109564026843
+      ],
+      "U1_coverage_with_failed_as_uncovered": 1.0,
+      "U4_coverage_with_failed_as_uncovered": 1.0,
+      "U1_mean_interval_width_W": 0.14958951995877212,
+      "U4_mean_interval_width_W": 0.14735416012095853,
+      "interpretation": "paired diagnostic truth population, not independent real-stand guarantee; Q_total may be prior-gauge dominated"
+    },
+    {
+      "stratum": "matched_structure",
+      "functional": "N",
+      "temperature_K": 5.0,
+      "requested_truths": 16,
+      "U1_valid": 16,
+      "U4_valid": 16,
+      "paired_valid": 16,
+      "paired_RMSE_U1_W": 0.012431742081746824,
+      "paired_RMSE_U4_W": 0.01056874161249187,
+      "mean_abs_error_difference_U4_minus_U1_W": -0.001177373135882842,
+      "descriptive_paired_percentile_ci95_W": [
+        -0.0035356812828733594,
+        0.0012189623521630273
+      ],
+      "U1_coverage_with_failed_as_uncovered": 0.9375,
+      "U4_coverage_with_failed_as_uncovered": 1.0,
+      "U1_mean_interval_width_W": 0.05062323236237665,
+      "U4_mean_interval_width_W": 0.044962199354162236,
+      "interpretation": "paired diagnostic truth population, not independent real-stand guarantee; Q_total may be prior-gauge dominated"
+    },
+    {
+      "stratum": "matched_structure",
+      "functional": "N",
+      "temperature_K": 5.1,
+      "requested_truths": 16,
+      "U1_valid": 16,
+      "U4_valid": 16,
+      "paired_valid": 16,
+      "paired_RMSE_U1_W": 0.020768147978057698,
+      "paired_RMSE_U4_W": 0.018366739688754873,
+      "mean_abs_error_difference_U4_minus_U1_W": -0.0012446444716037175,
+      "descriptive_paired_percentile_ci95_W": [
+        -0.003963934936071596,
+        0.0013908294139121922
+      ],
+      "U1_coverage_with_failed_as_uncovered": 1.0,
+      "U4_coverage_with_failed_as_uncovered": 1.0,
+      "U1_mean_interval_width_W": 0.1437882462075905,
+      "U4_mean_interval_width_W": 0.14252883282108786,
+      "interpretation": "paired diagnostic truth population, not independent real-stand guarantee; Q_total may be prior-gauge dominated"
+    },
+    {
+      "stratum": "quadratic_N_misspecification",
+      "functional": "N",
+      "temperature_K": 4.9,
+      "requested_truths": 16,
+      "U1_valid": 16,
+      "U4_valid": 16,
+      "paired_valid": 16,
+      "paired_RMSE_U1_W": 0.016632797663964288,
+      "paired_RMSE_U4_W": 0.01484005724515658,
+      "mean_abs_error_difference_U4_minus_U1_W": -0.0014177431235277982,
+      "descriptive_paired_percentile_ci95_W": [
+        -0.004269448811634184,
+        0.0012424973806902783
+      ],
+      "U1_coverage_with_failed_as_uncovered": 1.0,
+      "U4_coverage_with_failed_as_uncovered": 1.0,
+      "U1_mean_interval_width_W": 0.14522639874215076,
+      "U4_mean_interval_width_W": 0.14367079800881244,
+      "interpretation": "paired diagnostic truth population, not independent real-stand guarantee; Q_total may be prior-gauge dominated"
+    },
+    {
+      "stratum": "quadratic_N_misspecification",
+      "functional": "N",
+      "temperature_K": 5.0,
+      "requested_truths": 16,
+      "U1_valid": 16,
+      "U4_valid": 16,
+      "paired_valid": 16,
+      "paired_RMSE_U1_W": 0.01208690558399208,
+      "paired_RMSE_U4_W": 0.010592327905170732,
+      "mean_abs_error_difference_U4_minus_U1_W": -0.0014422383607236022,
+      "descriptive_paired_percentile_ci95_W": [
+        -0.00400164760597038,
+        0.0005953234325037664
+      ],
+      "U1_coverage_with_failed_as_uncovered": 1.0,
+      "U4_coverage_with_failed_as_uncovered": 1.0,
+      "U1_mean_interval_width_W": 0.049517405357666466,
+      "U4_mean_interval_width_W": 0.044188043448676884,
+      "interpretation": "paired diagnostic truth population, not independent real-stand guarantee; Q_total may be prior-gauge dominated"
+    },
+    {
+      "stratum": "quadratic_N_misspecification",
+      "functional": "N",
+      "temperature_K": 5.1,
+      "requested_truths": 16,
+      "U1_valid": 16,
+      "U4_valid": 16,
+      "paired_valid": 16,
+      "paired_RMSE_U1_W": 0.019871229576620214,
+      "paired_RMSE_U4_W": 0.019134814937098087,
+      "mean_abs_error_difference_U4_minus_U1_W": -0.0012535789327951796,
+      "descriptive_paired_percentile_ci95_W": [
+        -0.004176177244838037,
+        0.001288874482681397
+      ],
+      "U1_coverage_with_failed_as_uncovered": 1.0,
+      "U4_coverage_with_failed_as_uncovered": 1.0,
+      "U1_mean_interval_width_W": 0.1481031972313634,
+      "U4_mean_interval_width_W": 0.1462430330115233,
+      "interpretation": "paired diagnostic truth population, not independent real-stand guarantee; Q_total may be prior-gauge dominated"
+    }
+  ],
+  "fixed_state_Q_total_at_5K": [
+    {
+      "stratum": "matched_structure",
+      "functional": "Q_total",
+      "temperature_K": 5.0,
+      "requested_truths": 16,
+      "U1_valid": 16,
+      "U4_valid": 16,
+      "paired_valid": 16,
+      "paired_RMSE_U1_W": 0.1041481916081195,
+      "paired_RMSE_U4_W": 0.10470030801891117,
+      "mean_abs_error_difference_U4_minus_U1_W": 0.0008295930315888322,
+      "descriptive_paired_percentile_ci95_W": [
+        -0.0009699523940930072,
+        0.0027069263407025193
+      ],
+      "U1_coverage_with_failed_as_uncovered": 1.0,
+      "U4_coverage_with_failed_as_uncovered": 1.0,
+      "U1_mean_interval_width_W": 0.4585263010967456,
+      "U4_mean_interval_width_W": 0.45820733219831283,
+      "interpretation": "paired diagnostic truth population, not independent real-stand guarantee; Q_total may be prior-gauge dominated"
+    },
+    {
+      "stratum": "quadratic_N_misspecification",
+      "functional": "Q_total",
+      "temperature_K": 5.0,
+      "requested_truths": 16,
+      "U1_valid": 16,
+      "U4_valid": 16,
+      "paired_valid": 16,
+      "paired_RMSE_U1_W": 0.11497529037946082,
+      "paired_RMSE_U4_W": 0.11499525923766801,
+      "mean_abs_error_difference_U4_minus_U1_W": 0.0001767756561913414,
+      "descriptive_paired_percentile_ci95_W": [
+        -0.002003671283465663,
+        0.002066017238585912
+      ],
+      "U1_coverage_with_failed_as_uncovered": 1.0,
+      "U4_coverage_with_failed_as_uncovered": 1.0,
+      "U1_mean_interval_width_W": 0.4583944912414182,
+      "U4_mean_interval_width_W": 0.45812324112861563,
+      "interpretation": "paired diagnostic truth population, not independent real-stand guarantee; Q_total may be prior-gauge dominated"
+    }
+  ],
+  "dynamic_N_after_10s": [
+    {
+      "stratum": "matched_structure",
+      "design": "U1",
+      "requested": 16,
+      "valid": 16,
+      "covered": 15,
+      "coverage": 0.9375,
+      "RMSE_W": 0.004997235292888987,
+      "bias_W": 0.0006387758530439769,
+      "mean_interval_width_W": 0.021303358565901875
+    },
+    {
+      "stratum": "matched_structure",
+      "design": "U4",
+      "requested": 16,
+      "valid": 16,
+      "covered": 15,
+      "coverage": 0.9375,
+      "RMSE_W": 0.004986867995045207,
+      "bias_W": 0.0006412144729874003,
+      "mean_interval_width_W": 0.02128442792430707
+    },
+    {
+      "stratum": "quadratic_N_misspecification",
+      "design": "U1",
+      "requested": 16,
+      "valid": 16,
+      "covered": 14,
+      "coverage": 0.875,
+      "RMSE_W": 0.006535484043538646,
+      "bias_W": 0.0010153399080589098,
+      "mean_interval_width_W": 0.02127440384940532
+    },
+    {
+      "stratum": "quadratic_N_misspecification",
+      "design": "U4",
+      "requested": 16,
+      "valid": 16,
+      "covered": 14,
+      "coverage": 0.875,
+      "RMSE_W": 0.006555369801908632,
+      "bias_W": 0.0010672740036322126,
+      "mean_interval_width_W": 0.021251111159241443
+    }
+  ],
+  "profile_at_50mW_offsets": [
+    {
+      "design": "U1",
+      "fixed_N0_W": "2.521438056846225",
+      "offset_W": "-0.05",
+      "status": "converged",
+      "penalized_negative_loglikelihood": "0.30320900946101614",
+      "calls": "19",
+      "branch": "external calibration of offsets/gain; no thermal-prior penalty",
+      "data_basis": "noise-free central expected temperatures, not realised random observations",
+      "delta_chi2_meaning": "likelihood geometry diagnostic; no sampling calibration or chi-square confidence claim"
+    },
+    {
+      "design": "U1",
+      "fixed_N0_W": "2.6214380568462246",
+      "offset_W": "0.05",
+      "status": "converged",
+      "penalized_negative_loglikelihood": "0.14280059959516073",
+      "calls": "19",
+      "branch": "external calibration of offsets/gain; no thermal-prior penalty",
+      "data_basis": "noise-free central expected temperatures, not realised random observations",
+      "delta_chi2_meaning": "likelihood geometry diagnostic; no sampling calibration or chi-square confidence claim"
+    },
+    {
+      "design": "U4",
+      "fixed_N0_W": "2.521438056846225",
+      "offset_W": "-0.05",
+      "status": "converged",
+      "penalized_negative_loglikelihood": "0.2816267601822942",
+      "calls": "22",
+      "branch": "external calibration of offsets/gain; no thermal-prior penalty",
+      "data_basis": "noise-free central expected temperatures, not realised random observations",
+      "delta_chi2_meaning": "likelihood geometry diagnostic; no sampling calibration or chi-square confidence claim"
+    },
+    {
+      "design": "U4",
+      "fixed_N0_W": "2.6214380568462246",
+      "offset_W": "0.05",
+      "status": "converged",
+      "penalized_negative_loglikelihood": "0.129218297334151",
+      "calls": "9",
+      "branch": "external calibration of offsets/gain; no thermal-prior penalty",
+      "data_basis": "noise-free central expected temperatures, not realised random observations",
+      "delta_chi2_meaning": "likelihood geometry diagnostic; no sampling calibration or chi-square confidence claim"
+    }
+  ],
+  "interval_scope": "local prior-assisted Gaussian approximation; observed coverage on 16 truths per stratum is diagnostic, not95%metrological guarantee",
+  "design_names": {
+    "U1": "постоянный базовый нагрев",
+    "U4": "восьмитактовое возмущение мощности вокруг базового нагрева"
+  },
+  "actual_compute": {
+    "state": "finished",
+    "completion": "complete",
+    "model_calls": 967,
+    "validation_tasks": 64,
+    "valid_estimates": 64,
+    "wall_s": 112.8515003155917,
+    "deadline": null
+  },
+  "input_sha256": {
+    "validation/future10s.csv": "a3773394f191339c346316e843c1ca2933474647f83f51b44992191583c6ca6a",
+    "profiles/N0-profile.csv": "884fed07c3c69d54ddfa00519560f55c5d02bf38b2155e095cf103cbd4bdf88b"
+  },
+  "script_sha256": "6b7d6d22ecd60f7e01c117183e812a94cbc9304b0d03cd80a091fa2eebdfecc9"
+}

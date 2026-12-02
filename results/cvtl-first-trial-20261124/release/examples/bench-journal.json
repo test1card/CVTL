@@ -1,0 +1,2274 @@
+{
+  "assembly_id": "SYN-BENCH-001",
+  "channels": {
+    "I_sense": {
+      "aperture_model": "point",
+      "location": "heater_sense",
+      "max_gap_s": 2.0,
+      "reconstruction": "previous",
+      "unit": "A"
+    },
+    "T1": {
+      "aperture_model": "point",
+      "location": "stage1_reference",
+      "max_gap_s": 2.0,
+      "reconstruction": "linear",
+      "unit": "K"
+    },
+    "T2": {
+      "aperture_model": "point",
+      "location": "stage2_surface",
+      "max_gap_s": 2.0,
+      "reconstruction": "linear",
+      "unit": "K"
+    },
+    "Tf": {
+      "aperture_model": "point",
+      "location": "object",
+      "max_gap_s": 2.0,
+      "reconstruction": "linear",
+      "unit": "K"
+    },
+    "U_sense": {
+      "aperture_model": "point",
+      "location": "heater_sense",
+      "max_gap_s": 2.0,
+      "reconstruction": "previous",
+      "unit": "V"
+    },
+    "screen": {
+      "aperture_model": "point",
+      "location": "radiation_screen",
+      "max_gap_s": 2.0,
+      "reconstruction": "linear",
+      "unit": "K"
+    }
+  },
+  "commands": [
+    {
+      "channel": "heater",
+      "kind": "setpoint",
+      "saturated": false,
+      "t_s": 15.0,
+      "value_W": 1.5
+    }
+  ],
+  "origin": {
+    "description": "bench-format-like synthetic record; test_only",
+    "kind": "test_only"
+  },
+  "records": [
+    {
+      "aperture_end_s": 0.0,
+      "aperture_start_s": 0.0,
+      "available_at_s": 0.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 0.0,
+      "value": 295.15
+    },
+    {
+      "aperture_end_s": 0.0,
+      "aperture_start_s": 0.0,
+      "available_at_s": 0.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 0.0,
+      "value": 294.15
+    },
+    {
+      "aperture_end_s": 0.0,
+      "aperture_start_s": 0.0,
+      "available_at_s": 0.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 0.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 0.0,
+      "aperture_start_s": 0.0,
+      "available_at_s": 0.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 0.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 0.0,
+      "aperture_start_s": 0.0,
+      "available_at_s": 0.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 0.0,
+      "value": 0.0
+    },
+    {
+      "aperture_end_s": 1.0,
+      "aperture_start_s": 1.0,
+      "available_at_s": 1.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 1.0,
+      "value": 295.114
+    },
+    {
+      "aperture_end_s": 1.0,
+      "aperture_start_s": 1.0,
+      "available_at_s": 1.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 1.0,
+      "value": 294.114
+    },
+    {
+      "aperture_end_s": 1.0,
+      "aperture_start_s": 1.0,
+      "available_at_s": 1.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 1.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 1.0,
+      "aperture_start_s": 1.0,
+      "available_at_s": 1.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 1.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 1.0,
+      "aperture_start_s": 1.0,
+      "available_at_s": 1.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 1.0,
+      "value": 0.0
+    },
+    {
+      "aperture_end_s": 2.0,
+      "aperture_start_s": 2.0,
+      "available_at_s": 2.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 2.0,
+      "value": 295.078
+    },
+    {
+      "aperture_end_s": 2.0,
+      "aperture_start_s": 2.0,
+      "available_at_s": 2.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 2.0,
+      "value": 294.078
+    },
+    {
+      "aperture_end_s": 2.0,
+      "aperture_start_s": 2.0,
+      "available_at_s": 2.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 2.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 2.0,
+      "aperture_start_s": 2.0,
+      "available_at_s": 2.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 2.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 2.0,
+      "aperture_start_s": 2.0,
+      "available_at_s": 2.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 2.0,
+      "value": 0.0
+    },
+    {
+      "aperture_end_s": 3.0,
+      "aperture_start_s": 3.0,
+      "available_at_s": 3.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 3.0,
+      "value": 295.042
+    },
+    {
+      "aperture_end_s": 3.0,
+      "aperture_start_s": 3.0,
+      "available_at_s": 3.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 3.0,
+      "value": 294.042
+    },
+    {
+      "aperture_end_s": 3.0,
+      "aperture_start_s": 3.0,
+      "available_at_s": 3.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 3.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 3.0,
+      "aperture_start_s": 3.0,
+      "available_at_s": 3.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 3.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 3.0,
+      "aperture_start_s": 3.0,
+      "available_at_s": 3.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 3.0,
+      "value": 0.0
+    },
+    {
+      "aperture_end_s": 4.0,
+      "aperture_start_s": 4.0,
+      "available_at_s": 4.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 4.0,
+      "value": 295.006
+    },
+    {
+      "aperture_end_s": 4.0,
+      "aperture_start_s": 4.0,
+      "available_at_s": 4.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 4.0,
+      "value": 294.006
+    },
+    {
+      "aperture_end_s": 4.0,
+      "aperture_start_s": 4.0,
+      "available_at_s": 4.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 4.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 4.0,
+      "aperture_start_s": 4.0,
+      "available_at_s": 4.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 4.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 4.0,
+      "aperture_start_s": 4.0,
+      "available_at_s": 4.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 4.0,
+      "value": 0.0
+    },
+    {
+      "aperture_end_s": 5.0,
+      "aperture_start_s": 5.0,
+      "available_at_s": 5.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 5.0,
+      "value": 294.96999999999997
+    },
+    {
+      "aperture_end_s": 5.0,
+      "aperture_start_s": 5.0,
+      "available_at_s": 5.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 5.0,
+      "value": 293.96999999999997
+    },
+    {
+      "aperture_end_s": 5.0,
+      "aperture_start_s": 5.0,
+      "available_at_s": 5.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 5.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 5.0,
+      "aperture_start_s": 5.0,
+      "available_at_s": 5.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 5.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 5.0,
+      "aperture_start_s": 5.0,
+      "available_at_s": 5.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 5.0,
+      "value": 0.0
+    },
+    {
+      "aperture_end_s": 6.0,
+      "aperture_start_s": 6.0,
+      "available_at_s": 6.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 6.0,
+      "value": 294.93399999999997
+    },
+    {
+      "aperture_end_s": 6.0,
+      "aperture_start_s": 6.0,
+      "available_at_s": 6.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 6.0,
+      "value": 293.93399999999997
+    },
+    {
+      "aperture_end_s": 6.0,
+      "aperture_start_s": 6.0,
+      "available_at_s": 6.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 6.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 6.0,
+      "aperture_start_s": 6.0,
+      "available_at_s": 6.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 6.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 6.0,
+      "aperture_start_s": 6.0,
+      "available_at_s": 6.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 6.0,
+      "value": 0.0
+    },
+    {
+      "aperture_end_s": 7.0,
+      "aperture_start_s": 7.0,
+      "available_at_s": 7.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 7.0,
+      "value": 294.89799999999997
+    },
+    {
+      "aperture_end_s": 7.0,
+      "aperture_start_s": 7.0,
+      "available_at_s": 7.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 7.0,
+      "value": 293.89799999999997
+    },
+    {
+      "aperture_end_s": 7.0,
+      "aperture_start_s": 7.0,
+      "available_at_s": 7.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 7.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 7.0,
+      "aperture_start_s": 7.0,
+      "available_at_s": 7.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 7.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 7.0,
+      "aperture_start_s": 7.0,
+      "available_at_s": 7.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 7.0,
+      "value": 0.0
+    },
+    {
+      "aperture_end_s": 8.0,
+      "aperture_start_s": 8.0,
+      "available_at_s": 8.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 8.0,
+      "value": 294.86199999999997
+    },
+    {
+      "aperture_end_s": 8.0,
+      "aperture_start_s": 8.0,
+      "available_at_s": 8.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 8.0,
+      "value": 293.86199999999997
+    },
+    {
+      "aperture_end_s": 8.0,
+      "aperture_start_s": 8.0,
+      "available_at_s": 8.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 8.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 8.0,
+      "aperture_start_s": 8.0,
+      "available_at_s": 8.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 8.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 8.0,
+      "aperture_start_s": 8.0,
+      "available_at_s": 8.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 8.0,
+      "value": 0.0
+    },
+    {
+      "aperture_end_s": 9.0,
+      "aperture_start_s": 9.0,
+      "available_at_s": 9.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 9.0,
+      "value": 294.82599999999996
+    },
+    {
+      "aperture_end_s": 9.0,
+      "aperture_start_s": 9.0,
+      "available_at_s": 9.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 9.0,
+      "value": 293.82599999999996
+    },
+    {
+      "aperture_end_s": 9.0,
+      "aperture_start_s": 9.0,
+      "available_at_s": 9.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 9.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 9.0,
+      "aperture_start_s": 9.0,
+      "available_at_s": 9.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 9.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 9.0,
+      "aperture_start_s": 9.0,
+      "available_at_s": 9.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 9.0,
+      "value": 0.0
+    },
+    {
+      "aperture_end_s": 10.0,
+      "aperture_start_s": 10.0,
+      "available_at_s": 10.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 10.0,
+      "value": 294.78999999999996
+    },
+    {
+      "aperture_end_s": 10.0,
+      "aperture_start_s": 10.0,
+      "available_at_s": 10.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 10.0,
+      "value": 293.78999999999996
+    },
+    {
+      "aperture_end_s": 10.0,
+      "aperture_start_s": 10.0,
+      "available_at_s": 10.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 10.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 10.0,
+      "aperture_start_s": 10.0,
+      "available_at_s": 10.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 10.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 10.0,
+      "aperture_start_s": 10.0,
+      "available_at_s": 10.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 10.0,
+      "value": 0.0
+    },
+    {
+      "aperture_end_s": 11.0,
+      "aperture_start_s": 11.0,
+      "available_at_s": 11.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 11.0,
+      "value": 294.75399999999996
+    },
+    {
+      "aperture_end_s": 11.0,
+      "aperture_start_s": 11.0,
+      "available_at_s": 11.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 11.0,
+      "value": 293.75399999999996
+    },
+    {
+      "aperture_end_s": 11.0,
+      "aperture_start_s": 11.0,
+      "available_at_s": 11.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 11.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 11.0,
+      "aperture_start_s": 11.0,
+      "available_at_s": 11.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 11.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 11.0,
+      "aperture_start_s": 11.0,
+      "available_at_s": 11.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 11.0,
+      "value": 0.0
+    },
+    {
+      "aperture_end_s": 12.0,
+      "aperture_start_s": 12.0,
+      "available_at_s": 12.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 12.0,
+      "value": 294.71799999999996
+    },
+    {
+      "aperture_end_s": 12.0,
+      "aperture_start_s": 12.0,
+      "available_at_s": 12.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 12.0,
+      "value": 293.71799999999996
+    },
+    {
+      "aperture_end_s": 12.0,
+      "aperture_start_s": 12.0,
+      "available_at_s": 12.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 12.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 12.0,
+      "aperture_start_s": 12.0,
+      "available_at_s": 12.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 12.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 12.0,
+      "aperture_start_s": 12.0,
+      "available_at_s": 12.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 12.0,
+      "value": 0.0
+    },
+    {
+      "aperture_end_s": 13.0,
+      "aperture_start_s": 13.0,
+      "available_at_s": 13.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 13.0,
+      "value": 294.68199999999996
+    },
+    {
+      "aperture_end_s": 13.0,
+      "aperture_start_s": 13.0,
+      "available_at_s": 13.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 13.0,
+      "value": 293.68199999999996
+    },
+    {
+      "aperture_end_s": 13.0,
+      "aperture_start_s": 13.0,
+      "available_at_s": 13.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 13.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 13.0,
+      "aperture_start_s": 13.0,
+      "available_at_s": 13.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 13.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 13.0,
+      "aperture_start_s": 13.0,
+      "available_at_s": 13.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 13.0,
+      "value": 0.0
+    },
+    {
+      "aperture_end_s": 14.0,
+      "aperture_start_s": 14.0,
+      "available_at_s": 14.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 14.0,
+      "value": 294.64599999999996
+    },
+    {
+      "aperture_end_s": 14.0,
+      "aperture_start_s": 14.0,
+      "available_at_s": 14.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 14.0,
+      "value": 293.64599999999996
+    },
+    {
+      "aperture_end_s": 14.0,
+      "aperture_start_s": 14.0,
+      "available_at_s": 14.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 14.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 14.0,
+      "aperture_start_s": 14.0,
+      "available_at_s": 14.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 14.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 14.0,
+      "aperture_start_s": 14.0,
+      "available_at_s": 14.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 14.0,
+      "value": 0.0
+    },
+    {
+      "aperture_end_s": 15.0,
+      "aperture_start_s": 15.0,
+      "available_at_s": 15.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 15.0,
+      "value": 294.60999999999996
+    },
+    {
+      "aperture_end_s": 15.0,
+      "aperture_start_s": 15.0,
+      "available_at_s": 15.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 15.0,
+      "value": 293.60999999999996
+    },
+    {
+      "aperture_end_s": 15.0,
+      "aperture_start_s": 15.0,
+      "available_at_s": 15.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 15.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 15.0,
+      "aperture_start_s": 15.0,
+      "available_at_s": 15.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 15.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 15.0,
+      "aperture_start_s": 15.0,
+      "available_at_s": 15.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 15.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 16.0,
+      "aperture_start_s": 16.0,
+      "available_at_s": 16.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 16.0,
+      "value": 294.69399999999996
+    },
+    {
+      "aperture_end_s": 16.0,
+      "aperture_start_s": 16.0,
+      "available_at_s": 16.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 16.0,
+      "value": 293.69399999999996
+    },
+    {
+      "aperture_end_s": 16.0,
+      "aperture_start_s": 16.0,
+      "available_at_s": 16.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 16.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 16.0,
+      "aperture_start_s": 16.0,
+      "available_at_s": 16.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 16.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 16.0,
+      "aperture_start_s": 16.0,
+      "available_at_s": 16.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 16.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 17.0,
+      "aperture_start_s": 17.0,
+      "available_at_s": 17.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 17.0,
+      "value": 294.77799999999996
+    },
+    {
+      "aperture_end_s": 17.0,
+      "aperture_start_s": 17.0,
+      "available_at_s": 17.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 17.0,
+      "value": 293.77799999999996
+    },
+    {
+      "aperture_end_s": 17.0,
+      "aperture_start_s": 17.0,
+      "available_at_s": 17.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 17.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 17.0,
+      "aperture_start_s": 17.0,
+      "available_at_s": 17.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 17.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 17.0,
+      "aperture_start_s": 17.0,
+      "available_at_s": 17.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 17.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 18.0,
+      "aperture_start_s": 18.0,
+      "available_at_s": 18.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 18.0,
+      "value": 294.86199999999997
+    },
+    {
+      "aperture_end_s": 18.0,
+      "aperture_start_s": 18.0,
+      "available_at_s": 18.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 18.0,
+      "value": 293.86199999999997
+    },
+    {
+      "aperture_end_s": 18.0,
+      "aperture_start_s": 18.0,
+      "available_at_s": 18.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 18.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 18.0,
+      "aperture_start_s": 18.0,
+      "available_at_s": 18.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 18.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 18.0,
+      "aperture_start_s": 18.0,
+      "available_at_s": 18.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 18.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 19.0,
+      "aperture_start_s": 19.0,
+      "available_at_s": 19.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 19.0,
+      "value": 294.94599999999997
+    },
+    {
+      "aperture_end_s": 19.0,
+      "aperture_start_s": 19.0,
+      "available_at_s": 19.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 19.0,
+      "value": 293.94599999999997
+    },
+    {
+      "aperture_end_s": 19.0,
+      "aperture_start_s": 19.0,
+      "available_at_s": 19.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 19.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 19.0,
+      "aperture_start_s": 19.0,
+      "available_at_s": 19.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 19.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 19.0,
+      "aperture_start_s": 19.0,
+      "available_at_s": 19.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 19.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 20.0,
+      "aperture_start_s": 20.0,
+      "available_at_s": 20.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 20.0,
+      "value": 295.03
+    },
+    {
+      "aperture_end_s": 20.0,
+      "aperture_start_s": 20.0,
+      "available_at_s": 20.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 20.0,
+      "value": 294.03
+    },
+    {
+      "aperture_end_s": 20.0,
+      "aperture_start_s": 20.0,
+      "available_at_s": 20.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 20.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 20.0,
+      "aperture_start_s": 20.0,
+      "available_at_s": 20.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 20.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 20.0,
+      "aperture_start_s": 20.0,
+      "available_at_s": 20.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 20.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 21.0,
+      "aperture_start_s": 21.0,
+      "available_at_s": 21.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 21.0,
+      "value": 295.114
+    },
+    {
+      "aperture_end_s": 21.0,
+      "aperture_start_s": 21.0,
+      "available_at_s": 21.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 21.0,
+      "value": 294.114
+    },
+    {
+      "aperture_end_s": 21.0,
+      "aperture_start_s": 21.0,
+      "available_at_s": 21.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 21.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 21.0,
+      "aperture_start_s": 21.0,
+      "available_at_s": 21.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 21.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 21.0,
+      "aperture_start_s": 21.0,
+      "available_at_s": 21.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 21.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 22.0,
+      "aperture_start_s": 22.0,
+      "available_at_s": 22.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 22.0,
+      "value": 295.198
+    },
+    {
+      "aperture_end_s": 22.0,
+      "aperture_start_s": 22.0,
+      "available_at_s": 22.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 22.0,
+      "value": 294.198
+    },
+    {
+      "aperture_end_s": 22.0,
+      "aperture_start_s": 22.0,
+      "available_at_s": 22.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 22.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 22.0,
+      "aperture_start_s": 22.0,
+      "available_at_s": 22.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 22.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 22.0,
+      "aperture_start_s": 22.0,
+      "available_at_s": 22.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 22.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 23.0,
+      "aperture_start_s": 23.0,
+      "available_at_s": 23.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 23.0,
+      "value": 295.282
+    },
+    {
+      "aperture_end_s": 23.0,
+      "aperture_start_s": 23.0,
+      "available_at_s": 23.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 23.0,
+      "value": 294.282
+    },
+    {
+      "aperture_end_s": 23.0,
+      "aperture_start_s": 23.0,
+      "available_at_s": 23.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 23.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 23.0,
+      "aperture_start_s": 23.0,
+      "available_at_s": 23.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 23.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 23.0,
+      "aperture_start_s": 23.0,
+      "available_at_s": 23.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 23.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 24.0,
+      "aperture_start_s": 24.0,
+      "available_at_s": 24.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 24.0,
+      "value": 295.36599999999993
+    },
+    {
+      "aperture_end_s": 24.0,
+      "aperture_start_s": 24.0,
+      "available_at_s": 24.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 24.0,
+      "value": 294.36599999999993
+    },
+    {
+      "aperture_end_s": 24.0,
+      "aperture_start_s": 24.0,
+      "available_at_s": 24.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 24.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 24.0,
+      "aperture_start_s": 24.0,
+      "available_at_s": 24.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 24.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 24.0,
+      "aperture_start_s": 24.0,
+      "available_at_s": 24.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 24.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 25.0,
+      "aperture_start_s": 25.0,
+      "available_at_s": 25.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 25.0,
+      "value": 295.44999999999993
+    },
+    {
+      "aperture_end_s": 25.0,
+      "aperture_start_s": 25.0,
+      "available_at_s": 25.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 25.0,
+      "value": 294.44999999999993
+    },
+    {
+      "aperture_end_s": 25.0,
+      "aperture_start_s": 25.0,
+      "available_at_s": 25.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 25.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 25.0,
+      "aperture_start_s": 25.0,
+      "available_at_s": 25.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 25.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 25.0,
+      "aperture_start_s": 25.0,
+      "available_at_s": 25.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 25.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 26.0,
+      "aperture_start_s": 26.0,
+      "available_at_s": 26.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 26.0,
+      "value": 295.53399999999993
+    },
+    {
+      "aperture_end_s": 26.0,
+      "aperture_start_s": 26.0,
+      "available_at_s": 26.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 26.0,
+      "value": 294.53399999999993
+    },
+    {
+      "aperture_end_s": 26.0,
+      "aperture_start_s": 26.0,
+      "available_at_s": 26.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 26.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 26.0,
+      "aperture_start_s": 26.0,
+      "available_at_s": 26.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 26.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 26.0,
+      "aperture_start_s": 26.0,
+      "available_at_s": 26.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 26.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 27.0,
+      "aperture_start_s": 27.0,
+      "available_at_s": 27.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 27.0,
+      "value": 295.61799999999994
+    },
+    {
+      "aperture_end_s": 27.0,
+      "aperture_start_s": 27.0,
+      "available_at_s": 27.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 27.0,
+      "value": 294.61799999999994
+    },
+    {
+      "aperture_end_s": 27.0,
+      "aperture_start_s": 27.0,
+      "available_at_s": 27.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 27.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 27.0,
+      "aperture_start_s": 27.0,
+      "available_at_s": 27.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 27.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 27.0,
+      "aperture_start_s": 27.0,
+      "available_at_s": 27.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 27.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 28.0,
+      "aperture_start_s": 28.0,
+      "available_at_s": 28.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 28.0,
+      "value": 295.70199999999994
+    },
+    {
+      "aperture_end_s": 28.0,
+      "aperture_start_s": 28.0,
+      "available_at_s": 28.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 28.0,
+      "value": 294.70199999999994
+    },
+    {
+      "aperture_end_s": 28.0,
+      "aperture_start_s": 28.0,
+      "available_at_s": 28.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 28.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 28.0,
+      "aperture_start_s": 28.0,
+      "available_at_s": 28.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 28.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 28.0,
+      "aperture_start_s": 28.0,
+      "available_at_s": 28.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 28.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 29.0,
+      "aperture_start_s": 29.0,
+      "available_at_s": 29.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 29.0,
+      "value": 295.78599999999994
+    },
+    {
+      "aperture_end_s": 29.0,
+      "aperture_start_s": 29.0,
+      "available_at_s": 29.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 29.0,
+      "value": 294.78599999999994
+    },
+    {
+      "aperture_end_s": 29.0,
+      "aperture_start_s": 29.0,
+      "available_at_s": 29.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 29.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 29.0,
+      "aperture_start_s": 29.0,
+      "available_at_s": 29.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 29.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 29.0,
+      "aperture_start_s": 29.0,
+      "available_at_s": 29.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 29.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 30.0,
+      "aperture_start_s": 30.0,
+      "available_at_s": 30.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 30.0,
+      "value": 295.86999999999995
+    },
+    {
+      "aperture_end_s": 30.0,
+      "aperture_start_s": 30.0,
+      "available_at_s": 30.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 30.0,
+      "value": 294.86999999999995
+    },
+    {
+      "aperture_end_s": 30.0,
+      "aperture_start_s": 30.0,
+      "available_at_s": 30.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 30.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 30.0,
+      "aperture_start_s": 30.0,
+      "available_at_s": 30.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 30.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 30.0,
+      "aperture_start_s": 30.0,
+      "available_at_s": 30.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 30.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 31.0,
+      "aperture_start_s": 31.0,
+      "available_at_s": 31.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 31.0,
+      "value": 295.95399999999995
+    },
+    {
+      "aperture_end_s": 31.0,
+      "aperture_start_s": 31.0,
+      "available_at_s": 31.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 31.0,
+      "value": 294.95399999999995
+    },
+    {
+      "aperture_end_s": 31.0,
+      "aperture_start_s": 31.0,
+      "available_at_s": 31.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 31.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 31.0,
+      "aperture_start_s": 31.0,
+      "available_at_s": 31.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 31.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 31.0,
+      "aperture_start_s": 31.0,
+      "available_at_s": 31.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 31.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 32.0,
+      "aperture_start_s": 32.0,
+      "available_at_s": 32.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 32.0,
+      "value": 296.03799999999995
+    },
+    {
+      "aperture_end_s": 32.0,
+      "aperture_start_s": 32.0,
+      "available_at_s": 32.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 32.0,
+      "value": 295.03799999999995
+    },
+    {
+      "aperture_end_s": 32.0,
+      "aperture_start_s": 32.0,
+      "available_at_s": 32.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 32.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 32.0,
+      "aperture_start_s": 32.0,
+      "available_at_s": 32.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 32.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 32.0,
+      "aperture_start_s": 32.0,
+      "available_at_s": 32.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 32.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 33.0,
+      "aperture_start_s": 33.0,
+      "available_at_s": 33.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 33.0,
+      "value": 296.12199999999996
+    },
+    {
+      "aperture_end_s": 33.0,
+      "aperture_start_s": 33.0,
+      "available_at_s": 33.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 33.0,
+      "value": 295.12199999999996
+    },
+    {
+      "aperture_end_s": 33.0,
+      "aperture_start_s": 33.0,
+      "available_at_s": 33.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 33.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 33.0,
+      "aperture_start_s": 33.0,
+      "available_at_s": 33.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 33.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 33.0,
+      "aperture_start_s": 33.0,
+      "available_at_s": 33.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 33.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 34.0,
+      "aperture_start_s": 34.0,
+      "available_at_s": 34.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 34.0,
+      "value": 296.20599999999996
+    },
+    {
+      "aperture_end_s": 34.0,
+      "aperture_start_s": 34.0,
+      "available_at_s": 34.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 34.0,
+      "value": 295.20599999999996
+    },
+    {
+      "aperture_end_s": 34.0,
+      "aperture_start_s": 34.0,
+      "available_at_s": 34.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 34.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 34.0,
+      "aperture_start_s": 34.0,
+      "available_at_s": 34.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 34.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 34.0,
+      "aperture_start_s": 34.0,
+      "available_at_s": 34.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 34.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 35.0,
+      "aperture_start_s": 35.0,
+      "available_at_s": 35.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 35.0,
+      "value": 296.28999999999996
+    },
+    {
+      "aperture_end_s": 35.0,
+      "aperture_start_s": 35.0,
+      "available_at_s": 35.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 35.0,
+      "value": 295.28999999999996
+    },
+    {
+      "aperture_end_s": 35.0,
+      "aperture_start_s": 35.0,
+      "available_at_s": 35.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 35.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 35.0,
+      "aperture_start_s": 35.0,
+      "available_at_s": 35.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 35.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 35.0,
+      "aperture_start_s": 35.0,
+      "available_at_s": 35.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 35.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 36.0,
+      "aperture_start_s": 36.0,
+      "available_at_s": 36.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 36.0,
+      "value": 296.37399999999997
+    },
+    {
+      "aperture_end_s": 36.0,
+      "aperture_start_s": 36.0,
+      "available_at_s": 36.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 36.0,
+      "value": 295.37399999999997
+    },
+    {
+      "aperture_end_s": 36.0,
+      "aperture_start_s": 36.0,
+      "available_at_s": 36.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 36.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 36.0,
+      "aperture_start_s": 36.0,
+      "available_at_s": 36.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 36.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 36.0,
+      "aperture_start_s": 36.0,
+      "available_at_s": 36.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 36.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 37.0,
+      "aperture_start_s": 37.0,
+      "available_at_s": 37.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 37.0,
+      "value": 296.45799999999997
+    },
+    {
+      "aperture_end_s": 37.0,
+      "aperture_start_s": 37.0,
+      "available_at_s": 37.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 37.0,
+      "value": 295.45799999999997
+    },
+    {
+      "aperture_end_s": 37.0,
+      "aperture_start_s": 37.0,
+      "available_at_s": 37.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 37.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 37.0,
+      "aperture_start_s": 37.0,
+      "available_at_s": 37.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 37.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 37.0,
+      "aperture_start_s": 37.0,
+      "available_at_s": 37.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 37.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 38.0,
+      "aperture_start_s": 38.0,
+      "available_at_s": 38.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 38.0,
+      "value": 296.542
+    },
+    {
+      "aperture_end_s": 38.0,
+      "aperture_start_s": 38.0,
+      "available_at_s": 38.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 38.0,
+      "value": 295.542
+    },
+    {
+      "aperture_end_s": 38.0,
+      "aperture_start_s": 38.0,
+      "available_at_s": 38.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 38.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 38.0,
+      "aperture_start_s": 38.0,
+      "available_at_s": 38.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 38.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 38.0,
+      "aperture_start_s": 38.0,
+      "available_at_s": 38.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 38.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 39.0,
+      "aperture_start_s": 39.0,
+      "available_at_s": 39.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 39.0,
+      "value": 296.626
+    },
+    {
+      "aperture_end_s": 39.0,
+      "aperture_start_s": 39.0,
+      "available_at_s": 39.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 39.0,
+      "value": 295.626
+    },
+    {
+      "aperture_end_s": 39.0,
+      "aperture_start_s": 39.0,
+      "available_at_s": 39.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 39.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 39.0,
+      "aperture_start_s": 39.0,
+      "available_at_s": 39.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 39.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 39.0,
+      "aperture_start_s": 39.0,
+      "available_at_s": 39.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 39.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": 40.0,
+      "aperture_start_s": 40.0,
+      "available_at_s": 40.0,
+      "channel": "Tf",
+      "quality": "good",
+      "t_s": 40.0,
+      "value": 296.71
+    },
+    {
+      "aperture_end_s": 40.0,
+      "aperture_start_s": 40.0,
+      "available_at_s": 40.0,
+      "channel": "T2",
+      "quality": "good",
+      "t_s": 40.0,
+      "value": 295.71
+    },
+    {
+      "aperture_end_s": 40.0,
+      "aperture_start_s": 40.0,
+      "available_at_s": 40.0,
+      "channel": "T1",
+      "quality": "good",
+      "t_s": 40.0,
+      "value": 323.15
+    },
+    {
+      "aperture_end_s": 40.0,
+      "aperture_start_s": 40.0,
+      "available_at_s": 40.0,
+      "channel": "screen",
+      "quality": "good",
+      "t_s": 40.0,
+      "value": 350.15
+    },
+    {
+      "aperture_end_s": 40.0,
+      "aperture_start_s": 40.0,
+      "available_at_s": 40.0,
+      "channel": "U_sense",
+      "quality": "good",
+      "t_s": 40.0,
+      "value": 3.0
+    },
+    {
+      "aperture_end_s": -1.0,
+      "aperture_start_s": -1.0,
+      "available_at_s": -1.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": -1.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 0.0,
+      "aperture_start_s": 0.0,
+      "available_at_s": 0.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 0.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 1.0,
+      "aperture_start_s": 1.0,
+      "available_at_s": 1.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 1.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 2.0,
+      "aperture_start_s": 2.0,
+      "available_at_s": 2.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 2.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 3.0,
+      "aperture_start_s": 3.0,
+      "available_at_s": 3.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 3.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 4.0,
+      "aperture_start_s": 4.0,
+      "available_at_s": 4.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 4.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 5.0,
+      "aperture_start_s": 5.0,
+      "available_at_s": 5.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 5.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 6.0,
+      "aperture_start_s": 6.0,
+      "available_at_s": 6.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 6.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 7.0,
+      "aperture_start_s": 7.0,
+      "available_at_s": 7.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 7.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 8.0,
+      "aperture_start_s": 8.0,
+      "available_at_s": 8.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 8.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 9.0,
+      "aperture_start_s": 9.0,
+      "available_at_s": 9.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 9.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 10.0,
+      "aperture_start_s": 10.0,
+      "available_at_s": 10.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 10.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 11.0,
+      "aperture_start_s": 11.0,
+      "available_at_s": 11.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 11.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 12.0,
+      "aperture_start_s": 12.0,
+      "available_at_s": 12.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 12.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 13.0,
+      "aperture_start_s": 13.0,
+      "available_at_s": 13.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 13.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 14.0,
+      "aperture_start_s": 14.0,
+      "available_at_s": 14.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 14.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 15.0,
+      "aperture_start_s": 15.0,
+      "available_at_s": 15.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 15.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 16.0,
+      "aperture_start_s": 16.0,
+      "available_at_s": 16.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 16.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 17.0,
+      "aperture_start_s": 17.0,
+      "available_at_s": 17.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 17.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 18.0,
+      "aperture_start_s": 18.0,
+      "available_at_s": 18.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 18.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 19.0,
+      "aperture_start_s": 19.0,
+      "available_at_s": 19.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 19.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 20.0,
+      "aperture_start_s": 20.0,
+      "available_at_s": 20.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 20.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 21.0,
+      "aperture_start_s": 21.0,
+      "available_at_s": 21.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 21.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 22.0,
+      "aperture_start_s": 22.0,
+      "available_at_s": 22.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 22.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 23.0,
+      "aperture_start_s": 23.0,
+      "available_at_s": 23.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 23.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 24.0,
+      "aperture_start_s": 24.0,
+      "available_at_s": 24.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 24.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 25.0,
+      "aperture_start_s": 25.0,
+      "available_at_s": 25.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 25.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 26.0,
+      "aperture_start_s": 26.0,
+      "available_at_s": 26.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 26.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 27.0,
+      "aperture_start_s": 27.0,
+      "available_at_s": 27.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 27.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 28.0,
+      "aperture_start_s": 28.0,
+      "available_at_s": 28.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 28.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 29.0,
+      "aperture_start_s": 29.0,
+      "available_at_s": 29.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 29.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 30.0,
+      "aperture_start_s": 30.0,
+      "available_at_s": 30.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 30.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 31.0,
+      "aperture_start_s": 31.0,
+      "available_at_s": 31.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 31.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 32.0,
+      "aperture_start_s": 32.0,
+      "available_at_s": 32.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 32.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 33.0,
+      "aperture_start_s": 33.0,
+      "available_at_s": 33.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 33.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 34.0,
+      "aperture_start_s": 34.0,
+      "available_at_s": 34.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 34.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 35.0,
+      "aperture_start_s": 35.0,
+      "available_at_s": 35.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 35.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 36.0,
+      "aperture_start_s": 36.0,
+      "available_at_s": 36.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 36.0,
+      "value": 0.5
+    },
+    {
+      "aperture_end_s": 37.0,
+      "aperture_start_s": 37.0,
+      "available_at_s": 37.0,
+      "channel": "I_sense",
+      "quality": "good",
+      "t_s": 37.0,
+      "value": 0.5
+    }
+  ],
+  "run_id": "bench-synthetic-001",
+  "schema_version": 1,
+  "snapshot": {
+    "assembly": "synthetic object -> stage2 boundary",
+    "calibration": {
+      "aperture": "point",
+      "note": "point samples; finite-aperture reconstruction is not exercised"
+    },
+    "clock": {
+      "epoch": "synthetic monotonic",
+      "monotonic": true,
+      "unit": "s"
+    },
+    "scheme": "closed-form piecewise-linear",
+    "software": "tools/contact_flow/examples.py v1"
+  }
+}

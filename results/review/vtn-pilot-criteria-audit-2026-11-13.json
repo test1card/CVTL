@@ -1,0 +1,143 @@
+{
+  "scope": "Apply only the pilot's stated accuracy/map/cell gates to archived 12 s windows.\n\nOutput JSON: per mass and temperature zone, window counts and unique-cell counts;\nnear 6 K, Q2, scenario radius, acceptance tolerance and radiative radius, all in W.\nThis is NOT the pilot: ideal archived energy, no new controllers, no causal window\nsearch, no instrument noise, no new simulations and no 150-minute censoring.\n",
+  "masses": {
+    "1": {
+      "50-30": {
+        "archived_window_count": 11,
+        "original_map_window_count": 9,
+        "passing_scenario_radius_count_ignoring_map_and_cell": 0,
+        "passing_all_three_gates_count": 0,
+        "unique_cells_all_three_gates": 0,
+        "total_zone_cells": 10
+      },
+      "30-20": {
+        "archived_window_count": 7,
+        "original_map_window_count": 0,
+        "passing_scenario_radius_count_ignoring_map_and_cell": 0,
+        "passing_all_three_gates_count": 0,
+        "unique_cells_all_three_gates": 0,
+        "total_zone_cells": 5
+      },
+      "20-10": {
+        "archived_window_count": 17,
+        "original_map_window_count": 9,
+        "passing_scenario_radius_count_ignoring_map_and_cell": 0,
+        "passing_all_three_gates_count": 0,
+        "unique_cells_all_three_gates": 0,
+        "total_zone_cells": 10
+      },
+      "10-6": {
+        "archived_window_count": 14,
+        "original_map_window_count": 14,
+        "passing_scenario_radius_count_ignoring_map_and_cell": 0,
+        "passing_all_three_gates_count": 0,
+        "unique_cells_all_three_gates": 0,
+        "total_zone_cells": 8
+      },
+      "near_6_k": {
+        "mean_t2_k": 5.9597078090458595,
+        "q2_w": 3.6383826688438554,
+        "scenario_radius_w": 0.5457428844611516,
+        "pilot_accuracy_tolerance_w": 0.2,
+        "radiation_radius_w": 0.1997956115152407,
+        "heater_radius_w": 1.691454184765462e-05,
+        "stage2_storage_radius_w": 0.3431916746230472
+      }
+    },
+    "10": {
+      "50-30": {
+        "archived_window_count": 47,
+        "original_map_window_count": 47,
+        "passing_scenario_radius_count_ignoring_map_and_cell": 47,
+        "passing_all_three_gates_count": 38,
+        "unique_cells_all_three_gates": 10,
+        "total_zone_cells": 10
+      },
+      "30-20": {
+        "archived_window_count": 13,
+        "original_map_window_count": 0,
+        "passing_scenario_radius_count_ignoring_map_and_cell": 2,
+        "passing_all_three_gates_count": 0,
+        "unique_cells_all_three_gates": 0,
+        "total_zone_cells": 5
+      },
+      "20-10": {
+        "archived_window_count": 19,
+        "original_map_window_count": 15,
+        "passing_scenario_radius_count_ignoring_map_and_cell": 0,
+        "passing_all_three_gates_count": 0,
+        "unique_cells_all_three_gates": 0,
+        "total_zone_cells": 10
+      },
+      "10-6": {
+        "archived_window_count": 14,
+        "original_map_window_count": 14,
+        "passing_scenario_radius_count_ignoring_map_and_cell": 0,
+        "passing_all_three_gates_count": 0,
+        "unique_cells_all_three_gates": 0,
+        "total_zone_cells": 8
+      },
+      "near_6_k": {
+        "mean_t2_k": 5.9981641368512975,
+        "q2_w": 3.679121640042825,
+        "scenario_radius_w": 0.5469606981584545,
+        "pilot_accuracy_tolerance_w": 0.2,
+        "radiation_radius_w": 0.19979561070399313,
+        "heater_radius_w": 0.00017242662094455835,
+        "stage2_storage_radius_w": 0.34414971024737684
+      }
+    },
+    "100": {
+      "50-30": {
+        "archived_window_count": 402,
+        "original_map_window_count": 402,
+        "passing_scenario_radius_count_ignoring_map_and_cell": 402,
+        "passing_all_three_gates_count": 393,
+        "unique_cells_all_three_gates": 10,
+        "total_zone_cells": 10
+      },
+      "30-20": {
+        "archived_window_count": 79,
+        "original_map_window_count": 79,
+        "passing_scenario_radius_count_ignoring_map_and_cell": 79,
+        "passing_all_three_gates_count": 75,
+        "unique_cells_all_three_gates": 5,
+        "total_zone_cells": 5
+      },
+      "20-10": {
+        "archived_window_count": 41,
+        "original_map_window_count": 41,
+        "passing_scenario_radius_count_ignoring_map_and_cell": 16,
+        "passing_all_three_gates_count": 13,
+        "unique_cells_all_three_gates": 4,
+        "total_zone_cells": 10
+      },
+      "10-6": {
+        "archived_window_count": 17,
+        "original_map_window_count": 17,
+        "passing_scenario_radius_count_ignoring_map_and_cell": 0,
+        "passing_all_three_gates_count": 0,
+        "unique_cells_all_three_gates": 0,
+        "total_zone_cells": 8
+      },
+      "near_6_k": {
+        "mean_t2_k": 5.9891095325571895,
+        "q2_w": 3.6578553544154424,
+        "scenario_radius_w": 0.5178970173451942,
+        "pilot_accuracy_tolerance_w": 0.2,
+        "radiation_radius_w": 0.19979561090007414,
+        "heater_radius_w": 0.0016324287129100413,
+        "stage2_storage_radius_w": 0.31284773081682127
+      }
+    }
+  },
+  "inputs_sha256": {
+    "1-ideal-estimate.csv": "0abc795b05206477a92244837debd65fc1287b1e217853300557508b5d111f08",
+    "1-ideal-trace.csv": "3e7e341859c604e67f87feeffe486ef656ce11354acb3e5d8228d0ef06ed5cd5",
+    "10-ideal-estimate.csv": "6a7bc010ec39c8c0ca22e7f6c90ea0731f97baee23b913c2f6d28843b1ebbf7f",
+    "10-ideal-trace.csv": "1f41826444fa966ab8e1cff326787814b55d782c39389c520288ae47c3c3814e",
+    "100-ideal-estimate.csv": "d0fc62865ab3ed634db67f386c7f436232af724eff82b233649c4e116591782a",
+    "100-ideal-trace.csv": "e0cf0ee6e45f02912160026b16f6f0068ca41693688bc0dac1d7e52c4ae72d77"
+  },
+  "script_sha256": "78b6d2694e90d3ebcd890ed21bf881a78d044ac1517cab66e2774c88235e3ca3"
+}

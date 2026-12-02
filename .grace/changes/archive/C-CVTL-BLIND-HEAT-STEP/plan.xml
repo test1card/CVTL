@@ -1,0 +1,59 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-BLIND-HEAT-STEP>
+    <IntentSummary>На базе f408f42 провести один воспроизводимый офлайн опыт со скрытой ступенью нагрева, используя схему коротких окон M8 и отдельную опорную запись.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>.grace/changes/archive/C-CVTL-VIRTUAL-EXPERIMENT-SERIES/plan.xml</Value><Value>data/materials/nist.csv</Value><Value>tools/virtual_experiment/analyze.py</Value><Value>M-CVTL-ANALYSIS</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/blind_heat_step/estimate.py</Value><Value>tools/virtual_experiment/blind_heat_step/generate.py</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/blind_heat_step/thermal.py</Value><Value>tools/virtual_experiment/blind_heat_step/generate.py</Value><Value>tools/virtual_experiment/blind_heat_step/estimate.py</Value><Value>tools/virtual_experiment/blind_heat_step/compare.py</Value><Value>tools/virtual_experiment/blind_heat_step/test_heat_step.py</Value><Value>tools/virtual_experiment/blind_heat_step/kde420_reference.csv</Value><Value>tools/virtual_experiment/blind_heat_step/README.md</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+      <MustPassCommand><Command budgetSeconds="4">cargo fmt --all -- --check</Command><Command budgetSeconds="58">cargo test --workspace --locked</Command></MustPassCommand>
+    </TargetAssertions>
+    <DurableScope>
+      <GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors>
+      <VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors>
+    </DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/blind_heat_step/thermal.py</File>
+      <File>tools/virtual_experiment/blind_heat_step/generate.py</File>
+      <File>tools/virtual_experiment/blind_heat_step/estimate.py</File>
+      <File>tools/virtual_experiment/blind_heat_step/compare.py</File>
+      <File>tools/virtual_experiment/blind_heat_step/test_heat_step.py</File>
+      <File>tools/virtual_experiment/blind_heat_step/kde420_reference.csv</File>
+      <File>tools/virtual_experiment/blind_heat_step/README.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001>
+        <Title>Аналитические тесты и слепой оцениватель</Title>
+        <DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Сначала тесты на известный знак баланса и нулевой или добавленный приток, фронт, выход за температурную опору, несовпадение первой ступени и недопустимые данные. Наблюдения имеют только time_s, stage1_k, stage2_k. Оцениватель импортирует температурную энтальпию и численные библиотеки. У него нет аргумента с эталоном, импорта генератора, амплитуды или времени воздействия. Оценка сохраняется до сравнения с отдельным манифестом SHA-256.</Criterion>
+          <Criterion>H(T) на основе строк OFHC RRR100 каталога NIST, положительные эффективные массы 2 и 1 кг для stage1 и stage2. Это известная калибровка test_only. На опорной записи формируются полные 12-секундные окна. Средний опорный нетто-отвод равен минус изменению H2 за окно, делённому на его длительность. Интерполировать опорные мощности и температуры первой ступени по T2 в центре окна на монотонном участке. В нагруженной записи оценивать 12-секундные окна с шагом 0,4 с по формуле средний опорный нетто-отвод плюс ΔH2/Δt. Интегрировать опорный отвод по фактическим узлам. Отбор по измеренной T2 в центре окна 90–115 К. Все точки окна должны иметь опору и отличие T1 от опорной не более 0,5 К. Выход и дубли температурных координат не экстраполировать, разрешена обработка дублированных координат путём усреднения только внутри монотонного участка.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest discover -s tools/virtual_experiment/blind_heat_step</Command></Verification>
+      </T-001>
+      <T-002>
+        <Title>Независимый виртуальный генератор и два прогона</Title>
+        <DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Внести точные 96 оцифрованных пар рис. 2 Chao et al., DOI 10.1016/j.applthermaleng.2024.122765, SHA-256 49f9b94cb5240de7ea2257ac40658ed4ef8e291f3cacd00305dd2c72ce63dff9. Использовать узлы 15–42 мин с допуском округления времени 0,001 мин. Вычесть 480 с из исходных времён и добавить точку 300/300 К при t=0. Участок t=0–420 с синтетический. Монотонно интерполировать каждую температуру по времени. Из изменения H на этой опорной траектории получить два скрытых нетто-отвода. К каждому добавить сценарную перекрёстную поправку g_i(T_i) умноженную на отклонение температуры соседней ступени от её опорного значения при той же температуре своего узла. g1 равен 0,08(T1/120) Вт/К, g2 равен −0,05(T2/100) Вт/К. Не считать поправки измеренной динамикой конкретной установки.</Criterion>
+          <Criterion>Интегрировать уравнения баланса двух энтальпий независимым адаптивным решателем, разрывая интегрирование точно на скрытых фронтах. Два прогона от 300/300 К до 2000 с. В опорном дополнительный нагрев нулевой. В нагруженном stage2 получает прямоугольную ступень 1,0 Вт от 1842,25 до 1890,25 с. Показания каждые 0,4 с, округление каждой температуры до 0,001 К. За пределами модели отказ. Повтор на более мелком шаге проверяет расхождение истинных температур до 0,01 К. Сохранить отдельные публичные наблюдения и приватный эталон. Никаких приборных задержек, аппаратных протоколов или изменений runtime в этой проверке.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/blind_heat_step/generate.py КАТАЛОГ</Command></Verification>
+      </T-002>
+      <T-003>
+        <Title>Оценка, раскрытие и один график</Title>
+        <DependsOn>T-002</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Запустить оценку в отдельном каталоге с копиями только двух файлов наблюдений, оценивателя, модуля энтальпии и разрешённой таблицы материалов. Зафиксировать SHA-256 результата до сравнения. При сравнении проверить хэш и аналитически усреднить скрытое воздействие на каждом точном интервале, включая частично перекрытые фронты. Показать один PNG с мгновенной заданной ступенью, средней заданной по окну, восстановленной и подписанной ошибкой восстановления относительно среднего эталона.</Criterion>
+          <Criterion>На окнах, полностью лежащих внутри ступени, минимум 60 допустимых оценок, максимальная абсолютная ошибка 0,10 Вт. В зоне от 24 с перед ступенью до 24 с после её конца допустимы минимум 95 процентов окон. На неперекрывающейся 12-секундной сетке, целиком покрывающей ступень с возможными нулевыми краями, ошибка суммарной энергии до 5 Дж. Сохранить также RMSE, смещение, ошибку на фронтах, максимальное несовпадение T1 и численную сходимость. По сохранённым несовпадениям T1 сравнить долю допустимых окон и ошибки при более строгих границах 0,05, 0,10 и 0,25 К, оставляя 0,50 К основным критерием. При недостижении критерия зафиксировать результат без изменения утверждённого допуска.</Criterion>
+          <Criterion>Документировать команды, источники, область применимости и невыполненные аппаратные проверки. Повторить старые проверки проекта, пройти GRACE target и свежий final. Независимой Astra передать точное дерево и фактические артефакты. Применение после её решения APPLY с PASS по простоте.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/blind_heat_step/estimate.py НАБЛЮДЕНИЯ ОЦЕНКА</Command><Command>python3 tools/virtual_experiment/blind_heat_step/compare.py ЭТАЛОН ОЦЕНКА</Command></Verification>
+      </T-003>
+    </ImplementationPlan>
+  </C-CVTL-BLIND-HEAT-STEP>
+</GraceChangePlan>

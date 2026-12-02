@@ -1,0 +1,144 @@
+{
+  "profile": "test_only",
+  "contact_area_m2": 0.004185386812745002,
+  "convergence": [
+    {
+      "step_fraction": 0.5,
+      "observation_grid": {
+        "step_s": 0.4,
+        "fine_step_s": 0.2,
+        "compared_until_s": 3440.8,
+        "temperature_error_k": 3.5774919666664573e-06,
+        "request_error_w": 8.480150705736378e-05,
+        "energy_error_j": 0.0005242906568128092,
+        "crossing_error_s": 6.873984784760978e-05,
+        "same_crossings": true,
+        "coarse_status": "stage2_target",
+        "fine_status": "stage2_target",
+        "passed": true
+      },
+      "halved_internal_limit": {
+        "step_s": 0.4,
+        "fine_step_s": 0.4,
+        "compared_until_s": 3440.8,
+        "temperature_error_k": 8.160845048621468e-07,
+        "request_error_w": 2.1501139656265877e-05,
+        "energy_error_j": 0.00013709055906474532,
+        "crossing_error_s": 6.678810677840374e-07,
+        "same_crossings": true,
+        "coarse_status": "stage2_target",
+        "fine_status": "stage2_target",
+        "passed": true
+      },
+      "passed": true
+    }
+  ],
+  "reserve": {
+    "status": "horizon",
+    "stop_detail": null,
+    "crossings_s": {
+      "200": 929.2710007547,
+      "150": 1433.0704998302456,
+      "100": 1921.9073688829899,
+      "80": 2101.647158239822,
+      "50": 2327.8629883784083,
+      "40": 2397.653254619743,
+      "30": 2467.0204361911647,
+      "20": 2588.9425185114724,
+      "15": 2709.420041546321,
+      "10": 2900.0716721054346,
+      "8": 3034.953099467565,
+      "6": 3376.0433965652546,
+      "5": null,
+      "4.5": null,
+      "4.2": null,
+      "4.0": null
+    },
+    "warm_duration_s": 261.07953013306405,
+    "last_stage2_k": 5.4678511694997916,
+    "last_time_s": 4500.0,
+    "peak_applied_w": 5.164138986101409,
+    "peak_request_w": 5.164138986101409,
+    "min_request_w": 0.0,
+    "limited_intervals": 0,
+    "heater_energy_j": 10788.692642749325,
+    "stop_event": null,
+    "temperature_end_k": {
+      "stage1": 53.30329556539264,
+      "stage2": 5.4678511694997916,
+      "fixture": 8.391247950279407,
+      "vtn": 294.4574841506105
+    },
+    "peak_request_time_s": 2455.6,
+    "peak_request_temperatures_k": {
+      "stage1": 89.3111870742148,
+      "stage2": 31.67347358058559,
+      "fixture": 37.6317541943991,
+      "vtn": 297.62594847032983
+    },
+    "first_limited_end_s": null,
+    "last_limited_end_s": null,
+    "sampled_peak_contact_w": 17.7203625151524,
+    "requested_energy_j": 10788.692642749325,
+    "energy_deficit_j": 0.0,
+    "sample_count": 11251
+  },
+  "apiezon": {
+    "status": "stage2_target",
+    "stop_detail": null,
+    "crossings_s": {
+      "200": 1012.6731793172414,
+      "150": 1574.2628292685265,
+      "100": 2114.918431660267,
+      "80": 2312.622148085496,
+      "50": 2561.887074010753,
+      "40": 2640.342104431453,
+      "30": 2716.8964671698923,
+      "20": 2842.7843786884296,
+      "15": 2944.4386046441127,
+      "10": 3079.7969755062945,
+      "8": 3156.8890545777817,
+      "6": 3266.0741827397296,
+      "5": 3346.5541926048572,
+      "4.5": 3400.684310123536,
+      "4.2": 3441.181228818336,
+      "4.0": null
+    },
+    "warm_duration_s": 280.8973046776764,
+    "last_stage2_k": 4.202559340689975,
+    "last_time_s": 3440.8,
+    "peak_applied_w": 6.0,
+    "peak_request_w": 230.5099002323218,
+    "min_request_w": 0.0,
+    "limited_intervals": 6609,
+    "heater_energy_j": 16843.788490340095,
+    "stop_event": {
+      "time_s": 3441.181228818336,
+      "temperature_k": {
+        "stage1": 59.39763336422809,
+        "stage2": 4.199999996688476,
+        "fixture": 4.206460842240291,
+        "vtn": 4.206984011859573
+      }
+    },
+    "temperature_end_k": {
+      "stage1": 59.4066373642239,
+      "stage2": 4.202559340689975,
+      "fixture": 4.2090411744909355,
+      "vtn": 4.209565826387965
+    },
+    "peak_request_time_s": 2681.2000000000003,
+    "peak_request_temperatures_k": {
+      "stage1": 78.41905997393913,
+      "stage2": 34.99434543823607,
+      "fixture": 47.40093354872916,
+      "vtn": 54.793645858712416
+    },
+    "first_limited_end_s": 152.0,
+    "last_limited_end_s": 2795.2000000000003,
+    "sampled_peak_contact_w": 19.573943429506475,
+    "requested_energy_j": 401684.5852583762,
+    "energy_deficit_j": 384840.7967680361,
+    "sample_count": 8603
+  }
+}

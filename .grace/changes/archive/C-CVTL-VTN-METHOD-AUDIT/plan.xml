@@ -1,0 +1,54 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-METHOD-AUDIT>
+    <IntentSummary>Переиспользовать утверждённые тепловые сценарии, данные Chao, контактный и оконный оцениватели. Добавить офлайн диагностики и уточнить единое объяснение ВТН.</IntentSummary>
+    <BaselineAssertions>
+      <MustExist><Value>.grace/changes/archive/C-CVTL-VTN-TEMPERATURE-BRIDGE/plan.xml</Value><Value>tools/virtual_experiment/coupled_cooldown/contact_split.py</Value><Value>docs/VTN_METHOD.md</Value><Value>M-CVTL-ANALYSIS</Value></MustExist>
+      <MustNotExist><Value>tools/virtual_experiment/coupled_cooldown/method_audit.py</Value><Value>tools/virtual_experiment/coupled_cooldown/method_audit_windows.py</Value><Value>tools/virtual_experiment/coupled_cooldown/method_profile_audit.py</Value></MustNotExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+    </BaselineAssertions>
+    <TargetAssertions>
+      <MustExist><Value>tools/virtual_experiment/coupled_cooldown/method_audit.py</Value><Value>tools/virtual_experiment/coupled_cooldown/method_audit_windows.py</Value><Value>tools/virtual_experiment/coupled_cooldown/method_profile_audit.py</Value><Value>tools/virtual_experiment/coupled_cooldown/test_method_audit.py</Value></MustExist>
+      <MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain>
+      <MustPassCommand><Command budgetSeconds="6">python3 -m unittest discover -s tools/virtual_experiment/coupled_cooldown</Command></MustPassCommand>
+    </TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/coupled_cooldown/method_audit.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/method_audit_windows.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/method_profile_audit.py</File>
+      <File>tools/virtual_experiment/coupled_cooldown/test_method_audit.py</File>
+      <File>docs/VTN_METHOD.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001>
+        <Title>Условная энтальпия и парный бюджет</Title>
+        <DependsOn></DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Начать с аналитических тестов. Использовать первые пересечения Chao T2 для 30→20, 20→10 и 10→6 К. Переиспользовать chao_cold_balance, ту же карту и медную поправку stage2+насадки при приближении Tf=T2 в калибровке. Для каждого участка A_H=(E_Wirths−E_release,Cu)/интеграл от T_low до T_high w(T)dT. Сверить исходную подгонку 20→10 К, показать расхождения энергий при её переносе и долю добавочной энергии.</Criterion>
+          <Criterion>Пересчитать интервал пары 10→6 К по сохранённым энергиям нагрева, радиации и насадки. Условный бюджет для общей погрешности усиления нагревателя ±0,5%, лучистой площади 0–2 номинала, общего масштаба энтальпии насадки ±6% и несовпадения истинных границ между записями до 1 мК на каждом конце. Привести отдельные абсолютные вклады и консервативную сумму. Два конца считать по кривой H2. Не интерпретировать как покрытие или точность установки.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 -m unittest discover -s tools/virtual_experiment/coupled_cooldown</Command></Verification>
+      </T-001>
+      <T-002>
+        <Title>Оконные строки и отдельный расчёт контакта</Title>
+        <DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Для прежнего нагруженного архива 5 кг с фиксированным мостом и архива выбранного температурного профиля сформировать копии только наблюдений и калибровки. Сохранить и зафиксировать оценку до открытия эталонов. Переиспользовать split_windows на 12-секундных окнах. Для каждого окна дать средние T1 и T2, энтальпии, мощности, численный остаток, нижнюю и верхнюю границы прежних четырёх гипотез и знаковую долю накопления −(ΔH2+ΔHf)/E_out при ненулевом отводе. Отдельно помечать долю выше 0,70 как диагностическую чувствительность.</Criterion>
+          <Criterion>В дополнение к потоку из баланса насадки посчитать трапецией q_c=(Tf−T2)/R_c(T) на наблюдаемых температурах с существующим принятым законом контакта. Дать два средних потока, их остаток и области условности. Для выбранного профиля получить точный интеграл отвода повтором прежнего интегратора, сверив температуры и энергию с архивом. Для фиксированного использовать накопленный эталон архива. Обновить пример около 50 К собственными границами, долей накопления и T1.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/method_audit_windows.py prepare BASE PROFILE PUBLIC</Command><Command>python3 method_audit_windows.py estimate PUBLIC SEALED --catalog nist.csv</Command><Command>python3 tools/virtual_experiment/coupled_cooldown/method_audit_windows.py report BASE PROFILE SEALED OUTPUT</Command></Verification>
+      </T-002>
+      <T-003>
+        <Title>Запас профиля и условия физических опор</Title>
+        <DependsOn>T-001</DependsOn>
+        <AcceptanceCriteria>
+          <Criterion>Переиспользовать прежнюю сетку и номинальную конфигурацию. Для допустимых архивных кандидатов с пиком не выше 5,4 Вт повторить номинал. Считать a=∂P_req/∂T2 при фиксированных Tv,Tf, b=∂B2/∂T2 при фиксированном T1 внутри той же ячейки карты, на участке активного ослабления. Критерий max(a/b)≤0,5 требует непустого набора точек, конечных a и b и b&gt;0 во всех отсчётах этого участка. Любая недоступная производная или b≤0 означает непрохождение. Среди прошедших выбрать наибольшее время 50→20 К. Если таких нет, для сравнения взять самый медленный вариант с номинальным запасом и явно сообщить о непрохождении критерия. Показатель локальный, без утверждения устойчивости траектории.</Criterion>
+          <Criterion>Сравнить прежний выбранный профиль и резервный вариант по четырём углам: масса насадки ±10%, номинальный КТС при 293 К ±25%. Проверить время 50→20 и 6 К, запрошенный пик, ограниченные интервалы и границы карты. Это конечные сценарии на прежнем шаге и горизонте.</Criterion>
+          <Criterion>Исправить VTN_METHOD.md. Удержание требует стабилизации всех учитываемых запасов и отдельно известного притока. Свободный прогон и удержание при нулевом нагреве не определяют приток отдельно. Прогрев с выключенной машиной проверяет эффективную энтальпию в том режиме, перенос на работающую головку требует проверки. Парная разность даёт интегральное наблюдение при общей функции H2 и общих границах. Сохранить незапущенные физические проверки в STATUS и получить ревью точного дерева.</Criterion>
+        </AcceptanceCriteria>
+        <Verification><Command>python3 tools/virtual_experiment/coupled_cooldown/method_profile_audit.py BASE PROFILE OUTPUT</Command></Verification>
+      </T-003>
+    </ImplementationPlan>
+  </C-CVTL-VTN-METHOD-AUDIT>
+</GraceChangePlan>

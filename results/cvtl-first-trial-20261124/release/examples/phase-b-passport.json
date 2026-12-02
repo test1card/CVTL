@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "assembly_id": "PHASE-B-FORMAT-EXAMPLE",
+  "status": "test_only",
+  "boundary": "object_to_stage2",
+  "parts": [
+    {
+      "id": "uncharacterised_object",
+      "mass_kg": null,
+      "temperature_channel": "Tf",
+      "model": null,
+      "source": "No cryogenic assembly was supplied with a resistive Phase B table"
+    }
+  ],
+  "branches": [
+    {
+      "id": "A",
+      "voltage_channel": "U_A",
+      "current_channel": "I_A",
+      "current_sign": 1,
+      "physical_boundary": "heater_sense"
+    },
+    {
+      "id": "B",
+      "voltage_channel": "U_B",
+      "current_channel": "I_B",
+      "current_sign": 1,
+      "physical_boundary": "heater_sense"
+    }
+  ],
+  "temperatures": {
+    "Tf": "Tf",
+    "T2": "T2",
+    "T1": "T1",
+    "screens": []
+  },
+  "background": {
+    "status": "unknown",
+    "constant_W": null,
+    "radiation": [],
+    "conduction": [],
+    "source": "Not characterised by the Phase B table"
+  },
+  "field_correction": {
+    "status": "unknown",
+    "constant_W": null,
+    "source": "No object-field calibration"
+  },
+  "uncertainty": {
+    "kind": "unknown",
+    "parameters": []
+  },
+  "window_lengths_s": [
+    6,
+    12,
+    24
+  ],
+  "step_s": 6,
+  "start_s": 0,
+  "end_s": 36
+}

@@ -1,0 +1,321 @@
+{
+  "status": "assembled",
+  "document": "VTN_INVESTIGATION_ALL_IN_ONE.md",
+  "bytes": 987507,
+  "lines": 10809,
+  "sections": 33,
+  "source_files_unchanged": true,
+  "document_sha256": "5fb79114743fadc10ac10089f3e3c98ce232735e83874d4e2155f4e4243009ee",
+  "all_sections_present": true,
+  "all_markdown_links_public_or_internal": true,
+  "privacy_patterns_passed": true,
+  "method": "concatenation, heading/link rewriting, privacy redaction; no new scientific calculation",
+  "sources": [
+    {
+      "section": "current",
+      "source_basename": "VTN_NEXT_CYCLE_AFTER_A.md",
+      "source_sha256": "b725b5cfe3defdd4c4d8d6c723c3f34d003323a5e748c68193867f7b93be728b",
+      "transformed_sha256": "a38697e5a7f67a4a38e8c898798ee461e81a555f3ba0d1d21eaefdd2691e44f3",
+      "original_bytes": 68150,
+      "kind": "md"
+    },
+    {
+      "section": "completed",
+      "source_basename": "COMPLETED_CHECK.md",
+      "source_sha256": "ed6814f5505a6d5567a5e4884ed6ad629572502eae95345357ee653ef9391e14",
+      "transformed_sha256": "64871e3e10f50fb56b7cb2ec894ea163b7a1718adcfb0bcdb0474dcdbddf286a",
+      "original_bytes": 7345,
+      "kind": "md"
+    },
+    {
+      "section": "night-results",
+      "source_basename": "RESULTS.md",
+      "source_sha256": "9256b7e5185ea7f0ff0d47c199569f149b65ef2daec33c4f9a49f41ea35a54fb",
+      "transformed_sha256": "b0b2c68c7ac59182efa5a921587747436a6e0605a799accb558858a7bbc6f57a",
+      "original_bytes": 7589,
+      "kind": "md"
+    },
+    {
+      "section": "night-decision",
+      "source_basename": "DECISION.md",
+      "source_sha256": "7b78adf6cb30c0897f3be300039e0ba2a6d68e5238813dd4001a47bb13751f23",
+      "transformed_sha256": "d71d35519637caad18d077ee86da8ee277f119c21621bbbf5391c1189b71c46f",
+      "original_bytes": 9769,
+      "kind": "md"
+    },
+    {
+      "section": "bayes-plan",
+      "source_basename": "VTN_ITERATION_2_BAYESIAN_SEARCH_PLAN.md",
+      "source_sha256": "8e0fe88a845814de760bbef33b81919a53d3b905f35d4ee4d8ba4ad9632591e5",
+      "transformed_sha256": "2eaefa6e36e724cf0e2f3df1c47ea304345b3c3ccb7abc921e451ff6fc18c481",
+      "original_bytes": 147854,
+      "kind": "md"
+    },
+    {
+      "section": "operational",
+      "source_basename": "VTN_ITERATION_2_OPERATIONAL_PLAN.md",
+      "source_sha256": "8f7b711d71bf2449ce1b4fd3deae2760da294c26e813fb0080efb12525d61dbd",
+      "transformed_sha256": "b52d98ce1f4b0a1e736f5dec0a5fc56fdc042f23f773449aaad60711cce369f2",
+      "original_bytes": 81494,
+      "kind": "md"
+    },
+    {
+      "section": "protocol",
+      "source_basename": "PROTOCOL.md",
+      "source_sha256": "ab8bda027aa7eedf9f21ac7461a42603af79452eaaf0e6e265db30ad80d7088f",
+      "transformed_sha256": "84887750f08c15eac7cd8007d063404505c4d4dd196448f989c2f12b1bfa3e2a",
+      "original_bytes": 20056,
+      "kind": "md"
+    },
+    {
+      "section": "metrics",
+      "source_basename": "metric-contract.json",
+      "source_sha256": "151839de4913f0656ea46ea2e54519c2145b170e2f233571d0f666e5e942ade2",
+      "transformed_sha256": "98f116fe16b50287785477ab9f4fc0e135f125cf238fd2c21a9d1599c1dabba0",
+      "original_bytes": 1073,
+      "kind": "json"
+    },
+    {
+      "section": "access",
+      "source_basename": "access-contract.json",
+      "source_sha256": "bcdcc370fc1893be24b2eef68cbc4874b3391e159a6977bb27c4d5418800a8f4",
+      "transformed_sha256": "720c6cb4283bacd9961ca172283fd71bc4c563e3abe1c7a41666e1569c1f67e9",
+      "original_bytes": 1406,
+      "kind": "json"
+    },
+    {
+      "section": "observation-schema",
+      "source_basename": "observation_schema.json",
+      "source_sha256": "64c95b4adbe0a191a02fe35ca2b58f26d12c65e51d2edd9e66626324029f3f72",
+      "transformed_sha256": "0aba9a2e7bd77d177eca5b70e81336079b9f83e7b646c696f3a1f3ebb15ce460",
+      "original_bytes": 3002,
+      "kind": "json"
+    },
+    {
+      "section": "lead-audit",
+      "source_basename": "SUPPORT_AUDIT_LEAD_NOTES.md",
+      "source_sha256": "68a5562f0c2c72d9c68ce97efc53996f404967ecb7ee3e6416fdf9c4be29a488",
+      "transformed_sha256": "a5d04a49ac331b4aba2d9e60840a8bdaeb0dc24049bdb1cf86f899097b096fd0",
+      "original_bytes": 5448,
+      "kind": "md"
+    },
+    {
+      "section": "support-audit",
+      "source_basename": "SUPPORT_AUDIT.md",
+      "source_sha256": "23acbafa38e386476c57ddca0a2fa134f9e1141ebbecb2b48de92f35c838a4d0",
+      "transformed_sha256": "9027b4d5a9d8afcc6feb0d64c382ca0e61904cc25b81e85d2b25622e43c129e0",
+      "original_bytes": 16277,
+      "kind": "md"
+    },
+    {
+      "section": "support-numeric",
+      "source_basename": "support-audit.json",
+      "source_sha256": "4c6c94ebd2d21103c557b9b583f9d72eb1786bc59671431cc1dae8eaf79e27fa",
+      "transformed_sha256": "077caa18bd351a5ebc3ee6b04ee3fbe8daadf6d917192d08632fdb573c8054a5",
+      "original_bytes": 40219,
+      "kind": "json"
+    },
+    {
+      "section": "adjudication",
+      "source_basename": "VTN_REVIEWS_ADJUDICATION.md",
+      "source_sha256": "44885363498fc74de83d80e578135d774024701c5827c9b3f8852b2cbfe08633",
+      "transformed_sha256": "3e52417a813a65fa2d9b49bbdc29685694f3d5b29ef22aee6ee5f4358be1fe14",
+      "original_bytes": 72068,
+      "kind": "md"
+    },
+    {
+      "section": "history",
+      "source_basename": "VTN_MASTER_CONTEXT_EXTERNAL.md",
+      "source_sha256": "0005f961da4cf95fbf113755d4e34b772738ac452dcb794d22a02bc760bf02ab",
+      "transformed_sha256": "a836dd8023d85a2d2e01d62983f69586c405b484d333f6e6d9fc05baf49a57cf",
+      "original_bytes": 182011,
+      "kind": "md"
+    },
+    {
+      "section": "hardware",
+      "source_basename": "COMPUTE_CONFIGURATION.md",
+      "source_sha256": "25b941c9fc23e7022dd15e7d09b1724770d99f37eab5892c286b363ead856616",
+      "transformed_sha256": "2d547d75da1e649e7dbf738f432b5d723de278b2c491f1b11c935d6b3e86d525",
+      "original_bytes": 11958,
+      "kind": "md"
+    },
+    {
+      "section": "summary-analysis",
+      "source_basename": "analysis.json",
+      "source_sha256": "7ee8160cbeb72259fcf4b62d04217f300eca2f860e80a19fc3c0b43ab3521d79",
+      "transformed_sha256": "8c5a8b2afd06df3d113b7969c25d41f9557893089bdfdf029a48f2aaac420373",
+      "original_bytes": 5631,
+      "kind": "json"
+    },
+    {
+      "section": "design-sensitivity",
+      "source_basename": "design-sensitivity.json",
+      "source_sha256": "2e9d8b4b6bef95d539a272132fac3e0bfbea52a2f059bae99f1a8c30827d8fee",
+      "transformed_sha256": "27c99bc89c689489d03134843984fade99e6693f9373ac7e3db5b3b4495297f7",
+      "original_bytes": 1484,
+      "kind": "json"
+    },
+    {
+      "section": "background",
+      "source_basename": "background-floor.json",
+      "source_sha256": "10d8e729ecd70a4c5ba11a3c4367c5df6c4090af7cf602ccaebc3aaabb487f26",
+      "transformed_sha256": "0a80b245429250ccc48e7f5534b059477ffe865f0eb1d7b8cf803085a98bc6d5",
+      "original_bytes": 24151,
+      "kind": "json"
+    },
+    {
+      "section": "completion-receipt",
+      "source_basename": "completion-check.json",
+      "source_sha256": "3eaca31415fcc480eb57c982fcb03ec2e17d866bbbd6b567d8ee15b8a449789f",
+      "transformed_sha256": "be4ece5eb273fc43a39c435bbc4af0ff471bd2f294803ec268986710431bf114",
+      "original_bytes": 13338,
+      "kind": "json"
+    },
+    {
+      "section": "analysis-receipt",
+      "source_basename": "verification.json",
+      "source_sha256": "aa39b370eaa8d021296447256c8f6bc53554027dfe2a26b4837a568188b56397",
+      "transformed_sha256": "80ec7c7bed1b4889103959ed6c955da0a6d57037cc14b2727665f39afc77732c",
+      "original_bytes": 1624,
+      "kind": "json"
+    },
+    {
+      "section": "table-support",
+      "source_basename": "support.csv",
+      "source_sha256": "733465ae299df0e2e01385b8ebb82443d58837830bab96f9f375564df5e35fd5",
+      "transformed_sha256": "31adbfcac19543e98830e724c6a204ebf831db3d9b5ecb4d7e5f0fe4d214b051",
+      "original_bytes": 2190,
+      "rows": 25,
+      "kind": "csv"
+    },
+    {
+      "section": "table-effects",
+      "source_basename": "paired-effects.csv",
+      "source_sha256": "be24336425f74278fb9196be0fb71655e68b5004e0aa1c025b5930aeb0aa8e92",
+      "transformed_sha256": "6d2608611365a909840d753df7ae1018bcc32851c2a4810195f7aa07b65173c3",
+      "original_bytes": 66347,
+      "rows": 300,
+      "kind": "csv"
+    },
+    {
+      "section": "table-common",
+      "source_basename": "common-support-comparison.csv",
+      "source_sha256": "be7c24d5a6a54504d304cfc70acb086e620f49f12ec5e7f137c5be7f20947ca6",
+      "transformed_sha256": "0babd2723e14ee23a309559b8ec2f10d807e95a0224dabbb6794b344228f27b9",
+      "original_bytes": 9354,
+      "rows": 125,
+      "kind": "csv"
+    },
+    {
+      "section": "table-partial",
+      "source_basename": "partial-knowledge-sensitivity.csv",
+      "source_sha256": "b4239b3033a7dd46d7dda489b1abce1c4e40cae8d4dcf8273b68b6373dbdedca",
+      "transformed_sha256": "8571d793e97608eda844afd6732243869390fe802a2b056530cd7261df193b9c",
+      "original_bytes": 22807,
+      "rows": 300,
+      "kind": "csv"
+    },
+    {
+      "section": "table-secondary",
+      "source_basename": "secondary-metrics.csv",
+      "source_sha256": "b4eba045401ef7fdba2149c38287b73f527ee69f2b8c39b53d3573e92b8f1b28",
+      "transformed_sha256": "9450857a41ea5d0454bac735cc1fc1d5c543b09840c632db59ce213027097fe5",
+      "original_bytes": 11797,
+      "rows": 125,
+      "kind": "csv"
+    },
+    {
+      "section": "table-structure",
+      "source_basename": "structure-strata.csv",
+      "source_sha256": "b2d652e5a9c57e4cc81e7d548617abce50127cdb2a5c394628dfe0a6cbbc752a",
+      "transformed_sha256": "5b8507392bb388ea061d7b5330c4ac7c909d2c07f770c9c188bcbf4b1d048ad6",
+      "original_bytes": 15876,
+      "rows": 250,
+      "kind": "csv"
+    },
+    {
+      "section": "code-controller",
+      "source_basename": "night.py",
+      "source_sha256": "d2cd42bf5d28a0011bd4b2f68e25120618499bc4078fb7dfbb214cbd4135fbf9",
+      "transformed_sha256": "af72541504da02eefe4dd7e4a16116468ea325ef2fa5954f3bd4e1eda679ca69",
+      "original_bytes": 25559,
+      "functions": [
+        "capacities",
+        "past_slopes",
+        "Policy",
+        "configurations"
+      ],
+      "kind": "code_excerpt"
+    },
+    {
+      "section": "code-windows",
+      "source_basename": "windows.py",
+      "source_sha256": "e11ca44ad0ea4c93fdc605d08c72496578ca2a38598aa72b2574dc54ae61c028",
+      "transformed_sha256": "0a69e4fd814be179452fbe608f3b1176fd0b0f840c9f534b5c5380a81723fd84",
+      "original_bytes": 20414,
+      "functions": [
+        "_Trace",
+        "_grid",
+        "_balances",
+        "estimate",
+        "comparison"
+      ],
+      "kind": "code_excerpt"
+    },
+    {
+      "section": "code-executed",
+      "source_basename": "run_analysis.py",
+      "source_sha256": "f8e57117b85461889c3d7c93f0d18748f3f142d3c6a2d3464674a6cedd3ed00a",
+      "transformed_sha256": "e571fbea9d96a59c9346ffd91c96f593b5daeeeaa70d01038ee07f118774adc9",
+      "original_bytes": 32010,
+      "functions": [
+        "traces",
+        "estimate_one",
+        "curve_map",
+        "truth_curve",
+        "profile_at",
+        "select_windows",
+        "freeze_profile",
+        "oracle_values",
+        "process",
+        "collect_results"
+      ],
+      "kind": "code_excerpt"
+    },
+    {
+      "section": "code-reanalysis",
+      "source_basename": "analyze_cycle.py",
+      "source_sha256": "503aa3b9e9787d41db6d0944e87227c22058d450af0329e76cad7a61555ae6e9",
+      "transformed_sha256": "f9287769f7b0ad693a4478f61b9a27d283b9ee247cb22a27e3ae4883c0064fd3",
+      "original_bytes": 10144,
+      "functions": [
+        "ci_pair",
+        "main"
+      ],
+      "kind": "code_excerpt"
+    },
+    {
+      "section": "code-sensitivity",
+      "source_basename": "design_sensitivity.py",
+      "source_sha256": "a62cdec133ce656b139bc1dbca72be31e526d770f917ddc7f3c7a1ffe94cf57f",
+      "transformed_sha256": "3f8c08508811ea5a5acb3f1414f6d43843ee29ee085c51505947a9efed67c9dc",
+      "original_bytes": 1475,
+      "functions": [
+        "main"
+      ],
+      "kind": "code_excerpt"
+    },
+    {
+      "section": "code-secondary",
+      "source_basename": "secondary_metrics.py",
+      "source_sha256": "2a88456879e8a3409ac22c2abf04b1032c8a179c83275c7101a2cd78231b3bfe",
+      "transformed_sha256": "ddca334c5bfe94bb68c015c9d345600739d03dec024563a59d4f2ab920228821",
+      "original_bytes": 1864,
+      "functions": [
+        "main"
+      ],
+      "kind": "code_excerpt"
+    }
+  ],
+  "script_sha256": "255e15d72da20b509e039f8175ea153bb5b80878d22d025f2940d6523f37434f"
+}

@@ -1,0 +1,25 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-V3-N2-OFFLOAD>
+    <IntentSummary>Добавить узкий читатель квитанций N2 и отдельный SSH-перенос полных блоков с проверкой копии.</IntentSummary>
+    <BaselineAssertions><MustExist><Value>M-CVTL-ANALYSIS</Value><Value>V-M-CVTL-ANALYSIS</Value><Value>tools/virtual_experiment/vtn_campaign/post_n1.py</Value></MustExist><MustNotExist><Value>tools/virtual_experiment/vtn_campaign/n2_offload.py</Value></MustNotExist></BaselineAssertions>
+    <TargetAssertions><MustExist><Value>tools/virtual_experiment/vtn_campaign/n2_offload.py</Value><Value>tools/virtual_experiment/vtn_campaign/transfer_n2.py</Value><Value>tools/virtual_experiment/vtn_campaign/test_n2_offload.py</Value></MustExist><MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain></TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/vtn_campaign/n2_offload.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/transfer_n2.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/test_n2_offload.py</File>
+      <File>docs/VTN_V3_POST_N1.md</File>
+      <File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001><Title>Проверяемый архив и повторное чтение</Title><DependsOn></DependsOn><AcceptanceCriteria>
+        <Criterion>Привязать квитанцию к точному SHA серии N2, опубликованному блоку, составу runs, локальным summary и каждому исходному SHA. До выдачи квитанции сверить каждый файл на HomeData из приватной staging и атомарно опубликовать полный блок. Возобновить после сбоя и сверить уже оставшийся локальный набор. Выпуск тела завершённых архивов включает horizon после проверенной полной копии и сохранения checkpoint; локально остаются summary, исходные контрольные суммы, манифесты, блоки и доказательство. При выводе scientific rows воспроизводятся прежние проверки численных сводок. Операционный адаптер узко подключает проверку квитанции к существующему checked_result для точного N2, без изменения научных файлов и frozen hashes.</Criterion>
+        <Criterion>Тесты подтверждают равенство входа отбора N3 и возобновление на сокращённом архиве, отказ при неполном блоке, отсутствующей или неверной квитанции, повреждении оставшегося файла, разрыве загрузки и повторах. Полный архив доступен по отдельной команде проверки и обратного копирования.</Criterion>
+      </AcceptanceCriteria><Verification><Command>python3 -m unittest tools.virtual_experiment.vtn_campaign.test_n2_offload</Command></Verification></T-001>
+      <T-002><Title>Серверный перенос и контролируемая передача кампании</Title><DependsOn>T-001</DependsOn><AcceptanceCriteria>
+        <Criterion>Измерить фактический результат нескольких SSH-потоков, включить ограниченный параллелизм с приоритетом N2, сверкой ёмкости обеих сторон и наблюдаемыми ошибками. Использовать старый маршрут/ключи без экспонирования нового сервиса. Новые переносы запускаются после проверки точной поставки. Старый перенос MECHANISM остаётся возобновляемым, копирование N1 допускается после N2 при наличии места.</Criterion>
+        <Criterion>До освобождения первого блока испытать точный пакет и адаптер на изолированной копии на серв2 и проверить восстановление исходного архива. Уже запущенный N2 сохраняется, пока безопасный контрольный переход не станет готов; согласованный новый запуск в прежнем каталоге только после исчезновения старого владельца замка и повторной верификации. Если старый исполнитель завершит N2 и остановится перед N3 на чтении выгруженного тела, автономный надзор запускает ту же команду с адаптером по прежнему манифесту. Незавершённые прогоны остаются доступными действующему исполнителю. Сопоставить измеренный темп выгрузки с темпом записи и не объявлять отсутствие риска остановки, если пропускная способность или ёмкость меньше потребности.</Criterion>
+      </AcceptanceCriteria><Verification><Command>python3 -m tools.virtual_experiment.vtn_campaign.transfer_n2 --help</Command><Scenario>Канарейка полным блоком, проверка чтения для перезапуска и отбора N3, статус двух дисков.</Scenario></Verification></T-002>
+    </ImplementationPlan>
+  </C-CVTL-VTN-V3-N2-OFFLOAD>
+</GraceChangePlan>

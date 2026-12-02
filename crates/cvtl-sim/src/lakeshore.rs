@@ -45,6 +45,11 @@ pub struct LakeShoreSim {
 }
 impl LakeShoreSim {
     pub fn spawn() -> io::Result<Self> {
+        Self::spawn_with_query_delay(Duration::ZERO)
+    }
+
+    /// Add a response delay to each RDGST/KRDG/SRDG loopback query.
+    pub fn spawn_with_query_delay(query_delay: Duration) -> io::Result<Self> {
         let state = Arc::new(Mutex::new(State {
             fault: Fault::None,
             temperatures: [Kelvin::new(42.0).unwrap(); 8],
@@ -96,7 +101,8 @@ impl LakeShoreSim {
                 _ => return Reply::NoResponse,
             };
             drop(state);
-            if let Some(delay) = delay {
+            let delay = query_delay.saturating_add(delay.unwrap_or_default());
+            if !delay.is_zero() {
                 thread::sleep(delay);
             }
             Reply::Bytes(response.into_bytes())

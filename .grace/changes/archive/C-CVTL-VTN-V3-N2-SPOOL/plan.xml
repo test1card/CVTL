@@ -1,0 +1,24 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-V3-N2-SPOOL>
+    <IntentSummary>Применить существующие проверку архива и чтение сводок к приватному буферу work-pc, затем выгружать проверенные блоки на HomeData.</IntentSummary>
+    <BaselineAssertions><MustExist><Value>M-CVTL-ANALYSIS</Value><Value>V-M-CVTL-ANALYSIS</Value><Value>tools/virtual_experiment/vtn_campaign/n2_offload.py</Value></MustExist><MustNotExist><Value>tools/virtual_experiment/vtn_campaign/n2_spool.py</Value></MustNotExist></BaselineAssertions>
+    <TargetAssertions><MustExist><Value>tools/virtual_experiment/vtn_campaign/n2_spool.py</Value><Value>tools/virtual_experiment/vtn_campaign/test_n2_spool.py</Value></MustExist><MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain></TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/vtn_campaign/n2_offload.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/transfer_n2.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/n2_spool.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/test_n2_spool.py</File>
+      <File>docs/VTN_V3_POST_N1.md</File><File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001><Title>Квитанция и передача на HomeData</Title><DependsOn></DependsOn><AcceptanceCriteria>
+        <Criterion>Закрепить приватный корень /home/work/.local/share/cvtl-n2-spool на аутентифицированном work-pc и прежнее имя HomeData. Использовать точные SHA серии, блока и файлов. Сверять 30 ГиБ резерва, регистрировать итоговую ёмкость. Work-pc получает блок локальным SSH с уже действующим ключом, проверяет каждый файл, синхронизирует и переименовывает staging. На серв2 остаётся полный набор прежних сводок, хэшей и квитанций. После полной проверки HomeData квитанция того же манифеста атомарно продвигается; лишь после этого освобождается локальная копия work-pc. В CLI restore выбирается источник по квитанции. Исключить перенаправление данных через Vultr.</Criterion>
+        <Criterion>Проверить сохранение исходной копии при повреждении, завершение после прерванного освобождения или продвижения, смешанные записи при перезапуске, неизменный вход отбора N3 и полное восстановление. Данные измерения канала и два предела резерва не выдаются за гарантию размещения всей серии.</Criterion>
+      </AcceptanceCriteria><Verification><Command>python3 -m unittest tools.virtual_experiment.vtn_campaign.test_n2_spool tools.virtual_experiment.vtn_campaign.test_n2_offload</Command></Verification></T-001>
+      <T-002><Title>Канарейка рабочего буфера и автономный запуск</Title><DependsOn>T-001</DependsOn><AcceptanceCriteria>
+        <Criterion>Свежий GRACE final и независимый допуск. Начать с полного блока, сверить его на work-pc, провести обратное чтение из него и проверку N3/перезапуска на отдельной копии. Действующие расчёты продолжаются. До первого освобождения буфера по квитанции подготовить и проверить обновлённый наблюдатель, принимающий оба хранилища. Переключать старые N2-архиваторы с проверкой конкретных процессов; блоки могут обрабатываться повторно по их квитанциям. Приоритет быстрому буферу; действующий перенос MECHANISM остаётся возобновляемым. Проверить фактическое освобождение и продолжение N2. Диски серв2 дополнительно не занимать без отдельного решения, если work-pc исчерпает ёмкость.</Criterion>
+      </AcceptanceCriteria><Verification><Command>python3 -m tools.virtual_experiment.vtn_campaign.n2_spool --help</Command><Scenario>Зафиксировать полные блоки и выделенное место до и после, измерить приём work-pc и передачу HomeData.</Scenario></Verification></T-002>
+    </ImplementationPlan>
+  </C-CVTL-VTN-V3-N2-SPOOL>
+</GraceChangePlan>

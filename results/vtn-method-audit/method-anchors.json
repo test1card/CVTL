@@ -1,0 +1,76 @@
+{
+  "profile": "test_only",
+  "reference_amplitude_j_k": 392.5185336406133,
+  "model_stage2_capacity_at_10k_j_k": 276.0164838557049,
+  "conditional_segments": [
+    {
+      "interval_k": [
+        30.0,
+        20.0
+      ],
+      "elapsed_s": 72.76246088085873,
+      "wirths_energy_j": 1485.288170556908,
+      "ofhc_energy_loss_j": 181.12873164034355,
+      "weight_integral_k": 4.320313330893752,
+      "amplitude_j_k": 301.86686451437777,
+      "extra_energy_fraction": 0.8780514547743086,
+      "reference_release_minus_wirths_j": 391.6436145938451
+    },
+    {
+      "interval_k": [
+        20.0,
+        10.0
+      ],
+      "elapsed_s": 220.52891238701022,
+      "wirths_energy_j": 2878.7487918117886,
+      "ofhc_energy_loss_j": 38.542965037716286,
+      "weight_integral_k": 7.235851516184815,
+      "amplitude_j_k": 392.5185336406133,
+      "extra_energy_fraction": 0.9866112093047693,
+      "reference_release_minus_wirths_j": 0.0
+    },
+    {
+      "interval_k": [
+        10.0,
+        6.0
+      ],
+      "elapsed_s": 194.18378275862096,
+      "wirths_energy_j": 1038.850102150913,
+      "ofhc_energy_loss_j": 2.2441382080615466,
+      "weight_integral_k": 2.6065738051710747,
+      "amplitude_j_k": 397.68908974929906,
+      "extra_energy_fraction": 0.9978397863142959,
+      "reference_release_minus_wirths_j": -13.47743611106739
+    }
+  ],
+  "paired_scenario_budget": {
+    "difference_heater_energy_j": 1431.2940847847144,
+    "difference_radiation_energy_j": 59.51603927868888,
+    "difference_fixture_enthalpy_change_j": -0.29617269985110084,
+    "difference_energy_j": 1491.1062967632542,
+    "contributions_j": {
+      "heater_gain": 7.156470423923572,
+      "radiation_area": 59.51603927868888,
+      "fixture_enthalpy": 0.01777036199106605,
+      "stage2_endpoint_mismatch": 0.507177569153283
+    },
+    "conservative_sum_j": 67.1974576337568,
+    "relative_fraction": 0.045065504571754796,
+    "temperature_interval_k": [
+      10.0,
+      6.0
+    ],
+    "truth_difference_energy_j": 1491.1963642772462,
+    "numerical_residual_j": -0.09006751399192581,
+    "endpoint_contributions_j": {
+      "10.0": 0.2760548289755486,
+      "6.0": 0.23112274017773446
+    },
+    "scenario_inputs": {
+      "common_heater_gain_fraction": 0.005,
+      "common_radiation_area_fraction": 1.0,
+      "common_fixture_enthalpy_fraction": 0.06,
+      "inter_record_mismatch_k_each_endpoint": 0.001
+    }
+  }
+}

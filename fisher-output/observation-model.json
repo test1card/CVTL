@@ -1,0 +1,10 @@
+{
+  "white_sd_K": 0.002,
+  "drift_sd_K": 0.002886751345948129,
+  "drift_ramp_s": 9000.0,
+  "bias_common_sd_K": 0.005,
+  "bias_channel_sd_K": 0.009,
+  "gain_sd": 0.0020412414523193153,
+  "information_kind": "mean_only_conditional_covariance",
+  "known_input_except_common_gain": true
+}

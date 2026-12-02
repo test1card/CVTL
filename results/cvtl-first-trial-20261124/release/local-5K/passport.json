@@ -1,0 +1,23 @@
+{
+ "kind": "public_normalized_synthetic",
+ "qc_fields_present": false,
+ "designs": [
+  "U1",
+  "U4"
+ ],
+ "horizon_s": 60.0,
+ "profile": "test_only",
+ "environment_branch": "historical_dry_synthetic",
+ "units": {
+  "t": "s",
+  "T": "K",
+  "P": "W",
+  "q_c": "W",
+  "Cp": "J/(kg K)"
+ },
+ "cp_mass_kg": 0.972,
+ "cp_equivalence": "mass * Cp_Jkg == Cf_J_K elementwise by construction",
+ "T1_K": 57.603586418771144,
+ "conditional": "T2/Tf from the frozen 5 K model; T1 is a constant conditional history; no qc fields are present by design",
+ "not_for": "physical claim, real-data accuracy, field or 300 K extrapolation, copper-conductivity identifiability"
+}

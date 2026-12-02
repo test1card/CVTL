@@ -1,0 +1,146 @@
+[
+  {
+    "case_id": "dev-00-M0-0",
+    "scenario": {
+      "physics_id": "dev-00",
+      "scenario_id": "dev-00-M0",
+      "Gc_factor": 0.8232377124143129,
+      "Hf_scale": 1.00803142244162,
+      "H2_scale": 0.9774126003748336,
+      "A1_factor": 0.10068826739891934,
+      "A2_factor": 0.5392976000485836,
+      "Af_m2": 6.958449762249341e-05,
+      "structure": "nominal",
+      "observation": "O0",
+      "model": "M0"
+    },
+    "seed": 202611180,
+    "refined": false
+  },
+  {
+    "case_id": "dev-00-M0-1",
+    "scenario": {
+      "physics_id": "dev-00",
+      "scenario_id": "dev-00-M0",
+      "Gc_factor": 0.8232377124143129,
+      "Hf_scale": 1.00803142244162,
+      "H2_scale": 0.9774126003748336,
+      "A1_factor": 0.10068826739891934,
+      "A2_factor": 0.5392976000485836,
+      "Af_m2": 6.958449762249341e-05,
+      "structure": "nominal",
+      "observation": "O0",
+      "model": "M0"
+    },
+    "seed": 202611181,
+    "refined": false
+  },
+  {
+    "case_id": "dev-01-M0-0",
+    "scenario": {
+      "physics_id": "dev-01",
+      "scenario_id": "dev-01-M0",
+      "Gc_factor": 0.6014462015202995,
+      "Hf_scale": 0.9092828396703782,
+      "H2_scale": 1.0489673549204923,
+      "A1_factor": 1.965854890225219,
+      "A2_factor": 1.056362756369405,
+      "Af_m2": 7.624898543382617e-05,
+      "structure": "nominal",
+      "observation": "O0",
+      "model": "M0"
+    },
+    "seed": 202611180,
+    "refined": false
+  },
+  {
+    "case_id": "dev-01-M0-1",
+    "scenario": {
+      "physics_id": "dev-01",
+      "scenario_id": "dev-01-M0",
+      "Gc_factor": 0.6014462015202995,
+      "Hf_scale": 0.9092828396703782,
+      "H2_scale": 1.0489673549204923,
+      "A1_factor": 1.965854890225219,
+      "A2_factor": 1.056362756369405,
+      "Af_m2": 7.624898543382617e-05,
+      "structure": "nominal",
+      "observation": "O0",
+      "model": "M0"
+    },
+    "seed": 202611181,
+    "refined": false
+  },
+  {
+    "case_id": "dev-02-M0-0",
+    "scenario": {
+      "physics_id": "dev-02",
+      "scenario_id": "dev-02-M0",
+      "Gc_factor": 0.595254630825189,
+      "Hf_scale": 1.0242316246759384,
+      "H2_scale": 1.0386813908544705,
+      "A1_factor": 1.3744865487078446,
+      "A2_factor": 0.17233545253155236,
+      "Af_m2": 0.00010853245456819824,
+      "structure": "nominal",
+      "observation": "O0",
+      "model": "M0"
+    },
+    "seed": 202611180,
+    "refined": false
+  },
+  {
+    "case_id": "dev-02-M0-1",
+    "scenario": {
+      "physics_id": "dev-02",
+      "scenario_id": "dev-02-M0",
+      "Gc_factor": 0.595254630825189,
+      "Hf_scale": 1.0242316246759384,
+      "H2_scale": 1.0386813908544705,
+      "A1_factor": 1.3744865487078446,
+      "A2_factor": 0.17233545253155236,
+      "Af_m2": 0.00010853245456819824,
+      "structure": "nominal",
+      "observation": "O0",
+      "model": "M0"
+    },
+    "seed": 202611181,
+    "refined": false
+  },
+  {
+    "case_id": "dev-03-M0-0",
+    "scenario": {
+      "physics_id": "dev-03",
+      "scenario_id": "dev-03-M0",
+      "Gc_factor": 0.7455181583987602,
+      "Hf_scale": 0.9114555661802021,
+      "H2_scale": 1.0400447129468235,
+      "A1_factor": 1.9715034102656053,
+      "A2_factor": 0.11583722933206886,
+      "Af_m2": 6.513199959507445e-05,
+      "structure": "nominal",
+      "observation": "O0",
+      "model": "M0"
+    },
+    "seed": 202611180,
+    "refined": false
+  },
+  {
+    "case_id": "dev-03-M0-1",
+    "scenario": {
+      "physics_id": "dev-03",
+      "scenario_id": "dev-03-M0",
+      "Gc_factor": 0.7455181583987602,
+      "Hf_scale": 0.9114555661802021,
+      "H2_scale": 1.0400447129468235,
+      "A1_factor": 1.9715034102656053,
+      "A2_factor": 0.11583722933206886,
+      "Af_m2": 6.513199959507445e-05,
+      "structure": "nominal",
+      "observation": "O0",
+      "model": "M0"
+    },
+    "seed": 202611181,
+    "refined": false
+  }
+]

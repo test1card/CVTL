@@ -1,0 +1,882 @@
+{
+  "task": "Local linear-response check of the physical fixture node under the C-CVTL-VTN-PROTOCOL-STEADY stop criterion",
+  "scope": "Analytic linearisation and arithmetic; no trajectories, no random draws, no model or plan change",
+  "supersedes": "vtn_steady_noise_check_2026_11_13.json: the earlier worker draft overstated the local condition as a guaranteed whole-run outcome",
+  "generated_by": ".local/output/review/vtn_steady_noise_check_2026_11_13.py",
+  "script_sha256": "d09f56a1b23eba96610e4e2bfa1d6d2537c8db71b29d8b2031aff4818c9a4c44",
+  "inputs_sha256": {
+    ".grace/changes/active/C-CVTL-VTN-PROTOCOL-STEADY/plan.xml": "8cb2077f938609fcdafc1eb55410ed97417e7d4673aeff1eb4661ff701396b13",
+    ".grace/changes/active/C-CVTL-VTN-PROTOCOL-STEADY/spec.xml": "6d3a9ea8593985ee4c706ed90ef42c46f6071c878adb5f971b04dcb5ce572f03",
+    ".local/GRACE-VTN-CONTACT-MASS/run/calibration.json": "e84dbacdd98da2d83c60dcc34224f95e536f0e406de6b8373e97c6cf80c52bdb",
+    "data/materials/nist.csv": "8fc2db9ac619476918fc8ac51fc9ca201763f64d7350da0e20d6b35c61757801",
+    "docs/VTN_SERV2_MATRIX_PLAN.md": "502d12e88d53293e5557095e8a9134c9ee3d247d056cfd6b94490d688a8331a5",
+    "tools/virtual_experiment/coupled_cooldown/model.py": "65262e4e534f5d154e0c5d236f8e71d241f1cda55defa608563026c9e2060f3a",
+    "tools/virtual_experiment/coupled_cooldown/apiezon_bridge.py": "b97f1b3e6464491ad17f00bc2d12b239b828d2e070fc6b5f48b4f36438c942aa",
+    "tools/virtual_experiment/coupled_cooldown/steady_tail.py": "14202cac5fb3cf73317582a2e03cc5df69232d2b60098745ac475d2b817dc196",
+    "tools/virtual_experiment/coupled_cooldown/mass_steady.py": "859552af8b0ef0d08d35911db515ed8ef37b2afc7c527b72bac6a372bf308afa"
+  },
+  "input_parameters": {
+    "fixture_mass": {
+      "value": 0.972,
+      "unit": "kg"
+    },
+    "stage2_mass": {
+      "value": 0.8435464512475555,
+      "unit": "kg"
+    },
+    "stage2_extra_capacity": {
+      "value": 392.5185336406133,
+      "unit": "J/K"
+    },
+    "temperature_noise_sigma": {
+      "value": 0.002,
+      "unit": "K"
+    },
+    "observation_period": {
+      "value": 0.4,
+      "unit": "s"
+    },
+    "control_tick": {
+      "value": 2.0,
+      "unit": "s"
+    },
+    "power_span_upper": {
+      "value": 30.0,
+      "unit": "W"
+    },
+    "command_slew": {
+      "value": 2.0,
+      "unit": "W/s"
+    },
+    "steady_rate_limit": {
+      "value": 0.001,
+      "unit": "K/min"
+    },
+    "steady_range_limit": {
+      "value": 0.01,
+      "unit": "K"
+    },
+    "steady_balance_limit": {
+      "value": 0.005,
+      "unit": "W"
+    },
+    "steady_window": {
+      "value": 600.0,
+      "unit": "s"
+    },
+    "ticks_per_window": {
+      "value": 300.0,
+      "unit": "1"
+    },
+    "samples_per_tick": {
+      "value": 5.0,
+      "unit": "1"
+    },
+    "published_conductance_at_293K": {
+      "value": 79.68976491466483,
+      "unit": "W/K"
+    },
+    "profile_amplitude_used": {
+      "value": 24.0,
+      "unit": "W"
+    }
+  },
+  "derivation": {
+    "fixture_balance": "C_f d(dTf)/dt = dP - G_c (dTf - dT2)",
+    "contact_linearisation": "q_c = int_{T2}^{Tf} G_Apiezon(u) du, so d q_c = G(Tf) dTf - G(T2) dT2; with Tf ~ T2 the slope is G_c = G_Apiezon(Tf)",
+    "transfer_function": "dTf(s) = (dP(s) + G_c dT2(s)) / (C_f s + G_c)",
+    "dc_gain": "dTf/dP = 1/G_c at fixed dT2, unit K/W",
+    "time_constant": "tau_f = C_f/G_c",
+    "jump_derivative": "temperatures are continuous at a tick, so the ZOH power step dP makes [d(dTf)/dt] = dP/C_f exactly: a finite jump in derivative, not a Dirac impulse. With fixed dT2 and held dP, the perturbation rate decays with tau_f",
+    "threshold_both_sides": "|dP| <= 2 C_f v is necessary for both one-sided rates to fit [-v,v]. It permits some pre-tick rate in that interval, not every possible pre-tick rate",
+    "threshold_stationary": "|dP| <= C_f v when the pre-tick state is already stationary (pre-tick rate ~ 0)",
+    "noise_power": "For a perturbation of magnitude sigma_T, at fixed Tv and before clipping/filtering, |dP_req| = G_v(Tf)*sigma_T. G_v(T) = G293*G_Apiezon(T)/G_Apiezon(293 K). This is not the distribution of actual differences between commands",
+    "rate_limit_v": "v = 0.001 K/min = 1.6667e-5 K/s",
+    "why_local_is_legitimate": "dTf, dT2 and dTv are continuous at the tick, so the derivative jump depends only on dP and C_f; head and virtual-body dynamics enter the decay, not the jump"
+  },
+  "operating_points": {
+    "3.1": {
+      "temperature": {
+        "value": 3.1,
+        "unit": "K"
+      },
+      "copper_specific_heat": {
+        "value": 0.06092547684919069,
+        "unit": "J/kg/K"
+      },
+      "fixture_heat_capacity": {
+        "value": 0.05921956349741335,
+        "unit": "J/K"
+      },
+      "fixture_mass": {
+        "value": 0.972,
+        "unit": "kg"
+      },
+      "contact_conductance": {
+        "value": 4.408006949861931,
+        "unit": "W/K"
+      },
+      "contact_resistance": {
+        "value": 0.22685989640540888,
+        "unit": "K/W"
+      },
+      "fixture_time_constant": {
+        "value": 0.013434544040196726,
+        "unit": "s"
+      },
+      "fixture_bandwidth": {
+        "value": 11.846694805249587,
+        "unit": "Hz"
+      },
+      "fixture_settling_per_tick": {
+        "value": 148.86995747796985,
+        "unit": "1"
+      },
+      "head_heat_capacity": {
+        "value": 166.73674017460547,
+        "unit": "J/K"
+      },
+      "head_time_constant": {
+        "value": 37.825879602986575,
+        "unit": "s"
+      },
+      "head_over_tick": {
+        "value": 18.912939801493287,
+        "unit": "1"
+      },
+      "dc_temperature_per_watt": {
+        "value": 0.22685989640540888,
+        "unit": "K/W"
+      }
+    },
+    "4.0": {
+      "temperature": {
+        "value": 4.0,
+        "unit": "K"
+      },
+      "copper_specific_heat": {
+        "value": 0.09944090395343065,
+        "unit": "J/kg/K"
+      },
+      "fixture_heat_capacity": {
+        "value": 0.09665655864273459,
+        "unit": "J/K"
+      },
+      "fixture_mass": {
+        "value": 0.972,
+        "unit": "kg"
+      },
+      "contact_conductance": {
+        "value": 6.543718850415456,
+        "unit": "W/K"
+      },
+      "contact_resistance": {
+        "value": 0.15281830146729342,
+        "unit": "K/W"
+      },
+      "fixture_time_constant": {
+        "value": 0.01477089111745654,
+        "unit": "s"
+      },
+      "fixture_bandwidth": {
+        "value": 10.77490463008036,
+        "unit": "Hz"
+      },
+      "fixture_settling_per_tick": {
+        "value": 135.40144491596442,
+        "unit": "1"
+      },
+      "head_heat_capacity": {
+        "value": 191.55312613523523,
+        "unit": "J/K"
+      },
+      "head_time_constant": {
+        "value": 29.27282337673686,
+        "unit": "s"
+      },
+      "head_over_tick": {
+        "value": 14.63641168836843,
+        "unit": "1"
+      },
+      "dc_temperature_per_watt": {
+        "value": 0.15281830146729342,
+        "unit": "K/W"
+      }
+    },
+    "6.0": {
+      "temperature": {
+        "value": 6.0,
+        "unit": "K"
+      },
+      "copper_specific_heat": {
+        "value": 0.23036052513003366,
+        "unit": "J/kg/K"
+      },
+      "fixture_heat_capacity": {
+        "value": 0.22391043042639272,
+        "unit": "J/K"
+      },
+      "fixture_mass": {
+        "value": 0.972,
+        "unit": "kg"
+      },
+      "contact_conductance": {
+        "value": 12.267782940970845,
+        "unit": "W/K"
+      },
+      "contact_resistance": {
+        "value": 0.08151432127644592,
+        "unit": "K/W"
+      },
+      "fixture_time_constant": {
+        "value": 0.018251906762924267,
+        "unit": "s"
+      },
+      "fixture_bandwidth": {
+        "value": 8.71990774219778,
+        "unit": "Hz"
+      },
+      "fixture_settling_per_tick": {
+        "value": 109.57759241147723,
+        "unit": "1"
+      },
+      "head_heat_capacity": {
+        "value": 231.04345892870083,
+        "unit": "J/K"
+      },
+      "head_time_constant": {
+        "value": 18.833350739935458,
+        "unit": "s"
+      },
+      "head_over_tick": {
+        "value": 9.416675369967729,
+        "unit": "1"
+      },
+      "dc_temperature_per_watt": {
+        "value": 0.08151432127644592,
+        "unit": "K/W"
+      }
+    }
+  },
+  "jump_threshold": {
+    "3.1": {
+      "rate_limit": {
+        "value": 1.6666666666666667e-05,
+        "unit": "K/s"
+      },
+      "jump_threshold_stationary": {
+        "value": 9.869927249568892e-07,
+        "unit": "W"
+      },
+      "jump_threshold_both_sides": {
+        "value": 1.9739854499137784e-06,
+        "unit": "W"
+      },
+      "slew_cap_per_tick": {
+        "value": 4.0,
+        "unit": "W"
+      },
+      "binding_cap": "stationarity",
+      "allowed_fixture_noise_sigma": {
+        "value": 2.239090673366121e-07,
+        "unit": "K"
+      },
+      "jump_rate_per_watt": {
+        "value": 16.886311565664933,
+        "unit": "K/s/W"
+      }
+    },
+    "4.0": {
+      "rate_limit": {
+        "value": 1.6666666666666667e-05,
+        "unit": "K/s"
+      },
+      "jump_threshold_stationary": {
+        "value": 1.6109426440455765e-06,
+        "unit": "W"
+      },
+      "jump_threshold_both_sides": {
+        "value": 3.221885288091153e-06,
+        "unit": "W"
+      },
+      "slew_cap_per_tick": {
+        "value": 4.0,
+        "unit": "W"
+      },
+      "binding_cap": "stationarity",
+      "allowed_fixture_noise_sigma": {
+        "value": 2.4618151862427567e-07,
+        "unit": "K"
+      },
+      "jump_rate_per_watt": {
+        "value": 10.345909414137488,
+        "unit": "K/s/W"
+      }
+    },
+    "6.0": {
+      "rate_limit": {
+        "value": 1.6666666666666667e-05,
+        "unit": "K/s"
+      },
+      "jump_threshold_stationary": {
+        "value": 3.7318405071065454e-06,
+        "unit": "W"
+      },
+      "jump_threshold_both_sides": {
+        "value": 7.463681014213091e-06,
+        "unit": "W"
+      },
+      "slew_cap_per_tick": {
+        "value": 4.0,
+        "unit": "W"
+      },
+      "binding_cap": "stationarity",
+      "allowed_fixture_noise_sigma": {
+        "value": 3.041984460487378e-07,
+        "unit": "K"
+      },
+      "jump_rate_per_watt": {
+        "value": 4.466071536264298,
+        "unit": "K/s/W"
+      }
+    }
+  },
+  "noise_sensitivity": {
+    "3.1": {
+      "G293_40": {
+        "G293": {
+          "value": 40.0,
+          "unit": "W/K"
+        },
+        "bridge_conductance": {
+          "value": 2.212583738743469,
+          "unit": "W/K"
+        },
+        "bridge_over_contact": {
+          "value": 0.5019465177596356,
+          "unit": "1"
+        },
+        "noise_power_step": {
+          "value": 0.004425167477486938,
+          "unit": "W"
+        },
+        "jump_rate": {
+          "value": 0.074724756755092,
+          "unit": "K/s"
+        },
+        "jump_rate_per_min": {
+          "value": 4.483485405305521,
+          "unit": "K/min"
+        },
+        "jump_over_limit": {
+          "value": 4483.4854053055205,
+          "unit": "1"
+        },
+        "jump_over_threshold_stationary": {
+          "value": 4483.48540530552,
+          "unit": "1"
+        },
+        "jump_over_threshold_both_sides": {
+          "value": 2241.74270265276,
+          "unit": "1"
+        },
+        "fixture_excursion": {
+          "value": 0.0010038930355192712,
+          "unit": "K"
+        },
+        "one_second_finite_difference_rate": {
+          "value": 0.060233582131156274,
+          "unit": "K/min"
+        },
+        "one_second_rate_over_limit": {
+          "value": 60.233582131156275,
+          "unit": "1"
+        },
+        "max_allowed_noise_sigma": {
+          "value": 4.460815234579119e-07,
+          "unit": "K"
+        },
+        "noise_used_over_allowed": {
+          "value": 4483.4854053055205,
+          "unit": "1"
+        },
+        "fraction_of_slew_cap": {
+          "value": 0.0011062918693717345,
+          "unit": "1"
+        },
+        "fraction_of_power_span": {
+          "value": 0.00014750558258289792,
+          "unit": "1"
+        }
+      },
+      "G293_80": {
+        "G293": {
+          "value": 80.0,
+          "unit": "W/K"
+        },
+        "bridge_conductance": {
+          "value": 4.425167477486938,
+          "unit": "W/K"
+        },
+        "bridge_over_contact": {
+          "value": 1.0038930355192712,
+          "unit": "1"
+        },
+        "noise_power_step": {
+          "value": 0.008850334954973876,
+          "unit": "W"
+        },
+        "jump_rate": {
+          "value": 0.149449513510184,
+          "unit": "K/s"
+        },
+        "jump_rate_per_min": {
+          "value": 8.966970810611041,
+          "unit": "K/min"
+        },
+        "jump_over_limit": {
+          "value": 8966.970810611041,
+          "unit": "1"
+        },
+        "jump_over_threshold_stationary": {
+          "value": 8966.97081061104,
+          "unit": "1"
+        },
+        "jump_over_threshold_both_sides": {
+          "value": 4483.48540530552,
+          "unit": "1"
+        },
+        "fixture_excursion": {
+          "value": 0.0020077860710385424,
+          "unit": "K"
+        },
+        "one_second_finite_difference_rate": {
+          "value": 0.12046716426231255,
+          "unit": "K/min"
+        },
+        "one_second_rate_over_limit": {
+          "value": 120.46716426231255,
+          "unit": "1"
+        },
+        "max_allowed_noise_sigma": {
+          "value": 2.2304076172895594e-07,
+          "unit": "K"
+        },
+        "noise_used_over_allowed": {
+          "value": 8966.970810611041,
+          "unit": "1"
+        },
+        "fraction_of_slew_cap": {
+          "value": 0.002212583738743469,
+          "unit": "1"
+        },
+        "fraction_of_power_span": {
+          "value": 0.00029501116516579583,
+          "unit": "1"
+        }
+      },
+      "noiseless_alternative": {
+        "noise_power_step": {
+          "value": 0.0,
+          "unit": "W"
+        },
+        "jump_rate": {
+          "value": 0.0,
+          "unit": "K/s"
+        },
+        "jump_over_limit": {
+          "value": 0.0,
+          "unit": "1"
+        },
+        "verdict": "both velocity bounds satisfiable; no tick-induced jump exists"
+      }
+    },
+    "4.0": {
+      "G293_40": {
+        "G293": {
+          "value": 40.0,
+          "unit": "W/K"
+        },
+        "bridge_conductance": {
+          "value": 3.2845968901641243,
+          "unit": "W/K"
+        },
+        "bridge_over_contact": {
+          "value": 0.5019465177596356,
+          "unit": "1"
+        },
+        "noise_power_step": {
+          "value": 0.006569193780328248,
+          "unit": "W"
+        },
+        "jump_rate": {
+          "value": 0.06796428377519145,
+          "unit": "K/s"
+        },
+        "jump_rate_per_min": {
+          "value": 4.077857026511488,
+          "unit": "K/min"
+        },
+        "jump_over_limit": {
+          "value": 4077.8570265114868,
+          "unit": "1"
+        },
+        "jump_over_threshold_stationary": {
+          "value": 4077.8570265114877,
+          "unit": "1"
+        },
+        "jump_over_threshold_both_sides": {
+          "value": 2038.9285132557438,
+          "unit": "1"
+        },
+        "fixture_excursion": {
+          "value": 0.0010038930355192712,
+          "unit": "K"
+        },
+        "one_second_finite_difference_rate": {
+          "value": 0.060233582131156274,
+          "unit": "K/min"
+        },
+        "one_second_rate_over_limit": {
+          "value": 60.233582131156275,
+          "unit": "1"
+        },
+        "max_allowed_noise_sigma": {
+          "value": 4.904536836375927e-07,
+          "unit": "K"
+        },
+        "noise_used_over_allowed": {
+          "value": 4077.857026511488,
+          "unit": "1"
+        },
+        "fraction_of_slew_cap": {
+          "value": 0.001642298445082062,
+          "unit": "1"
+        },
+        "fraction_of_power_span": {
+          "value": 0.0002189731260109416,
+          "unit": "1"
+        }
+      },
+      "G293_80": {
+        "G293": {
+          "value": 80.0,
+          "unit": "W/K"
+        },
+        "bridge_conductance": {
+          "value": 6.5691937803282485,
+          "unit": "W/K"
+        },
+        "bridge_over_contact": {
+          "value": 1.0038930355192712,
+          "unit": "1"
+        },
+        "noise_power_step": {
+          "value": 0.013138387560656497,
+          "unit": "W"
+        },
+        "jump_rate": {
+          "value": 0.1359285675503829,
+          "unit": "K/s"
+        },
+        "jump_rate_per_min": {
+          "value": 8.155714053022976,
+          "unit": "K/min"
+        },
+        "jump_over_limit": {
+          "value": 8155.7140530229735,
+          "unit": "1"
+        },
+        "jump_over_threshold_stationary": {
+          "value": 8155.714053022975,
+          "unit": "1"
+        },
+        "jump_over_threshold_both_sides": {
+          "value": 4077.8570265114877,
+          "unit": "1"
+        },
+        "fixture_excursion": {
+          "value": 0.0020077860710385424,
+          "unit": "K"
+        },
+        "one_second_finite_difference_rate": {
+          "value": 0.12046716426231255,
+          "unit": "K/min"
+        },
+        "one_second_rate_over_limit": {
+          "value": 120.46716426231255,
+          "unit": "1"
+        },
+        "max_allowed_noise_sigma": {
+          "value": 2.4522684181879637e-07,
+          "unit": "K"
+        },
+        "noise_used_over_allowed": {
+          "value": 8155.714053022976,
+          "unit": "1"
+        },
+        "fraction_of_slew_cap": {
+          "value": 0.003284596890164124,
+          "unit": "1"
+        },
+        "fraction_of_power_span": {
+          "value": 0.0004379462520218832,
+          "unit": "1"
+        }
+      },
+      "noiseless_alternative": {
+        "noise_power_step": {
+          "value": 0.0,
+          "unit": "W"
+        },
+        "jump_rate": {
+          "value": 0.0,
+          "unit": "K/s"
+        },
+        "jump_over_limit": {
+          "value": 0.0,
+          "unit": "1"
+        },
+        "verdict": "both velocity bounds satisfiable; no tick-induced jump exists"
+      }
+    },
+    "6.0": {
+      "G293_40": {
+        "G293": {
+          "value": 40.0,
+          "unit": "W/K"
+        },
+        "bridge_conductance": {
+          "value": 6.157770927851377,
+          "unit": "W/K"
+        },
+        "bridge_over_contact": {
+          "value": 0.5019465177596356,
+          "unit": "1"
+        },
+        "noise_power_step": {
+          "value": 0.012315541855702754,
+          "unit": "W"
+        },
+        "jump_rate": {
+          "value": 0.055002090935425664,
+          "unit": "K/s"
+        },
+        "jump_rate_per_min": {
+          "value": 3.30012545612554,
+          "unit": "K/min"
+        },
+        "jump_over_limit": {
+          "value": 3300.1254561255396,
+          "unit": "1"
+        },
+        "jump_over_threshold_stationary": {
+          "value": 3300.12545612554,
+          "unit": "1"
+        },
+        "jump_over_threshold_both_sides": {
+          "value": 1650.06272806277,
+          "unit": "1"
+        },
+        "fixture_excursion": {
+          "value": 0.0010038930355192712,
+          "unit": "K"
+        },
+        "one_second_finite_difference_rate": {
+          "value": 0.060233582131156274,
+          "unit": "K/min"
+        },
+        "one_second_rate_over_limit": {
+          "value": 60.233582131156275,
+          "unit": "1"
+        },
+        "max_allowed_noise_sigma": {
+          "value": 6.060375663257567e-07,
+          "unit": "K"
+        },
+        "noise_used_over_allowed": {
+          "value": 3300.12545612554,
+          "unit": "1"
+        },
+        "fraction_of_slew_cap": {
+          "value": 0.0030788854639256886,
+          "unit": "1"
+        },
+        "fraction_of_power_span": {
+          "value": 0.0004105180618567585,
+          "unit": "1"
+        }
+      },
+      "G293_80": {
+        "G293": {
+          "value": 80.0,
+          "unit": "W/K"
+        },
+        "bridge_conductance": {
+          "value": 12.315541855702755,
+          "unit": "W/K"
+        },
+        "bridge_over_contact": {
+          "value": 1.0038930355192712,
+          "unit": "1"
+        },
+        "noise_power_step": {
+          "value": 0.02463108371140551,
+          "unit": "W"
+        },
+        "jump_rate": {
+          "value": 0.11000418187085133,
+          "unit": "K/s"
+        },
+        "jump_rate_per_min": {
+          "value": 6.60025091225108,
+          "unit": "K/min"
+        },
+        "jump_over_limit": {
+          "value": 6600.250912251079,
+          "unit": "1"
+        },
+        "jump_over_threshold_stationary": {
+          "value": 6600.25091225108,
+          "unit": "1"
+        },
+        "jump_over_threshold_both_sides": {
+          "value": 3300.12545612554,
+          "unit": "1"
+        },
+        "fixture_excursion": {
+          "value": 0.0020077860710385424,
+          "unit": "K"
+        },
+        "one_second_finite_difference_rate": {
+          "value": 0.12046716426231255,
+          "unit": "K/min"
+        },
+        "one_second_rate_over_limit": {
+          "value": 120.46716426231255,
+          "unit": "1"
+        },
+        "max_allowed_noise_sigma": {
+          "value": 3.0301878316287835e-07,
+          "unit": "K"
+        },
+        "noise_used_over_allowed": {
+          "value": 6600.25091225108,
+          "unit": "1"
+        },
+        "fraction_of_slew_cap": {
+          "value": 0.006157770927851377,
+          "unit": "1"
+        },
+        "fraction_of_power_span": {
+          "value": 0.000821036123713517,
+          "unit": "1"
+        }
+      },
+      "noiseless_alternative": {
+        "noise_power_step": {
+          "value": 0.0,
+          "unit": "W"
+        },
+        "jump_rate": {
+          "value": 0.0,
+          "unit": "K/s"
+        },
+        "jump_over_limit": {
+          "value": 0.0,
+          "unit": "1"
+        },
+        "verdict": "both velocity bounds satisfiable; no tick-induced jump exists"
+      }
+    }
+  },
+  "protocol_exposure": {
+    "3.1": {
+      "vtn_G293_80_power_step": {
+        "value": 0.008850334954973876,
+        "unit": "W"
+      },
+      "temperature_profile_power_step": {
+        "value": 0.0007999999999999998,
+        "unit": "W"
+      },
+      "vtn_over_temperature_profile": {
+        "value": 11.062918693717346,
+        "unit": "1"
+      }
+    },
+    "4.0": {
+      "vtn_G293_80_power_step": {
+        "value": 0.013138387560656497,
+        "unit": "W"
+      },
+      "temperature_profile_power_step": {
+        "value": 0.0009599999999999999,
+        "unit": "W"
+      },
+      "vtn_over_temperature_profile": {
+        "value": 13.685820375683852,
+        "unit": "1"
+      }
+    },
+    "6.0": {
+      "vtn_G293_80_power_step": {
+        "value": 0.02463108371140551,
+        "unit": "W"
+      },
+      "temperature_profile_power_step": {
+        "value": 0.00108,
+        "unit": "W"
+      },
+      "vtn_over_temperature_profile": {
+        "value": 22.806558992042138,
+        "unit": "1"
+      }
+    },
+    "rate_controller": {
+      "slope_window": {
+        "value": 6.0,
+        "unit": "s"
+      },
+      "slope_samples": {
+        "value": 15.0,
+        "unit": "1"
+      },
+      "slope_sigma": {
+        "value": 0.00029880715233359837,
+        "unit": "K/s"
+      },
+      "note": "On the active, unsaturated branch only, dP=a*slope_sigma/v_ref. Near rest v_hat is below v_ref and max(0,v_hat/v_ref-1) is zero; this active-branch gain does not establish a stationarity problem for the rate controller. Fifteen samples is a stated illustrative slope convention; inclusion of both endpoints can give sixteen.",
+      "power_step_for_d_1K": {
+        "value": 0.11952286093343936,
+        "unit": "W"
+      }
+    }
+  },
+  "verdict": {
+    "noisy_2mK": "at the checked operating points a transmitted 2 mK fixture-temperature perturbation produces a local command change 3300.13 to 8966.97 times the zero-pre-rate threshold. A switch of that amplitude cannot meet the two-sided rate condition",
+    "noiseless_alternative": "with zero perturbation the jump is zero; this removes this one local obstruction, without proving that the nominal dynamics or other nodes are steady",
+    "allowed_noise": "the zero-pre-rate power bound corresponds to a 0.2-0.6 uK input-temperature perturbation on the active linear branch; it is not a probabilistic noise tolerance",
+    "what_is_not_proved": "this is a local fixture-node condition at 3.1/4/6 K. It does not prove that a full run never attains the stationarity stop, nor predict a 12-hour timeout. Clipping, command correlations, virtual dynamics and full histories require the implemented pilot. It identifies a criterion/control compatibility issue needing resolution before the control series"
+  },
+  "limitations": [
+    "Linearised conductance and constant properties around each operating point; finite-amplitude behaviour and the contact nonlinearity are not evaluated",
+    "The 2 mK scenario is treated as the per-delivered-sample standard deviation and used as a perturbation scale, not as a guaranteed tick amplitude. No reduction by aperture is assumed: sensor/read noise and averaging require their own specified measurement model",
+    "Only the fixture node is checked; the stage2 and virtual nodes have their own limits and are not adjudicated here",
+    "No probability is attached: the ratio is arithmetic on the scenario amplitude, not a false-alarm rate",
+    "The plan checks both sides of switches. A coarse sampler could miss the 13-18 ms local response. Reported one-second finite differences apply only to a sustained step with fixed stage2 temperature, not a simulated closed-loop trajectory"
+  ],
+  "checks": {
+    "quantities_with_units": {
+      "value": 191.0,
+      "unit": "count"
+    },
+    "all_finite": true,
+    "derivative_jump_identity": true,
+    "bridge_contact_excursion_identity": true,
+    "equal_contacts_slope_identity": true,
+    "plan_tokens_present": true,
+    "g293_normalisation_documented": true,
+    "content_is_deterministic": true
+  }
+}

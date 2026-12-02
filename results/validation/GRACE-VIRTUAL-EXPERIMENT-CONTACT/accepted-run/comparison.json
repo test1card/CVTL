@@ -1,0 +1,239 @@
+{
+  "final_body_k": 299.7843183368907,
+  "final_temperatures_k": [
+    27.984339435071526,
+    21.6326358925337,
+    22.68167419984716,
+    300.0
+  ],
+  "initial_body_k": 300.0,
+  "initial_contact_g_w_per_k": 0.37037037037037035,
+  "initial_temperatures_k": [
+    300.0,
+    300.0,
+    300.0,
+    300.0
+  ],
+  "last_contact_force_n_per_bolt": 2352.424437734306,
+  "last_contact_g_w_per_k": 2.2131293990767715,
+  "output": "off_verified",
+  "peak_measured_heater_w": 1.6626254613930156,
+  "period_ms": 400,
+  "profile": "test_only_cooldown_rm_kp",
+  "recorded_duration_s": 142.001008375,
+  "ticks": 355,
+  "timing": {
+    "bench_serial_acquisition_p50_ms": 206.8,
+    "bench_serial_acquisition_p95_ms": 372.5,
+    "loopback_read_a_to_acquired_ms": {
+      "max": 322.383667,
+      "p50": 279.73987500000004,
+      "p95": 293.986083
+    },
+    "loopback_read_a_to_last_ack_ms": {
+      "max": 324.201084,
+      "p50": 279.927125,
+      "p95": 294.185083
+    }
+  },
+  "windows": [
+    {
+      "abs_q2_error_w": 0.0010121801821867393,
+      "estimate": {
+        "analysis": {
+          "draws": 4096,
+          "identified_cf_j_per_k": null,
+          "paired_window": null,
+          "profile": "synthetic_test_only_a1",
+          "q2_eff_w": {
+            "median": 163.5359664092241,
+            "nominal": 163.5263858837601,
+            "p05": 161.03973471784207,
+            "p95": 166.04563258176853,
+            "std_dev": 1.4964306119702546
+          },
+          "reason": null,
+          "rejected_draws": 0,
+          "seed": 20261111,
+          "status": "определяется",
+          "window": {
+            "derivative_at_s": 9.000893083000001,
+            "derivative_stage2_k_per_s": {
+              "median": -7.069281305044571,
+              "nominal": -7.06928133188883,
+              "p05": -7.0693059499322795,
+              "p95": -7.069256282440773,
+              "std_dev": 0.000015222749246066862
+            },
+            "derivative_tf_k_per_s": {
+              "median": -4.072355858863237,
+              "nominal": -4.072355988669867,
+              "p05": -4.072380743896639,
+              "p95": -4.072331263772619,
+              "std_dev": 0.000015222749246066862
+            },
+            "end_s": 14.800611458,
+            "fixture_compensation_delta_w": -20.361779943349333,
+            "intervals": 29,
+            "mean_heater_w": 0.1404940294310644,
+            "mean_temperatures_k": [
+              240.69384794411033,
+              223.2643136714845,
+              276.9298999402213,
+              300.0
+            ],
+            "start_s": 3.201174708
+          }
+        },
+        "begin_ns": 3779114958,
+        "contact_flow_w": {
+          "center": 18.063022838469987,
+          "lower": 14.45041827077599,
+          "upper": 24.084030451293316
+        },
+        "end_ns": 15378551708,
+        "requested_start_s": 3.0,
+        "stage2_only_q2_w": {
+          "center": 161.51906766811481,
+          "lower": 157.90646310042084,
+          "upper": 167.54007528093814
+        }
+      },
+      "relative_q2_error": 6.189743886606345e-6,
+      "truth_contact_w": 20.07004188959103,
+      "truth_q2_w": 163.5253737035779
+    },
+    {
+      "abs_q2_error_w": 0.0010170309910400022,
+      "estimate": {
+        "analysis": {
+          "draws": 4096,
+          "identified_cf_j_per_k": null,
+          "paired_window": null,
+          "profile": "synthetic_test_only_a1",
+          "q2_eff_w": {
+            "median": 11.256386568416694,
+            "nominal": 11.255990479298783,
+            "p05": 11.12946460555843,
+            "p95": 11.385768358924915,
+            "std_dev": 0.07652446475047407
+          },
+          "reason": null,
+          "rejected_draws": 0,
+          "seed": 20261111,
+          "status": "определяется",
+          "window": {
+            "derivative_at_s": 107.8013225835,
+            "derivative_stage2_k_per_s": {
+              "median": -0.3512497216980307,
+              "nominal": -0.35124974169494055,
+              "p05": -0.3512743596836474,
+              "p95": -0.3512246987263799,
+              "std_dev": 0.00001522307045442502
+            },
+            "derivative_tf_k_per_s": {
+              "median": -0.40736977161775995,
+              "nominal": -0.4073698958656716,
+              "p05": -0.4073946526692201,
+              "p95": -0.40734517580013085,
+              "std_dev": 0.00001522307045442502
+            },
+            "end_s": 113.6006025,
+            "fixture_compensation_delta_w": -2.036849479328358,
+            "intervals": 29,
+            "mean_heater_w": 1.6127307682558023,
+            "mean_temperatures_k": [
+              36.34920415427097,
+              29.223612811228065,
+              31.122309240419042,
+              300.00000000000006
+            ],
+            "start_s": 102.002042667
+          }
+        },
+        "begin_ns": 102579982917,
+        "contact_flow_w": {
+          "center": 3.290188824122722,
+          "lower": 2.632151059298178,
+          "upper": 4.386918432163629
+        },
+        "end_ns": 114178542750,
+        "requested_start_s": 102.0,
+        "stage2_only_q2_w": {
+          "center": 10.890522487348674,
+          "lower": 10.232484722524129,
+          "upper": 11.98725209538958
+        }
+      },
+      "relative_q2_error": 0.00009036280678146951,
+      "truth_contact_w": 3.655708557725371,
+      "truth_q2_w": 11.254973448307743
+    },
+    {
+      "abs_q2_error_w": 0.0012603413117435736,
+      "estimate": {
+        "analysis": {
+          "draws": 4096,
+          "identified_cf_j_per_k": null,
+          "paired_window": null,
+          "profile": "synthetic_test_only_a1",
+          "q2_eff_w": {
+            "median": 6.61722286905425,
+            "nominal": 6.6168168195731605,
+            "p05": 6.554479420763468,
+            "p95": 6.68099237407197,
+            "std_dev": 0.03804712715125152
+          },
+          "reason": null,
+          "rejected_draws": 0,
+          "seed": 20261111,
+          "status": "определяется",
+          "window": {
+            "derivative_at_s": 131.0021313125,
+            "derivative_stage2_k_per_s": {
+              "median": -0.1737892650544932,
+              "nominal": -0.17378928766957003,
+              "p05": -0.17381390701616625,
+              "p95": -0.17376424935971552,
+              "std_dev": 0.0000152221291542333
+            },
+            "derivative_tf_k_per_s": {
+              "median": -0.18896375491616227,
+              "nominal": -0.18896387450086308,
+              "p05": -0.18898862915014186,
+              "p95": -0.18893916248440962,
+              "std_dev": 0.0000152221291542333
+            },
+            "end_s": 136.802222458,
+            "fixture_compensation_delta_w": -0.9448193725043154,
+            "intervals": 29,
+            "mean_heater_w": 1.652006026405882,
+            "mean_temperatures_k": [
+              29.89830503453888,
+              23.313320664038002,
+              24.49972317960188,
+              299.9999999999999
+            ],
+            "start_s": 125.202040167
+          }
+        },
+        "begin_ns": 125779980417,
+        "contact_flow_w": {
+          "center": 2.338960153623838,
+          "lower": 1.8711681228990702,
+          "upper": 3.1186135381651168
+        },
+        "end_ns": 137380162708,
+        "requested_start_s": 125.0,
+        "stage2_only_q2_w": {
+          "center": 6.3568030695257125,
+          "lower": 5.889011038800946,
+          "upper": 7.136456454066992
+        }
+      },
+      "relative_q2_error": 0.00019043919874380146,
+      "truth_contact_w": 2.5988773784603185,
+      "truth_q2_w": 6.618077160884904
+    }
+  ]
+}

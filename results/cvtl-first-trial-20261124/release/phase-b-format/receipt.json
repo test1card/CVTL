@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "boundary": "object_to_stage2",
+  "formula": "(E_h_J+E_B_J-delta_H_object_J)/L_s",
+  "mode": "offline",
+  "latency_s": 0.0,
+  "origin": {
+    "kind": "test_only",
+    "description": "Existing five synthetic Phase B rows; no cryogenic channels fabricated",
+    "export_sha256": "7aeaf7fbaac88aa226a81beb52294e55a118464c85a2ec4fa86f9de3c927ae56"
+  },
+  "assembly_id": "PHASE-B-FORMAT-EXAMPLE",
+  "rows": 14,
+  "determined": 0,
+  "not_determined": 14,
+  "uncertainty_seed": 20261124,
+  "shared_nuisance_draws_for_all_windows": true,
+  "uses_stage2_heat_capacity": false,
+  "input_contract": "journal.schema.json/passport.schema.json + executable semantic validation",
+  "software": {
+    "python": "3.11.18 (main, Oct 26 2026, 11:32:31) [Clang 21.1.8 ]",
+    "numpy": "2.4.6",
+    "platform": "macOS-27.2.1-arm64-arm-64bit"
+  },
+  "input_sha256": {
+    "passport": "ca1aa50e63fc72bec3efe9f2ff2b05f42a00a74d48bfb8eb7352236d19518067",
+    "mapping": "bbd315ac7215c325ad4dd654e5e7c1463ad5510505513505e094761c74a909e9",
+    "meta": "2c3b1fa1a2c61d3a9c948f34a708724be16566c2b2c58c29c348f1ff40d662ae",
+    "ticks": "7aeaf7fbaac88aa226a81beb52294e55a118464c85a2ec4fa86f9de3c927ae56"
+  },
+  "source_format": "phase-b",
+  "code_sha256": "c2ef7dc285c21defe8a6857d04d54848f561591c1b44181c0a57774696182c38"
+}

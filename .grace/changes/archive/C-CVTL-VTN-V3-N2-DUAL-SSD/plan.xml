@@ -1,0 +1,27 @@
+<GraceChangePlan graceVersion="4.0" status="applied">
+  <C-CVTL-VTN-V3-N2-DUAL-SSD>
+    <IntentSummary>Сохранить формат квитанций и добавить один разрешённый том в существующую передачу полных блоков.</IntentSummary>
+    <BaselineAssertions><MustExist><Value>M-CVTL-ANALYSIS</Value><Value>V-M-CVTL-ANALYSIS</Value><Value>tools/virtual_experiment/vtn_campaign/n2_spool.py</Value></MustExist><MustNotExist><Value>tools/virtual_experiment/vtn_campaign/n2_archive_paths.py</Value></MustNotExist></BaselineAssertions>
+    <TargetAssertions><MustExist><Value>tools/virtual_experiment/vtn_campaign/n2_archive_paths.py</Value><Value>tools/virtual_experiment/vtn_campaign/test_n2_dual_archive.py</Value></MustExist><MustContain><File>config/simulator.yaml</File><Text>hardware_enabled: false</Text></MustContain></TargetAssertions>
+    <DurableScope><GraphAnchors><M-CVTL-ANALYSIS /></GraphAnchors><VerificationAnchors><V-M-CVTL-ANALYSIS /></VerificationAnchors></DurableScope>
+    <ObservedWriteScope>
+      <File>tools/virtual_experiment/vtn_campaign/n2_archive_paths.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/n2_offload.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/transfer_n2.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/n2_spool.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/test_n2_dual_archive.py</File>
+      <File>tools/virtual_experiment/vtn_campaign/test_n2_spool.py</File>
+
+      <File>docs/VTN_V3_POST_N1.md</File><File>docs/STATUS.md</File>
+    </ObservedWriteScope>
+    <ImplementationPlan>
+      <T-001><Title>Два разрешённых адреса и резерв</Title><DependsOn></DependsOn><AcceptanceCriteria>
+        <Criterion>Корни HomeData и /Users/vladimir/CVTL-archives для текущей серии закреплены вместе с UUID томов, проверкой mount и совпадения st_dev. Проверки перед записью, при публикации и восстановлении. Резерв 30 ГиБ на том с оценкой выделения по размеру файлов. Приоритет уже опубликованного адреса или staging, затем выбор обоих томов по детерминированному разделению блоков с переходом при нехватке места. Существующие квитанции HomeData читаются, новая публикация и очистка буфера допускают только точные два корня. Промежуточные метаданные копируются только на доступный том с запасом.</Criterion>
+        <Criterion>Проверить смешанные квитанции, отклонение другого пути или устройства, отказ при недостатке места, повтор после прерывания, отсутствие обратного продвижения и неизменные результаты перезапуска и входа N3.</Criterion>
+      </AcceptanceCriteria><Verification><Command>python3 -m unittest tools.virtual_experiment.vtn_campaign.test_n2_dual_archive tools.virtual_experiment.vtn_campaign.test_n2_spool</Command></Verification></T-001>
+      <T-002><Title>Проверка двух реальных архивов и переключение</Title><DependsOn>T-001</DependsOn><AcceptanceCriteria>
+        <Criterion>После свежего final и допуска Astra сверить опубликованный блок HomeData и скопировать полный рабочий блок из буфера на внутренний SSD без изменения исходной квитанции. Восстановить оба блока в отдельные каталоги с проверкой каждого файла. На серв2 проверить прежние входные строки N3 и перезапуск на изолированном архиве. До первой внутренней квитанции проверить точную новую поставку на серв2 и work-pc, заменить прежние наблюдатель, загрузчик и drainer без остановки вычислителя. Закрепить реальную квитанцию и принять блок внутри действующей серии, оставить оба архива читаемыми. Vultr не используется.</Criterion>
+      </AcceptanceCriteria><Verification><Command>python3 -m tools.virtual_experiment.vtn_campaign.n2_spool --help</Command><Scenario>Два реальных восстановления, испытание restart/N3 и рабочая квитанция внутреннего SSD.</Scenario></Verification></T-002>
+    </ImplementationPlan>
+  </C-CVTL-VTN-V3-N2-DUAL-SSD>
+</GraceChangePlan>

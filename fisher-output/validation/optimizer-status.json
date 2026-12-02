@@ -1,0 +1,8 @@
+{
+  "calls": 584,
+  "profiles_completed": 28,
+  "converged_profiles": 0,
+  "direction_rows": 24,
+  "completion": "partial",
+  "scope": "bounded expected-mean fixed-covariance profiles; no confidence interval from unfinished fits"
+}
