@@ -1,0 +1,20 @@
+[project]
+name = "cvtl-v2"
+version = "0.1.0"
+description = "Deterministic enthalpy model of the CVTL thermal boundary"
+requires-python = ">=3.12,<3.13"
+dependencies = ["jax", "diffrax>=0.7.2", "equinox", "numpy", "pyyaml", "jsonschema"]
+
+[dependency-groups]
+dev = ["pytest", "scipy", "ruff"]
+
+[build-system]
+requires = ["uv_build>=0.11.12,<0.12"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"

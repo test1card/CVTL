@@ -14,3 +14,6 @@ literature/*.pdf
 /CVTL_TZ_overview.docx
 /CVTL-M2-architecture-review*.zip
 /DOCX_TASK.md
+/python/.venv/
+/python/.pytest_cache/
+**/__pycache__/

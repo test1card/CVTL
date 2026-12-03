@@ -1,0 +1,16 @@
+# Reusable deterministic reference configuration, not a physical assembly passport.
+schema_version: 1
+target_quantity: q_c
+model:
+  node_count: 1
+  boundary_mode: stage2_boundary
+  parameters:
+    G_c_W_K: 0.6
+noise_model: white
+windows:
+  lengths_s: [6, 12, 24]
+  step_s: 6
+seed: 20261124
+holdout_policy:
+  exclude_holdout_sections: true
+  exclude_c2: true
