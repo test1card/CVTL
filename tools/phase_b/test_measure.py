@@ -170,5 +170,148 @@ class PhaseBMeasurements(unittest.TestCase):
         })
 
 
+class PhaseBBranchMetrics(unittest.TestCase):
+    def setUp(self):
+        self.meta = json.loads(META.read_bytes())
+        self.meta.update(steady_ticks=[1, 1], step=None)
+        self.columns = next(csv.reader(io.StringIO(TICKS.read_text(encoding="utf-8"))))
+
+    def payload(self, rows, extension=()):
+        table = io.StringIO()
+        writer = csv.DictWriter(table, self.columns + list(extension))
+        writer.writeheader()
+        writer.writerows(rows)
+        return table.getvalue().encode()
+
+    def report(self, rows, extension=()):
+        return measure(json.dumps(self.meta).encode(), self.payload(rows, extension))
+
+    def tick(self, i=1, **fields):
+        start = (i - 1) * self.meta["period_ns"]
+        row = dict(
+            tick=i, scheduled_ns=start, started_ns=start, a_sample_ns=start,
+            b_sample_ns=start + 3, a_read_started_ns=start + 1, a_read_finished_ns=start + 2,
+            b_read_started_ns=start + 4, b_read_finished_ns=start + 5, command_sent_ns=start + 6,
+            command_ack_ns=start + 6 + i, a_voltage_v=2, a_current_a=0.3,
+            b_voltage_v=4, b_current_a=0.1, reference_w=1, target_w=1,
+        )
+        row.update(fields)
+        return row
+
+    def test_equal_and_opposite_branch_errors_do_not_cancel_in_branch_metrics(self):
+        from measure import read_ticks
+
+        extension = ("a_reference_w", "b_reference_w", "a_target_w", "b_target_w")
+        row = self.tick(a_reference_w=0.5, b_reference_w=0.5, a_target_w=0.7, b_target_w=0.3)
+        parsed, = read_ticks(self.payload([row], extension))
+        self.assertEqual((parsed["a_measured_w"], parsed["b_measured_w"], parsed["measured_w"]), (0.6, 0.4, 1.0))
+        report = self.report([row], extension)
+        metrics = report["power_w"]
+        self.assertEqual(report["active_branches"], "A+B")
+        self.assertEqual(report["coverage"]["incomplete_rows"], 0)
+        for suffix, expected in (("a", 0.6), ("b", 0.4), ("total", 1.0)):
+            self.assertEqual(metrics[f"measured_{suffix}"], {"count": 1, "mean": expected})
+        for kind, a_error in (("reference", 0.1), ("target", -0.1)):
+            self.assertEqual(metrics[f"{kind}_error"], {"count": 1, "mean_signed": 0.0, "max_abs": 0.0})
+            for suffix, expected in (("a", a_error), ("b", -a_error)):
+                error = metrics[f"{kind}_error_{suffix}"]
+                self.assertEqual(error["count"], 1)
+                self.assertAlmostEqual(error["mean_signed"], expected)
+                self.assertAlmostEqual(error["max_abs"], 0.1)
+        self.assertIsNone(metrics["inactive_branch_max_abs_w"])
+
+    def test_single_branch_fallback_precedence_and_inactive_power(self):
+        self.meta["steady_ticks"] = [2, 3]
+        for branch, other in (("a", "b"), ("b", "a")):
+            with self.subTest(branch=branch):
+                self.meta["active_branches"] = branch.upper()
+                extension = (f"{branch}_reference_w", f"{branch}_target_w")
+                rows = [self.tick(1, **{f"{other}_current_a": 10})]
+                for i, current in ((2, -0.125), (3, "")):
+                    rows.append(self.tick(i, reference_w=0.25, target_w=0.25, **{
+                        f"{branch}_voltage_v": 2, f"{branch}_current_a": 0.25,
+                        f"{other}_voltage_v": 2, f"{other}_current_a": current,
+                        extension[0]: 0.0 if i == 2 else "", extension[1]: "" if i == 2 else 1.0,
+                    }))
+                result = self.report(rows, extension)
+                power = result["power_w"]
+                self.assertEqual(result["active_branches"], branch.upper())
+                self.assertEqual(power[f"measured_{branch}"], {"count": 2, "mean": 0.5})
+                self.assertEqual(power[f"measured_{other}"], {"count": 1, "mean": -0.25})
+                self.assertEqual(power["measured_total"], {"count": 1, "mean": 0.25})
+                self.assertEqual(power["inactive_branch_max_abs_w"], 0.25)
+                self.assertEqual(result["coverage"]["incomplete_rows"], 1)
+                self.assertEqual(power[f"reference_error_{branch}"], {"count": 2, "mean_signed": 0.375, "max_abs": 0.5})
+                self.assertEqual(power[f"target_error_{branch}"], {"count": 2, "mean_signed": -0.125, "max_abs": 0.5})
+                for kind in ("reference", "target"):
+                    self.assertEqual(power[f"{kind}_error_{other}"], {"count": 0, "mean_signed": None, "max_abs": None})
+                    self.assertEqual(power[f"{kind}_error"], {"count": 1, "mean_signed": 0.0, "max_abs": 0.0})
+
+    def test_missing_inactive_power_is_neither_zero_nor_a_measured_total(self):
+        row = self.tick(b_current_a="", reference_w=0.5, target_w=0.6)
+        for mode, expected_pairs in (("A+B", 0), ("A", 1)):
+            with self.subTest(mode=mode):
+                self.meta["active_branches"] = mode
+                power = self.report([row])["power_w"]
+                self.assertEqual(power["measured_a"], {"count": 1, "mean": 0.6})
+                self.assertEqual(power["measured_b"], {"count": 0, "mean": None})
+                self.assertEqual(power["measured_total"], {"count": 0, "mean": None})
+                self.assertEqual(power["reference_error"]["count"], 0)
+                self.assertEqual(power["reference_error_a"]["count"], expected_pairs)
+                self.assertEqual(power["target_error_a"]["count"], expected_pairs)
+                self.assertIsNone(power["inactive_branch_max_abs_w"])
+        row["b_current_a"] = 0
+        self.assertEqual(self.report([row])["power_w"]["inactive_branch_max_abs_w"], 0.0)
+
+    def test_version_one_extensions_are_optional_ordered_and_finite(self):
+        self.assertEqual(len(self.columns), 17)
+        report = self.report([self.tick(b_target_w=0.35)], ("b_target_w",))
+        self.assertEqual(report["power_w"]["target_error_b"]["count"], 1)
+        self.assertEqual(report["power_w"]["target_error_a"]["count"], 0)
+        report = self.report([self.tick()], ("a_reference_w", "b_reference_w", "b_target_w"))
+        self.assertEqual(report["coverage"]["incomplete_rows"], 0)
+        for extension in (("typo_w",), ("a_target_w", "a_target_w"), ("a_target_w", "a_reference_w")):
+            with self.subTest(header=extension), self.assertRaisesRegex(ValueError, "CSV строка 1"):
+                self.report([], extension)
+        with self.assertRaisesRegex(ValueError, "CSV строка 2.*b_target_w"):
+            self.report([self.tick(b_target_w="inf")], ("b_target_w",))
+
+    def test_p99_count_gate_is_per_metric_and_numbers_remain_descriptive(self):
+        rows = [self.tick(i, a_sample_ns="" if i > 99 else (i - 1) * self.meta["period_ns"])
+                for i in range(1, 102)]
+        for n_rows, n_ack, p99_ack, eligible_ack, eligible_jitter in (
+            (0, 0, None, False, False), (5, 5, 5, False, False),
+            (99, 99, 99, False, False), (100, 100, 99, True, False), (101, 101, 100, True, True),
+        ):
+            with self.subTest(rows=n_rows):
+                report = self.report(rows[:n_rows])
+                self.assertEqual(report["p99_min_count"], 100)
+                timings = report["timings_ns"]
+                eligible = report["timings_p99_count_eligible"]
+                self.assertEqual(eligible.keys(), timings.keys())
+                self.assertEqual(timings["send_to_ack"]["count"], n_ack)
+                self.assertEqual(timings["send_to_ack"]["p99"], p99_ack)
+                self.assertEqual(eligible["send_to_ack"], eligible_ack)
+                self.assertEqual(timings["jitter"]["count"], max(0, n_rows - 1))
+                self.assertEqual(eligible["jitter"], eligible_jitter)
+                self.assertEqual(timings["sample_to_send"]["count"], min(99, n_rows))
+                self.assertFalse(eligible["sample_to_send"])
+
+    def test_p99_floor_cannot_be_lowered_and_mode_must_be_explicitly_valid(self):
+        for value in (4, 99, 0, -1, True, 100.0, "100", None):
+            with self.subTest(p99_min_count=value), self.assertRaisesRegex(ValueError, "p99_min_count"):
+                self.meta["p99_min_count"] = value
+                self.report([])
+        self.meta["p99_min_count"] = 101
+        report = self.report([self.tick(i) for i in range(1, 102)])
+        self.assertEqual(report["p99_min_count"], 101)
+        self.assertTrue(report["timings_p99_count_eligible"]["send_to_ack"])
+        self.assertFalse(report["timings_p99_count_eligible"]["jitter"])
+        for mode in ("B+A", "a", ["A"], None):
+            with self.subTest(active_branches=mode), self.assertRaisesRegex(ValueError, "active_branches"):
+                self.meta["active_branches"] = mode
+                self.report([])
+
+
 if __name__ == "__main__":
     unittest.main()

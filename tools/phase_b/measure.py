@@ -27,6 +27,8 @@ REQUIRED_TICKS = ("tick", "scheduled_ns", "started_ns")
 INTEGER_FIELDS = REQUIRED_TICKS + ("a_sample_ns", "b_sample_ns") + READ_AND_COMMAND_TIMES
 POWER_FIELDS = ("a_voltage_v", "a_current_a", "b_voltage_v", "b_current_a", "target_w", "reference_w")
 CSV_HEADER = INTEGER_FIELDS + POWER_FIELDS
+OPTIONAL_POWER_FIELDS = ("a_reference_w", "b_reference_w", "a_target_w", "b_target_w")
+PROTOCOL_P99_MIN_COUNT = 100
 
 
 def positive_int(value, field):
@@ -67,6 +69,12 @@ def read_metadata(payload):
             missing.append(field)
 
     period_ns = positive_int(data.get("period_ns"), "period_ns")
+    active_branches = data.get("active_branches", "A+B")
+    if active_branches not in ("A", "B", "A+B"):
+        raise ValueError("active_branches должен быть A, B или A+B")
+    p99_min_count = positive_int(data.get("p99_min_count", PROTOCOL_P99_MIN_COUNT), "p99_min_count")
+    if p99_min_count < PROTOCOL_P99_MIN_COUNT:
+        raise ValueError(f"p99_min_count не может быть меньше {PROTOCOL_P99_MIN_COUNT} (протокол PB-06)")
     steady = data.get("steady_ticks")
     if not isinstance(steady, list) or len(steady) != 2:
         raise ValueError("steady_ticks должен содержать два номера тактов")
@@ -90,16 +98,18 @@ def read_metadata(payload):
         "origin": result_origin,
         "passport_missing": missing,
         "period_ns": period_ns,
+        "active_branches": active_branches,
+        "p99_min_count": p99_min_count,
         "steady_ticks": [first, last],
         "step": step,
     }
 
 
-def read_tick(cells, line, previous):
-    if len(cells) != len(CSV_HEADER):
+def read_tick(cells, line, previous, header=CSV_HEADER):
+    if len(cells) != len(header):
         raise ValueError(f"CSV строка {line}, неверное число столбцов")
     row = {}
-    for field, cell in zip(CSV_HEADER, cells):
+    for field, cell in zip(header, cells):
         value = cell.strip()
         if not value and field not in REQUIRED_TICKS:
             row[field] = None
@@ -145,12 +155,13 @@ def read_tick(cells, line, previous):
             raise ValueError(f"CSV строка {line}, неконечное произведение I × U ветви {branch.upper()}")
         branch_powers.append(power)
 
-    row["incomplete"] = None in row.values()
+    # Optional comparison fields do not change legacy row coverage.
+    row["incomplete"] = any(row[field] is None for field in CSV_HEADER)
     a_power, b_power = branch_powers
     total = None if a_power is None or b_power is None else a_power + b_power
     if total is not None and not math.isfinite(total):
         raise ValueError(f"CSV строка {line}, неконечная суммарная мощность")
-    row["measured_w"] = total
+    row.update(a_measured_w=a_power, b_measured_w=b_power, measured_w=total)
     return row
 
 
@@ -158,23 +169,29 @@ def read_ticks(payload):
     reader = csv.reader(io.StringIO(payload.decode("utf-8"), newline=""), strict=True)
     rows = []
     try:
-        if tuple(next(reader, ())) != CSV_HEADER:
+        header = tuple(next(reader, ()))
+        extension = header[len(CSV_HEADER):]
+        if (header[:len(CSV_HEADER)] != CSV_HEADER
+                or extension != tuple(field for field in OPTIONAL_POWER_FIELDS if field in extension)):
             raise ValueError("CSV строка 1, заголовок отличается от схемы версии 1")
         for cells in reader:
-            rows.append(read_tick(cells, reader.line_num, rows[-1] if rows else None))
+            rows.append(read_tick(cells, reader.line_num, rows[-1] if rows else None, header))
     except csv.Error as error:
         raise ValueError(f"CSV строка {reader.line_num}, {error}") from error
     return rows
 
 
-def percentiles(values):
+def percentiles(values, p99_min_count=100):
     ordered = sorted(values)
     count = len(ordered)
 
     def rank(percent):
         return ordered[(count * percent + 99) // 100 - 1] if count else None
 
-    return {"count": count, "median": rank(50), "p95": rank(95), "p99": rank(99), "max": rank(100)}
+    result = {"count": count, "median": rank(50), "p95": rank(95), "p99": rank(99), "max": rank(100)}
+    if p99_min_count is not None:
+        result.update(p99_min_count=p99_min_count, p99_acceptance_eligible=count >= p99_min_count)
+    return result
 
 
 def timing_metrics(rows, period_ns):
@@ -190,28 +207,50 @@ def timing_metrics(rows, period_ns):
         a, b, sent = row["a_sample_ns"], row["b_sample_ns"], row["command_sent_ns"]
         if a is not None and b is not None and sent is not None:
             timings["sample_to_send"].append(sent - min(a, b))
-    return {name: percentiles(values) for name, values in timings.items()}
+    return {name: percentiles(values, None) for name, values in timings.items()}
 
 
 def mean(values):
     return math.fsum(value / len(values) for value in values) if values else None
 
 
-def power_metrics(rows):
-    measured = [row["measured_w"] for row in rows if row["measured_w"] is not None]
-    result = {"measured_total": {"count": len(measured), "mean": mean(measured)}}
+def power_error(rows, measured_field, comparison_field, fallback_field=None):
+    errors = []
+    for row in rows:
+        measured, comparison = row[measured_field], row.get(comparison_field)
+        used_field = comparison_field
+        if comparison is None and fallback_field is not None:
+            comparison = row[fallback_field]
+            used_field = fallback_field
+        if measured is None or comparison is None:
+            continue
+        error = measured - comparison
+        if not math.isfinite(error):
+            raise ValueError(f"CSV такт {row['tick']}, неконечная разность с {used_field}")
+        errors.append(error)
+    return {"count": len(errors), "mean_signed": mean(errors), "max_abs": max(map(abs, errors), default=None)}
+
+
+def power_metrics(rows, active_branches="A+B"):
+    """Use same-tick I/U pairs; do not infer missing branch power or OFF state."""
+    result = {}
+    for branch, field in (("a", "a_measured_w"), ("b", "b_measured_w"), ("total", "measured_w")):
+        measured = [row[field] for row in rows if row[field] is not None]
+        result[f"measured_{branch}"] = {"count": len(measured), "mean": mean(measured)}
     for field, name in (("reference_w", "reference_error"), ("target_w", "target_error")):
-        errors = []
-        for row in rows:
-            if row["measured_w"] is not None and row[field] is not None:
-                error = row["measured_w"] - row[field]
-                if not math.isfinite(error):
-                    raise ValueError(f"CSV такт {row['tick']}, неконечная разность с {field}")
-                errors.append(error)
-        result[name] = {
-            "count": len(errors), "mean_signed": mean(errors),
-            "max_abs": max(map(abs, errors), default=None),
-        }
+        result[name] = power_error(rows, "measured_w", field)
+        for branch in ("a", "b"):
+            # Only a declared single active branch can use the aggregate
+            # comparator as a fallback; a supplied branch comparator wins.
+            fallback = field if active_branches == branch.upper() else None
+            result[f"{name}_{branch}"] = power_error(rows, f"{branch}_measured_w", f"{branch}_{field}", fallback)
+
+    # Only a residual-power diagnostic for the steady window; never proves OFF.
+    inactive = {"A": "b_measured_w", "B": "a_measured_w"}.get(active_branches)
+    result["inactive_branch_max_abs_w"] = (
+        max((abs(row[inactive]) for row in rows if row[inactive] is not None), default=None)
+        if inactive is not None else None
+    )
     return result
 
 
@@ -261,6 +300,7 @@ def measure(meta_payload, csv_payload):
     steady = [row for row in rows if first <= row["tick"] <= last]
     first_tick = rows[0]["tick"] if rows else None
     last_tick = rows[-1]["tick"] if rows else None
+    timings = timing_metrics(rows, result["period_ns"])
     result.update(
         input_sha256={
             "meta": hashlib.sha256(meta_payload).hexdigest(),
@@ -275,8 +315,18 @@ def measure(meta_payload, csv_payload):
             "steady_expected": last - first + 1,
             "steady_rows": len(steady),
         },
-        timings_ns=timing_metrics(rows, result["period_ns"]),
-        power_w=power_metrics(steady),
+        timings_ns=timings,
+        # Keep the v1 percentile records intact. This is just the count gate;
+        # protocol coverage, data quality and acceptance require separate review.
+        timings_p99_count_eligible={
+            name: metric["count"] >= result["p99_min_count"] for name, metric in timings.items()
+        },
+        timings_p99_acceptance={
+            name: {**metric, "p99_min_count": result["p99_min_count"],
+                   "p99_acceptance_eligible": metric["count"] >= result["p99_min_count"]}
+            for name, metric in timings.items()
+        },
+        power_w=power_metrics(steady, result["active_branches"]),
         settling=settling(rows, result["step"]),
     )
     return result
