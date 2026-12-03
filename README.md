@@ -41,4 +41,15 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory ui/dist/svelte-uplot
 
 Использовать `config/` для конфигураций поставки. Локальные конфигурации и результаты прогонов хранить в `.local/` и `runs/` соответственно.
 
-[Техническое задание](TZ.md) · [План M0–M9](docs/PLAN.md) · [Статус и проверки](docs/STATUS.md) · [Открытые вопросы](docs/OPEN_QUESTIONS.md)
+## Карта `v2/sciml-core`
+
+- [`docs/ROADMAP_V2.md`](docs/ROADMAP_V2.md) — научная дорожка v2 и параллельная дорожка стенда.
+- `docs/bench/` — [лист допуска PB-01](docs/bench/PB01_ADMISSION.md), [ведомость PB-01…09](docs/bench/PHASE_B_PB01_09.md) и [лист диагностического прохода C1](docs/bench/FIRST_CRYO_PASS.md). Текущая Rust-сборка работает с эмулятором; формы не являются аппаратным допуском.
+- `crates/`, `ui/`, `config/`, `data/` — существующий Rust-workspace, прототипы интерфейса, конфигурации и справочные данные.
+- `tools/contact_flow/` — оконный анализ потока через стык со схемами журнала и паспорта. Основной вход: `python3 -B -m tools.contact_flow.analyze JOURNAL.json PASSPORT.json --output NEW_DIR`. Сценарные вспомогательные модули, которые используют старые `tools/virtual_experiment/` или Fisher-ветки, сохранены без переписывания; для них требуется старое дерево и его входы, описанные в архиве. Новый SciML-контур запланирован, но не реализован на Этапе 0.
+- `tools/phase_b/` — офлайн-обработка записанных стендовых метрик; отдельный аппаратный тракт выбирает ответственный.
+- [`literature/`](literature/README.md) и [обзор](docs/KVTN_LITERATURE_REVIEW.md) — библиография; PDF остаются локальными.
+
+`legacy-v1` хранит историю M6–M9, в том числе `.grace/` и исторические ссылки в документах. Локальные исследовательские артефакты и полный рабочий diff сохранены в `.local/archive-legacy-v1/`. Публичный снимок `6cd0a9ae017ff0f0051b2774b0d97a2471ae4012` и отдельная ветка `phase-b/read-only-hardware` остаются в истории origin.
+
+[Техническое задание](TZ.md) · [Исторический план M0–M9](docs/PLAN.md) · [Исторический статус](docs/STATUS.md) · [Открытые вопросы](docs/OPEN_QUESTIONS.md)
