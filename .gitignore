@@ -5,7 +5,12 @@
 /.local/
 /.env
 /.env.*
-/.DS_Store
+**/.DS_Store
+literature/*.pdf
+# Local literature provenance and maintenance tools (not part of the checkout).
+/literature/download-cleanup.json
+/literature/library-manifest.json
+/literature/tools/
 /CVTL_TZ_overview.docx
 /CVTL-M2-architecture-review*.zip
 /DOCX_TASK.md

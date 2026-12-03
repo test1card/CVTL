@@ -1,0 +1,292 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cvtl.local/schemas/contact_flow/journal.schema.json",
+  "title": "C-CVTL first-trial contact-flow journal v1",
+  "description": "Recorded channels only. One monotonic clock in seconds. No truth, no estimate, no private field is legal here.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_id",
+    "assembly_id",
+    "origin",
+    "snapshot",
+    "channels",
+    "records",
+    "commands"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "assembly_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "origin": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "kind": {
+          "enum": [
+            "test_only",
+            "external",
+            "cvtl"
+          ]
+        },
+        "description": {
+          "type": "string"
+        }
+      }
+    },
+    "snapshot": {
+      "type": "object",
+      "required": [
+        "assembly",
+        "scheme",
+        "calibration",
+        "software",
+        "clock"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "assembly": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scheme": {
+          "type": "string",
+          "minLength": 1
+        },
+        "calibration": {
+          "type": "object",
+          "required": [
+            "aperture"
+          ],
+          "additionalProperties": true,
+          "properties": {
+            "aperture": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "point",
+                    "effective_midpoint"
+                  ]
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "model"
+                  ],
+                  "additionalProperties": true,
+                  "properties": {
+                    "model": {
+                      "enum": [
+                        "point",
+                        "effective_midpoint"
+                      ]
+                    },
+                    "aperture_assumption": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
+              ]
+            },
+            "aperture_assumption": {
+              "type": "string",
+              "minLength": 1
+            },
+            "note": {
+              "type": "string"
+            }
+          }
+        },
+        "software": {
+          "type": "string",
+          "minLength": 1
+        },
+        "clock": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "object",
+              "required": [
+                "epoch",
+                "unit",
+                "monotonic"
+              ],
+              "additionalProperties": true,
+              "properties": {
+                "epoch": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "unit": {
+                  "const": "s"
+                },
+                "monotonic": {
+                  "const": true
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "channels": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "unit",
+          "location",
+          "reconstruction",
+          "max_gap_s",
+          "aperture_model"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "unit": {
+            "enum": [
+              "K",
+              "V",
+              "A",
+              "W",
+              "Pa"
+            ]
+          },
+          "location": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reconstruction": {
+            "enum": [
+              "linear",
+              "previous"
+            ]
+          },
+          "max_gap_s": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "aperture_model": {
+            "enum": [
+              "point",
+              "effective_midpoint"
+            ]
+          }
+        }
+      }
+    },
+    "records": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "channel",
+          "t_s",
+          "aperture_start_s",
+          "aperture_end_s",
+          "available_at_s",
+          "value",
+          "quality"
+        ],
+        "properties": {
+          "channel": {
+            "type": "string",
+            "minLength": 1
+          },
+          "t_s": {
+            "type": "number"
+          },
+          "aperture_start_s": {
+            "type": "number"
+          },
+          "aperture_end_s": {
+            "type": "number"
+          },
+          "available_at_s": {
+            "type": "number"
+          },
+          "value": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "quality": {
+            "enum": [
+              "good",
+              "bad"
+            ]
+          }
+        }
+      }
+    },
+    "commands": {
+      "type": "array",
+      "description": "Requested, limited and measured power stay separate; adapters may add provenance keys.",
+      "items": {
+        "type": "object",
+        "required": [
+          "t_s"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "t_s": {
+            "type": "number"
+          },
+          "available_at_s": {
+            "type": "number"
+          },
+          "kind": {
+            "type": "string",
+            "minLength": 1
+          },
+          "channel": {
+            "type": "string"
+          },
+          "value_W": {
+            "type": "number"
+          },
+          "requested_w": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "limited_w": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "measured_w": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "saturated": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  }
+}
