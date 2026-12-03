@@ -1,0 +1,324 @@
+"""Offline C1 pipeline for a saved journal, CryoDAQ table, or Rust raw capture."""
+
+import argparse
+import csv
+import hashlib
+import importlib
+import itertools
+import json
+import math
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+
+from . import __version__
+from ._c1_plateaus import channel_gap_limit_s, channel_trace, detect_stationary_plateaus
+from ._c1_plots import plot_capacity, plot_fixture
+from ._c1_tabular import adapt_tabular_to_journal
+from .contracts import _decode, _validate_journal, load_journal, load_passport
+
+__all__ = ["adapt_tabular_to_journal", "detect_stationary_plateaus", "run_c1_pipeline"]
+ROOT = Path(__file__).resolve().parents[3]
+
+
+def _dump(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True, indent=2) + "\n",
+                    encoding="utf-8")
+
+
+def _csv(path, rows, empty_columns):
+    fields = list(dict.fromkeys(k for row in rows for k in row)) or empty_columns
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields, lineterminator="\n")
+        writer.writeheader()
+        writer.writerows({k: json.dumps(v, ensure_ascii=False, sort_keys=True) if isinstance(v, (dict, list)) else v
+                          for k, v in row.items()} for row in rows)
+
+
+def _sha(path):
+    h = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _oracle(name):
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    return importlib.import_module(f"tools.contact_flow.{name}")
+
+
+def _combination_intervals(journal, passport, windows):
+    """Use common nuisance draws for (E_h−ΔH)/L; do not infer E_B or q_c."""
+    u = passport["uncertainty"]
+    if u["kind"] == "unknown":
+        return {}, "Модель неопределённости не задана"
+    params = u.get("parameters", [])
+    if not params:
+        return {}, "Нет заданных ненулевых неопределённостей"
+    if u["kind"] == "gaussian":
+        cov = u.get("covariance", np.diag([p.get("sd", 0)**2 for p in params]))
+        draws = np.random.default_rng(u.get("seed", 20261124)).multivariate_normal(
+            np.zeros(len(params)), cov, size=u.get("samples", 512), check_valid="raise")
+        tail = (1 - u.get("coverage", 0.95)) / 2
+        label = "Условные квантили комбинации"
+    else:
+        draws = np.asarray(list(itertools.product(*[[-p["half_width"], p["half_width"]] for p in params])))
+        tail = None
+        label = "Сценарный диапазон комбинации"
+    # Keep a time index as in the unchanged analyzer, and only use channels required
+    # by its original window support and model. Explicitly discard the background
+    # output of evaluate, which is not an input into this functional.
+    groups = {name: [] for name in journal["channels"]}
+    for row in journal["records"]:
+        groups[row["channel"]].append(row)
+    indexed = {**journal, "_series_index": {n: (rs, np.array([r["t_s"] for r in rs])) for n, rs in groups.items()}}
+    analyzer = _oracle("analyze")
+    bounds = {}
+    for row in windows:
+        center = row["measurable_combination_W"]
+        if center is None:
+            continue
+        a, b = row["a_s"], row["b_s"]
+        base, weights, reasons, _ = analyzer.prepare(indexed, passport, a, b, math.inf)
+        if reasons:
+            continue
+        try:
+            eh, _, dh, duration = analyzer.evaluate(base, weights, passport, b - a, draws).T
+            sample = (eh - dh) / duration
+            if not np.isfinite(sample).all():
+                continue
+        except (analyzer.NotDetermined, ValueError, FloatingPointError):
+            continue
+        if tail is None:
+            bounds[row["window_id"]] = (float(min(sample.min(), center)), float(max(sample.max(), center)))
+        else:
+            bounds[row["window_id"]] = tuple(map(float, np.quantile(sample, [tail, 1 - tail])))
+    return bounds, label
+
+
+def _near_trace(t, values, grid, limit, reconstruction):
+    if not t.size:
+        return np.full_like(grid, np.nan)
+    right = np.minimum(np.searchsorted(t, grid), len(t) - 1)
+    left = np.maximum(0, right - 1)
+    exact = t[right] == grid
+    span = t[right] - t[left]
+    ok = (t[left] <= grid) & (grid <= t[right]) & (span <= limit) & np.isfinite(values[left] + values[right])
+    y = np.interp(grid, t, values) if reconstruction == "linear" else values[left]
+    return np.where(exact, values[right], np.where(ok, y, np.nan))
+
+
+def _diagnostics(journal, passport):
+    names = dict.fromkeys(("Tf_hot", "Tf_mid", "Tf_tail", "Tf_check", "T_heater", passport["temperatures"]["T2"],
+                           *(x["temperature_channel"] for x in passport["parts"])))
+    traces = {n: channel_trace(journal, n) for n in names
+              if n in journal["channels"] and journal["channels"][n]["unit"] == "K"}
+    gaps = [((t[:-1] + t[1:]) / 2)[np.diff(t) > channel_gap_limit_s(journal, n, t)]
+            for n, (t, _) in traces.items()]
+    grid = np.unique(np.concatenate([*(t for t, _ in traces.values()), *gaps])) if traces else np.empty(0)
+    sampled = {}
+    plot_traces = {}
+    for n, (t, y) in traces.items():
+        meta = journal["channels"][n]
+        limit = channel_gap_limit_s(journal, n, t)
+        sampled[n] = _near_trace(t, y, grid, limit, meta["reconstruction"])
+        pos = np.flatnonzero(np.diff(t) > limit)
+        plot_traces[n] = (np.insert(t, pos + 1, (t[pos] + t[pos + 1]) / 2), np.insert(y, pos + 1, np.nan))
+    missing = np.full_like(grid, np.nan)
+    hot_tail = sampled.get("Tf_hot", missing) - sampled.get("Tf_tail", missing)
+    check_mid = sampled.get("Tf_check", missing) - sampled.get("Tf_mid", missing)
+
+    def finite(x):
+        return float(x) if math.isfinite(x) else None
+
+    rows = [{"t_s": float(t), "hot_minus_tail_K": finite(d), "check_minus_mid_K": finite(c)}
+            for t, d, c in zip(grid, hot_tail, check_mid, strict=True)]
+    return plot_traces, rows
+
+
+def _historical(path):
+    if path is None:
+        return []
+    with path.open(encoding="utf-8", newline="") as handle:
+        points = [(float(r["stage2_k"]), float(r["p_net_w"])) for r in csv.DictReader(handle)]
+    if len(points) != 6 or not all(math.isfinite(x) and math.isfinite(y) and x > 0 for x, y in points):
+        raise ValueError("reference file must contain the six finite Stage I points")
+    return points
+
+
+def _transition(windows, journal, passport, accepted, cooldown_end_s, plot_window_s):
+    stop = cooldown_end_s if cooldown_end_s is not None else (accepted[0]["start_s"] if accepted else math.inf)
+    length = plot_window_s if plot_window_s is not None else min(passport["window_lengths_s"], key=lambda x: abs(x - 12))
+    chosen = sorted((r for r in windows if math.isclose(r["L_s"], length) and r["b_s"] <= stop),
+                    key=lambda r: r["a_s"])
+    if not any(math.isclose(length, w) for w in passport["window_lengths_s"]):
+        raise ValueError("plot window length is not in the passport")
+    unknown = passport["background"]["status"] == "unknown"
+    key = "measurable_combination_W" if unknown else "qc_W"
+    bounds, label = (_combination_intervals(journal, passport, chosen) if unknown else
+                     ({r["window_id"]: (r["lower_W"], r["upper_W"]) for r in chosen},
+                      "Условный интервал переходных окон" if passport["uncertainty"]["kind"] == "gaussian"
+                      else "Сценарный диапазон переходных окон"))
+    rows = []
+    for r in chosen:
+        lo, hi = bounds.get(r["window_id"], (None, None))
+        rows.append({**{k: r.get(k) for k in ("window_id", "a_s", "b_s", "T2_mean_K", "status")},
+                     "value_W": r[key], "lower_W": lo, "upper_W": hi})
+    return rows, length, label
+
+
+def _outcomes(path, summary):
+    path.write_text("# Три исхода C1 · черновик\n\n"
+        "| Исход | Результат и ограничение |\n|---|---|\n"
+        f"| 1 · Пригодность регистрации и подтверждение OFF | Запись нормализована: "
+        f"{summary['record_count']} отсчётов, качество не good: {summary['non_good_records']}. "
+        "OFF ветвей A и B: Unknown; нужны отдельные свежие свидетельства и запись независимого останова, если применялся. |\n"
+        f"| 2 · Оконная определимость | Абсолютный поток: {summary['absolute_windows']}/{summary['windows']}; "
+        f"комбинация: {summary['combination_windows']}/{summary['windows']}. "
+        f"Фон: `{summary['background_flag']}`. Полки: {summary['accepted_plateaus']}. "
+        "Ограничения и диапазон — в `c1-summary.json` и `contact_flow/windows.json`. |\n"
+        "| 3 · Независимо подтверждённая точность | Не подтверждена: для этой оценки не предъявлена "
+        "независимая квалифицированная опора на общей границе и окнах. Полки, справочные точки и замыкание расчёта "
+        "сами по себе такую опору не заменяют. |\n",
+        encoding="utf-8")
+
+
+def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="journal", mapping_path=None,
+                    reference_stage1_csv=None, plateaus=None, min_duration_s=300., slope_limit_k_min=.005,
+                    range_limit_k=.05, cooldown_end_s=None, plot_window_s=None, conditions=None):
+    """Publish an atomic directory; a failed run leaves no apparently complete report."""
+    source, passport_path, out = map(Path, (input_path, passport_path, output_dir))
+    mapping = Path(mapping_path) if mapping_path is not None else None
+    reference = Path(reference_stage1_csv) if reference_stage1_csv is not None else None
+    if input_format not in {"journal", "tabular", "rust"} or ((mapping is None) != (input_format == "journal")):
+        raise ValueError("tabular/rust require mapping, journal must not use a mapping")
+    if out.exists() or out.is_symlink():
+        raise FileExistsError(f"output already exists: {out}")
+    if cooldown_end_s is not None and not math.isfinite(cooldown_end_s):
+        raise ValueError("cooldown end must be finite")
+    if plot_window_s is not None and (not math.isfinite(plot_window_s) or plot_window_s <= 0):
+        raise ValueError("plot window must be finite and positive")
+    if isinstance(plateaus, (str, Path)):
+        intervals_path = Path(plateaus)
+        intervals = _decode(intervals_path.read_bytes(), intervals_path)
+    else:
+        intervals, intervals_path = plateaus, None
+    raw = source
+    if input_format == "rust" and source.is_dir():
+        raw = next((source / n for n in ("raw.ndjson.zst", "raw.ndjson") if (source / n).is_file()),
+                   source / "raw.ndjson.zst")
+    inputs = {"input": raw, "passport": passport_path}
+    inputs.update({k: v for k, v in (("mapping", mapping), ("reference_stage1", reference),
+                                    ("plateaus", intervals_path)) if v is not None})
+    hashes = {name: _sha(path) for name, path in inputs.items()}
+    passport = load_passport(passport_path)
+    uncertainty_targets = [target for p in passport["uncertainty"].get("parameters", [])
+                           for target in p.get("targets", [p.get("target")])]
+    if any(p["temperature_channel"] == "Tf_check" for p in passport["parts"]) or "Tf_check" in (
+            *passport["temperatures"].values(), *passport["temperatures"]["screens"],
+            *(x["screen"] for x in passport["background"].get("radiation", [])),
+            *(x["warm_channel"] for x in passport["background"].get("conduction", []))):
+        raise ValueError("Tf_check is reserved for diagnostics")
+    if any(t in {"offset:Tf_check", "gain:Tf_check"} for t in uncertainty_targets):
+        raise ValueError("Tf_check must not enter the estimator's uncertainty model")
+    if out.resolve().is_relative_to(source.resolve()) and input_format == "rust":
+        raise ValueError("output must be outside the raw capture")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".c1-", dir=out.parent) as tmp:
+        stage = Path(tmp) / "result"
+        stage.mkdir()
+        normalized = stage / "normalized-journal.json"
+        if input_format == "tabular":
+            journal = adapt_tabular_to_journal(source, mapping, normalized)
+        else:
+            journal = (load_journal(source) if input_format == "journal" else
+                       _oracle("adapters").adapt_rust(str(source), str(mapping)))
+            _validate_journal(journal)
+            _dump(normalized, journal)
+        cmd = [sys.executable, "-B", "-m", "tools.contact_flow.analyze", str(normalized.resolve()),
+               str(passport_path.resolve()), "--output", str((stage / "contact_flow").resolve())]
+        run = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=False)
+        if run.returncode:
+            raise ValueError(f"contact_flow exited {run.returncode}: {run.stderr.strip()}")
+        windows = json.loads((stage / "contact_flow/windows.json").read_bytes())
+        options = {"min_duration_s": min_duration_s, "slope_limit_k_min": slope_limit_k_min,
+                   "range_limit_k": range_limit_k, "plateaus": intervals}
+        rows = detect_stationary_plateaus(journal, passport, **options)
+        accepted = sorted((r for r in rows if r["status"] == "accepted"), key=lambda r: r["start_s"])
+        transition, length, band = _transition(windows, journal, passport, accepted, cooldown_end_s, plot_window_s)
+        traces, gradients = _diagnostics(journal, passport)
+        history = _historical(reference)
+        unknown = passport["background"]["status"] == "unknown"
+        origin = journal["origin"]["kind"]
+        conditions = conditions or "Условия рубашки, вакуума и экранов задаются в протоколе прохода"
+        ts = [r["T2_mean_K"] for r in transition if r["T2_mean_K"] is not None and r["value_W"] is not None]
+        summary = {"schema_version": 1, "origin": origin, "run_id": journal["run_id"],
+                   "conditions": conditions, "record_count": len(journal["records"]),
+                   "non_good_records": sum(x["quality"] != "good" for x in journal["records"]),
+                   "transition_quantity": "q_c_minus_B_object_W" if unknown else "q_c_W",
+                   "background_unknown": unknown, "background_flag": "background_unknown" if unknown else "background_known",
+                   "windows": len(windows), "absolute_windows": sum(r["qc_W"] is not None for r in windows),
+                   "combination_windows": sum(r["measurable_combination_W"] is not None for r in windows),
+                   "not_determined_reasons": dict(Counter(x for r in windows for x in r["reasons"])),
+                   "transition_T2_support_K": [min(ts), max(ts)] if ts else None,
+                   "transition_window_s": length, "transition_interval_windows": sum(r["lower_W"] is not None for r in transition),
+                   "historical_reference_points": len(history), "plateau_candidates": len(rows),
+                   "accepted_plateaus": len(accepted), "accepted_plateau_temperatures_ascending_K":
+                   sorted(r["T2_mean_K"] for r in accepted), "off_a": "Unknown", "off_b": "Unknown",
+                   "independent_accuracy": "not_confirmed"}
+        _dump(stage / "c1-summary.json", summary)
+        _csv(stage / "plateaus.csv", rows, ["plateau_id", "start_s", "end_s", "duration_s", "T2_mean_K", "T2_sd_K",
+             "T1_mean_K", "Tf_hot_mean_K", "Tf_mid_mean_K", "Tf_tail_mean_K", "delta_T_cu_K", "P_heater_mean_W",
+             "P_heater_sd_W", "dH_residual_mW", "dH_status", "qc_window_mean_W", "screens_mean_K", "status"])
+        _csv(stage / "fixture_diagnostics.csv", gradients, ["t_s", "hot_minus_tail_K", "check_minus_mid_K"])
+        _csv(stage / "transition.csv", transition, ["window_id", "a_s", "b_s", "T2_mean_K", "status", "value_W", "lower_W", "upper_W"])
+        _outcomes(stage / "c1_three_outcomes.md", summary)
+        plot_capacity(stage / "cooling_capacity_curve", transition, rows, history,
+                      quantity=r"$\bar q_c-\bar B_{\rm об}$" if unknown else r"$\bar q_c$",
+                      interval_label=band, origin=origin, conditions=conditions)
+        plot_fixture(stage / "fixture_diagnostics", traces, gradients, origin=origin)
+        if any(_sha(path) != hashes[name] for name, path in inputs.items()):
+            raise ValueError("input bytes changed during processing")
+        modules = [*sorted(Path(__file__).parent.glob("*c1*.py")), Path(__file__).parent / "contracts.py",
+                   ROOT / "python/uv.lock", *(ROOT / "tools/contact_flow" / name for name in
+                   ("analyze.py", "adapters.py", "journal.schema.json", "passport.schema.json"))]
+        _dump(stage / "receipt.json", {"schema_version": 1, "code_version": __version__, "input_format": input_format,
+              "input_sha256": hashes, "code_sha256": {str(p.relative_to(ROOT)): _sha(p) for p in modules},
+              "output_sha256": {str(p.relative_to(stage)): _sha(p) for p in sorted(stage.rglob("*")) if p.is_file()},
+              "settings": {**options, "plot_window_s": length, "cooldown_end_s": cooldown_end_s, "conditions": conditions}})
+        stage.rename(out)
+    return summary
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input", type=Path)
+    parser.add_argument("passport", type=Path)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--format", choices=("journal", "tabular", "rust"), default="journal")
+    parser.add_argument("--mapping", dest="mapping_path", type=Path)
+    parser.add_argument("--reference-stage1-csv", type=Path)
+    parser.add_argument("--plateaus", type=Path, help="JSON list of [start_s, end_s] candidates")
+    parser.add_argument("--min-duration-s", type=float, default=300.)
+    parser.add_argument("--slope-limit-k-min", type=float, default=.005)
+    parser.add_argument("--range-limit-k", type=float, default=.05)
+    parser.add_argument("--cooldown-end-s", type=float)
+    parser.add_argument("--plot-window-s", type=float)
+    parser.add_argument("--conditions")
+    args = vars(parser.parse_args(argv))
+    source, passport, out = (args.pop(k) for k in ("input", "passport", "output"))
+    try:
+        summary = run_c1_pipeline(source, passport, out, input_format=args.pop("format"), **args)
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        parser.exit(2, f"C1 input/analysis error: {exc}\n")
+    print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

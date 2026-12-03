@@ -1,0 +1,264 @@
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from cvtl_v2._c1_plateaus import channel_trace, detect_stationary_plateaus
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _record(name, t, value, quality="good"):
+    return {"channel": name, "t_s": float(t), "value": value, "quality": quality,
+            "aperture_start_s": float(t), "aperture_end_s": float(t), "available_at_s": float(t) + 0.1}
+
+
+def _replace(journal, name, times, values):
+    journal["records"] = [r for r in journal["records"] if r["channel"] != name] + [
+        _record(name, t, float(v)) for t, v in zip(times, values, strict=True)]
+
+
+def _fixture(end=1200, step=1):
+    specs = {"Tf": ("K", "linear", 5), "T2": ("K", "linear", 4), "T1": ("K", "linear", 50),
+             "screen": ("K", "linear", 30), "Tf_hot": ("K", "linear", 5.2),
+             "Tf_check": ("K", "linear", 8), "U_sense": ("V", "previous", 1),
+             "I_sense": ("A", "previous", .5), "U_force": ("V", "previous", 50)}
+    journal = {"schema_version": 1, "run_id": "test-c1", "assembly_id": "c1",
+               "origin": {"kind": "test_only"}, "snapshot": {"calibration": {"aperture": "point"}},
+               "channels": {n: {"unit": unit, "location": n, "reconstruction": kind,
+                                "max_gap_s": 4 * step, "aperture_model": "point"}
+                            for n, (unit, kind, _) in specs.items()},
+               "records": [_record(n, t, value) for t in range(0, end + 1, step)
+                           for n, (_, _, value) in specs.items()],
+               "commands": [{"t_s": 100, "value_W": 400}]}
+    passport = {"schema_version": 1, "assembly_id": "c1", "status": "test_only",
+                "boundary": "object_to_stage2", "parts": [
+                    {"id": "fixture", "mass_kg": 2., "temperature_channel": "Tf", "source": "fixture",
+                     "model": {"kind": "constant_cp", "cp_J_kg_K": 20, "T_min_K": 1, "T_max_K": 20}}],
+                "branches": [{"id": "A", "voltage_channel": "U_sense", "current_channel": "I_sense",
+                              "current_sign": 1, "physical_boundary": "heater_sense"}],
+                "temperatures": {"Tf": "Tf", "T2": "T2", "T1": "T1", "screens": ["screen"]},
+                "background": {"status": "known", "constant_W": .03, "source": "fixture"},
+                "field_correction": {"status": "test_only", "constant_W": .001, "source": "fixture"},
+                "uncertainty": {"kind": "scenario", "parameters": []},
+                "start_s": 0., "end_s": float(end), "step_s": 1., "window_lengths_s": [float(end)]}
+    return journal, passport
+
+
+def test_sorted_channel_trace_and_bad_mask():
+    j = {"records": [_record("Tf", 3, 5), _record("Tf", 2, 99, "bad"), _record("T2", 0, 4),
+                     _record("Tf", 1, 4)]}
+    t, y = channel_trace(j, "Tf")
+    np.testing.assert_array_equal(t, [1, 2, 3])
+    np.testing.assert_array_equal(y, [4, np.nan, 5])
+    assert all(v.shape == (0,) for v in channel_trace(j, "absent"))
+
+
+def test_manual_checks_duration_slope_span_and_actual_object_channels():
+    j, p = _fixture(600)
+    t = np.arange(601, dtype=float)
+    _replace(j, "Tf_hot", t, 5.2 + t * .006 / 60)  # .03 K/300 s: slope only
+    _replace(j, "T2", t, 4 + .07 * (1 - abs(t - 150) / 150).clip(0, 1))  # range only, 0 trend
+    _replace(j, "Tf_check", t, 8 + t / 10)  # held-out check sensor, excluded
+    _replace(j, "T1", t, 50 + t / 10)  # diagnostic only, never a gate here
+    rows = detect_stationary_plateaus(j, p, plateaus=[(0, 300), (400, 500)])
+    assert [r["status"] for r in rows] == ["rejected", "rejected"]
+    assert set(rows[0]["reasons"]) == {"temperature_slope_exceeds_limit:Tf_hot", "temperature_span_exceeds_limit:T2"}
+    assert rows[0]["object_temperatures"]["Tf_hot"]["slope_K_min"] == pytest.approx(.006)
+    assert rows[0]["T2_span_K"] == pytest.approx(.07)
+    assert rows[0]["T1_std_K"] == pytest.approx(30 / math.sqrt(12))
+    assert "shorter_than_minimum_duration" in rows[1]["reasons"]
+    assert rows[0]["source"] == "manual"
+    assert "Tf_check" not in rows[0]["object_temperatures"]
+    assert detect_stationary_plateaus(j, p) == []
+
+
+def test_missing_raw_row_bad_row_and_optional_conditions():
+    j, p = _fixture()
+    j["records"] = [r for r in j["records"] if not (r["channel"] in {"T1", "screen"}
+                    or (r["channel"] == "U_sense" and r["t_s"] == 400.))]
+    bad = next(r for r in j["records"] if r["channel"] == "Tf" and r["t_s"] == 800)
+    bad.update(quality="bad", value=None)
+    rows = detect_stationary_plateaus(j, p)
+    assert [(r["a_s"], r["b_s"]) for r in rows] == [(0., 399.), (401., 799.), (801., 1200.)]
+    assert all(r["qc_window_mean_W"] == pytest.approx(.529) for r in rows)
+    assert all(r["T1_mean_K"] is None and r["screen_conditions"] == {"screen": None} for r in rows)
+    manual = detect_stationary_plateaus(j, p, plateaus=[(500, 900), (0, 500)])
+    assert [r["a_s"] for r in manual] == [0, 500]
+    assert all(not r["is_stationary_candidate"] for r in manual)
+    assert manual[0]["gap_spans"] == [{"channel": "U_sense", "a_s": 399., "b_s": 401., "reason": "measurement_gap"}]
+    assert manual[1]["gap_spans"][0]["channel"] == "Tf"
+
+
+def test_basic_and_budget_temperature_gap_are_distinguished():
+    j, p = _fixture(600)
+    j["records"] = [r for r in j["records"] if r["channel"] != "screen"]
+    p["background"]["radiation"] = [{"screen": "screen", "coefficient_W_K4": 1e-8}]
+    assert detect_stationary_plateaus(j, p) == []
+    row, = detect_stationary_plateaus(j, p, plateaus=[[0, 600]])
+    assert row["status"] == "rejected"
+    assert row["background_mean_W"] is None and row["qc_window_mean_W"] is None
+    assert row["qc_minus_background_W"] == pytest.approx(.499)
+
+
+def test_same_power_plateaus_remain_independent_with_observed_transition():
+    j, p = _fixture(1200)
+    t = np.arange(1201, dtype=float)
+    _replace(j, "Tf", t, 5 + ((t - 550) / 100).clip(0, 1) * .2)
+    rows = detect_stationary_plateaus(j, p)
+    assert len(rows) == 2
+    assert rows[0]["b_s"] < rows[1]["a_s"]
+    assert [r["power_mean_W"] for r in rows] == pytest.approx([.5, .5])
+    assert [r["Tf_mean_K"] for r in rows] == pytest.approx([5., 5.2], abs=.004)
+    assert detect_stationary_plateaus(j, p, plateaus=[]) == []
+    manual = detect_stationary_plateaus(j, p, plateaus=[(400, 800), (200, 300), (0, 500)])
+    assert [r["status"] for r in manual] == ["accepted", "rejected", "rejected"]
+
+
+def test_previous_is_evaluated_on_asynchronous_union_and_each_power_step_separates():
+    j, p = _fixture(1200)
+    u = np.arange(1201, dtype=float)
+    i = np.r_[0., np.arange(.25, 1200, 1.), 1200.]
+    _replace(j, "U_sense", u, 1 + (u >= 600))
+    _replace(j, "I_sense", i, .5 + .01 * ((i >= 200.25) & (i < 300.25)))
+    rows = detect_stationary_plateaus(j, p)
+    assert [(r["a_s"], r["b_s"]) for r in rows] == [(0., 600.), (600., 1200.)]
+    fraction = 100 / 600
+    assert rows[0]["power_mean_W"] == pytest.approx(.5 + .01 * fraction)
+    assert rows[0]["power_std_W"] == pytest.approx(.01 * math.sqrt(fraction * (1 - fraction)))
+    assert rows[0]["power_ptp_W"] == pytest.approx(.01)
+    assert rows[1]["power_mean_W"] == pytest.approx(1.)
+    assert rows[1]["power_std_W"] == pytest.approx(0., abs=1e-14)
+
+
+def test_linear_power_interior_extremum_and_sum_of_branches():
+    j, p = _fixture(600, step=60)
+    j["channels"]["U_sense"]["reconstruction"] = "linear"
+    j["channels"]["I_sense"]["reconstruction"] = "linear"
+    t = np.arange(0, 601., 60.)
+    _replace(j, "U_sense", t, 1 + .2 * (np.arange(len(t)) % 2))
+    _replace(j, "I_sense", t, 1.2 - .2 * (np.arange(len(t)) % 2))
+    row, = detect_stationary_plateaus(j, p, plateaus=[(0, 600)])
+    assert row["power_mean_W"] == pytest.approx(1.2 + .01 * 2 / 3)
+    assert row["power_ptp_W"] == pytest.approx(.01)
+    assert row["power_std_W"] == pytest.approx(.01 * 2 / math.sqrt(45))
+    assert row["is_stationary_candidate"]
+    # Exchange equal power across heater branches at a simultaneous step.
+    j, p = _fixture(600)
+    j["channels"].update(U_B=dict(j["channels"]["U_sense"]), I_B=dict(j["channels"]["I_sense"]))
+    t = np.arange(601.)
+    _replace(j, "U_sense", t, (t < 300).astype(float))
+    _replace(j, "U_B", t, (t >= 300).astype(float))
+    _replace(j, "I_B", t, np.full_like(t, -.5))
+    p["branches"].append(dict(p["branches"][0], id="B", voltage_channel="U_B", current_channel="I_B", current_sign=-1))
+    row, = detect_stationary_plateaus(j, p)
+    assert (row["a_s"], row["b_s"], row["power_mean_W"], row["power_ptp_W"]) == pytest.approx((0, 600, .5, 0))
+
+
+def test_unknown_enthalpy_has_partial_value_only_with_a_known_part():
+    j, p = _fixture(600)
+    t = np.arange(601.)
+    _replace(j, "Tf", t, 5 + .001 * t / 60)
+    p["parts"].append(dict(p["parts"][0], id="fastener", mass_kg=None, model=None))
+    row, = detect_stationary_plateaus(j, p)
+    assert row["status"] == "accepted"
+    assert row["enthalpy_residual_status"] == "partial_or_unknown"
+    assert row["physical_stationarity_status"] == "partial_or_unknown"
+    assert row["delta_H_known_parts_J"] == pytest.approx(.4)
+    assert row["dH_residual_mW"] == pytest.approx(.4 / .6)
+    assert row["delta_H_object_J"] is None and row["qc_window_mean_W"] is None
+    assert row["qc_minus_background_W"] is None
+    p["parts"][0]["model"] = None
+    row, = detect_stationary_plateaus(j, p)
+    assert row["delta_H_known_parts_J"] is None
+    assert row["dH_residual_mW"] is None
+
+
+def test_known_background_and_field_match_unmodified_contact_flow(tmp_path):
+    j, p = _fixture(600)
+    t = np.arange(601.)
+    _replace(j, "Tf", t, 5 + .001 * t / 60)
+    _replace(j, "screen", t, 30 + .4 * (t / 600)**2)
+    p["background"]["radiation"] = [{"screen": "screen", "coefficient_W_K4": 1e-8}]
+    p["background"]["conduction"] = [{"warm_channel": "T1", "conductance_W_K": .0002}]
+    p["parts"].append(dict(p["parts"][0], id="anchor", mass_kg=1., model={
+        "kind": "cp_table", "T_K": [4., 6.], "cp_J_kg_K": [10., 14.]}))
+    row, = detect_stationary_plateaus(j, p)
+    jp, pp, out = tmp_path / "journal.json", tmp_path / "passport.json", tmp_path / "oracle"
+    jp.write_text(json.dumps(j))
+    pp.write_text(json.dumps(p))
+    subprocess.run([sys.executable, "-B", "-m", "tools.contact_flow.analyze", str(jp), str(pp),
+                    "--output", str(out)], cwd=ROOT, check=True, capture_output=True)
+    reference, = json.loads((out / "windows.json").read_text())
+    for ours, theirs in [("qc_window_mean_W", "qc_W"), ("qc_minus_background_W", "measurable_combination_W"),
+                         ("delta_H_object_J", "delta_H_object_J"), ("E_B_J", "E_B_J"), ("E_h_J", "E_h_J")]:
+        assert row[ours] == pytest.approx(reference[theirs], abs=1e-11, rel=0.)
+    assert row["delta_H_object_J"] == pytest.approx(.4 + .1201 + .6)
+    assert row["physical_stationarity_status"] == "not_established"
+    p["background"].update(status="unknown", constant_W=None)
+    row, = detect_stationary_plateaus(j, p)
+    assert row["background_mean_W"] is None and row["qc_window_mean_W"] is None
+    assert row["qc_minus_background_W"] == pytest.approx(reference["measurable_combination_W"])
+
+
+def test_aperture_support_previous_boundaries_and_negative_polarity():
+    j, p = _fixture(600)
+    sample = next(r for r in j["records"] if r["channel"] == "I_sense" and r["t_s"] == 1)
+    sample["aperture_start_s"] = .9
+    row, = detect_stationary_plateaus(j, p, plateaus=[(.5, 450.)])
+    assert "aperture_not_point:I_sense" in row["reasons"]
+    sample["aperture_start_s"] = 1.
+    p["branches"][0]["current_sign"] = -1
+    assert detect_stationary_plateaus(j, p) == []
+    row, = detect_stationary_plateaus(j, p, plateaus=[(.5, 450.)])
+    assert "negative_dissipative_heater_power_check_polarity" in row["reasons"]
+    assert row["power_mean_W"] is None
+
+
+def test_effective_midpoint_scope_and_unknown_field_status():
+    j, p = _fixture(600)
+    j["channels"]["Tf"]["aperture_model"] = "effective_midpoint"
+    for sample in j["records"]:
+        if sample["channel"] == "Tf":
+            sample["aperture_start_s"] -= .05
+            sample["aperture_end_s"] += .05
+    row, = detect_stationary_plateaus(j, p, plateaus=[(0, 600)])
+    assert "unqualified_effective_aperture:Tf" in row["reasons"]
+    j["snapshot"]["calibration"]["aperture_assumption"] = "test_time_center"
+    p["field_correction"].update(status="unvalidated", constant_W=None)
+    row, = detect_stationary_plateaus(j, p, slope_limit_k_min=0., range_limit_k=0.)
+    assert {"plateau_id", "start_s", "end_s", "duration_s", "T2_mean_K", "T2_sd_K", "T1_mean_K",
+            "Tf_hot_mean_K", "Tf_mid_mean_K", "Tf_tail_mean_K", "delta_T_cu_K", "P_heater_mean_W",
+            "P_heater_sd_W", "dH_residual_mW", "dH_status", "qc_window_mean_W", "screens_mean_K",
+            "source", "status", "qc_minus_background_W"} <= row.keys()
+    assert (row["start_s"], row["end_s"], row["P_heater_mean_W"], row["T2_sd_K"]) == (0., 600., .5, 0.)
+    assert row["dH_status"] == "partial_or_unknown" and row["delta_H_known_parts_J"] == 0.
+    assert row["dH_dt_W"] is None and row["qc_window_mean_W"] is None
+    assert p["field_correction"]["status"] == "unvalidated"
+    j["origin"]["kind"], p["status"] = "external", "owner_accepted"
+    row, = detect_stationary_plateaus(j, p, plateaus=[(0, 600)])
+    assert "finite_aperture_response_and_timing_not_validated:Tf" in row["reasons"]
+
+
+def test_invalid_force_mapping_and_manual_bounds():
+    j, p = _fixture(600)
+    with pytest.raises(ValueError, match="requires a_s < b_s"):
+        detect_stationary_plateaus(j, p, plateaus=[(300, 0)])
+    row, = detect_stationary_plateaus(j, p, plateaus=[(-1, 600)])
+    assert row["source"] == "manual" and row["status"] == "rejected"
+    assert "outside_passport_bounds" in row["reasons"]
+    p["branches"][0]["voltage_channel"] = "U_force"
+    with pytest.raises(ValueError, match="force voltage cannot be a heater-sense input"):
+        detect_stationary_plateaus(j, p)
+
+
+def test_long_irregular_trace_with_no_stationary_segment():
+    j, p = _fixture(20000, step=4)
+    rng = np.random.default_rng(94217)
+    t = np.r_[0., np.arange(4., 20000., 4.) + rng.uniform(-.2, .2, size=4999), 20000.]
+    _replace(j, "Tf", t, 5 + t * .015 / 60)
+    assert detect_stationary_plateaus(j, p) == []
