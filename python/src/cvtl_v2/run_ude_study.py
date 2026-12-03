@@ -649,7 +649,7 @@ def _truth_rows(label, phase, schedule, truth):
                "T_Cu_2_truth_K": truth.temperatures[i, 1] if cold == 4 else None,
                "T_Cu_3_truth_K": truth.temperatures[i, 2] if cold == 4 else None,
                "T_Cu_4_truth_K": truth.temperatures[i, 3] if cold == 4 else None,
-               "T_lid_truth_K": truth.temperatures[i, 5] if cold == 4 else None,
+               "T_lid_truth_K": truth.temperatures[i, 5] if truth.temperatures.shape[1] == 6 else None,
                "dT_obj_dt_K_s": truth.temperature_rate[i, 0], "dT2_dt_K_s": (
                    truth.temperature_rate[i, cold]),
                "H_obj_J": truth.enthalpy[i].sum() - truth.enthalpy[i, cold],
@@ -949,6 +949,7 @@ def _detector_rows(core, args, variants, truths, cells):
 
         baseline_pred = prediction(static)
         base1 = _rmse(np.asarray(static["c1_prediction_k"])[:, variant.indices]-obs1)
+        transition = ~C2.plateau
         for arch in ARCHITECTURES:
             cell = cells.get((name, arch))
             if cell is None:
@@ -960,13 +961,37 @@ def _detector_rows(core, args, variants, truths, cells):
                 prediction=prediction(cell), baseline_prediction=baseline_pred,
             )
             validated = _truth_scores(t2, cell["c2_prediction"], witness)
+            delta = np.asarray(cell["c2_prediction"]["delta_w"], dtype=float)
             yield {"variant": name, "case": label, "architecture": arch, **asdict(transfer),
                    "C1_RMSE_K": train, "C1_static_RMSE_K": base1,
                    "C1_delta_RMS_W": _rmse(cell["c1_delta_w"]),
-                   "C2_true_delta_RMS_W": _rmse(t2.memory_lift_w),
-                   "C2_delta_RMSE_to_truth_W": validated["delta_rmse_to_truth_W"],
+                   "n_transient_times": int(transition.sum()),
+                   "C2_transient_true_delta_RMS_W": _rmse(t2.memory_lift_w[transition]),
+                   "C2_transient_delta_RMSE_to_truth_W": _rmse((delta-t2.memory_lift_w)[transition]),
+                   "C2_full_true_delta_RMS_W": _rmse(t2.memory_lift_w),
+                   "C2_full_delta_RMSE_to_truth_W": validated["delta_rmse_to_truth_W"],
                    "C2_signal_n": validated["n_signal"],
                    "C2_signal_covered_n": validated["n_signal_covered"]}
+
+
+def _o5_common_sensors(cells, truths, seed):
+    """Use exactly the same two held-out channels for both O5 sensor choices."""
+    if "O5" not in truths:
+        return
+    observed = _observe(truths["O5"][1], seed, Variant("O5", "O5"), 2)
+    valid = ~C2.plateau
+    for arch in ARCHITECTURES:
+        for name in ("O5", "O5_three"):
+            cell = cells.get((name, arch))
+            if cell is None:
+                continue
+            curve = cell["c2_prediction"]
+            error = (np.asarray(curve["temperatures_k"])[:, [0, 4]] - observed)[valid]
+            yield {"variant": name, "architecture": arch, "n_Cu_training_sensors": cell["variant"]["sensor_count"],
+                   "n_C2_scored_channels": 2, "n_transient_times": int(valid.sum()),
+                   "C2_common_RMSE_K": _rmse(error),
+                   "C2_delta_RMS_W": _rmse(np.asarray(curve["delta_w"])[valid]),
+                   "C1_delta_RMS_W": _rmse(cell["c1_delta_w"])}
 
 
 def _figure_backend():
@@ -1036,9 +1061,9 @@ def _plots(out, truths, cells, design):
             curve = cell["c2_prediction"]
             q, sd = (np.asarray(curve[key], dtype=float) for key in ("delta_w", "sd_w"))
             ax.plot(t_min, q, color=colors[i], ls=styles[i], lw=0.9, label=names[i])
-            if i == 2:
-                ax.fill_between(t_min, q-CONF90*sd, q+CONF90*sd, color=colors[i], alpha=.19,
-                                label="90 % поточечно: UDE-1D")
+            if i in (2, 3):
+                ax.fill_between(t_min, q-CONF90*sd, q+CONF90*sd, color=colors[i],
+                                alpha=.17 if i == 2 else .11, label=f"90 % поточечно: UDE-{i-1}D")
         ax.set_xlim(0, scope)
         ax.text(.96, .93, label, transform=ax.transAxes, ha="right", va="top")
         ax.tick_params(labelbottom=True)
@@ -1057,8 +1082,19 @@ def _plots(out, truths, cells, design):
     def grouped(ax, keys, tick, field, ylabel):
         x = np.arange(len(keys))
         for i, arch in enumerate(ARCHITECTURES):
-            values = np.array([cells.get((k, arch), {}).get("blind", {}).get(field, np.nan)
-                               for k in keys])
+            def value(key, method=arch):
+                cell = cells.get((key, method))
+                if cell is None:
+                    return np.nan
+                if field == "C1_delta_RMS_W":
+                    return _rmse(cell["c1_delta_w"])
+                if field == "C2_flux_RMSE_W":
+                    mask = ~C2.plateau
+                    return _rmse((np.asarray(cell["c2_prediction"]["delta_w"]) -
+                                 truths[key][1].memory_from_derivative_w)[mask])
+                return cell["blind"][field]
+
+            values = np.array([value(k) for k in keys])
             good = np.isfinite(values)
             if not np.any(good):
                 continue
@@ -1071,6 +1107,11 @@ def _plots(out, truths, cells, design):
     if keys:
         grouped(ax, keys, ["O5: 3 датч." if k == "O5_three" else k for k in keys],
                 "C2_AR1_RMSE", "СКО C2 после учёта AR(1), безразм.")
+        ymin = min(bar.get_height() for bar in ax.patches)
+        ymax = max(bar.get_height() for bar in ax.patches)
+        if ymin > 0 and ymax > 10*ymin:
+            ax.set(yscale="log", ylim=(0.8*ymin, 1.3*ymax))
+            ax.axhline(1., lw=.6, color=".5", zorder=0)
         ax.set_xlabel("Сценарий; O5 без метки: один датчик меди")
         ax.legend(ncol=2, frameon=False, fontsize=7)
         ax.margins(y=.34)
@@ -1079,11 +1120,12 @@ def _plots(out, truths, cells, design):
         plt.close(fig)
 
     if any(key in truths for key in ("O4", "O4_inferred", "O4_weighed")):
-        fig, (left, right) = plt.subplots(1, 2, figsize=(6.75, 3.3), layout="constrained")
+        fig, (left, middle, right) = plt.subplots(1, 3, figsize=(6.75, 3.1), layout="constrained")
         keys = [k for k in ("O4", "O4_inferred", "O4_weighed") if k in truths]
-        mass_labels = {"O4": "Номинал", "O4_inferred": "Оценка", "O4_weighed": "Взвешивание"}
+        mass_labels = {"O4": "Паспорт", "O4_inferred": "Оценка", "O4_weighed": "Весы"}
         ticks = [mass_labels[k] for k in keys]
-        grouped(left, keys, ticks, "C2_AR1_RMSE", "СКО C2 в единицах шума")
+        grouped(left, keys, ticks, "C1_delta_RMS_W", "RMS поправки на C1, Вт")
+        grouped(middle, keys, ticks, "C2_AR1_RMSE", "СКО C2 в единицах шума")
         for i, arch in enumerate(ARCHITECTURES):
             x = [j+(i-1.5)*0.12 for j,k in enumerate(keys) if (k,arch) in cells]
             y = [cells[k,arch]["blind"]["C1_mass_fit_kg"] for k in keys if (k,arch) in cells]
@@ -1093,21 +1135,27 @@ def _plots(out, truths, cells, design):
                       label="Взвешивание: 90 %")
         right.set(xticks=np.arange(len(keys)), xticklabels=ticks, ylabel="Масса меди C1, кг")
         right.legend(frameon=False, fontsize=7)
-        left.legend(frameon=False, fontsize=6)
-        left.margins(y=.55)
+        fig.legend(*left.get_legend_handles_labels(), loc="outside upper center", ncol=2,
+                   frameon=False, fontsize=7)
         fig.supxlabel("Указание массы в C1; в C2 всегда паспортная масса")
         save(fig, "03_confounding_mass_60g_vs_c2")
 
     if any(key.startswith(("O1_", "O2_")) for key in truths):
-        fig, axes = plt.subplots(1, 2, figsize=(6.75, 3.25), sharey=True, layout="constrained")
-        for ax, label in zip(axes, ("O1", "O2"), strict=True):
+        fig, axes = plt.subplots(2, 2, figsize=(6.75, 4.35), sharex="col", sharey="row", layout="constrained")
+        for i, label in enumerate(("O1", "O2")):
             keys = [k for k in (f"{label}_cooldown", f"{label}_steps", label) if k in truths]
-            grouped(ax, keys, ["Охлаждение" if k.endswith("cooldown") else
-                              "4 ступени" if k.endswith("steps") else "Ступени\nи полки" for k in keys],
-                    "C2_AR1_RMSE", "СКО C2 в единицах шума" if ax is axes[0] else None)
-            ax.text(.97, .94, label, transform=ax.transAxes, ha="right", va="top")
+            ticks = ["Охлаждение" if k.endswith("cooldown") else
+                     "4 фронта" if k.endswith("steps") else "Ступени\nи полки" for k in keys]
+            for ax, (field, y) in zip(axes[:, i], (("C2_AR1_RMSE", "СКО T на C2, ед. шума"),
+                    ("C2_flux_RMSE_W", "СКО ΔQ на C2, Вт")), strict=True):
+                grouped(ax, keys, ticks, field, y if i == 0 else None)
+                ax.text(.97, .97, label, transform=ax.transAxes, ha="right", va="top")
+        for row in axes:
+            peak = max((bar.get_height() for ax in row for bar in ax.patches), default=0.)
+            if peak > 0:
+                row[0].set_ylim(0, peak*1.17)
         handles = {}
-        for ax in axes:
+        for ax in axes.flat:
             h, names_here = ax.get_legend_handles_labels()
             handles.update(zip(names_here, h, strict=True))
         fig.legend(handles.values(), handles.keys(), loc="outside upper center", ncol=2,
@@ -1149,10 +1197,19 @@ def _snapshot_checkpoints(args, root):
     if any(path.parent != root or not (path/"protocol.json").is_file() for path in sources):
         raise ValueError("snapshot inputs must be campaign run directories under the output root")
     protocols = [json.loads((path/"protocol.json").read_bytes()) for path in sources]
-    for key in ("source_sha256", "seed", "starts", "maxiter", "C2_main_passport_mass_kg", "width", "depth",
-                "transfer_thresholds", "solver", "C2_max_steps"):
+    keys = ("seed", "starts", "maxiter", "C2_main_passport_mass_kg", "width", "depth",
+            "transfer_thresholds", "solver", "C2_max_steps", "C1", "C2", "noise_rho")
+    if not args.snapshot_cross_revision:
+        keys += ("source_sha256",)
+    for key in keys:
         if any(p[key] != protocols[0][key] for p in protocols[1:]):
             raise ValueError(f"cannot mix checkpoints across different {key}")
+    if args.snapshot_cross_revision:
+        reference = protocols[0]["source_sha256"]
+        local = {"python/src/cvtl_v2/ude.py", "python/src/cvtl_v2/run_ude_study.py"}
+        if any({k: v for k, v in p["source_sha256"].items() if k not in local} !=
+               {k: v for k, v in reference.items() if k not in local} for p in protocols[1:]):
+            raise ValueError("cross-revision snapshot requires identical materials, lock and thermal model")
     out = Path(tempfile.mkdtemp(prefix="snapshot-", dir=root))
     plots = out/"figures"
     plots.mkdir()
@@ -1163,7 +1220,11 @@ def _snapshot_checkpoints(args, root):
             rec = json.loads(f.read_bytes())
             key = rec["variant"]["name"], rec["architecture"]
             if key in cells and cells[key] != rec:
-                raise ValueError(f"conflicting checkpoints for {key}")
+                # The first listed run is authoritative for duplicate cells. A
+                # cross-revision snapshot records the handling for provenance.
+                if not args.snapshot_cross_revision:
+                    raise ValueError(f"conflicting checkpoints for {key}")
+                continue
             cells[key] = rec
             inventory[f"{path.name}/cells/{f.name}"] = _sha(f)
     if not cells:
@@ -1179,8 +1240,11 @@ def _snapshot_checkpoints(args, root):
     from . import ude
 
     _write_csv(out/"transfer.csv", _comparison_rows(cells))
-    _write_json(out/"blind_evaluation.json", {"complete": False, "input_sha256": inventory})
+    _write_json(out/"blind_evaluation.json", {"complete_campaign": False, "input_sha256": inventory,
+        "cross_revision": args.snapshot_cross_revision, "duplicate_precedence": "first source",
+        "source_order": [p.name for p in sources]})
     _write_csv(out/"detector.csv", _detector_rows(ude, args, variants.values(), truths, cells))
+    _write_csv(out/"o5_common_sensors.csv", _o5_common_sensors(cells, truths, args.seed))
     if not args.no_plots:
         _plots(plots, truths, cells, [])
     _write_json(out/"manifest.json", {"files_sha256": {str(p.relative_to(out)): _sha(p)
@@ -1207,6 +1271,8 @@ def main(argv=None):
     parser.add_argument("--design-oracle-only", action="store_true", help="compare geometric feasibility without fitting")
     parser.add_argument("--snapshot-checkpoints", type=Path, nargs="+",
                         help="report completed checkpoints from matching runs, explicitly incomplete")
+    parser.add_argument("--snapshot-cross-revision", action="store_true",
+                        help="combine matched protocols across implementation revisions, recording source hashes")
     parser.add_argument("--output-root", type=Path, default=OUTPUT,
                         help="campaign root (for an isolated checkout of CVTL)")
     args = parser.parse_args(argv)
@@ -1286,6 +1352,7 @@ def main(argv=None):
         str(p.relative_to(out)): _sha(p) for p in sorted(inputs)}})
     audit = _audit(out, variants, truths, cells, args.seed)
     _write_csv(out/"detector.csv", _detector_rows(ude, args, variants, truths, cells))
+    _write_csv(out/"o5_common_sensors.csv", _o5_common_sensors(cells, truths, args.seed))
     contrast = list(_design_contrast(geometries, args.seed)) if geometries else []
     _write_csv(out/"mass_contrast.csv", contrast)
     if not args.no_plots:
