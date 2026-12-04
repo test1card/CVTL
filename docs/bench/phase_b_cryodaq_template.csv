@@ -1,0 +1,6 @@
+step_id,mode,a_voltage_v,a_current_a,b_voltage_v,b_current_a,a_reference_w,b_reference_w,total_reference_w,fresh_off_a,fresh_off_b,cutoff_verified,notes
+off-initial,OFF,0.0,0.0,0.0,0.0,0.0,0.0,0.0,unknown,unknown,unknown,Заменить unknown на true только после свежего подтверждения OFF A и B
+branch-a-test,A,0.0,0.0,0.0,0.0,,,,false,true,unknown,Вписать измеренные U_sense/I ветви A и эталонную мощность a_reference_w
+branch-b-test,B,0.0,0.0,0.0,0.0,,,,true,false,unknown,Вписать измеренные U_sense/I ветви B и эталонную мощность b_reference_w
+branch-ab-test,A+B,0.0,0.0,0.0,0.0,,,,false,false,unknown,Обе ветви A+B одновременно с раздельными a_reference_w и b_reference_w
+hw-cutoff-test,CUTOFF,0.0,0.0,0.0,0.0,0.0,0.0,0.0,unknown,unknown,unknown,Проверить независимое аппаратное отключение и вписать true только по факту

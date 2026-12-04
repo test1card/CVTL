@@ -1,0 +1,157 @@
+{
+  "delimiter": ",",
+  "run_id": "UNCONFIRMED_C1_RUN_2026_12",
+  "assembly_id": "UNCONFIRMED_C1_ASSEMBLY",
+  "origin": {
+    "kind": "external",
+    "description": "CryoDAQ v1 long CSV export (measured_values.csv). VERIFY 4-wire SENSE_REMOTE on Keithley 2604B or external voltmeter for U_sense!"
+  },
+  "snapshot": {
+    "assembly": "UNCONFIRMED_C1_ASSEMBLY_WEIGHED",
+    "scheme": "3xLS218S_GPIB + Keithley2604B_USBTMC(VERIFY_4WIRE_SENSE) + ThyracontVSP63D_RS232",
+    "calibration": {
+      "aperture": "effective_midpoint",
+      "aperture_assumption": "CryoDAQ v1 host poll timestamps (LS218S ~2s cadence, Keithley ~1s cadence); finite aperture not dynamically validated"
+    },
+    "software": "CryoDAQ v1 (UNCONFIRMED_GIT_SHA_ON_UBUNTU_BENCH)",
+    "clock": {
+      "epoch": "UTC ISO-8601 minus first mapped record timestamp",
+      "unit": "s",
+      "monotonic": true
+    }
+  },
+  "channels": {
+    "T1": {
+      "instrument_id": "LS218_1",
+      "source_channel": "UNCONFIRMED_LS218_T1_CHANNEL_NAME",
+      "unit": "K",
+      "source_unit": "K",
+      "location": "stage1_flange",
+      "reconstruction": "linear",
+      "aperture_model": "effective_midpoint",
+      "aperture_s": 0.2,
+      "max_gap_s": 10.0
+    },
+    "T2": {
+      "instrument_id": "LS218_1",
+      "source_channel": "UNCONFIRMED_LS218_T2_CHANNEL_NAME",
+      "unit": "K",
+      "source_unit": "K",
+      "location": "stage2_flange_cal_DT670",
+      "reconstruction": "linear",
+      "aperture_model": "effective_midpoint",
+      "aperture_s": 0.2,
+      "max_gap_s": 10.0
+    },
+    "Tf_hot": {
+      "instrument_id": "LS218_1",
+      "source_channel": "UNCONFIRMED_LS218_TF_HOT_CHANNEL_NAME",
+      "unit": "K",
+      "source_unit": "K",
+      "location": "fixture_hot_zone",
+      "reconstruction": "linear",
+      "aperture_model": "effective_midpoint",
+      "aperture_s": 0.2,
+      "max_gap_s": 10.0
+    },
+    "Tf_mid": {
+      "instrument_id": "LS218_1",
+      "source_channel": "UNCONFIRMED_LS218_TF_MID_CHANNEL_NAME",
+      "unit": "K",
+      "source_unit": "K",
+      "location": "fixture_mid_zone",
+      "reconstruction": "linear",
+      "aperture_model": "effective_midpoint",
+      "aperture_s": 0.2,
+      "max_gap_s": 10.0
+    },
+    "Tf_tail": {
+      "instrument_id": "LS218_1",
+      "source_channel": "UNCONFIRMED_LS218_TF_TAIL_CHANNEL_NAME",
+      "unit": "K",
+      "source_unit": "K",
+      "location": "fixture_tail_zone",
+      "reconstruction": "linear",
+      "aperture_model": "effective_midpoint",
+      "aperture_s": 0.2,
+      "max_gap_s": 10.0
+    },
+    "Tf_check": {
+      "instrument_id": "LS218_1",
+      "source_channel": "UNCONFIRMED_LS218_TF_CHECK_CHANNEL_NAME",
+      "unit": "K",
+      "source_unit": "K",
+      "location": "fixture_held_out_opposite",
+      "reconstruction": "linear",
+      "aperture_model": "effective_midpoint",
+      "aperture_s": 0.2,
+      "max_gap_s": 10.0
+    },
+    "T_screen_1": {
+      "instrument_id": "LS218_1",
+      "source_channel": "UNCONFIRMED_LS218_SCREEN1_CHANNEL_NAME",
+      "unit": "K",
+      "source_unit": "K",
+      "location": "stage1_radiation_screen",
+      "reconstruction": "linear",
+      "aperture_model": "effective_midpoint",
+      "aperture_s": 0.2,
+      "max_gap_s": 10.0
+    },
+    "U_sense_A": {
+      "instrument_id": "Keithley_1",
+      "source_channel": "Keithley_1/smua/voltage",
+      "unit": "V",
+      "source_unit": "V",
+      "location": "UNCONFIRMED_MUST_VERIFY_4WIRE_SENSE_A",
+      "reconstruction": "previous",
+      "aperture_model": "effective_midpoint",
+      "aperture_s": 0.02,
+      "max_gap_s": 5.0
+    },
+    "I_sense_A": {
+      "instrument_id": "Keithley_1",
+      "source_channel": "Keithley_1/smua/current",
+      "unit": "A",
+      "source_unit": "A",
+      "location": "heater_branch_A",
+      "reconstruction": "previous",
+      "aperture_model": "effective_midpoint",
+      "aperture_s": 0.02,
+      "max_gap_s": 5.0
+    },
+    "U_sense_B": {
+      "instrument_id": "Keithley_1",
+      "source_channel": "Keithley_1/smub/voltage",
+      "unit": "V",
+      "source_unit": "V",
+      "location": "UNCONFIRMED_MUST_VERIFY_4WIRE_SENSE_B",
+      "reconstruction": "previous",
+      "aperture_model": "effective_midpoint",
+      "aperture_s": 0.02,
+      "max_gap_s": 5.0
+    },
+    "I_sense_B": {
+      "instrument_id": "Keithley_1",
+      "source_channel": "Keithley_1/smub/current",
+      "unit": "A",
+      "source_unit": "A",
+      "location": "heater_branch_B",
+      "reconstruction": "previous",
+      "aperture_model": "effective_midpoint",
+      "aperture_s": 0.02,
+      "max_gap_s": 5.0
+    },
+    "P_vac": {
+      "instrument_id": "VSP63D_1",
+      "source_channel": "UNCONFIRMED_VSP63D_PRESSURE_CHANNEL",
+      "unit": "Pa",
+      "source_unit": "mbar",
+      "location": "cryostat_chamber",
+      "reconstruction": "previous",
+      "aperture_model": "point",
+      "aperture_s": 0,
+      "max_gap_s": 30.0
+    }
+  }
+}

@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 
 from . import __version__
+from ._c1_cryodaq_v1 import adapt_cryodaq_v1_to_journal
 from ._c1_plateaus import (
     channel_gap_limit_s,
     channel_trace,
@@ -26,7 +27,12 @@ from ._c1_plots import plot_capacity, plot_fixture, plot_stationary_capacity
 from ._c1_tabular import adapt_tabular_to_journal
 from .contracts import _decode, _validate_journal, load_journal, load_passport
 
-__all__ = ["adapt_tabular_to_journal", "detect_stationary_plateaus", "run_c1_pipeline"]
+__all__ = [
+    "adapt_cryodaq_v1_to_journal",
+    "adapt_tabular_to_journal",
+    "detect_stationary_plateaus",
+    "run_c1_pipeline",
+]
 ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -211,8 +217,10 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
     source, passport_path, out = map(Path, (input_path, passport_path, output_dir))
     mapping = Path(mapping_path) if mapping_path is not None else None
     reference = Path(reference_stage1_csv) if reference_stage1_csv is not None else None
-    if input_format not in {"journal", "tabular", "rust"} or ((mapping is None) != (input_format == "journal")):
-        raise ValueError("tabular/rust require mapping, journal must not use a mapping")
+    if input_format not in {"journal", "tabular", "cryodaq-v1", "rust"} or (
+        (mapping is None) != (input_format == "journal")
+    ):
+        raise ValueError("tabular/cryodaq-v1/rust require mapping, journal must not use a mapping")
     if out.exists() or out.is_symlink():
         raise FileExistsError(f"output already exists: {out}")
     if cooldown_end_s is not None and not math.isfinite(cooldown_end_s):
@@ -251,6 +259,8 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
         normalized = stage / "normalized-journal.json"
         if input_format == "tabular":
             journal = adapt_tabular_to_journal(source, mapping, normalized)
+        elif input_format == "cryodaq-v1":
+            journal = adapt_cryodaq_v1_to_journal(source, mapping, normalized)
         else:
             journal = (load_journal(source) if input_format == "journal" else
                        _oracle("adapters").adapt_rust(str(source), str(mapping)))
@@ -331,7 +341,7 @@ def main(argv=None):
     parser.add_argument("input", type=Path)
     parser.add_argument("passport", type=Path)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--format", choices=("journal", "tabular", "rust"), default="journal")
+    parser.add_argument("--format", choices=("journal", "tabular", "cryodaq-v1", "rust"), default="journal")
     parser.add_argument("--mapping", dest="mapping_path", type=Path)
     parser.add_argument("--reference-stage1-csv", type=Path)
     parser.add_argument("--plateaus", type=Path, help="JSON list of [start_s, end_s] candidates")

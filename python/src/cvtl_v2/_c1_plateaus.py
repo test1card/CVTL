@@ -102,7 +102,13 @@ def _trace(journal, name, unit, rows, *, allow_unvalidated_aperture=False):
     elif model not in {"point", "effective_midpoint"}:
         fault = "unknown_aperture"
     elif model == "effective_midpoint":
-        if not journal["snapshot"].get("calibration", {}).get("aperture_assumption"):
+        cal = journal["snapshot"].get("calibration", {})
+        ap = cal.get("aperture")
+        has_assumption = bool(
+            cal.get("aperture_assumption")
+            or (isinstance(ap, dict) and ap.get("aperture_assumption"))
+        )
+        if not has_assumption:
             fault = "unqualified_effective_aperture"
         elif journal["origin"]["kind"] != "test_only":
             if allow_unvalidated_aperture:
