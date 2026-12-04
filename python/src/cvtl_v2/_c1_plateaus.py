@@ -46,6 +46,7 @@ class _Trace:
     point_ok: np.ndarray
     gap: np.ndarray
     fault: str | None
+    aperture_limitation: str | None = None
 
     def cell_values(self, knots):
         """One-sided reconstructions of the left and right sides of each cell."""
@@ -89,9 +90,10 @@ def channel_gap_limit_s(journal, name, times_s):
     return limit + _EPS_S
 
 
-def _trace(journal, name, unit, rows):
+def _trace(journal, name, unit, rows, *, allow_unvalidated_aperture=False):
     c = journal["channels"].get(name)
     fault = None
+    limitation = None
     model = c["aperture_model"] if c else None
     if c is None:
         fault = "missing_channel"
@@ -103,7 +105,10 @@ def _trace(journal, name, unit, rows):
         if not journal["snapshot"].get("calibration", {}).get("aperture_assumption"):
             fault = "unqualified_effective_aperture"
         elif journal["origin"]["kind"] != "test_only":
-            fault = "finite_aperture_response_and_timing_not_validated"
+            if allow_unvalidated_aperture:
+                limitation = f"finite_aperture_response_and_timing_not_validated:{name}"
+            else:
+                fault = "finite_aperture_response_and_timing_not_validated"
     t = np.asarray([r["t_s"] for r in rows], dtype=float)
     y = np.asarray([r["value"] if r["quality"] == "good" else np.nan for r in rows], dtype=float)
     good = np.isfinite(y)
@@ -111,19 +116,33 @@ def _trace(journal, name, unit, rows):
         good &= np.fromiter((r["aperture_start_s"] == r["t_s"] == r["aperture_end_s"] for r in rows), bool)
     max_gap = channel_gap_limit_s(journal, name, t) if c else 0.
     return _Trace(name, t, y, bool(c and c["reconstruction"] == "previous"), good,
-                  np.diff(t) > max_gap, fault)
+                  np.diff(t) > max_gap, fault, limitation)
 
 
 def _window_series(journal, trace, a, b):
     oracle = _oracle()
     if trace.fault:
         raise oracle.NotDetermined(f"{trace.fault}:{trace.name}")
-    t, y, previous, _ = oracle.series(journal, trace.name, a, b, math.inf)
+    if trace.aperture_limitation is None:
+        t, y, previous, _ = oracle.series(journal, trace.name, a, b, math.inf)
+    else:
+        if len(trace.t) == 0 or a < trace.t[0] or (not trace.previous and b > trace.t[-1]):
+            raise oracle.NotDetermined(f"missing_endpoint:{trace.name}")
+        lo = max(0, int(np.searchsorted(trace.t, a, side="right")) - 1)
+        hi = min(len(trace.t) - 1, int(np.searchsorted(trace.t, b, side="left")))
+        if not trace.point_ok[lo:hi + 1].all():
+            raise oracle.NotDetermined(f"bad_quality_or_aperture:{trace.name}")
+        if trace.gap[lo:hi].any():
+            raise oracle.NotDetermined(f"measurement_gap:{trace.name}")
+        mid = (trace.t > a) & (trace.t < b)
+        t = np.concatenate(([a], trace.t[mid], [b]))
+        y = np.concatenate(([trace.at(a)], trace.y[mid], [trace.at(b)]))
+        previous = "previous" if trace.previous else "linear"
     spans = trace.issue_spans(a, b)
     if spans:
         raise oracle.NotDetermined(f"{spans[0]['reason']}:{trace.name}")
     return _Trace(trace.name, t, y, previous == "previous", np.ones(len(t), dtype=bool),
-                  np.zeros(len(t) - 1, dtype=bool), None)
+                  np.zeros(len(t) - 1, dtype=bool), None, trace.aperture_limitation)
 
 
 def _knots(traces, a, b):
@@ -190,9 +209,11 @@ class _Ranges:
         return hi - lo
 
 
-def _auto_windows(traces, temp, branches, start, end, duration, slope_limit, range_limit):
+def _auto_windows(traces, temp, branches, start, end, duration, slope_limits, range_limits):
     if end - start + _EPS_S < duration:
         return []
+    slope_limits = np.asarray(slope_limits, dtype=float)
+    range_limits = np.asarray(range_limits, dtype=float)
     k = _knots(traces.values(), start, end)
     cells, good = {}, np.ones(len(k) - 1, dtype=bool)
     for n, trace in traces.items():
@@ -227,8 +248,8 @@ def _auto_windows(traces, temp, branches, start, end, duration, slope_limit, ran
             mean_t = (t[b] + t[a])[:, None] / 2
             slopes = (sums[:, len(temp):-1] - mean_t * sums[:, :len(temp)]) * 720 / width**3
             spans = ranges.spans(a, b, np.column_stack([right_values[b], np.zeros(len(b))]))
-            return ((np.abs(slopes) <= slope_limit + 1e-10).all(axis=1)
-                    & (spans[:, :-1] <= range_limit + 1e-12).all(axis=1)
+            return ((np.abs(slopes) <= slope_limits[None, :] + 1e-10).all(axis=1)
+                    & (spans[:, :-1] <= range_limits[None, :] + 1e-12).all(axis=1)
                     & (spans[:, -1] <= np.maximum(0.02 * sums[:, -1] / width[:, 0], 0.01) + 1e-12))
 
         valid = passes(starts, ends[starts])
@@ -272,7 +293,7 @@ def _temp_stats(trace, a, b):
 
 
 def _summarize(journal, passport, traces, sources, required, objects, branches, a, b,
-               duration, slope_limit, range_limit, source):
+               duration, slope_limit, range_limit, source, *, t1_slope_limit=None, t2_range_limit=None):
     oracle = _oracle()
     length = b - a
     reasons, issues, data, temperature = [], {}, {}, {}
@@ -288,14 +309,23 @@ def _summarize(journal, passport, traces, sources, required, objects, branches, 
             if name in required:
                 reasons.append(str(exc))
     tmap = passport["temperatures"]
+    t2_span_cap = range_limit if t2_range_limit is None else t2_range_limit
     for n in sources:
         temperature[n] = _temp_stats(data[n], a, b) if n in data else None
         stats = temperature[n]
         if (n in objects or n == tmap["T2"]) and stats is not None:
+            span_cap = t2_span_cap if n == tmap["T2"] else range_limit
             if abs(stats["slope_K_min"]) > slope_limit + 1e-10:
                 reasons.append(f"temperature_slope_exceeds_limit:{n}")
-            if stats["span_K"] > range_limit + 1e-12:
+            if stats["span_K"] > span_cap + 1e-12:
                 reasons.append(f"temperature_span_exceeds_limit:{n}")
+    if t1_slope_limit is not None:
+        t1_stats = temperature.get(tmap["T1"])
+        if t1_stats is None:
+            if not any(r.endswith(f":{tmap['T1']}") for r in reasons):
+                reasons.append(f"missing_t1_for_gate:{tmap['T1']}")
+        elif abs(t1_stats["slope_K_min"]) > t1_slope_limit + 1e-10:
+            reasons.append(f"temperature_slope_exceeds_limit:{tmap['T1']}")
     electrical = {n for v, i, _ in branches for n in (v, i)}
     mean = std = span = None
     if electrical <= data.keys():
@@ -316,7 +346,8 @@ def _summarize(journal, passport, traces, sources, required, objects, branches, 
     t2, t1 = temperature[tmap["T2"]], temperature[tmap["T1"]]
     screens = {n: (temperature[n] or {}).get("mean_K") for n in tmap["screens"]}
     measured_residual = budget["dH_dt_W"] if budget["dH_status"] == "complete" else budget["dH_known_parts_dt_W"]
-    out = {"plateau_id": None, "start_s": a, "end_s": b, "duration_s": length,
+    aperture_notes = sorted({tr.aperture_limitation for tr in data.values() if tr.aperture_limitation})
+    out = {"plateau_id": None, "direction": None, "start_s": a, "end_s": b, "duration_s": length,
            "T2_mean_K": (t2 or {}).get("mean_K"), "T2_sd_K": (t2 or {}).get("std_K"),
            "T1_mean_K": (t1 or {}).get("mean_K"), **{f"{n}_mean_K": v for n, v in copper.items()},
            "delta_T_cu_K": hot - tail if hot is not None and tail is not None else None,
@@ -324,6 +355,7 @@ def _summarize(journal, passport, traces, sources, required, objects, branches, 
            "dH_residual_mW": 1000 * abs(measured_residual) if measured_residual is not None else None,
            "dH_status": budget["dH_status"], "qc_window_mean_W": budget["qc_window_mean_W"],
            "screens_mean_K": screens, "source": source, "status": "rejected" if reasons else "accepted",
+           "aperture_limitations": aperture_notes,
            "run_id": journal["run_id"], "a_s": a, "b_s": b, "L_s": length,
            "is_stationary_candidate": not reasons, "reasons": reasons, "origin_kind": journal["origin"]["kind"],
            "P_heater_ptp_W": span, "power_mean_W": mean, "power_std_W": std, "power_ptp_W": span,
@@ -411,7 +443,8 @@ def _background_terms(passport):
 
 
 def detect_stationary_plateaus(journal, passport, *, min_duration_s=300., slope_limit_k_min=.005,
-                               range_limit_k=.05, plateaus=None):
+                               range_limit_k=.05, plateaus=None, t1_slope_limit_k_min=None,
+                               t2_range_limit_k=None, allow_unvalidated_aperture=False):
     """Return ascending plateau rows from public journal/passport v1 inputs.
 
     Automatic rows are nonoverlapping observational candidates. Supplying a
@@ -433,6 +466,10 @@ def detect_stationary_plateaus(journal, passport, *, min_duration_s=300., slope_
     for label, value in (("slope_limit_k_min", slope_limit_k_min), ("range_limit_k", range_limit_k)):
         if oracle.finite(value, label) < 0.:
             raise ValueError(f"{label} must be nonnegative")
+    if t1_slope_limit_k_min is not None and oracle.finite(t1_slope_limit_k_min, "t1_slope_limit_k_min") < 0.:
+        raise ValueError("t1_slope_limit_k_min must be nonnegative")
+    if t2_range_limit_k is not None and oracle.finite(t2_range_limit_k, "t2_range_limit_k") < 0.:
+        raise ValueError("t2_range_limit_k must be nonnegative")
     tmap = passport["temperatures"]
     if "Tf_check" in {tmap["Tf"], tmap["T2"], tmap["T1"], *tmap["screens"],
                       *(p["temperature_channel"] for p in passport["parts"]),
@@ -441,11 +478,14 @@ def detect_stationary_plateaus(journal, passport, *, min_duration_s=300., slope_
     objects = list(dict.fromkeys([tmap["Tf"], *(p["temperature_channel"] for p in passport["parts"]),
                                  *(n for n in ("Tf", "Tf_hot", "Tf_mid", "Tf_tail") if n in journal["channels"])]))
     core = list(dict.fromkeys([*objects, tmap["T2"]]))
+    auto_temp = list(dict.fromkeys([*core, tmap["T1"]])) if t1_slope_limit_k_min is not None else list(core)
     bg_names = [n for n, _, _ in _background_terms(passport)]
     branches = [(b["voltage_channel"], b["current_channel"], b["current_sign"]) for b in passport["branches"]]
     sources = list(dict.fromkeys([*core, tmap["Tf"], tmap["T1"], *tmap["screens"], *bg_names]))
     units = {n: "K" for n in sources}
     required = set(core)
+    if t1_slope_limit_k_min is not None:
+        required.add(tmap["T1"])
     if passport["background"]["status"] == "known":
         required.update(bg_names)
     for v, i, _ in branches:
@@ -458,12 +498,19 @@ def detect_stationary_plateaus(journal, passport, *, min_duration_s=300., slope_
     for row in journal["records"]:
         if row["channel"] in grouped:
             grouped[row["channel"]].append(row)
-    traces = {n: _trace(journal, n, unit, grouped[n]) for n, unit in units.items()}
+    traces = {n: _trace(journal, n, unit, grouped[n], allow_unvalidated_aperture=allow_unvalidated_aperture)
+              for n, unit in units.items()}
     indexed = {**journal, "_series_index": {n: (grouped[n], trace.t) for n, trace in traces.items()}}
     if plateaus is None:
-        bounds = _auto_windows({n: traces[n] for n in units if n in required}, core, branches,
+        t2_span_cap = range_limit_k if t2_range_limit_k is None else t2_range_limit_k
+        slope_limits = [t1_slope_limit_k_min if (n == tmap["T1"] and n not in core) else slope_limit_k_min
+                        for n in auto_temp]
+        range_limits = [math.inf if (n == tmap["T1"] and n not in core)
+                        else (t2_span_cap if n == tmap["T2"] else range_limit_k)
+                        for n in auto_temp]
+        bounds = _auto_windows({n: traces[n] for n in units if n in required}, auto_temp, branches,
                                passport["start_s"], passport["end_s"], min_duration_s,
-                               slope_limit_k_min, range_limit_k)
+                               slope_limits, range_limits)
         source = "automatic"
     else:
         bounds = []
@@ -477,9 +524,70 @@ def detect_stationary_plateaus(journal, passport, *, min_duration_s=300., slope_
         bounds.sort()
         source = "manual"
     rows = [_summarize(indexed, passport, traces, sources, required, objects, branches, a, b,
-                       min_duration_s, slope_limit_k_min, range_limit_k, source) for a, b in bounds]
+                       min_duration_s, slope_limit_k_min, range_limit_k, source,
+                       t1_slope_limit=t1_slope_limit_k_min, t2_range_limit=t2_range_limit_k) for a, b in bounds]
     if source != "manual":
         rows = [row for row in rows if row["is_stationary_candidate"]]
+    prev_power = None
     for index, row in enumerate(rows, start=1):
         row["plateau_id"] = f"plateau-{index:03d}"
+        if row["status"] == "accepted" and row["P_heater_mean_W"] is not None:
+            power = row["P_heater_mean_W"]
+            if prev_power is None:
+                row["direction"] = "initial"
+            elif abs(power - prev_power) <= max(0.02 * max(abs(power), abs(prev_power)), 0.02):
+                row["direction"] = "repeat"
+            else:
+                row["direction"] = "up" if power > prev_power else "down"
+            prev_power = power
     return rows
+
+
+def sensor_window_balance(journal, passport, windows, *, allow_unvalidated_aperture=False):
+    """Diagnostic sensor-only (E_h - dH_parts)/L on windows when field_correction/aperture blocks oracle.
+
+    Never claims validated q_c or replaces tools/contact_flow/analyze.py. Returns
+    ``{window_id: value_W}`` only when all parts have confirmed masses and models.
+    """
+    oracle = _oracle()
+    parts = passport["parts"]
+    if not parts or any(p.get("mass_kg") is None or p.get("model") is None or p["temperature_channel"] == "Tf_check"
+                        for p in parts):
+        return {}, []
+    branches = [(b["voltage_channel"], b["current_channel"], b["current_sign"]) for b in passport["branches"]]
+    temp_names = list(dict.fromkeys([*(p["temperature_channel"] for p in parts), passport["temperatures"]["T2"]]))
+    units = {n: "K" for n in temp_names}
+    for v, i, _ in branches:
+        units[v], units[i] = "V", "A"
+    grouped = {n: [] for n in units}
+    for row in journal["records"]:
+        if row["channel"] in grouped:
+            grouped[row["channel"]].append(row)
+    traces = {n: _trace(journal, n, unit, grouped[n], allow_unvalidated_aperture=allow_unvalidated_aperture)
+              for n, unit in units.items()}
+    indexed = {**journal, "_series_index": {n: (grouped[n], trace.t) for n, trace in traces.items()}}
+    limitations = sorted({tr.aperture_limitation for tr in traces.values() if tr.aperture_limitation})
+    electrical = [n for v, i, _ in branches for n in (v, i)]
+    values = {}
+    for row in windows:
+        a, b = row["a_s"], row["b_s"]
+        length = b - a
+        if length <= 0:
+            continue
+        try:
+            data = {n: _window_series(indexed, traces[n], a, b) for n in units}
+            k = _knots([data[n] for n in electrical], a, b)
+            dt = np.diff(k)
+            power, _, _, physical = _power({n: data[n].cell_values(k)[0] for n in electrical}, branches)
+            if not physical.all():
+                continue
+            eh = float(dt @ (power @ _GAUSS_W))
+            dh = 0.0
+            for part in parts:
+                h = oracle.enthalpy(part["model"], data[part["temperature_channel"]].at(np.array([a, b])))
+                dh += float(part["mass_kg"] * (h[1] - h[0]))
+            t2_mean = _temp_stats(data[passport["temperatures"]["T2"]], a, b)["mean_K"]
+            values[row["window_id"]] = ((eh - dh) / length, t2_mean)
+        except (oracle.NotDetermined, ValueError, FloatingPointError):
+            continue
+    return values, limitations

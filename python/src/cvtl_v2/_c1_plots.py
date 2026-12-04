@@ -19,7 +19,8 @@ def _save(fig, path):
 def plot_capacity(path, series, plateaus, historical, *, quantity, interval_label, origin, conditions):
     with plt.rc_context({"font.size": 9, "font.family": "DejaVu Sans", "pdf.fonttype": 42}):
         fig, (upper, lower) = plt.subplots(2, 1, figsize=(7.1, 6.8), sharex=True, layout="constrained")
-        fig.suptitle("KDE420SA · диагностический проход" + (" · тестовая репетиция" if origin == "test_only" else ""))
+        fig.suptitle("KDE420SA · диагностика C1 (переходные окна ≠ стационарная ХП $Q_2$)"
+                     + (" · тестовая репетиция" if origin == "test_only" else ""))
         aux = lower.twinx()
         lower.set_xlabel("Температура холодной ступени $T_2$, К")
         lower.set_ylabel("Температура тёплой ступени $T_1$, К", color=BLUE)
@@ -27,6 +28,7 @@ def plot_capacity(path, series, plateaus, historical, *, quantity, interval_labe
         upper.set_ylabel(quantity + "; $P_h$, Вт")
         t2 = [r["T2_mean_K"] for r in series]
         val = [r["value_W"] for r in series]
+        sensor_val = [r.get("sensor_combination_W") for r in series]
         if any(v is not None for v in val):
             upper.plot(np.asarray(t2, float), np.asarray(val, float), color=BLUE, lw=0.85,
                        label="Переходные окна")
@@ -37,6 +39,9 @@ def plot_capacity(path, series, plateaus, historical, *, quantity, interval_labe
             else:
                 upper.text(0.99, 0.02, "Интервал неопределённости не установлен",
                            ha="right", va="bottom", transform=upper.transAxes, fontsize=8)
+        elif any(v is not None for v in sensor_val):
+            upper.plot(np.asarray(t2, float), np.asarray(sensor_val, float), color=GREEN, lw=0.85, ls="--",
+                       label="Сенсорный баланс (без поправки поля, диагностика)")
         else:
             upper.text(0.5, 0.68, "Нет определимых переходных окон", ha="center", transform=upper.transAxes)
         rows = [r for r in plateaus if r["status"] == "accepted"]
@@ -63,6 +68,71 @@ def plot_capacity(path, series, plateaus, historical, *, quantity, interval_labe
         if upper.get_legend_handles_labels()[0]:
             upper.legend(loc="upper left", bbox_to_anchor=(0.035, 1), fontsize=8)
         upper.set_title(conditions, fontsize=8, loc="left", wrap=True)
+        for label, ax in zip(("(a)", "(b)"), (upper, lower), strict=True):
+            ax.text(0.005, 0.99, label, transform=ax.transAxes, va="top")
+            ax.grid(alpha=0.23)
+        _save(fig, path)
+
+
+def plot_stationary_capacity(path, plateaus, historical, *, origin, conditions, limitations=()):
+    """Clean stationary cooling-capacity figure P_h(T_2, T_1) at Q_1 = 0 (no transient q_c curve)."""
+    with plt.rc_context({"font.size": 9, "font.family": "DejaVu Sans", "pdf.fonttype": 42}):
+        fig, (upper, lower) = plt.subplots(2, 1, figsize=(7.1, 6.4), sharex=True, layout="constrained")
+        title = "PRIDE KDE420SA · стационарные полки ($Q_1 = 0$)"
+        if origin == "test_only":
+            title += " · тестовая репетиция"
+        fig.suptitle(title)
+        aux = lower.twinx()
+        lower.set_xlabel("Температура 2-й ступени $T_2$, К")
+        lower.set_ylabel("Температура 1-й ступени $T_1$, К", color=BLUE)
+        aux.set_ylabel("Дрейф $|dT_1/dt|$, мК/мин", color=VERMILION)
+        upper.set_ylabel("Мощность нагревателя $P_h$, Вт")
+        rows = [r for r in plateaus if r["status"] == "accepted"]
+        if rows:
+            up = sorted((r for r in rows if r.get("direction") in (None, "initial", "up")),
+                        key=lambda r: r["T2_mean_K"])
+            down = [r for r in rows if r.get("direction") in ("down", "repeat")]
+            if up:
+                upper.plot([r["T2_mean_K"] for r in up], [r["P_heater_mean_W"] for r in up],
+                           color=VERMILION, lw=1.0, alpha=0.55)
+                upper.errorbar([r["T2_mean_K"] for r in up], [r["P_heater_mean_W"] for r in up],
+                               xerr=[r["T2_sd_K"] or 0 for r in up],
+                               yerr=[r["P_heater_sd_W"] or 0 for r in up], fmt="o", color=VERMILION,
+                               capsize=2.5, label="Полки вверх ($Q_1 = 0$, ± SD)")
+            if down:
+                upper.errorbar([r["T2_mean_K"] for r in down], [r["P_heater_mean_W"] for r in down],
+                               xerr=[r["T2_sd_K"] or 0 for r in down],
+                               yerr=[r["P_heater_sd_W"] or 0 for r in down], fmt="D", color=BLUE,
+                               mfc="white", capsize=2.5, label="Возврат вниз / повтор нуля (гистерезис)")
+            x_all = [r["T2_mean_K"] for r in rows]
+            t1_all = np.array([r["T1_mean_K"] for r in rows], float)
+            if np.isfinite(t1_all).any():
+                lower.plot(x_all, t1_all, "o", color=BLUE, label="$T_1$ на полке")
+            slopes = np.array([abs(r["T1_slope_K_min"]) * 1000. if r.get("T1_slope_K_min") is not None else np.nan
+                               for r in rows], float)
+            if np.isfinite(slopes).any():
+                aux.plot(x_all, slopes, "s", color=VERMILION, mfc="white", label="$|dT_1/dt|$")
+                aux.set_ylim(bottom=0.0, top=max(5.0, float(np.nanmax(slopes)) * 1.25))
+                aux.legend(loc="upper left", bbox_to_anchor=(0.04, 1.0), fontsize=8)
+        else:
+            upper.text(0.5, 0.55, "Нет принятых стационарных полок", ha="center", transform=upper.transAxes)
+        if historical:
+            upper.scatter([r[0] for r in historical], [r[1] for r in historical], marker="^",
+                          facecolors="none", edgecolors="#555555", s=42,
+                          label="Этап I, справка (другая конфигурация экрана)")
+        all_t2 = [r["T2_mean_K"] for r in rows if r["T2_mean_K"] is not None] + [r[0] for r in historical]
+        if all_t2 and max(all_t2) > 45:
+            lower.set_xscale("log")
+        if upper.get_legend_handles_labels()[0]:
+            upper.legend(loc="upper left", bbox_to_anchor=(0.04, 1.0), fontsize=8)
+        notes = []
+        n_ap = sum(x.startswith("finite_aperture_") for x in limitations)
+        if n_ap:
+            notes.append(f"невалидированная апертура ({n_ap} кан.)")
+        if "background_unknown" in limitations:
+            notes.append("фон не вычтен")
+        subtitle = conditions + (f" · Ограничения: {', '.join(notes)}" if notes else "")
+        upper.set_title(subtitle, fontsize=8, loc="left", wrap=True)
         for label, ax in zip(("(a)", "(b)"), (upper, lower), strict=True):
             ax.text(0.005, 0.99, label, transform=ax.transAxes, va="top")
             ax.grid(alpha=0.23)

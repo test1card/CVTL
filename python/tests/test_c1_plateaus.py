@@ -262,3 +262,55 @@ def test_long_irregular_trace_with_no_stationary_segment():
     t = np.r_[0., np.arange(4., 20000., 4.) + rng.uniform(-.2, .2, size=4999), 20000.]
     _replace(j, "Tf", t, 5 + t * .015 / 60)
     assert detect_stationary_plateaus(j, p) == []
+
+
+def test_external_effective_midpoint_t1_gate_and_t2_pulsation_tolerance():
+    j, p = _fixture(1200, step=2)
+    j["origin"]["kind"], p["status"] = "external", "owner_accepted"
+    p["field_correction"].update(status="unknown", constant_W=None)
+    j["snapshot"]["calibration"]["aperture_assumption"] = "lakeshore_218s_62p5ms_scan_center"
+    t = np.arange(0., 1201., 2.)
+    # 0.18 K peak-to-peak GM pulsation on T2 (above 50 mK default, below 0.35 K T2 cap)
+    _replace(j, "T2", t, 4.8 + 0.09 * np.cos(2 * np.pi * t / 4.0))
+    # T1 drifts at 0.06 K/min on [0, 600], settles at 0.002 K/min on [600, 1200]
+    t1_vals = np.where(t <= 600., 35.0 - 0.06 * (t / 60.), 34.4 - 0.002 * ((t - 600.) / 60.))
+    _replace(j, "T1", t, t1_vals)
+    for ch in ("Tf", "Tf_hot", "T2", "T1"):
+        j["channels"][ch]["aperture_model"] = "effective_midpoint"
+    for r in j["records"]:
+        if r["channel"] in ("Tf", "Tf_hot", "T2", "T1"):
+            r["aperture_start_s"] -= 0.03125
+            r["aperture_end_s"] += 0.03125
+    # Default strict call still rejects unvalidated aperture on external origin
+    strict = detect_stationary_plateaus(j, p, plateaus=[(600, 1200)])
+    assert strict[0]["status"] == "rejected"
+    assert any("finite_aperture_response_and_timing_not_validated" in r for r in strict[0]["reasons"])
+    # Opt-in external plateau mode with T1 slope gate & T2 pulsation cap
+    manual = detect_stationary_plateaus(
+        j, p, plateaus=[(0, 600), (600, 1200)],
+        t1_slope_limit_k_min=0.02, t2_range_limit_k=0.35, allow_unvalidated_aperture=True,
+    )
+    assert manual[0]["status"] == "rejected"
+    assert "temperature_slope_exceeds_limit:T1" in manual[0]["reasons"]
+    assert manual[1]["status"] == "accepted"
+    assert manual[1]["T2_span_K"] == pytest.approx(0.18, abs=0.02)
+    assert any("finite_aperture_response_and_timing_not_validated" in note
+               for note in manual[1]["aperture_limitations"])
+    auto = detect_stationary_plateaus(
+        j, p, min_duration_s=300., t1_slope_limit_k_min=0.02,
+        t2_range_limit_k=0.35, allow_unvalidated_aperture=True,
+    )
+    assert len(auto) == 1 and auto[0]["start_s"] > 400. and abs(auto[0]["T1_slope_K_min"]) <= 0.02 + 1e-9
+
+
+def test_plateau_direction_labels_for_hysteresis_check():
+    j, p = _fixture(2400, step=4)
+    t = np.arange(0., 2401., 4.)
+    # 0 W -> 5 W -> 10 W -> 5 W -> 5 W -> 0 W (each 400 s)
+    power = np.select([t < 400, t < 800, t < 1200, t < 1600, t < 2000], [0.0, 5.0, 10.0, 5.0, 5.0], default=0.0)
+    _replace(j, "U_sense", t, power)
+    _replace(j, "I_sense", t, np.ones_like(t))
+    rows = detect_stationary_plateaus(
+        j, p, min_duration_s=300., plateaus=[(0, 396), (404, 796), (804, 1196), (1204, 1596), (1604, 1996), (2004, 2400)]
+    )
+    assert [r["direction"] for r in rows] == ["initial", "up", "up", "down", "repeat", "down"]

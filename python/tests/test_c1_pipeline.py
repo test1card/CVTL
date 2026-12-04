@@ -13,7 +13,8 @@ from cvtl_v2.c1 import run_c1_pipeline
 from cvtl_v2.contracts import load_passport
 
 ROOT = Path(__file__).resolve().parents[2]
-EXPECTED = {"cooling_capacity_curve.png", "cooling_capacity_curve.pdf", "fixture_diagnostics.png",
+EXPECTED = {"stationary_cooling_capacity.png", "stationary_cooling_capacity.pdf",
+            "cooling_capacity_curve.png", "cooling_capacity_curve.pdf", "fixture_diagnostics.png",
             "fixture_diagnostics.pdf", "c1-summary.json", "plateaus.csv", "c1_three_outcomes.md",
             "fixture_diagnostics.csv", "transition.csv", "normalized-journal.json", "receipt.json"}
 
@@ -110,3 +111,106 @@ def test_unknown_inventory_preserved(combined):
     with (out / "plateaus.csv").open() as handle:
         assert all(r["dH_status"] == "partial_or_unknown" and not r["dH_residual_mW"]
                    for r in csv.DictReader(handle))
+
+
+def test_external_cryodaq_pipeline_with_gm_pulsation_3p8k_and_hysteresis(tmp_path):
+    """Realistic external CryoDAQ run: effective_midpoint 218S, unknown field_correction, 3.85..301 K, hysteresis."""
+    p = load_passport(ROOT / "docs/bench/c1-fixture-passport.template.json")
+    masses = {"cu_hot_zone": 0.118, "cu_mid_zone": 0.705, "cu_tail_zone": 0.152,
+              "ss_fasteners": 0.045, "heaters_body": 0.025}
+    for part in p["parts"]:
+        part["mass_kg"] = masses[part["id"]]
+    p["assembly_id"] = "C1_REAL_REHEARSAL"
+    p["status"] = "owner_accepted"
+    p["branches"] = [{"id": "A", "voltage_channel": "U_A", "current_channel": "I_A",
+                      "current_sign": 1, "physical_boundary": "heater_sense"}]
+    p["temperatures"]["screens"] = ["T_screen_1"]
+    p["start_s"], p["end_s"] = 0., 2100.
+    p["window_lengths_s"], p["step_s"] = [12, 24], 12
+    passport_path = tmp_path / "passport.json"
+    passport_path.write_text(json.dumps(p), encoding="utf-8")
+
+    # Build a synthetic CryoDAQ CSV: cooldown 301.2 -> 3.85 K (0..300 s), then 4 plateaus:
+    # 0 W (300..750), 5 W (750..1200), 12 W (1200..1650), return 5 W (1650..2100)
+    t = np.arange(0., 2101., 2.)
+    t2 = np.piecewise(
+        t,
+        [t < 300, (t >= 300) & (t < 750), (t >= 750) & (t < 1200), (t >= 1200) & (t < 1650), t >= 1650],
+        [lambda x: 301.2 - (301.2 - 3.85) * (x / 300.),
+         lambda x: 3.85 + 0.08 * np.cos(2 * np.pi * x / 4.0),
+         lambda x: 11.2 + 0.05 * np.cos(2 * np.pi * x / 4.0),
+         lambda x: 16.4 + 0.04 * np.cos(2 * np.pi * x / 4.0),
+         lambda x: 11.25 + 0.05 * np.cos(2 * np.pi * x / 4.0)],
+    )
+    power = np.select([t < 750, t < 1200, t < 1650], [0.0, 5.0, 12.0], default=5.0)
+    t1 = np.select([t < 300, t < 750, t < 1200, t < 1650],
+                   [295.0 - 266.5 * (t / 300.), 28.5, 30.5, 39.0], default=30.6)
+    csv_path = tmp_path / "cryodaq.csv"
+    with csv_path.open("w", encoding="utf-8", newline="") as handle:
+        w = csv.writer(handle)
+        w.writerow(["time_s", "T2_K", "T1_K", "Tf_hot_K", "Tf_mid_K", "Tf_tail_K", "Tf_check_K", "T_scr_K", "U_A_V", "I_A_A"])
+        for ti, v2, v1, pw in zip(t, t2, t1, power, strict=True):
+            dt_cu = 0.02 * pw
+            w.writerow([ti, round(float(v2), 5), round(float(v1), 4),
+                        round(float(v2 + 0.25 + dt_cu), 5), round(float(v2 + 0.20 + 0.5 * dt_cu), 5),
+                        round(float(v2 + 0.18), 5), round(float(v2 + 0.205 + 0.5 * dt_cu), 5),
+                        round(float(v1 + 2.0), 4), round(float(pw), 5), 1.0])
+
+    mapping = {
+        "time_column": "time_s", "time_unit": "s", "run_id": "c1-external-check",
+        "assembly_id": "C1_REAL_REHEARSAL",
+        "origin": {"kind": "external", "description": "CryoDAQ external format rehearsal"},
+        "snapshot": {
+            "assembly": "C1_REAL_REHEARSAL",
+            "scheme": "CryoDAQ_tabular_Q1_zero",
+            "calibration": {
+                "aperture": "effective_midpoint",
+                "aperture_assumption": "lakeshore_218s_62p5ms_scan_center",
+            },
+            "software": "CryoDAQ",
+            "clock": "host_monotonic_s",
+        },
+        "channels": {
+            "T2": {"column": "T2_K", "unit": "K", "location": "stage2", "reconstruction": "linear",
+                   "aperture_model": "effective_midpoint", "aperture_s": 0.0625, "max_gap_s": 6.0},
+            "T1": {"column": "T1_K", "unit": "K", "location": "stage1", "reconstruction": "linear",
+                   "aperture_model": "effective_midpoint", "aperture_s": 0.0625, "max_gap_s": 6.0},
+            "Tf_hot": {"column": "Tf_hot_K", "unit": "K", "location": "cu_hot", "reconstruction": "linear",
+                       "aperture_model": "effective_midpoint", "aperture_s": 0.0625, "max_gap_s": 6.0},
+            "Tf_mid": {"column": "Tf_mid_K", "unit": "K", "location": "cu_mid", "reconstruction": "linear",
+                       "aperture_model": "effective_midpoint", "aperture_s": 0.0625, "max_gap_s": 6.0},
+            "Tf_tail": {"column": "Tf_tail_K", "unit": "K", "location": "cu_tail", "reconstruction": "linear",
+                        "aperture_model": "effective_midpoint", "aperture_s": 0.0625, "max_gap_s": 6.0},
+            "Tf_check": {"column": "Tf_check_K", "unit": "K", "location": "cu_check", "reconstruction": "linear",
+                         "aperture_model": "effective_midpoint", "aperture_s": 0.0625, "max_gap_s": 6.0},
+            "T_screen_1": {"column": "T_scr_K", "unit": "K", "location": "screen", "reconstruction": "linear",
+                           "aperture_model": "effective_midpoint", "aperture_s": 0.0625, "max_gap_s": 6.0},
+            "U_A": {"column": "U_A_V", "unit": "V", "location": "heater_sense", "reconstruction": "previous",
+                    "aperture_model": "point", "aperture_s": 0, "max_gap_s": 6.0},
+            "I_A": {"column": "I_A_A", "unit": "A", "location": "heater_sense", "reconstruction": "previous",
+                    "aperture_model": "point", "aperture_s": 0, "max_gap_s": 6.0},
+        },
+    }
+    mapping_path = tmp_path / "mapping.json"
+    mapping_path.write_text(json.dumps(mapping), encoding="utf-8")
+
+    out = tmp_path / "external-report"
+    summary = run_c1_pipeline(
+        csv_path, passport_path, out, input_format="tabular", mapping_path=mapping_path,
+        reference_stage1_csv=ROOT / "data/machines/kde420sa_stage1_data.csv",
+        min_duration_s=300., slope_limit_k_min=0.01, range_limit_k=0.25,
+        t1_slope_limit_k_min=0.02, t2_range_limit_k=0.35, allow_unvalidated_aperture=True,
+        conditions="Q1 = 0, тест внешнего CryoDAQ",
+    )
+    assert EXPECTED <= {f.name for f in out.iterdir()}
+    assert summary["origin"] == "external"
+    assert summary["accepted_plateaus"] == 4
+    # Frozen contact_flow oracle stays strict (0 windows), while diagnostic sensor balance succeeds
+    assert summary["absolute_windows"] == 0 and summary["combination_windows"] == 0
+    assert summary["diagnostic_sensor_windows"] > 10
+    assert "field_correction_unknown" in summary["limitations"]
+    assert any("finite_aperture_response_and_timing_not_validated" in x for x in summary["limitations"])
+    with (out / "plateaus.csv").open(encoding="utf-8") as handle:
+        prows = list(csv.DictReader(handle))
+    assert [r["direction"] for r in prows] == ["initial", "up", "up", "down"]
+    assert float(prows[0]["T2_mean_K"]) == pytest.approx(3.85, abs=0.02)

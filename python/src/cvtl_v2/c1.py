@@ -16,8 +16,13 @@ from pathlib import Path
 import numpy as np
 
 from . import __version__
-from ._c1_plateaus import channel_gap_limit_s, channel_trace, detect_stationary_plateaus
-from ._c1_plots import plot_capacity, plot_fixture
+from ._c1_plateaus import (
+    channel_gap_limit_s,
+    channel_trace,
+    detect_stationary_plateaus,
+    sensor_window_balance,
+)
+from ._c1_plots import plot_capacity, plot_fixture, plot_stationary_capacity
 from ._c1_tabular import adapt_tabular_to_journal
 from .contracts import _decode, _validate_journal, load_journal, load_passport
 
@@ -152,7 +157,8 @@ def _historical(path):
     return points
 
 
-def _transition(windows, journal, passport, accepted, cooldown_end_s, plot_window_s):
+def _transition(windows, journal, passport, accepted, cooldown_end_s, plot_window_s,
+                *, allow_unvalidated_aperture=False):
     stop = cooldown_end_s if cooldown_end_s is not None else (accepted[0]["start_s"] if accepted else math.inf)
     length = plot_window_s if plot_window_s is not None else min(passport["window_lengths_s"], key=lambda x: abs(x - 12))
     chosen = sorted((r for r in windows if math.isclose(r["L_s"], length) and r["b_s"] <= stop),
@@ -165,23 +171,31 @@ def _transition(windows, journal, passport, accepted, cooldown_end_s, plot_windo
                      ({r["window_id"]: (r["lower_W"], r["upper_W"]) for r in chosen},
                       "Условный интервал переходных окон" if passport["uncertainty"]["kind"] == "gaussian"
                       else "Сценарный диапазон переходных окон"))
+    sensor_vals, sensor_lims = sensor_window_balance(
+        journal, passport, chosen, allow_unvalidated_aperture=allow_unvalidated_aperture)
     rows = []
     for r in chosen:
         lo, hi = bounds.get(r["window_id"], (None, None))
+        sval, st2 = sensor_vals.get(r["window_id"], (None, None))
         rows.append({**{k: r.get(k) for k in ("window_id", "a_s", "b_s", "T2_mean_K", "status")},
-                     "value_W": r[key], "lower_W": lo, "upper_W": hi})
-    return rows, length, label
+                     "T2_mean_K": r.get("T2_mean_K") if r.get("T2_mean_K") is not None else st2,
+                     "value_W": r[key], "lower_W": lo, "upper_W": hi,
+                     "sensor_combination_W": sval})
+    return rows, length, label, sensor_lims
 
 
 def _outcomes(path, summary):
+    lims = summary.get("limitations") or []
+    lim_text = f" Ограничения: {', '.join(lims)}." if lims else ""
     path.write_text("# Три исхода C1 · черновик\n\n"
         "| Исход | Результат и ограничение |\n|---|---|\n"
         f"| 1 · Пригодность регистрации и подтверждение OFF | Запись нормализована: "
         f"{summary['record_count']} отсчётов, качество не good: {summary['non_good_records']}. "
         "OFF ветвей A и B: Unknown; нужны отдельные свежие свидетельства и запись независимого останова, если применялся. |\n"
         f"| 2 · Оконная определимость | Абсолютный поток: {summary['absolute_windows']}/{summary['windows']}; "
-        f"комбинация: {summary['combination_windows']}/{summary['windows']}. "
-        f"Фон: `{summary['background_flag']}`. Полки: {summary['accepted_plateaus']}. "
+        f"комбинация (contact_flow): {summary['combination_windows']}/{summary['windows']}; "
+        f"диагностика датчиков: {summary['diagnostic_sensor_windows']}. "
+        f"Фон: `{summary['background_flag']}`. Полки: {summary['accepted_plateaus']}.{lim_text} "
         "Ограничения и диапазон — в `c1-summary.json` и `contact_flow/windows.json`. |\n"
         "| 3 · Независимо подтверждённая точность | Не подтверждена: для этой оценки не предъявлена "
         "независимая квалифицированная опора на общей границе и окнах. Полки, справочные точки и замыкание расчёта "
@@ -191,7 +205,8 @@ def _outcomes(path, summary):
 
 def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="journal", mapping_path=None,
                     reference_stage1_csv=None, plateaus=None, min_duration_s=300., slope_limit_k_min=.005,
-                    range_limit_k=.05, cooldown_end_s=None, plot_window_s=None, conditions=None):
+                    range_limit_k=.05, t1_slope_limit_k_min=None, t2_range_limit_k=None,
+                    allow_unvalidated_aperture=False, cooldown_end_s=None, plot_window_s=None, conditions=None):
     """Publish an atomic directory; a failed run leaves no apparently complete report."""
     source, passport_path, out = map(Path, (input_path, passport_path, output_dir))
     mapping = Path(mapping_path) if mapping_path is not None else None
@@ -248,15 +263,24 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
             raise ValueError(f"contact_flow exited {run.returncode}: {run.stderr.strip()}")
         windows = json.loads((stage / "contact_flow/windows.json").read_bytes())
         options = {"min_duration_s": min_duration_s, "slope_limit_k_min": slope_limit_k_min,
-                   "range_limit_k": range_limit_k, "plateaus": intervals}
+                   "range_limit_k": range_limit_k, "t1_slope_limit_k_min": t1_slope_limit_k_min,
+                   "t2_range_limit_k": t2_range_limit_k,
+                   "allow_unvalidated_aperture": allow_unvalidated_aperture, "plateaus": intervals}
         rows = detect_stationary_plateaus(journal, passport, **options)
         accepted = sorted((r for r in rows if r["status"] == "accepted"), key=lambda r: r["start_s"])
-        transition, length, band = _transition(windows, journal, passport, accepted, cooldown_end_s, plot_window_s)
+        transition, length, band, sensor_lims = _transition(
+            windows, journal, passport, accepted, cooldown_end_s, plot_window_s,
+            allow_unvalidated_aperture=allow_unvalidated_aperture)
         traces, gradients = _diagnostics(journal, passport)
         history = _historical(reference)
         unknown = passport["background"]["status"] == "unknown"
         origin = journal["origin"]["kind"]
         conditions = conditions or "Условия рубашки, вакуума и экранов задаются в протоколе прохода"
+        limitations = sorted({*(note for r in rows for note in r.get("aperture_limitations", ())), *sensor_lims})
+        if passport["field_correction"]["status"] in {"unknown", "unvalidated"}:
+            limitations.append("field_correction_unknown")
+        if unknown:
+            limitations.append("background_unknown")
         ts = [r["T2_mean_K"] for r in transition if r["T2_mean_K"] is not None and r["value_W"] is not None]
         summary = {"schema_version": 1, "origin": origin, "run_id": journal["run_id"],
                    "conditions": conditions, "record_count": len(journal["records"]),
@@ -265,6 +289,8 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
                    "background_unknown": unknown, "background_flag": "background_unknown" if unknown else "background_known",
                    "windows": len(windows), "absolute_windows": sum(r["qc_W"] is not None for r in windows),
                    "combination_windows": sum(r["measurable_combination_W"] is not None for r in windows),
+                   "diagnostic_sensor_windows": sum(r["sensor_combination_W"] is not None for r in transition),
+                   "limitations": limitations,
                    "not_determined_reasons": dict(Counter(x for r in windows for x in r["reasons"])),
                    "transition_T2_support_K": [min(ts), max(ts)] if ts else None,
                    "transition_window_s": length, "transition_interval_windows": sum(r["lower_W"] is not None for r in transition),
@@ -273,12 +299,16 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
                    sorted(r["T2_mean_K"] for r in accepted), "off_a": "Unknown", "off_b": "Unknown",
                    "independent_accuracy": "not_confirmed"}
         _dump(stage / "c1-summary.json", summary)
-        _csv(stage / "plateaus.csv", rows, ["plateau_id", "start_s", "end_s", "duration_s", "T2_mean_K", "T2_sd_K",
-             "T1_mean_K", "Tf_hot_mean_K", "Tf_mid_mean_K", "Tf_tail_mean_K", "delta_T_cu_K", "P_heater_mean_W",
-             "P_heater_sd_W", "dH_residual_mW", "dH_status", "qc_window_mean_W", "screens_mean_K", "status"])
+        _csv(stage / "plateaus.csv", rows, ["plateau_id", "direction", "start_s", "end_s", "duration_s",
+             "T2_mean_K", "T2_sd_K", "T1_mean_K", "Tf_hot_mean_K", "Tf_mid_mean_K", "Tf_tail_mean_K",
+             "delta_T_cu_K", "P_heater_mean_W", "P_heater_sd_W", "dH_residual_mW", "dH_status",
+             "qc_window_mean_W", "screens_mean_K", "status", "aperture_limitations"])
         _csv(stage / "fixture_diagnostics.csv", gradients, ["t_s", "hot_minus_tail_K", "check_minus_mid_K"])
-        _csv(stage / "transition.csv", transition, ["window_id", "a_s", "b_s", "T2_mean_K", "status", "value_W", "lower_W", "upper_W"])
+        _csv(stage / "transition.csv", transition, ["window_id", "a_s", "b_s", "T2_mean_K", "status",
+             "value_W", "lower_W", "upper_W", "sensor_combination_W"])
         _outcomes(stage / "c1_three_outcomes.md", summary)
+        plot_stationary_capacity(stage / "stationary_cooling_capacity", rows, history,
+                                 origin=origin, conditions=conditions, limitations=limitations)
         plot_capacity(stage / "cooling_capacity_curve", transition, rows, history,
                       quantity=r"$\bar q_c-\bar B_{\rm об}$" if unknown else r"$\bar q_c$",
                       interval_label=band, origin=origin, conditions=conditions)
@@ -308,6 +338,9 @@ def main(argv=None):
     parser.add_argument("--min-duration-s", type=float, default=300.)
     parser.add_argument("--slope-limit-k-min", type=float, default=.005)
     parser.add_argument("--range-limit-k", type=float, default=.05)
+    parser.add_argument("--t1-slope-limit-k-min", type=float)
+    parser.add_argument("--t2-range-limit-k", type=float)
+    parser.add_argument("--allow-unvalidated-aperture", action="store_true")
     parser.add_argument("--cooldown-end-s", type=float)
     parser.add_argument("--plot-window-s", type=float)
     parser.add_argument("--conditions")
