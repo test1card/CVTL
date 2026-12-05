@@ -881,7 +881,11 @@ def _psis_khat(log_weights: np.ndarray) -> tuple[np.ndarray, float]:
     m = min(max(round(min(0.2 * n, 3.0 * math.sqrt(n))), 5), n - 1)
     tail_idx = order[-m:]
     cutoff = lw_shift[order[-m - 1]]
-    x = np.exp(lw_shift[tail_idx] - cutoff) - 1.0
+    delta_tail = lw_shift[tail_idx] - cutoff
+    if float(np.max(delta_tail)) > 500.0:
+        # Extreme log-weight range (> exp(500)) signals severely mismatched proposal (infinite variance)
+        return raw_w / np.sum(raw_w), float("inf")
+    x = np.exp(delta_tail) - 1.0
     if float(x[-1]) <= 1e-12:
         return raw_w / np.sum(raw_w), 0.0
 
