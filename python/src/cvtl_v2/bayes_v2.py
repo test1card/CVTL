@@ -34,6 +34,7 @@ from scipy.special import gammaln
 from scipy.stats import norm
 
 from . import _oed_thermal as oed
+from .contracts import ContractError, _check_json
 from .materials import _NIST_CATALOG, _segment
 from .thermal import SIGMA, _JumpKvaerno5
 
@@ -1390,3 +1391,287 @@ def posterior_sbc(
         "ranks_loglik": ranks_ll_arr.tolist(),
         "loglik_cov90": float(np.mean((ranks_ll_arr >= 0.05) & (ranks_ll_arr <= 0.95))),
     }
+
+
+def _channel_series(journal: dict, name: str) -> tuple[np.ndarray, np.ndarray]:
+    rows = [r for r in journal["records"] if r["channel"] == name and r["quality"] == "good"]
+    rows.sort(key=lambda r: r["t_s"])
+    if not rows:
+        return np.empty(0, dtype=float), np.empty(0, dtype=float)
+    return (
+        np.asarray([r["t_s"] for r in rows], dtype=float),
+        np.asarray([r["value"] for r in rows], dtype=float),
+    )
+
+
+def _heater_effective_c_j_k(part: dict, ref_temp_k: float) -> float:
+    mass = part.get("mass_kg")
+    model = part.get("model")
+    if mass is None or model is None:
+        raise ContractError(f"unknown heater mass or enthalpy model: {part.get('id')}")
+    if model["kind"] == "constant_cp":
+        return float(mass) * float(model["cp_J_kg_K"])
+    if model["kind"] == "cp_table":
+        cp_val = float(np.interp(ref_temp_k, model["T_K"], model["cp_J_kg_K"]))
+        return max(float(mass) * cp_val, 0.05)
+    raise ContractError(f"unsupported heater enthalpy model kind: {model['kind']}")
+
+
+def from_journal_and_passport(
+    journal: dict,
+    passport: dict,
+    *,
+    start_s: float | None = None,
+    end_s: float | None = None,
+    grid_step_s: float = 10.0,
+    window_lengths_s: tuple[float, ...] = (60.0,),
+    window_step_s: float = 60.0,
+    a_over_l_m: tuple[float, float] = (0.010, 0.045),
+    knots_k: tuple[float, ...] = oed.KNOTS_K,
+    white_sd: float = 0.015,
+    corr_sd: float = 0.020,
+    tau_s: float = 25.0,
+    rtol: float = 1e-6,
+    fit_eta: bool = True,
+    alpha_sd: float = 0.04,
+    beta_sd: float = 0.65,
+    gp_kernel: str = "matern12",
+    gp_length_scale_lnt: float = 1.5,
+) -> tuple[BayesV2Model, np.ndarray, np.ndarray, dict]:
+    """Build a BayesV2Model directly from public journal v1 + passport v1 (C1 or 4-node schema).
+
+    Strictly rejects any truth/private fields and keeps ``Tf_check`` completely out of
+    the likelihood observations (never leaked into inference).
+    """
+    _check_json(journal, public=True)
+    _check_json(passport, public=True)
+    if passport.get("boundary") != "object_to_stage2":
+        raise ContractError("BayesV2 requires boundary == object_to_stage2")
+
+    parts = {p["id"]: p for p in passport["parts"]}
+    if {"cu_hot_zone", "cu_mid_zone", "cu_tail_zone"} <= parts.keys():
+        m_top = parts["cu_hot_zone"].get("mass_kg")
+        m_mid = parts["cu_mid_zone"].get("mass_kg")
+        m_bot = parts["cu_tail_zone"].get("mass_kg")
+        if None in (m_top, m_mid, m_bot):
+            raise ContractError("unknown_object_mass in C1 copper zones")
+        m_top, m_mid, m_bot = float(m_top), float(m_mid), float(m_bot)
+        if "ss_fasteners" in parts and parts["ss_fasteners"].get("mass_kg") is not None:
+            # Conservative effective thermal mass credit for fasteners attached to tail zone
+            m_bot += 0.5 * float(parts["ss_fasteners"]["mass_kg"])
+        heater_part = parts.get("heaters_body")
+        if heater_part is None:
+            raise ContractError("C1 passport missing heaters_body")
+        node_channel_candidates = [
+            (0, heater_part.get("temperature_channel")),
+            (1, parts["cu_hot_zone"]["temperature_channel"]),
+            (2, parts["cu_mid_zone"]["temperature_channel"]),
+            (3, parts["cu_tail_zone"]["temperature_channel"]),
+        ]
+    elif {"heater", "cu_top", "cu_mid", "cu_bot"} <= parts.keys():
+        m_top = parts["cu_top"].get("mass_kg")
+        m_mid = parts["cu_mid"].get("mass_kg")
+        m_bot = parts["cu_bot"].get("mass_kg")
+        if None in (m_top, m_mid, m_bot):
+            raise ContractError("unknown_object_mass in 4-node passport")
+        m_top, m_mid, m_bot = float(m_top), float(m_mid), float(m_bot)
+        heater_part = parts["heater"]
+        node_channel_candidates = [
+            (0, heater_part["temperature_channel"]),
+            (1, parts["cu_top"]["temperature_channel"]),
+            (2, parts["cu_mid"]["temperature_channel"]),
+            (3, parts["cu_bot"]["temperature_channel"]),
+        ]
+    else:
+        raise ContractError("passport parts must use C1 (cu_hot/mid/tail_zone) or 4-node (heater/cu_top/mid/bot) IDs")
+
+    # Select observed thermometer channels (strictly exclude Tf_check!)
+    sensor_nodes: list[int] = []
+    sensor_names: list[str] = []
+    seen_ch: set[str] = set()
+    for node_idx, ch_name in node_channel_candidates:
+        if not ch_name or ch_name == "Tf_check" or ch_name in seen_ch:
+            continue
+        if ch_name in journal["channels"] and journal["channels"][ch_name]["unit"] == "K":
+            t_ch, _ = _channel_series(journal, ch_name)
+            if t_ch.size >= 2:
+                sensor_nodes.append(node_idx)
+                sensor_names.append(ch_name)
+                seen_ch.add(ch_name)
+    if not sensor_nodes:
+        raise ContractError("no usable object temperature channels found in journal")
+
+    tmap = passport["temperatures"]
+    t2_t, t2_y = _channel_series(journal, tmap["T2"])
+    if t2_t.size < 2:
+        raise ContractError(f"insufficient T2 data on channel {tmap['T2']}")
+    t1_t, t1_y = _channel_series(journal, tmap["T1"])
+    scr_list = tmap.get("screens", [])
+    scr_t, scr_y = _channel_series(journal, scr_list[0]) if scr_list else (t1_t, t1_y)
+
+    # Collect electrical branches
+    branch_series = []
+    for br in passport["branches"]:
+        vt, vy = _channel_series(journal, br["voltage_channel"])
+        it, iy = _channel_series(journal, br["current_channel"])
+        if vt.size < 2 or it.size < 2:
+            raise ContractError(f"insufficient electrical data for branch {br['id']}")
+        branch_series.append((vt, vy, it, iy, float(br["current_sign"])))
+
+    t_lo = max(
+        float(passport["start_s"]),
+        float(t2_t[0]),
+        *(float(s[0][0]) for s in branch_series),
+        *(float(s[2][0]) for s in branch_series),
+    )
+    t_hi = min(
+        float(passport["end_s"]),
+        float(t2_t[-1]),
+        *(float(s[0][-1]) for s in branch_series),
+        *(float(s[2][-1]) for s in branch_series),
+    )
+    a_s = t_lo if start_s is None else max(t_lo, float(start_s))
+    b_s = t_hi if end_s is None else min(t_hi, float(end_s))
+    if b_s <= a_s + max(window_lengths_s):
+        raise ContractError(f"interval [{a_s}, {b_s}] too short for requested window lengths {window_lengths_s}")
+
+    # Build grid + windows
+    windows = []
+    for length in window_lengths_s:
+        n_win = math.floor((b_s - a_s - length) / window_step_s) + 1
+        for i in range(max(0, n_win)):
+            wa = a_s + i * window_step_s
+            wb = wa + length
+            if wb <= b_s + 1e-9:
+                windows.append((wa, min(wb, b_s)))
+    windows_arr = np.asarray(sorted(set(windows)), dtype=float)
+    if windows_arr.size == 0:
+        raise ContractError("no windows fit inside [a_s, b_s]")
+
+    base_grid = np.arange(a_s, b_s, grid_step_s, dtype=float)
+    times = np.unique(np.r_[base_grid, b_s, windows_arr.ravel()])
+    # Ensure strictly increasing with minimum separation >= 1e-6 s
+    keep = np.r_[True, np.diff(times) >= 1e-6]
+    times = times[keep]
+
+    t2_g = np.interp(times, t2_t, t2_y)
+    t1_g = np.interp(times, t1_t, t1_y) if t1_t.size >= 2 else t2_g.copy()
+    tscr_g = np.interp(times, scr_t, scr_y) if scr_t.size >= 2 else t1_g.copy()
+
+    power_g = np.zeros_like(times)
+    for vt, vy, it, iy, sign in branch_series:
+        v_at = vy[np.clip(np.searchsorted(vt, times, side="right") - 1, 0, len(vy) - 1)]
+        i_at = iy[np.clip(np.searchsorted(it, times, side="right") - 1, 0, len(iy) - 1)]
+        p_br = sign * v_at * i_at
+        # Zero-clamp tiny OFF ADC noise (< 0.1 mW) while keeping positive steps exact
+        power_g += np.where((p_br < 0.0) & (p_br >= -1e-4), 0.0, p_br)
+    if np.any(power_g < -1e-4):
+        raise ContractError("negative dissipative heater power detected in journal")
+    # Quantize tiny power jitter on plateaus into clean steps so jump_ts stays compact
+    power_g = np.where(power_g < 1e-3, 0.0, power_g)
+
+    forcing = np.column_stack((t2_g, tscr_g, t1_g, power_g))
+
+    # Sample object sensor observations onto grid (nearest good sample within grid_step_s / 2)
+    y_obs = np.full((len(times), len(sensor_names)), np.nan, dtype=float)
+    for col, name in enumerate(sensor_names):
+        st, sy = _channel_series(journal, name)
+        idx_r = np.clip(np.searchsorted(st, times), 0, len(st) - 1)
+        idx_l = np.maximum(0, idx_r - 1)
+        dl = np.abs(times - st[idx_l])
+        dr = np.abs(st[idx_r] - times)
+        nearest = np.where(dl <= dr, idx_l, idx_r)
+        dist = np.minimum(dl, dr)
+        ok_s = dist <= max(0.5 * grid_step_s, 2.5)
+        y_obs[ok_s, col] = sy[nearest[ok_s]]
+
+    # Initial temperatures from t = a_s observations (fall back to T2(a_s))
+    t0_obs = [float(y_obs[0, i]) if np.isfinite(y_obs[0, i]) else float(t2_g[0]) for i in range(len(sensor_names))]
+    t0_mean = float(np.mean(t0_obs))
+    initial_k = np.full(4, t0_mean, dtype=float)
+    for idx_pos, node_idx in enumerate(sensor_nodes):
+        if np.isfinite(y_obs[0, idx_pos]):
+            initial_k[node_idx] = float(y_obs[0, idx_pos])
+    if 0 not in sensor_nodes:
+        initial_k[0] = initial_k[1]
+    initial_k = np.clip(initial_k, 2.5, 320.0)
+
+    mask = np.isfinite(y_obs)
+    mask[0, :] = False  # Never reuse initial state as likelihood datum
+
+    ref_t_heater = float(np.median(t2_g))
+    c_heater = _heater_effective_c_j_k(heater_part, ref_t_heater)
+    assembly = np.array([m_top, m_mid, m_bot, c_heater, float(a_over_l_m[0]), float(a_over_l_m[1])], dtype=float)
+
+    k = len(knots_k)
+    bg = passport["background"]
+    bg_unknown = bg["status"] == "unknown"
+    b0_prior = 0.0 if bg_unknown or bg.get("constant_W") is None else float(bg["constant_W"])
+
+    theta0 = np.array(
+        [
+            *([0.0] * k),
+            *np.linspace(0.2, 1.7, k).tolist(),
+            math.log(3.5),
+            math.log(0.45),
+            math.log(1.5e-3),
+            math.log(2.0e-3),
+            b0_prior,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            *([0.0] * len(sensor_nodes)),
+            *([0.0] if fit_eta else []),
+        ],
+        dtype=float,
+    )
+    other_sds = [
+        0.45,
+        0.35,
+        0.60,
+        0.60,
+        0.05 if bg_unknown else 0.01,
+        0.50,
+        0.50,
+        0.05,
+        0.005,
+        *([0.03] * len(sensor_nodes)),
+        *([0.30] if fit_eta else []),
+    ]
+    chol = build_gp_prior_cholesky(
+        knots_k,
+        alpha_sd=alpha_sd,
+        beta_sd=beta_sd,
+        alpha_length_scale_lnt=gp_length_scale_lnt,
+        beta_length_scale_lnt=gp_length_scale_lnt,
+        kernel=gp_kernel,
+        other_sds=other_sds,
+    )
+    model = BayesV2Model(
+        times,
+        forcing,
+        assembly,
+        initial_k,
+        sensor_nodes,
+        windows_arr,
+        theta0,
+        chol,
+        white_sd=white_sd,
+        corr_sd=corr_sd,
+        tau_s=tau_s,
+        rtol=rtol,
+        knots_k=knots_k,
+        fit_eta=fit_eta,
+        background_unknown=bg_unknown,
+        smooth_forcing=True,
+    )
+    meta = {
+        "run_id": journal["run_id"],
+        "sensor_nodes": sensor_nodes,
+        "sensor_names": sensor_names,
+        "assembly_si": assembly.tolist(),
+        "interval_s": [a_s, b_s],
+        "n_windows": len(windows_arr),
+    }
+    return model, y_obs, mask, meta

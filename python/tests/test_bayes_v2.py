@@ -116,3 +116,80 @@ def test_bayes_v2_balance_ad_vs_forward_and_prior_predictive():
 
     ppc = prior_predictive_check(model, draws=16, seed=1)
     assert ppc["valid_fraction"] == 1.0
+
+
+def test_from_journal_and_passport_c1_schema_and_no_tf_check_leak():
+    from pathlib import Path
+
+    from cvtl_v2.bayes_v2 import from_journal_and_passport
+    from cvtl_v2.contracts import ContractError, load_passport
+
+    root = Path(__file__).resolve().parents[2]
+    passport = load_passport(root / "docs/bench/c1-fixture-passport.template.json")
+    passport["assembly_id"] = "C1_TEST_ADAPTER"
+    passport["status"] = "owner_accepted"
+    passport["branches"] = [
+        {"id": "A", "voltage_channel": "U_A", "current_channel": "I_A", "current_sign": 1, "physical_boundary": "heater_sense"},
+    ]
+    passport["temperatures"]["screens"] = ["T_screen_1"]
+    passport["start_s"], passport["end_s"] = 0.0, 200.0
+
+    ts = np.arange(0.0, 201.0, 5.0)
+    recs = []
+    for t in ts:
+        for ch, val in (
+            ("T1", 30.0),
+            ("T2", 5.0 + 0.01 * t),
+            ("Tf_hot", 5.3 + 0.01 * t),
+            ("Tf_mid", 5.2 + 0.01 * t),
+            ("Tf_tail", 5.1 + 0.01 * t),
+            ("Tf_check", 99.0),
+            ("T_screen_1", 32.0),
+            ("U_A", 0.0 if t < 100 else 5.0),
+            ("I_A", -1e-6 if t < 100 else 1.0),
+        ):
+            recs.append(
+                {
+                    "channel": ch,
+                    "t_s": float(t),
+                    "value": float(val),
+                    "quality": "good",
+                    "aperture_start_s": float(t),
+                    "aperture_end_s": float(t),
+                    "available_at_s": float(t),
+                }
+            )
+    channels = {
+        ch: {"unit": "K" if ch.startswith("T") else ("V" if ch == "U_A" else "A"),
+             "location": ch, "reconstruction": "linear" if ch.startswith("T") else "previous",
+             "aperture_model": "point", "max_gap_s": 20.0}
+        for ch in ("T1", "T2", "Tf_hot", "Tf_mid", "Tf_tail", "Tf_check", "T_screen_1", "U_A", "I_A")
+    }
+    journal = {
+        "schema_version": 1,
+        "run_id": "test-c1-adapter",
+        "assembly_id": "C1_TEST_ADAPTER",
+        "origin": {"kind": "external"},
+        "snapshot": {"assembly": "C1", "scheme": "s", "calibration": {"aperture": "point"}, "software": "v1", "clock": "s"},
+        "channels": channels,
+        "records": recs,
+        "commands": [],
+    }
+
+    # Unconfirmed null masses must fail closed
+    with pytest.raises(ContractError, match="unknown_object_mass"):
+        from_journal_and_passport(journal, passport)
+
+    masses = {"cu_hot_zone": 0.118, "cu_mid_zone": 0.705, "cu_tail_zone": 0.152, "ss_fasteners": 0.045, "heaters_body": 0.025}
+    for part in passport["parts"]:
+        part["mass_kg"] = masses[part["id"]]
+
+    model, y_obs, mask, meta = from_journal_and_passport(
+        journal, passport, grid_step_s=10.0, window_lengths_s=(60.0,), window_step_s=60.0
+    )
+    assert "Tf_check" not in meta["sensor_names"]
+    assert meta["sensor_names"] == ["Tf_hot", "Tf_mid", "Tf_tail"]
+    assert not np.any(np.isclose(y_obs[mask], 99.0))
+    assert mask[0].sum() == 0
+    run = model.forward(jnp.zeros(model.dimension))
+    assert bool(run.ok)
