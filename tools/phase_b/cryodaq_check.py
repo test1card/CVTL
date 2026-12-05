@@ -210,6 +210,11 @@ def evaluate_cryodaq_phase_b(
         )
         headroom["combined_2604b_max_w"] = round(combined_max, 3)
         headroom["reaches_target_peak_w"] = combined_max >= target_peak_power_w
+        if not headroom["reaches_target_peak_w"]:
+            failures.append(
+                f"Запас Keithley 2604B по ветвям A+B ({combined_max:.2f} Вт) ниже "
+                f"целевой пиковой мощности ({target_peak_power_w:.2f} Вт)"
+            )
 
     return {
         "schema_version": 1,

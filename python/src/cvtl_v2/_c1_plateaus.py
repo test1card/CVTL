@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 
 _EPS_S = 1e-10  # contact_flow measurement-gap tolerance
+_ZERO_POWER_NOISE_TOL_W = 1e-4  # 0.1 mW ADC zero-offset floor on OFF / 0 W heater branches
 _GAUSS_X = np.array([0.5 - math.sqrt(0.15), 0.5, 0.5 + math.sqrt(0.15)])
 _GAUSS_W = np.array([5 / 18, 4 / 9, 5 / 18])
 
@@ -78,9 +79,11 @@ class _Trace:
         return gaps
 
 
-def channel_gap_limit_s(journal, name, times_s):
-    """Use recorded cadence only when at least 80% of 5+ intervals support it."""
+def channel_gap_limit_s(journal, name, times_s, *, respect_declared_max_gap=False):
+    """Use recorded cadence only when strict cadence enforcement is requested."""
     limit = journal["channels"][name]["max_gap_s"]
+    if respect_declared_max_gap:
+        return limit + _EPS_S
     steps = np.diff(times_s)
     if len(steps) >= 5:
         # Catch a missing raw row even when max_gap_s allows several ticks.
@@ -120,7 +123,8 @@ def _trace(journal, name, unit, rows, *, allow_unvalidated_aperture=False):
     good = np.isfinite(y)
     if model == "point":
         good &= np.fromiter((r["aperture_start_s"] == r["t_s"] == r["aperture_end_s"] for r in rows), bool)
-    max_gap = channel_gap_limit_s(journal, name, t) if c else 0.
+    respect_max_gap = bool(allow_unvalidated_aperture and journal["origin"]["kind"] != "test_only")
+    max_gap = channel_gap_limit_s(journal, name, t, respect_declared_max_gap=respect_max_gap) if c else 0.
     return _Trace(name, t, y, bool(c and c["reconstruction"] == "previous"), good,
                   np.diff(t) > max_gap, fault, limitation)
 
@@ -165,12 +169,12 @@ def _power(cells, branches):
     for v_name, i_name, sign in branches:
         v0, v1 = cells[v_name]
         i0, i1 = cells[i_name]
-        physical &= (np.minimum(v0 * i0 * sign, v1 * i1 * sign) >= 0.)
+        physical &= (np.minimum(v0 * i0 * sign, v1 * i1 * sign) >= -_ZERO_POWER_NOISE_TOL_W)
         # A polarity reversal inside one cell can make the product negative
         # even when its values at both endpoints are positive.
         d_v, d_i = v1 - v0, (i1 - i0) * sign
         p0, p1, p2 = v0 * i0 * sign, d_v * i0 * sign + v0 * d_i, d_v * d_i
-        physical &= _quadratic_extrema(p0, p1, p2)[0] >= -1e-14
+        physical &= _quadratic_extrema(p0, p1, p2)[0] >= -_ZERO_POWER_NOISE_TOL_W
         c0 += p0
         c1 += p1
         c2 += p2
@@ -299,7 +303,8 @@ def _temp_stats(trace, a, b):
 
 
 def _summarize(journal, passport, traces, sources, required, objects, branches, a, b,
-               duration, slope_limit, range_limit, source, *, t1_slope_limit=None, t2_range_limit=None):
+               duration, slope_limit, range_limit, source, *, t1_slope_limit=None, t2_range_limit=None,
+               vacuum_trace=None):
     oracle = _oracle()
     length = b - a
     reasons, issues, data, temperature = [], {}, {}, {}
@@ -353,11 +358,23 @@ def _summarize(journal, passport, traces, sources, required, objects, branches, 
     screens = {n: (temperature[n] or {}).get("mean_K") for n in tmap["screens"]}
     measured_residual = budget["dH_dt_W"] if budget["dH_status"] == "complete" else budget["dH_known_parts_dt_W"]
     aperture_notes = sorted({tr.aperture_limitation for tr in data.values() if tr.aperture_limitation})
+    p_vac_mean = p_vac_max = None
+    if vacuum_trace is not None:
+        vt, vy = vacuum_trace
+        if vt.size:
+            lo_v = int(np.searchsorted(vt, a, side="left"))
+            hi_v = int(np.searchsorted(vt, b, side="right"))
+            seg = vy[lo_v:hi_v]
+            finite_seg = seg[np.isfinite(seg)]
+            if finite_seg.size:
+                p_vac_mean = float(np.mean(finite_seg))
+                p_vac_max = float(np.max(finite_seg))
     out = {"plateau_id": None, "direction": None, "start_s": a, "end_s": b, "duration_s": length,
            "T2_mean_K": (t2 or {}).get("mean_K"), "T2_sd_K": (t2 or {}).get("std_K"),
            "T1_mean_K": (t1 or {}).get("mean_K"), **{f"{n}_mean_K": v for n, v in copper.items()},
            "delta_T_cu_K": hot - tail if hot is not None and tail is not None else None,
            "P_heater_mean_W": mean, "P_heater_sd_W": std,
+           "P_vac_mean_Pa": p_vac_mean, "P_vac_max_Pa": p_vac_max,
            "dH_residual_mW": 1000 * abs(measured_residual) if measured_residual is not None else None,
            "dH_status": budget["dH_status"], "qc_window_mean_W": budget["qc_window_mean_W"],
            "screens_mean_K": screens, "source": source, "status": "rejected" if reasons else "accepted",
@@ -529,9 +546,13 @@ def detect_stationary_plateaus(journal, passport, *, min_duration_s=300., slope_
             bounds.append((a, b))
         bounds.sort()
         source = "manual"
+    vac_name = ("P_vac" if journal["channels"].get("P_vac", {}).get("unit") == "Pa"
+                else next((n for n, meta in journal["channels"].items() if meta.get("unit") == "Pa"), None))
+    vacuum_trace = channel_trace(journal, vac_name) if vac_name is not None else None
     rows = [_summarize(indexed, passport, traces, sources, required, objects, branches, a, b,
                        min_duration_s, slope_limit_k_min, range_limit_k, source,
-                       t1_slope_limit=t1_slope_limit_k_min, t2_range_limit=t2_range_limit_k) for a, b in bounds]
+                       t1_slope_limit=t1_slope_limit_k_min, t2_range_limit=t2_range_limit_k,
+                       vacuum_trace=vacuum_trace) for a, b in bounds]
     if source != "manual":
         rows = [row for row in rows if row["is_stationary_candidate"]]
     prev_power = None

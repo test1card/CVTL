@@ -1,10 +1,12 @@
-"""Direct offline normalization of CryoDAQ v1 long CSV exports into canonical journal v1."""
+"""Direct offline normalization of CryoDAQ v1 long CSV or SQLite exports into canonical journal v1."""
 
 from __future__ import annotations
 
 import csv
+import json
 import math
-from datetime import datetime
+import sqlite3
+from datetime import UTC, datetime
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -13,7 +15,6 @@ from .contracts import (
     ContractError,
     _check_json,
     _decode,
-    _encode_json,
     _validate_journal,
 )
 
@@ -32,6 +33,8 @@ _UNIT_SCALES = {
 }
 _MISSING = {"", "nan", "na", "n/a", "null", "none", "missing"}
 _LONG_REQUIRED = {"timestamp", "instrument_id", "channel", "value", "unit", "status"}
+_SQLITE_MAGIC = b"SQLite format 3\x00"
+_SQLITE_SUFFIXES = (".db", ".sqlite", ".sqlite3")
 
 
 def _text(value, where: str) -> str:
@@ -58,12 +61,69 @@ def _parse_iso(raw: str, where: str) -> datetime:
     return dt
 
 
+def _parse_timestamp_s(raw, where: str) -> float:
+    """Return Unix epoch seconds from float/int epoch or ISO-8601 string."""
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        if not math.isfinite(val):
+            raise ContractError(f"non-finite numeric timestamp at {where}")
+        return val
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            raise ContractError(f"missing timestamp at {where}")
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            try:
+                val = float(text)
+            except ValueError as exc:
+                raise ContractError(f"invalid timestamp at {where}: {raw!r}") from exc
+            if not math.isfinite(val):
+                raise ContractError(f"non-finite timestamp at {where}: {raw!r}")
+            return val
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.timestamp()
+    raise ContractError(f"unsupported timestamp type at {where}: {type(raw).__name__}")
+
+
+def _is_sqlite_file(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        with path.open("rb") as handle:
+            return handle.read(len(_SQLITE_MAGIC)) == _SQLITE_MAGIC
+    except OSError:
+        return False
+
+
+def resolve_cryodaq_v1_inputs(source_path: str | Path) -> list[Path]:
+    """Resolve a CryoDAQ v1 CSV file, SQLite database, or directory of daily SQLite/CSV exports."""
+    path = Path(source_path)
+    if path.is_file():
+        return [path]
+    if not path.is_dir():
+        raise ContractError(f"CryoDAQ v1 input path not found: {path}")
+    dbs = sorted(
+        p for p in path.iterdir()
+        if p.is_file() and (p.suffix.lower() in _SQLITE_SUFFIXES or _is_sqlite_file(p))
+    )
+    if dbs:
+        return dbs
+    for rel in ("archive/tables/measured_values.csv", "tables/measured_values.csv", "measured_values.csv"):
+        candidate = path / rel
+        if candidate.is_file():
+            return [candidate]
+    raise ContractError(f"CryoDAQ v1 directory contains no SQLite databases or measured_values.csv: {path}")
+
+
 def _parse_specs(mapping: dict):
     specs = mapping["channels"]
     if not isinstance(specs, dict) or not specs:
         raise ContractError("mapping.channels must be a nonempty object")
     channels = {}
-    lookup: dict[tuple[str | None, str], list[tuple[str, dict, Fraction, float]]] = {}
+    lookup: dict[tuple[str | None, str], list[tuple[str, dict, Fraction, float | None]]] = {}
     allowed_keys = set(_CHANNEL_REQUIRED) | set(_CHANNEL_OPTIONAL)
     for name, spec in specs.items():
         _text(name, "channel ID")
@@ -93,20 +153,7 @@ def _parse_specs(mapping: dict):
     return channels, lookup
 
 
-def adapt_cryodaq_v1_to_journal(csv_path: str | Path, mapping_path: str | Path, output_path: str | Path | None = None):
-    """Normalize a CryoDAQ v1 long CSV export (timestamp,instrument_id,channel,value,unit,status) to journal v1."""
-    csv_path, mapping_path = Path(csv_path), Path(mapping_path)
-    mapping = _decode(mapping_path.read_bytes(), mapping_path, allow_yaml=True)
-    if not isinstance(mapping, dict) or not _MAPPING_REQUIRED <= mapping.keys() <= (_MAPPING_REQUIRED | _MAPPING_OPTIONAL):
-        raise ContractError("invalid cryodaq-v1 mapping top-level fields")
-    _check_json(mapping, public=True)
-    delimiter = mapping.get("delimiter", ",")
-    if not isinstance(delimiter, str) or len(delimiter) != 1:
-        raise ContractError("mapping.delimiter must be a single character")
-    t0_override = _parse_iso(mapping["t0_iso"], "mapping.t0_iso") if "t0_iso" in mapping else None
-    channels, lookup = _parse_specs(mapping)
-
-    raw_rows: list[tuple[datetime, str, dict, Fraction, float | None, str, str, str]] = []
+def _iter_csv_rows(csv_path: Path, delimiter: str, lookup: dict):
     with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle, delimiter=delimiter)
         if reader.fieldnames is None or not _LONG_REQUIRED <= set(reader.fieldnames):
@@ -119,31 +166,141 @@ def adapt_cryodaq_v1_to_journal(csv_path: str | Path, mapping_path: str | Path, 
             matches = lookup.get((inst, src_ch)) or lookup.get((None, src_ch))
             if not matches:
                 continue
-            where = f"line {line_num} ({inst}/{src_ch})"
-            ts = _parse_iso(row.get("timestamp") or "", where)
+            where = f"{csv_path.name}:{line_num} ({inst}/{src_ch})"
+            ts_s = _parse_timestamp_s(row.get("timestamp") or "", where)
             raw_val = (row.get("value") or "").strip()
             raw_unit = (row.get("unit") or "").strip()
             raw_status = (row.get("status") or "").strip().lower()
             for name, spec, half_width, scale in matches:
-                raw_rows.append((ts, name, spec, half_width, scale, raw_val, raw_unit, raw_status))
+                yield (ts_s, name, spec, half_width, scale, raw_val, raw_unit, raw_status)
+
+
+def _iter_sqlite_rows(db_path: Path, lookup: dict):
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        cur = con.cursor()
+        tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "readings" not in tables:
+            return
+        cols = [r[1] for r in cur.execute("PRAGMA table_info(readings)")]
+        if not _LONG_REQUIRED <= set(cols):
+            missing = sorted(_LONG_REQUIRED - set(cols))
+            raise ContractError(f"CryoDAQ v1 SQLite {db_path.name} missing readings columns: {', '.join(missing)}")
+        _check_public_names(cols, f"cryodaq-v1 sqlite {db_path.name}")
+        order_col = "id" if "id" in cols else "rowid"
+        wanted_channels = sorted({src_ch for (_, src_ch) in lookup})
+        placeholders = ",".join("?" for _ in wanted_channels)
+        query = (
+            f"SELECT timestamp, instrument_id, channel, value, unit, status "
+            f"FROM readings WHERE channel IN ({placeholders}) ORDER BY {order_col} ASC"
+        )
+        for row_idx, (raw_ts, raw_inst, raw_ch, raw_val, raw_unit, raw_status) in enumerate(
+            cur.execute(query, wanted_channels), start=1
+        ):
+            src_ch = str(raw_ch or "").strip()
+            inst = str(raw_inst or "").strip()
+            matches = lookup.get((inst, src_ch)) or lookup.get((None, src_ch))
+            if not matches:
+                continue
+            where = f"{db_path.name}:readings#{row_idx} ({inst}/{src_ch})"
+            ts_s = _parse_timestamp_s(raw_ts, where)
+            val_obj = "" if raw_val is None else raw_val
+            unit_str = str(raw_unit or "").strip()
+            status_str = str(raw_status or "").strip().lower()
+            for name, spec, half_width, scale in matches:
+                yield (ts_s, name, spec, half_width, scale, val_obj, unit_str, status_str)
+    finally:
+        con.close()
+
+
+def _parse_value(raw_val, raw_status: str, factor: float, name: str):
+    if raw_status != "ok":
+        return None, "bad"
+    if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+        num = float(raw_val) * factor
+        return (num, "good") if math.isfinite(num) else (None, "bad")
+    text = str(raw_val).strip()
+    if text.lower() in _MISSING:
+        return None, "bad"
+    try:
+        num = float(text) * factor
+    except ValueError as exc:
+        raise ContractError(f"nonnumeric value {raw_val!r} on channel {name}") from exc
+    return (num, "good") if math.isfinite(num) else (None, "bad")
+
+
+def adapt_cryodaq_v1_to_journal(
+    source_path: str | Path,
+    mapping_path: str | Path,
+    output_path: str | Path | None = None,
+    *,
+    max_clock_rollback_s: float = 5.0,
+):
+    """Normalize CryoDAQ v1 long CSV or SQLite database(s) into canonical journal v1.
+
+    Small UTC clock rollbacks or duplicate host timestamps (<= ``max_clock_rollback_s``)
+    are dropped per channel and recorded under ``snapshot.clock_anomalies`` rather than
+    aborting a multi-day cryorun; larger regressions still fail with ``ContractError``.
+    """
+    source_path, mapping_path = Path(source_path), Path(mapping_path)
+    if not math.isfinite(max_clock_rollback_s) or max_clock_rollback_s < 0:
+        raise ContractError("max_clock_rollback_s must be finite and nonnegative")
+    mapping = _decode(mapping_path.read_bytes(), mapping_path, allow_yaml=True)
+    if not isinstance(mapping, dict) or not _MAPPING_REQUIRED <= mapping.keys() <= (_MAPPING_REQUIRED | _MAPPING_OPTIONAL):
+        raise ContractError("invalid cryodaq-v1 mapping top-level fields")
+    _check_json(mapping, public=True)
+    delimiter = mapping.get("delimiter", ",")
+    if not isinstance(delimiter, str) or len(delimiter) != 1:
+        raise ContractError("mapping.delimiter must be a single character")
+    t0_override_s = None
+    if "t0_iso" in mapping:
+        dt0 = _parse_iso(mapping["t0_iso"], "mapping.t0_iso")
+        if dt0.tzinfo is None:
+            dt0 = dt0.replace(tzinfo=UTC)
+        t0_override_s = dt0.timestamp()
+    channels, lookup = _parse_specs(mapping)
+    input_files = resolve_cryodaq_v1_inputs(source_path)
+
+    # Read in source order so small NTP rollbacks per channel are detected faithfully.
+    raw_rows: list[tuple[float, str, dict, Fraction, float | None, object, str, str]] = []
+    for file_path in input_files:
+        iterator = (
+            _iter_sqlite_rows(file_path, lookup)
+            if _is_sqlite_file(file_path)
+            else _iter_csv_rows(file_path, delimiter, lookup)
+        )
+        raw_rows.extend(iterator)
 
     if not raw_rows:
-        raise ContractError("CryoDAQ v1 CSV contained no records matching mapped channels")
+        raise ContractError("CryoDAQ v1 input contained no records matching mapped channels")
 
-    t0 = t0_override if t0_override is not None else min(r[0] for r in raw_rows)
-    # Preserve exact per-channel timestamps without rounding onto a synthetic grid.
+    t0_s = t0_override_s if t0_override_s is not None else min(r[0] for r in raw_rows)
     prev_t: dict[str, float] = {}
-    records = []
-    for ts, name, spec, half_width, scale, raw_val, raw_unit, raw_status in sorted(
-        raw_rows, key=lambda item: (item[0], item[1])
-    ):
-        t_s = (ts - t0).total_seconds()
-        if t_s < -1e-9:
-            raise ContractError(f"timestamp before t0 on channel {name}: {ts.isoformat()}")
-        t_s = max(0.0, t_s)
-        if name in prev_t and t_s <= prev_t[name]:
-            raise ContractError(f"non-increasing timestamp on channel {name}: {t_s} <= {prev_t[name]}")
-        prev_t[name] = t_s
+    dropped_nonmonotonic = 0
+    max_observed_rollback_s = 0.0
+    per_channel_records: list[tuple[float, str, dict]] = []
+
+    for ts_s, name, spec, half_width, scale, raw_val, raw_unit, raw_status in raw_rows:
+        rel_s = ts_s - t0_s
+        if rel_s < -1e-9:
+            if t0_override_s is None and -rel_s <= max_clock_rollback_s:
+                dropped_nonmonotonic += 1
+                max_observed_rollback_s = max(max_observed_rollback_s, -rel_s)
+                continue
+            raise ContractError(f"timestamp before t0 on channel {name}: rel_s={rel_s:.6f}")
+        rel_s = max(0.0, rel_s)
+
+        if name in prev_t and rel_s <= prev_t[name]:
+            rollback = prev_t[name] - rel_s
+            if rollback <= max_clock_rollback_s:
+                dropped_nonmonotonic += 1
+                max_observed_rollback_s = max(max_observed_rollback_s, rollback)
+                continue
+            raise ContractError(
+                f"non-increasing timestamp on channel {name}: {rel_s} <= {prev_t[name]} "
+                f"(rollback {rollback:.3f}s > {max_clock_rollback_s:.3f}s)"
+            )
+        prev_t[name] = rel_s
 
         target_unit = spec["unit"]
         expected_src_unit = spec.get("source_unit")
@@ -161,40 +318,48 @@ def adapt_cryodaq_v1_to_journal(csv_path: str | Path, mapping_path: str | Path, 
                     f"no automatic unit conversion {raw_unit!r} -> {target_unit!r} for {name}; specify scale"
                 )
 
-        if raw_status != "ok" or raw_val.lower() in _MISSING:
-            value, quality = None, "bad"
-        else:
-            try:
-                num = float(raw_val) * factor
-            except ValueError as exc:
-                raise ContractError(f"nonnumeric value {raw_val!r} on channel {name}") from exc
-            if math.isfinite(num):
-                value, quality = num, "good"
-            else:
-                value, quality = None, "bad"
-
+        value, quality = _parse_value(raw_val, raw_status, factor, name)
         hw = float(half_width)
-        records.append({
-            "channel": name,
-            "t_s": t_s,
-            "value": value,
-            "quality": quality,
-            "aperture_start_s": t_s - hw,
-            "aperture_end_s": t_s + hw,
-            "available_at_s": t_s + hw,
-        })
+        per_channel_records.append((
+            rel_s,
+            name,
+            {
+                "channel": name,
+                "t_s": rel_s,
+                "value": value,
+                "quality": quality,
+                "aperture_start_s": rel_s - hw,
+                "aperture_end_s": rel_s + hw,
+                "available_at_s": rel_s + hw,
+            },
+        ))
+
+    per_channel_records.sort(key=lambda item: (item[0], item[1]))
+    records = [item[2] for item in per_channel_records]
+
+    snapshot = dict(mapping["snapshot"])
+    if dropped_nonmonotonic > 0:
+        snapshot["clock_anomalies"] = {
+            "dropped_nonmonotonic_records": dropped_nonmonotonic,
+            "max_rollback_s": round(max_observed_rollback_s, 6),
+            "tolerance_s": max_clock_rollback_s,
+        }
 
     journal = {
         "schema_version": 1,
         "run_id": mapping["run_id"],
         "assembly_id": mapping["assembly_id"],
         "origin": mapping["origin"],
-        "snapshot": mapping["snapshot"],
+        "snapshot": snapshot,
         "channels": channels,
         "records": records,
         "commands": [],
     }
     _validate_journal(journal)
     if output_path is not None:
-        Path(output_path).write_text(_encode_json(journal), encoding="utf-8")
+        # Compact deterministic JSON keeps multi-day (~1M record) normalized journals fast and ~2.5x smaller.
+        Path(output_path).write_text(
+            json.dumps(journal, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
     return journal

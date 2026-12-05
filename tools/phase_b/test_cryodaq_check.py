@@ -99,10 +99,11 @@ class CryoDaqPhaseBTests(unittest.TestCase):
         rows[3]["total_reference_w"] = "4.0"
         with tempfile.TemporaryDirectory() as tmp:
             report = evaluate_cryodaq_phase_b(_write_csv(Path(tmp) / "pb.csv", rows))
-            self.assertTrue(report["passed"], report["failures"])
+            self.assertFalse(report["passed"])
             self.assertAlmostEqual(report["keithley_2604b_headroom"]["branch_a_ohm"], 200.0)
             self.assertAlmostEqual(report["keithley_2604b_headroom"]["combined_2604b_max_w"], 16.0)
             self.assertFalse(report["keithley_2604b_headroom"]["reaches_target_peak_w"])
+            self.assertTrue(any("Запас Keithley 2604B" in f for f in report["failures"]))
 
 
 if __name__ == "__main__":

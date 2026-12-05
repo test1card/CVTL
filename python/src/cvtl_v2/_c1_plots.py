@@ -74,7 +74,8 @@ def plot_capacity(path, series, plateaus, historical, *, quantity, interval_labe
         _save(fig, path)
 
 
-def plot_stationary_capacity(path, plateaus, historical, *, origin, conditions, limitations=()):
+def plot_stationary_capacity(path, plateaus, historical, *, origin, conditions, limitations=(),
+                             uncertainty_note=None):
     """Clean stationary cooling-capacity figure P_h(T_2, T_1) at Q_1 = 0 (no transient q_c curve)."""
     with plt.rc_context({"font.size": 9, "font.family": "DejaVu Sans", "pdf.fonttype": 42}):
         fig, (upper, lower) = plt.subplots(2, 1, figsize=(7.1, 6.4), sharex=True, layout="constrained")
@@ -85,9 +86,17 @@ def plot_stationary_capacity(path, plateaus, historical, *, origin, conditions, 
         aux = lower.twinx()
         lower.set_xlabel("Температура 2-й ступени $T_2$, К")
         lower.set_ylabel("Температура 1-й ступени $T_1$, К", color=BLUE)
+        lower.ticklabel_format(axis="y", useOffset=False)
         aux.set_ylabel("Дрейф $|dT_1/dt|$, мК/мин", color=VERMILION)
         upper.set_ylabel("Мощность нагревателя $P_h$, Вт")
         rows = [r for r in plateaus if r["status"] == "accepted"]
+        has_combined_u = any(
+            r.get("T2_u_combined_K") is not None or r.get("P_heater_u_combined_W") is not None
+            for r in rows
+        )
+        err_label = uncertainty_note or (
+            "± u_комб (SD + прибор)" if has_combined_u else "± SD в окне, без приборной погр."
+        )
         if rows:
             up = sorted((r for r in rows if r.get("direction") in (None, "initial", "up")),
                         key=lambda r: r["T2_mean_K"])
@@ -96,14 +105,20 @@ def plot_stationary_capacity(path, plateaus, historical, *, origin, conditions, 
                 upper.plot([r["T2_mean_K"] for r in up], [r["P_heater_mean_W"] for r in up],
                            color=VERMILION, lw=1.0, alpha=0.55)
                 upper.errorbar([r["T2_mean_K"] for r in up], [r["P_heater_mean_W"] for r in up],
-                               xerr=[r["T2_sd_K"] or 0 for r in up],
-                               yerr=[r["P_heater_sd_W"] or 0 for r in up], fmt="o", color=VERMILION,
-                               capsize=2.5, label="Полки вверх ($Q_1 = 0$, ± SD)")
+                               xerr=[r.get("T2_u_combined_K") if r.get("T2_u_combined_K") is not None
+                                     else (r["T2_sd_K"] or 0) for r in up],
+                               yerr=[r.get("P_heater_u_combined_W") if r.get("P_heater_u_combined_W") is not None
+                                     else (r["P_heater_sd_W"] or 0) for r in up],
+                               fmt="o", color=VERMILION, capsize=2.5,
+                               label=f"Полки вверх ($Q_1 = 0$, {err_label})")
             if down:
                 upper.errorbar([r["T2_mean_K"] for r in down], [r["P_heater_mean_W"] for r in down],
-                               xerr=[r["T2_sd_K"] or 0 for r in down],
-                               yerr=[r["P_heater_sd_W"] or 0 for r in down], fmt="D", color=BLUE,
-                               mfc="white", capsize=2.5, label="Возврат вниз / повтор нуля (гистерезис)")
+                               xerr=[r.get("T2_u_combined_K") if r.get("T2_u_combined_K") is not None
+                                     else (r["T2_sd_K"] or 0) for r in down],
+                               yerr=[r.get("P_heater_u_combined_W") if r.get("P_heater_u_combined_W") is not None
+                                     else (r["P_heater_sd_W"] or 0) for r in down],
+                               fmt="D", color=BLUE, mfc="white", capsize=2.5,
+                               label="Возврат вниз / повтор нуля (гистерезис)")
             x_all = [r["T2_mean_K"] for r in rows]
             t1_all = np.array([r["T1_mean_K"] for r in rows], float)
             if np.isfinite(t1_all).any():
@@ -126,12 +141,16 @@ def plot_stationary_capacity(path, plateaus, historical, *, origin, conditions, 
         if upper.get_legend_handles_labels()[0]:
             upper.legend(loc="upper left", bbox_to_anchor=(0.04, 1.0), fontsize=8)
         notes = []
+        p_vac_vals = [r["P_vac_max_Pa"] for r in rows if r.get("P_vac_max_Pa") is not None]
+        if p_vac_vals:
+            max_mbar = max(p_vac_vals) / 100.0
+            notes.append(f"p_vac ≤ {max_mbar:.1e} мбар")
         n_ap = sum(x.startswith("finite_aperture_") for x in limitations)
         if n_ap:
             notes.append(f"невалидированная апертура ({n_ap} кан.)")
         if "background_unknown" in limitations:
             notes.append("фон не вычтен")
-        subtitle = conditions + (f" · Ограничения: {', '.join(notes)}" if notes else "")
+        subtitle = conditions + (f" · {', '.join(notes)}" if notes else "")
         upper.set_title(subtitle, fontsize=8, loc="left", wrap=True)
         for label, ax in zip(("(a)", "(b)"), (upper, lower), strict=True):
             ax.text(0.005, 0.99, label, transform=ax.transAxes, va="top")

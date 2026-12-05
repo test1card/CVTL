@@ -2,6 +2,7 @@
 
 import csv
 import json
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -199,3 +200,116 @@ def test_cryodaq_v1_rejects_bad_unit_and_nonmonotonic(tmp_path):
     )
     with pytest.raises(ContractError, match="unexpected unit"):
         adapt_cryodaq_v1_to_journal(csv_bad_unit, mapping_path)
+
+    # Large clock regression (> 5 s) must fail, while small NTP rollback / duplicate drops cleanly
+    csv_large_back = _write_cryodaq_v1_csv(
+        tmp_path / "large_back.csv",
+        [
+            ((t0 + timedelta(seconds=200)).isoformat(), "LS218_1", "Т2 Криостат низ", "4.95", "K", "ok"),
+            ((t0 + timedelta(seconds=50)).isoformat(), "LS218_1", "Т2 Криостат низ", "4.96", "K", "ok"),
+        ],
+    )
+    with pytest.raises(ContractError, match="non-increasing timestamp"):
+        adapt_cryodaq_v1_to_journal(csv_large_back, mapping_path)
+
+    csv_ntp = _write_cryodaq_v1_csv(
+        tmp_path / "ntp_jitter.csv",
+        [
+            ((t0 + timedelta(seconds=0)).isoformat(), "LS218_1", "Т2 Криостат низ", "4.95", "K", "ok"),
+            ((t0 + timedelta(seconds=2)).isoformat(), "LS218_1", "Т2 Криостат низ", "4.96", "K", "ok"),
+            ((t0 + timedelta(seconds=1.7)).isoformat(), "LS218_1", "Т2 Криостат низ", "4.97", "K", "ok"),
+            ((t0 + timedelta(seconds=2)).isoformat(), "LS218_1", "Т2 Криостат низ", "4.98", "K", "ok"),
+            ((t0 + timedelta(seconds=4)).isoformat(), "LS218_1", "Т2 Криостат низ", "4.99", "K", "ok"),
+        ],
+    )
+    journal = adapt_cryodaq_v1_to_journal(csv_ntp, mapping_path)
+    assert len(journal["records"]) == 3
+    assert journal["snapshot"]["clock_anomalies"]["dropped_nonmonotonic_records"] == 2
+    assert journal["snapshot"]["clock_anomalies"]["max_rollback_s"] == pytest.approx(0.3, abs=1e-6)
+
+
+def _create_cryodaq_sqlite(db_path: Path, rows: list[tuple]) -> Path:
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute(
+            "CREATE TABLE readings ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "timestamp REAL NOT NULL, "
+            "instrument_id TEXT NOT NULL, "
+            "channel TEXT NOT NULL, "
+            "value REAL NOT NULL, "
+            "unit TEXT NOT NULL, "
+            "status TEXT NOT NULL)"
+        )
+        con.executemany(
+            "INSERT INTO readings (timestamp, instrument_id, channel, value, unit, status) VALUES (?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        con.commit()
+    finally:
+        con.close()
+    return db_path
+
+
+def test_cryodaq_v1_sqlite_dir_zero_adc_noise_poll_jitter_vacuum_and_inst_u(tmp_path):
+    """End-to-end daily SQLite directory with OFF-branch ADC noise, 3.5s poll jitter, vacuum, and instrumental u."""
+    t0 = 1797242400.0
+    day1_rows, day2_rows = [], []
+    for sec in range(0, 722, 2):
+        # Inject realistic 3.5 s poll jitter inside plateau 1 (still well under max_gap_s=10 s)
+        if sec == 140:
+            continue
+        ts = t0 + sec + (0.5 if sec == 142 else 0.0)
+        target = day1_rows if sec < 360 else day2_rows
+        t2_val = 4.20 if sec < 360 else 10.50
+        # Zero-power plateau has tiny negative ADC noise (-6e-12 W) that must NOT trigger polarity failure
+        u_val = 1.5e-5 if sec < 360 else 5.0
+        i_val = -4.0e-7 if sec < 360 else 1.0
+        target.extend([
+            (ts + 1e-5, "LS218_1", "Т1 Криостат верх", 28.5, "K", "ok"),
+            (ts + 2e-5, "LS218_1", "Т2 Криостат низ", t2_val, "K", "ok"),
+            (ts + 3e-5, "LS218_1", "Т3 Горячая", t2_val + 0.2, "K", "ok"),
+            (ts + 4e-5, "LS218_1", "Т4 Средняя", t2_val + 0.15, "K", "ok"),
+            (ts + 5e-5, "LS218_1", "Т5 Нижняя", t2_val + 0.1, "K", "ok"),
+            (ts + 2e-4, "Keithley_1", "Keithley_1/smua/voltage", u_val, "V", "ok"),
+            (ts + 2.1e-4, "Keithley_1", "Keithley_1/smua/current", i_val, "A", "ok"),
+            (ts + 3e-4, "VSP63D_1", "pressure", 2.0e-6 if sec < 360 else 4.0e-6, "mbar", "ok"),
+        ])
+
+    db_dir = tmp_path / "daily_dbs"
+    db_dir.mkdir()
+    _create_cryodaq_sqlite(db_dir / "data_2026-12-14.db", day1_rows)
+    _create_cryodaq_sqlite(db_dir / "data_2026-12-15.db", day2_rows)
+
+    mapping_path = tmp_path / "mapping.json"
+    mapping_path.write_text(json.dumps(_base_mapping(), ensure_ascii=False), encoding="utf-8")
+
+    p = load_passport(ROOT / "docs/bench/c1-fixture-passport.template.json")
+    p["assembly_id"] = "C1_V1_TEST"
+    p["status"] = "owner_accepted"
+    p["branches"] = [{"id": "A", "voltage_channel": "U_A", "current_channel": "I_A",
+                      "current_sign": 1, "physical_boundary": "heater_sense"}]
+    p["temperatures"]["screens"] = []
+    p["start_s"], p["end_s"] = 1.0, 719.0
+    p["window_lengths_s"], p["step_s"] = [60], 60
+    passport_path = tmp_path / "passport.json"
+    passport_path.write_text(json.dumps(p), encoding="utf-8")
+
+    out = tmp_path / "sqlite-report"
+    summary = run_c1_pipeline(
+        db_dir, passport_path, out, input_format="cryodaq-v1", mapping_path=mapping_path,
+        min_duration_s=300.0, slope_limit_k_min=0.01, range_limit_k=0.1,
+        t1_slope_limit_k_min=0.02, t2_range_limit_k=0.2, allow_unvalidated_aperture=True,
+        instrument_t2_u_k=0.05, instrument_p_rel=0.005, instrument_p_abs_w=0.005,
+    )
+    assert summary["accepted_plateaus"] == 2
+    assert summary["plateau_p_vac_max_Pa"] == pytest.approx(4.0e-4)
+    with (out / "plateaus.csv").open(encoding="utf-8") as handle:
+        prows = list(csv.DictReader(handle))
+    assert len(prows) == 2
+    assert float(prows[0]["P_vac_max_Pa"]) == pytest.approx(2.0e-4)
+    assert float(prows[1]["P_vac_max_Pa"]) == pytest.approx(4.0e-4)
+    assert float(prows[0]["T2_u_combined_K"]) == pytest.approx(0.05, abs=1e-4)
+    assert float(prows[1]["P_heater_u_combined_W"]) == pytest.approx(0.025495, abs=1e-4)
+    receipt = json.loads((out / "receipt.json").read_text(encoding="utf-8"))
+    assert len(receipt["input_sha256"]["input"]) == 64

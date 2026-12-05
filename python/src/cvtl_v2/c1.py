@@ -16,7 +16,7 @@ from pathlib import Path
 import numpy as np
 
 from . import __version__
-from ._c1_cryodaq_v1 import adapt_cryodaq_v1_to_journal
+from ._c1_cryodaq_v1 import adapt_cryodaq_v1_to_journal, resolve_cryodaq_v1_inputs
 from ._c1_plateaus import (
     channel_gap_limit_s,
     channel_trace,
@@ -56,6 +56,14 @@ def _sha(path):
         for block in iter(lambda: handle.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def _sha_input(path, input_format):
+    if input_format == "cryodaq-v1" and path.is_dir():
+        files = resolve_cryodaq_v1_inputs(path)
+        manifest = "\n".join(f"{p.relative_to(path)}:{_sha(p)}" for p in files)
+        return hashlib.sha256(manifest.encode("utf-8")).hexdigest()
+    return _sha(path)
 
 
 def _oracle(name):
@@ -125,19 +133,20 @@ def _near_trace(t, values, grid, limit, reconstruction):
     return np.where(exact, values[right], np.where(ok, y, np.nan))
 
 
-def _diagnostics(journal, passport):
+def _diagnostics(journal, passport, *, respect_declared_max_gap=False):
     names = dict.fromkeys(("Tf_hot", "Tf_mid", "Tf_tail", "Tf_check", "T_heater", passport["temperatures"]["T2"],
                            *(x["temperature_channel"] for x in passport["parts"])))
     traces = {n: channel_trace(journal, n) for n in names
               if n in journal["channels"] and journal["channels"][n]["unit"] == "K"}
-    gaps = [((t[:-1] + t[1:]) / 2)[np.diff(t) > channel_gap_limit_s(journal, n, t)]
+    gaps = [((t[:-1] + t[1:]) / 2)[np.diff(t) > channel_gap_limit_s(journal, n, t,
+                                                                    respect_declared_max_gap=respect_declared_max_gap)]
             for n, (t, _) in traces.items()]
     grid = np.unique(np.concatenate([*(t for t, _ in traces.values()), *gaps])) if traces else np.empty(0)
     sampled = {}
     plot_traces = {}
     for n, (t, y) in traces.items():
         meta = journal["channels"][n]
-        limit = channel_gap_limit_s(journal, n, t)
+        limit = channel_gap_limit_s(journal, n, t, respect_declared_max_gap=respect_declared_max_gap)
         sampled[n] = _near_trace(t, y, grid, limit, meta["reconstruction"])
         pos = np.flatnonzero(np.diff(t) > limit)
         plot_traces[n] = (np.insert(t, pos + 1, (t[pos] + t[pos + 1]) / 2), np.insert(y, pos + 1, np.nan))
@@ -193,10 +202,16 @@ def _transition(windows, journal, passport, accepted, cooldown_end_s, plot_windo
 def _outcomes(path, summary):
     lims = summary.get("limitations") or []
     lim_text = f" Ограничения: {', '.join(lims)}." if lims else ""
+    anom = summary.get("clock_anomalies")
+    anom_text = (
+        f" Отброшено немонотонных отсчётов (NTP/дубликаты): {anom['dropped_nonmonotonic_records']} "
+        f"(макс. откат {anom['max_rollback_s']:.3f} с)."
+        if anom else ""
+    )
     path.write_text("# Три исхода C1 · черновик\n\n"
         "| Исход | Результат и ограничение |\n|---|---|\n"
         f"| 1 · Пригодность регистрации и подтверждение OFF | Запись нормализована: "
-        f"{summary['record_count']} отсчётов, качество не good: {summary['non_good_records']}. "
+        f"{summary['record_count']} отсчётов, качество не good: {summary['non_good_records']}.{anom_text} "
         "OFF ветвей A и B: Unknown; нужны отдельные свежие свидетельства и запись независимого останова, если применялся. |\n"
         f"| 2 · Оконная определимость | Абсолютный поток: {summary['absolute_windows']}/{summary['windows']}; "
         f"комбинация (contact_flow): {summary['combination_windows']}/{summary['windows']}; "
@@ -212,7 +227,9 @@ def _outcomes(path, summary):
 def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="journal", mapping_path=None,
                     reference_stage1_csv=None, plateaus=None, min_duration_s=300., slope_limit_k_min=.005,
                     range_limit_k=.05, t1_slope_limit_k_min=None, t2_range_limit_k=None,
-                    allow_unvalidated_aperture=False, cooldown_end_s=None, plot_window_s=None, conditions=None):
+                    allow_unvalidated_aperture=False, cooldown_end_s=None, plot_window_s=None, conditions=None,
+                    instrument_t2_u_k=None, instrument_p_rel=None, instrument_p_abs_w=None,
+                    max_clock_rollback_s=5.0):
     """Publish an atomic directory; a failed run leaves no apparently complete report."""
     source, passport_path, out = map(Path, (input_path, passport_path, output_dir))
     mapping = Path(mapping_path) if mapping_path is not None else None
@@ -227,6 +244,10 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
         raise ValueError("cooldown end must be finite")
     if plot_window_s is not None and (not math.isfinite(plot_window_s) or plot_window_s <= 0):
         raise ValueError("plot window must be finite and positive")
+    for label, val in (("instrument_t2_u_k", instrument_t2_u_k), ("instrument_p_rel", instrument_p_rel),
+                       ("instrument_p_abs_w", instrument_p_abs_w), ("max_clock_rollback_s", max_clock_rollback_s)):
+        if val is not None and (not math.isfinite(val) or val < 0):
+            raise ValueError(f"{label} must be finite and nonnegative")
     if isinstance(plateaus, (str, Path)):
         intervals_path = Path(plateaus)
         intervals = _decode(intervals_path.read_bytes(), intervals_path)
@@ -239,7 +260,8 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
     inputs = {"input": raw, "passport": passport_path}
     inputs.update({k: v for k, v in (("mapping", mapping), ("reference_stage1", reference),
                                     ("plateaus", intervals_path)) if v is not None})
-    hashes = {name: _sha(path) for name, path in inputs.items()}
+    hashes = {name: (_sha_input(path, input_format) if name == "input" else _sha(path))
+              for name, path in inputs.items()}
     passport = load_passport(passport_path)
     uncertainty_targets = [target for p in passport["uncertainty"].get("parameters", [])
                            for target in p.get("targets", [p.get("target")])]
@@ -250,7 +272,7 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
         raise ValueError("Tf_check is reserved for diagnostics")
     if any(t in {"offset:Tf_check", "gain:Tf_check"} for t in uncertainty_targets):
         raise ValueError("Tf_check must not enter the estimator's uncertainty model")
-    if out.resolve().is_relative_to(source.resolve()) and input_format == "rust":
+    if out.resolve().is_relative_to(source.resolve()) and input_format in {"rust", "cryodaq-v1"}:
         raise ValueError("output must be outside the raw capture")
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".c1-", dir=out.parent) as tmp:
@@ -260,7 +282,9 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
         if input_format == "tabular":
             journal = adapt_tabular_to_journal(source, mapping, normalized)
         elif input_format == "cryodaq-v1":
-            journal = adapt_cryodaq_v1_to_journal(source, mapping, normalized)
+            journal = adapt_cryodaq_v1_to_journal(
+                source, mapping, normalized, max_clock_rollback_s=max_clock_rollback_s
+            )
         else:
             journal = (load_journal(source) if input_format == "journal" else
                        _oracle("adapters").adapt_rust(str(source), str(mapping)))
@@ -277,11 +301,22 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
                    "t2_range_limit_k": t2_range_limit_k,
                    "allow_unvalidated_aperture": allow_unvalidated_aperture, "plateaus": intervals}
         rows = detect_stationary_plateaus(journal, passport, **options)
+        if instrument_t2_u_k is not None or instrument_p_rel is not None or instrument_p_abs_w is not None:
+            for row in rows:
+                if instrument_t2_u_k is not None and row["T2_sd_K"] is not None:
+                    row["T2_u_combined_K"] = math.hypot(row["T2_sd_K"], instrument_t2_u_k)
+                if (instrument_p_rel is not None or instrument_p_abs_w is not None) and row["P_heater_mean_W"] is not None:
+                    u_inst = math.hypot(
+                        (instrument_p_rel or 0.0) * abs(row["P_heater_mean_W"]),
+                        instrument_p_abs_w or 0.0,
+                    )
+                    row["P_heater_u_combined_W"] = math.hypot(row["P_heater_sd_W"] or 0.0, u_inst)
         accepted = sorted((r for r in rows if r["status"] == "accepted"), key=lambda r: r["start_s"])
         transition, length, band, sensor_lims = _transition(
             windows, journal, passport, accepted, cooldown_end_s, plot_window_s,
             allow_unvalidated_aperture=allow_unvalidated_aperture)
-        traces, gradients = _diagnostics(journal, passport)
+        respect_max_gap = bool(allow_unvalidated_aperture and journal["origin"]["kind"] != "test_only")
+        traces, gradients = _diagnostics(journal, passport, respect_declared_max_gap=respect_max_gap)
         history = _historical(reference)
         unknown = passport["background"]["status"] == "unknown"
         origin = journal["origin"]["kind"]
@@ -292,9 +327,11 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
         if unknown:
             limitations.append("background_unknown")
         ts = [r["T2_mean_K"] for r in transition if r["T2_mean_K"] is not None and r["value_W"] is not None]
+        vac_max_vals = [r["P_vac_max_Pa"] for r in accepted if r.get("P_vac_max_Pa") is not None]
         summary = {"schema_version": 1, "origin": origin, "run_id": journal["run_id"],
                    "conditions": conditions, "record_count": len(journal["records"]),
                    "non_good_records": sum(x["quality"] != "good" for x in journal["records"]),
+                   "clock_anomalies": journal["snapshot"].get("clock_anomalies"),
                    "transition_quantity": "q_c_minus_B_object_W" if unknown else "q_c_W",
                    "background_unknown": unknown, "background_flag": "background_unknown" if unknown else "background_known",
                    "windows": len(windows), "absolute_windows": sum(r["qc_W"] is not None for r in windows),
@@ -306,12 +343,15 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
                    "transition_window_s": length, "transition_interval_windows": sum(r["lower_W"] is not None for r in transition),
                    "historical_reference_points": len(history), "plateau_candidates": len(rows),
                    "accepted_plateaus": len(accepted), "accepted_plateau_temperatures_ascending_K":
-                   sorted(r["T2_mean_K"] for r in accepted), "off_a": "Unknown", "off_b": "Unknown",
+                   sorted(r["T2_mean_K"] for r in accepted),
+                   "plateau_p_vac_max_Pa": max(vac_max_vals) if vac_max_vals else None,
+                   "off_a": "Unknown", "off_b": "Unknown",
                    "independent_accuracy": "not_confirmed"}
         _dump(stage / "c1-summary.json", summary)
         _csv(stage / "plateaus.csv", rows, ["plateau_id", "direction", "start_s", "end_s", "duration_s",
              "T2_mean_K", "T2_sd_K", "T1_mean_K", "Tf_hot_mean_K", "Tf_mid_mean_K", "Tf_tail_mean_K",
-             "delta_T_cu_K", "P_heater_mean_W", "P_heater_sd_W", "dH_residual_mW", "dH_status",
+             "delta_T_cu_K", "P_heater_mean_W", "P_heater_sd_W", "P_vac_mean_Pa", "P_vac_max_Pa",
+             "dH_residual_mW", "dH_status",
              "qc_window_mean_W", "screens_mean_K", "status", "aperture_limitations"])
         _csv(stage / "fixture_diagnostics.csv", gradients, ["t_s", "hot_minus_tail_K", "check_minus_mid_K"])
         _csv(stage / "transition.csv", transition, ["window_id", "a_s", "b_s", "T2_mean_K", "status",
@@ -323,7 +363,8 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
                       quantity=r"$\bar q_c-\bar B_{\rm об}$" if unknown else r"$\bar q_c$",
                       interval_label=band, origin=origin, conditions=conditions)
         plot_fixture(stage / "fixture_diagnostics", traces, gradients, origin=origin)
-        if any(_sha(path) != hashes[name] for name, path in inputs.items()):
+        if any((_sha_input(path, input_format) if name == "input" else _sha(path)) != hashes[name]
+               for name, path in inputs.items()):
             raise ValueError("input bytes changed during processing")
         modules = [*sorted(Path(__file__).parent.glob("*c1*.py")), Path(__file__).parent / "contracts.py",
                    ROOT / "python/uv.lock", *(ROOT / "tools/contact_flow" / name for name in
@@ -331,7 +372,9 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
         _dump(stage / "receipt.json", {"schema_version": 1, "code_version": __version__, "input_format": input_format,
               "input_sha256": hashes, "code_sha256": {str(p.relative_to(ROOT)): _sha(p) for p in modules},
               "output_sha256": {str(p.relative_to(stage)): _sha(p) for p in sorted(stage.rglob("*")) if p.is_file()},
-              "settings": {**options, "plot_window_s": length, "cooldown_end_s": cooldown_end_s, "conditions": conditions}})
+              "settings": {**options, "plot_window_s": length, "cooldown_end_s": cooldown_end_s, "conditions": conditions,
+                           "instrument_t2_u_k": instrument_t2_u_k, "instrument_p_rel": instrument_p_rel,
+                           "instrument_p_abs_w": instrument_p_abs_w, "max_clock_rollback_s": max_clock_rollback_s}})
         stage.rename(out)
     return summary
 
@@ -354,6 +397,11 @@ def main(argv=None):
     parser.add_argument("--cooldown-end-s", type=float)
     parser.add_argument("--plot-window-s", type=float)
     parser.add_argument("--conditions")
+    parser.add_argument("--instrument-t2-u-k", type=float, help="Optional instrumental 1-sigma T2 uncertainty (K)")
+    parser.add_argument("--instrument-p-rel", type=float, help="Optional relative instrumental heater power uncertainty")
+    parser.add_argument("--instrument-p-abs-w", type=float, help="Optional absolute instrumental heater power uncertainty (W)")
+    parser.add_argument("--max-clock-rollback-s", type=float, default=5.0,
+                        help="Max UTC clock rollback/duplicate drop tolerance for cryodaq-v1 (s)")
     args = vars(parser.parse_args(argv))
     source, passport, out = (args.pop(k) for k in ("input", "passport", "output"))
     try:
