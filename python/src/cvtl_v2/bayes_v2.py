@@ -183,6 +183,87 @@ def _enthalpy_ops(knots: tuple[float, ...]):
     return spline, prefix_fn, enthalpy, decode
 
 
+def _heater_enthalpy_ops(t_k: np.ndarray, c_j_k: np.ndarray):
+    """Build C1 log-log PCHIP heater heat capacity C_h(T) [J/K], enthalpy H_h(T), and exact inverse on [2, 330] K."""
+    t_arr = np.asarray(t_k, dtype=float)
+    c_arr = np.asarray(c_j_k, dtype=float)
+    if t_arr.ndim != 1 or t_arr.size < 2 or t_arr.shape != c_arr.shape:
+        raise ValueError("heater_cp_table must be matching 1D arrays (T_K, C_J_K) with >= 2 points")
+    if np.any(np.diff(t_arr) <= 0) or np.any(t_arr <= 0) or np.any(c_arr <= 0) or not (
+        np.isfinite(t_arr).all() and np.isfinite(c_arr).all()
+    ):
+        raise ValueError("heater_cp_table temperatures must be strictly increasing positive and C_J_K > 0")
+
+    log_t = np.log(t_arr)
+    log_c = np.log(c_arr)
+    # Power-law (log-log linear) extension down to _T_EXT_MIN and up to _T_EXT_MAX so PCHIP never bends wildly
+    if t_arr[0] > _T_EXT_MIN:
+        slope_lo = (log_c[1] - log_c[0]) / (log_t[1] - log_t[0])
+        slope_lo = float(np.clip(slope_lo, 0.0, 4.0))
+        lt_min = math.log(_T_EXT_MIN)
+        log_t = np.r_[lt_min, log_t]
+        log_c = np.r_[log_c[0] + slope_lo * (lt_min - log_t[1]), log_c]
+    if t_arr[-1] < _T_EXT_MAX:
+        slope_hi = (log_c[-1] - log_c[-2]) / (log_t[-1] - log_t[-2])
+        slope_hi = float(np.clip(slope_hi, -1.0, 2.0))
+        lt_max = math.log(_T_EXT_MAX)
+        log_t = np.r_[log_t, lt_max]
+        log_c = np.r_[log_c, log_c[-1] + slope_hi * (lt_max - log_t[-2])]
+
+    spl = PchipInterpolator(log_t, log_c)
+    coeffs_j = jnp.asarray(spl.c.T)  # (M-1, 4)
+    log_t_j = jnp.asarray(log_t)
+    n_int = len(log_t) - 1
+
+    t_grid_np = np.geomspace(_T_EXT_MIN, _T_EXT_MAX, _H_GRID_N + 1)
+    t_grid_j = jnp.asarray(t_grid_np)
+    gl_x = jnp.asarray(_GL8_X)
+    gl_w = jnp.asarray(_GL8_W)
+
+    def c_heater(t):
+        lt = jnp.log(jnp.clip(t, _T_EXT_MIN, _T_EXT_MAX))
+        idx = jnp.clip(jnp.searchsorted(log_t_j[1:-1], lt, side="right"), 0, n_int - 1)
+        dx = lt - log_t_j[idx]
+        c = coeffs_j[idx]
+        return jnp.exp(((c[..., 0] * dx + c[..., 1]) * dx + c[..., 2]) * dx + c[..., 3])
+
+    a_np, b_np = t_grid_np[:-1], t_grid_np[1:]
+    quad_pts = jnp.asarray(a_np[:, None] + (b_np - a_np)[:, None] * _GL8_X)
+    cells = jnp.sum(jnp.asarray((b_np - a_np)[:, None] * _GL8_W) * c_heater(quad_pts), axis=-1)
+    prefix_h = jnp.concatenate((jnp.zeros(1, dtype=jnp.float64), jnp.cumsum(cells)))
+
+    def partial_h(lo, hi):
+        pts = lo[..., None] + (hi - lo)[..., None] * gl_x
+        return (hi - lo) * jnp.sum(c_heater(pts) * gl_w, axis=-1)
+
+    def enthalpy_h(t):
+        tc = jnp.clip(t, _T_EXT_MIN, _T_EXT_MAX)
+        idx = _segment(t_grid_j, tc)
+        return prefix_h[idx] + partial_h(t_grid_j[idx], tc)
+
+    @jax.custom_jvp
+    def decode_h(h):
+        hc = jnp.clip(h, prefix_h[0], prefix_h[-1])
+        idx = _segment(prefix_h, hc)
+        lo, hi = t_grid_j[idx], t_grid_j[idx + 1]
+        frac = (hc - prefix_h[idx]) / (prefix_h[idx + 1] - prefix_h[idx])
+        temp = lo * jnp.power(hi / lo, jnp.clip(frac, 0.0, 1.0))
+        target = hc - prefix_h[idx]
+        for _ in range(4):
+            err = partial_h(lo, temp) - target
+            temp = jnp.clip(temp - err / c_heater(temp), lo, hi)
+        return temp
+
+    @decode_h.defjvp
+    def _decode_h_jvp(primals, tangents):
+        (h,) = primals
+        (dh,) = tangents
+        temp = decode_h(h)
+        return temp, dh / c_heater(temp)
+
+    return enthalpy_h, decode_h, float(prefix_h[-1])
+
+
 def _innovations(residual, times_s, white_sd, corr_sd, tau_s, mask):
     """Exact 1D Kalman filter innovations and log-determinant for white + OU AR(1) noise."""
     wvar, cvar = white_sd**2, corr_sd**2
@@ -302,6 +383,7 @@ class BayesV2Model:
         adjoint: str = "direct",
         max_steps: int | None = None,
         smooth_forcing: bool = True,
+        heater_cp_table: tuple[np.ndarray, np.ndarray] | None = None,
     ):
         self.times_s = np.asarray(times_s, dtype=float)
         self.forcing = np.asarray(forcing, dtype=float)
@@ -319,6 +401,11 @@ class BayesV2Model:
         self.fit_eta = bool(fit_eta)
         self.background_unknown = bool(background_unknown)
         self.smooth_forcing = bool(smooth_forcing)
+        self.heater_cp_table = (
+            (np.asarray(heater_cp_table[0], dtype=float), np.asarray(heater_cp_table[1], dtype=float))
+            if heater_cp_table is not None
+            else None
+        )
 
         k = len(self.knots_k)
         n = len(self.sensor_nodes)
@@ -390,8 +477,12 @@ class BayesV2Model:
         k = len(self.knots_k)
         smooth_forcing = self.smooth_forcing
 
-        # Exact jump locations where heater power steps
-        jump = times[1:][np.diff(f_arr[:, 3]) != 0]
+        # Real power step edges (> 20 mW and > 2% relative change); ignores mW Keithley ADC jitter on plateaus
+        dp = np.abs(np.diff(f_arr[:, 3]))
+        p_scale = np.maximum(np.abs(f_arr[:-1, 3]), np.abs(f_arr[1:, 3]))
+        is_jump = dp > np.maximum(0.02, 0.02 * p_scale)
+        is_jump_j = jnp.asarray(is_jump)
+        jump = times[1:][is_jump]
         budget = max_steps or max(16384 if self.rtol <= 1e-8 else 8192, 32 * len(times))
         atol = max(self.rtol * 1e-2, 1e-12)
         controller = dfx.ClipStepSizeController(
@@ -407,12 +498,19 @@ class BayesV2Model:
             root_finder=optx.Newton(rtol=rf_rtol, atol=rf_atol),
         )
         spline, prefix_fn, enthalpy, decode_cu = _enthalpy_ops(self.knots_k)
+        if self.heater_cp_table is not None:
+            enthalpy_h, decode_h, hi_heater = _heater_enthalpy_ops(*self.heater_cp_table)
+        else:
+            enthalpy_h, decode_h, hi_heater = None, None, None
 
         def decode(h, alpha, prefix, lo, hi):
             safe = jnp.clip(jnp.where(jnp.isfinite(h), h, lo), lo, hi)
             spec = safe[..., 1:] / assembly_j[:3]
             spec = jnp.clip(spec, prefix[0], prefix[-1])
-            t_heater = _T_EXT_MIN + safe[..., :1] / assembly_j[3]
+            if decode_h is not None:
+                t_heater = decode_h(safe[..., :1])
+            else:
+                t_heater = _T_EXT_MIN + safe[..., :1] / assembly_j[3]
             return jnp.concatenate((t_heater, decode_cu(spec, alpha, prefix)), axis=-1)
 
         def rhs(t, state, args):
@@ -429,7 +527,14 @@ class BayesV2Model:
             t2 = _softplus_floor(base_3[0] + offsets_3[0], _T_EXT_MIN, 0.05)
             screen = _softplus_floor(base_3[1] + offsets_3[1], _T_EXT_MIN, 0.05)
             intercept = _softplus_floor(base_3[2] + offsets_3[2], _T_EXT_MIN, 0.05)
-            power = f_j[j, 3] * power_scale
+            # Continuous across plateau jitter, exact step discontinuity at real jump_ts edges
+            p_frac = dt / (grid_j[j + 1] - grid_j[j])
+            p_base = jnp.where(
+                is_jump_j[j],
+                f_j[j, 3],
+                f_j[j, 3] + p_frac * (f_j[j + 1, 3] - f_j[j, 3]),
+            )
+            power = p_base * power_scale
 
             temp = decode(state[:4], alpha, prefix, lo, hi)
             th, top, _, bot = temp
@@ -464,11 +569,18 @@ class BayesV2Model:
 
             prefix = prefix_fn(alpha)
             lo = jnp.r_[0.0, assembly_j[:3] * prefix[0]]
-            hi = jnp.r_[(_T_EXT_MAX - _T_EXT_MIN) * assembly_j[3], assembly_j[:3] * prefix[-1]]
-            h0 = jnp.r_[
-                assembly_j[3] * (init_j[0] - _T_EXT_MIN),
-                assembly_j[:3] * enthalpy(init_j[1:], alpha, prefix),
-            ]
+            if enthalpy_h is not None:
+                hi = jnp.r_[hi_heater, assembly_j[:3] * prefix[-1]]
+                h0 = jnp.r_[
+                    enthalpy_h(init_j[0]),
+                    assembly_j[:3] * enthalpy(init_j[1:], alpha, prefix),
+                ]
+            else:
+                hi = jnp.r_[(_T_EXT_MAX - _T_EXT_MIN) * assembly_j[3], assembly_j[:3] * prefix[-1]]
+                h0 = jnp.r_[
+                    assembly_j[3] * (init_j[0] - _T_EXT_MIN),
+                    assembly_j[:3] * enthalpy(init_j[1:], alpha, prefix),
+                ]
             result = dfx.diffeqsolve(
                 dfx.ODETerm(rhs),
                 solver,
@@ -1421,6 +1533,68 @@ def _heater_effective_c_j_k(part: dict, ref_temp_k: float) -> float:
     raise ContractError(f"unsupported heater enthalpy model kind: {model['kind']}")
 
 
+def _heater_cp_table_from_part(part: dict) -> tuple[np.ndarray, np.ndarray] | None:
+    mass = part.get("mass_kg")
+    model = part.get("model")
+    if mass is None or model is None or model.get("kind") != "cp_table":
+        return None
+    t_k = np.asarray(model["T_K"], dtype=float)
+    c_j_k = float(mass) * np.asarray(model["cp_J_kg_K"], dtype=float)
+    return t_k, c_j_k
+
+
+def _branch_energy_and_steps(
+    branch_series: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]],
+    a_s: float,
+    b_s: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Integrate exact high-rate cumulative electrical energy E_h(t) and locate sharp step edges on [a_s, b_s]."""
+    grid_parts = [np.array([a_s, b_s], dtype=float)]
+    for vt, _, it, _, _ in branch_series:
+        mv = (vt >= a_s) & (vt <= b_s)
+        mi = (it >= a_s) & (it <= b_s)
+        if np.any(mv):
+            grid_parts.append(vt[mv])
+        if np.any(mi):
+            grid_parts.append(it[mi])
+    t_u = np.unique(np.concatenate(grid_parts))
+
+    p_total = np.zeros_like(t_u)
+    for vt, vy, it, iy, sign in branch_series:
+        v_u = np.interp(t_u, vt, vy)
+        i_u = np.interp(t_u, it, iy)
+        p_br = sign * v_u * i_u
+        # Zero-clamp tiny OFF ADC noise (< 0.1 mW), fail closed on real negative power
+        p_br = np.where((p_br < 0.0) & (p_br >= -1e-4), 0.0, p_br)
+        if np.any(p_br < -1e-4):
+            raise ContractError("negative dissipative heater power detected in journal")
+        p_total += np.where(p_br < 1e-4, 0.0, p_br)
+
+    dt = np.diff(t_u)
+    e_cum = np.r_[0.0, np.cumsum(0.5 * (p_total[:-1] + p_total[1:]) * dt)]
+
+    # Detect real power step transitions and coalesce staggered V/I edges within 3.0 s
+    dp = np.abs(np.diff(p_total))
+    p_ref = np.maximum(np.abs(p_total[:-1]), np.abs(p_total[1:]))
+    edge_idx = np.where(dp > np.maximum(0.05, 0.05 * p_ref))[0]
+    step_times: list[float] = []
+    if edge_idx.size:
+        cluster = [edge_idx[0]]
+        for idx in edge_idx[1:]:
+            if t_u[idx + 1] - t_u[cluster[-1] + 1] <= 3.0:
+                cluster.append(idx)
+            else:
+                # Place step timestamp at start of jump cluster (or midpoint for staggered V/I)
+                t_edge = float(0.5 * (t_u[cluster[0]] + t_u[cluster[-1] + 1]))
+                if a_s + 1e-3 < t_edge < b_s - 1e-3:
+                    step_times.append(t_edge)
+                cluster = [idx]
+        t_edge = float(0.5 * (t_u[cluster[0]] + t_u[cluster[-1] + 1]))
+        if a_s + 1e-3 < t_edge < b_s - 1e-3:
+            step_times.append(t_edge)
+    return t_u, e_cum, np.asarray(step_times, dtype=float)
+
+
 def from_journal_and_passport(
     journal: dict,
     passport: dict,
@@ -1461,16 +1635,24 @@ def from_journal_and_passport(
             raise ContractError("unknown_object_mass in C1 copper zones")
         m_top, m_mid, m_bot = float(m_top), float(m_mid), float(m_bot)
         if "ss_fasteners" in parts and parts["ss_fasteners"].get("mass_kg") is not None:
-            # Conservative effective thermal mass credit for fasteners attached to tail zone
-            m_bot += 0.5 * float(parts["ss_fasteners"]["mass_kg"])
+            # Assign fastener thermal mass credit to the copper zone matching its declared temperature channel
+            ss_credit = 0.5 * float(parts["ss_fasteners"]["mass_kg"])
+            ss_ch = parts["ss_fasteners"].get("temperature_channel")
+            if ss_ch == parts["cu_hot_zone"].get("temperature_channel"):
+                m_top += ss_credit
+            elif ss_ch == parts["cu_mid_zone"].get("temperature_channel"):
+                m_mid += ss_credit
+            else:
+                m_bot += ss_credit
         heater_part = parts.get("heaters_body")
         if heater_part is None:
             raise ContractError("C1 passport missing heaters_body")
+        # Copper thermometer zones take priority over heaters_body when both share Tf_hot
         node_channel_candidates = [
-            (0, heater_part.get("temperature_channel")),
             (1, parts["cu_hot_zone"]["temperature_channel"]),
             (2, parts["cu_mid_zone"]["temperature_channel"]),
             (3, parts["cu_tail_zone"]["temperature_channel"]),
+            (0, heater_part.get("temperature_channel")),
         ]
     elif {"heater", "cu_top", "cu_mid", "cu_bot"} <= parts.keys():
         m_top = parts["cu_top"].get("mass_kg")
@@ -1481,17 +1663,16 @@ def from_journal_and_passport(
         m_top, m_mid, m_bot = float(m_top), float(m_mid), float(m_bot)
         heater_part = parts["heater"]
         node_channel_candidates = [
-            (0, heater_part["temperature_channel"]),
             (1, parts["cu_top"]["temperature_channel"]),
             (2, parts["cu_mid"]["temperature_channel"]),
             (3, parts["cu_bot"]["temperature_channel"]),
+            (0, heater_part["temperature_channel"]),
         ]
     else:
         raise ContractError("passport parts must use C1 (cu_hot/mid/tail_zone) or 4-node (heater/cu_top/mid/bot) IDs")
 
     # Select observed thermometer channels (strictly exclude Tf_check!)
-    sensor_nodes: list[int] = []
-    sensor_names: list[str] = []
+    sensor_pairs: list[tuple[int, str]] = []
     seen_ch: set[str] = set()
     for node_idx, ch_name in node_channel_candidates:
         if not ch_name or ch_name == "Tf_check" or ch_name in seen_ch:
@@ -1499,11 +1680,13 @@ def from_journal_and_passport(
         if ch_name in journal["channels"] and journal["channels"][ch_name]["unit"] == "K":
             t_ch, _ = _channel_series(journal, ch_name)
             if t_ch.size >= 2:
-                sensor_nodes.append(node_idx)
-                sensor_names.append(ch_name)
+                sensor_pairs.append((node_idx, ch_name))
                 seen_ch.add(ch_name)
-    if not sensor_nodes:
+    if not sensor_pairs:
         raise ContractError("no usable object temperature channels found in journal")
+    sensor_pairs.sort(key=lambda pair: pair[0])
+    sensor_nodes = [p[0] for p in sensor_pairs]
+    sensor_names = [p[1] for p in sensor_pairs]
 
     tmap = passport["temperatures"]
     t2_t, t2_y = _channel_series(journal, tmap["T2"])
@@ -1552,27 +1735,29 @@ def from_journal_and_passport(
     if windows_arr.size == 0:
         raise ContractError("no windows fit inside [a_s, b_s]")
 
+    t_u, e_cum, step_times = _branch_energy_and_steps(branch_series, a_s, b_s)
+
     base_grid = np.arange(a_s, b_s, grid_step_s, dtype=float)
-    times = np.unique(np.r_[base_grid, b_s, windows_arr.ravel()])
-    # Ensure strictly increasing with minimum separation >= 1e-6 s
-    keep = np.r_[True, np.diff(times) >= 1e-6]
+    times = np.unique(np.r_[base_grid, b_s, windows_arr.ravel(), step_times])
+    # Ensure strictly increasing with minimum separation >= 1e-3 s (preserving window endpoints)
+    keep = np.r_[True, np.diff(times) >= 1e-3]
+    # Never drop an exact window endpoint
+    win_set = set(windows_arr.ravel().tolist())
+    for i in range(1, len(times)):
+        if not keep[i] and float(times[i]) in win_set:
+            keep[i] = True
+            keep[i - 1] = False
     times = times[keep]
 
     t2_g = np.interp(times, t2_t, t2_y)
     t1_g = np.interp(times, t1_t, t1_y) if t1_t.size >= 2 else t2_g.copy()
     tscr_g = np.interp(times, scr_t, scr_y) if scr_t.size >= 2 else t1_g.copy()
 
-    power_g = np.zeros_like(times)
-    for vt, vy, it, iy, sign in branch_series:
-        v_at = vy[np.clip(np.searchsorted(vt, times, side="right") - 1, 0, len(vy) - 1)]
-        i_at = iy[np.clip(np.searchsorted(it, times, side="right") - 1, 0, len(iy) - 1)]
-        p_br = sign * v_at * i_at
-        # Zero-clamp tiny OFF ADC noise (< 0.1 mW) while keeping positive steps exact
-        power_g += np.where((p_br < 0.0) & (p_br >= -1e-4), 0.0, p_br)
-    if np.any(power_g < -1e-4):
-        raise ContractError("negative dissipative heater power detected in journal")
-    # Quantize tiny power jitter on plateaus into clean steps so jump_ts stays compact
-    power_g = np.where(power_g < 1e-3, 0.0, power_g)
+    # Exact energy-conserving interval-averaged heater power on [times[j], times[j+1]]
+    e_at_grid = np.interp(times, t_u, e_cum)
+    p_intervals = np.diff(e_at_grid) / np.diff(times)
+    p_intervals = np.where(p_intervals < 1e-4, 0.0, p_intervals)
+    power_g = np.r_[p_intervals, p_intervals[-1]]
 
     forcing = np.column_stack((t2_g, tscr_g, t1_g, power_g))
 
@@ -1605,6 +1790,7 @@ def from_journal_and_passport(
 
     ref_t_heater = float(np.median(t2_g))
     c_heater = _heater_effective_c_j_k(heater_part, ref_t_heater)
+    heater_cp_table = _heater_cp_table_from_part(heater_part)
     assembly = np.array([m_top, m_mid, m_bot, c_heater, float(a_over_l_m[0]), float(a_over_l_m[1])], dtype=float)
 
     k = len(knots_k)
@@ -1669,12 +1855,14 @@ def from_journal_and_passport(
         fit_eta=fit_eta,
         background_unknown=bg_unknown,
         smooth_forcing=True,
+        heater_cp_table=heater_cp_table,
     )
     meta = {
         "run_id": journal["run_id"],
         "sensor_nodes": sensor_nodes,
         "sensor_names": sensor_names,
         "assembly_si": assembly.tolist(),
+        "heater_nonlinear_cp": heater_cp_table is not None,
         "interval_s": [a_s, b_s],
         "n_windows": len(windows_arr),
     }

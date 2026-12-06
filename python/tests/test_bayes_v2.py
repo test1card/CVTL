@@ -13,6 +13,7 @@ from scipy.stats import genpareto
 from cvtl_v2.bayes_v2 import (
     BayesV2Model,
     _enthalpy_ops,
+    _heater_enthalpy_ops,
     _k_diff,
     _psis_khat,
     _simulate_ar1_obs,
@@ -49,6 +50,19 @@ def test_smooth_nist_enthalpy_roundtrip_and_jvp():
     fd_k = (float(_k_diff(jnp.asarray(12.0 + eps), jnp.asarray(6.0))) - float(_k_diff(jnp.asarray(12.0 - eps), jnp.asarray(6.0)))) / (2 * eps)
     assert float(val) > 0.0
     assert float(dk) == pytest.approx(fd_k, rel=1e-7)
+
+    # Verify nonlinear heater cp_table enthalpy roundtrip and custom_jvp
+    h_t = np.array([3.0, 5.0, 10.0, 20.0, 60.0, 150.0, 300.0])
+    h_c = 0.025 * np.array([0.15, 0.45, 3.5, 28.0, 330.0, 740.0, 900.0])
+    enth_h, dec_h, hi_h = _heater_enthalpy_ops(h_t, h_c)
+    assert hi_h > 0.0
+    for temp_k in (2.3, 4.0, 12.0, 45.0, 280.0, 325.0):
+        hh = enth_h(jnp.asarray(temp_k))
+        assert float(dec_h(hh)) == pytest.approx(temp_k, abs=1e-11)
+    hh0 = enth_h(jnp.asarray(18.0))
+    gh = float(jax.grad(dec_h)(hh0))
+    fd_hh = (float(dec_h(hh0 + eps)) - float(dec_h(hh0 - eps))) / (2 * eps)
+    assert gh == pytest.approx(fd_hh, rel=1e-7)
 
 
 def test_gp_prior_cholesky_kernels_and_psis_estimator():
@@ -189,7 +203,15 @@ def test_from_journal_and_passport_c1_schema_and_no_tf_check_leak():
     )
     assert "Tf_check" not in meta["sensor_names"]
     assert meta["sensor_names"] == ["Tf_hot", "Tf_mid", "Tf_tail"]
+    assert meta["sensor_nodes"] == [1, 2, 3]
+    assert meta["heater_nonlinear_cp"] is True
     assert not np.any(np.isclose(y_obs[mask], 99.0))
     assert mask[0].sum() == 0
     run = model.forward(jnp.zeros(model.dimension))
     assert bool(run.ok)
+    states = np.asarray(run.states_j)
+    h_tot = states[:, :4].sum(axis=1)
+    bal_w = float(np.max(np.abs((states[:, 4] + states[:, 5] - states[:, 6]) - (h_tot - h_tot[0]))) / 200.0)
+    assert bal_w <= 1e-6
+    gchk = verify_gradient_ad_vs_fd(model, np.zeros(model.dimension), y_obs, mask, eps=1e-5)
+    assert gchk["passed_rev_vs_fwd_1e7"], gchk
