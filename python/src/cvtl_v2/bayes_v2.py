@@ -86,11 +86,23 @@ def _k_nist_smooth(t_val):
     return jnp.power(10.0, log_k)
 
 
-def _k_diff(a, b):
-    """C-infinity exact integral int_b^a k_NIST(T) dT via 8-point Gauss-Legendre (error < 1e-13)."""
+_C0_CU_WF = 0.6228  # Wiedemann-Franz rho_273/L_0 anchored to NIST OFHC RRR=100 at 4 K [m*K^2/W]
+
+
+def _k_cu_matthiessen(t_val, rrr):
+    """C-infinity Matthiessen thermal conductivity k(T; RRR) [W/(m*K)] anchored to NIST ofhc_rrr100."""
+    tc = jnp.clip(t_val, _T_EXT_MIN, _T_EXT_MAX)
+    w100 = 1.0 / _k_nist_smooth(tc)
+    w_i = _softplus_floor(w100 - _C0_CU_WF / (100.0 * tc), 1e-7, 1e-6)
+    return 1.0 / (w_i + _C0_CU_WF / (rrr * tc))
+
+
+def _k_diff(a, b, rrr=None):
+    """C-infinity exact integral int_b^a k_Cu(T; RRR) dT via 8-point Gauss-Legendre (error < 1e-13)."""
     gl_x, gl_w = jnp.asarray(_GL8_X), jnp.asarray(_GL8_W)
     pts = b[..., None] + (a - b)[..., None] * gl_x
-    return (a - b) * jnp.sum(_k_nist_smooth(pts) * gl_w, axis=-1)
+    k_vals = _k_nist_smooth(pts) if rrr is None else _k_cu_matthiessen(pts, rrr)
+    return (a - b) * jnp.sum(k_vals * gl_w, axis=-1)
 
 
 @lru_cache(maxsize=16)
@@ -379,6 +391,7 @@ class BayesV2Model:
         rtol: float = 1e-6,
         knots_k=oed.KNOTS_K,
         fit_eta: bool = True,
+        fit_rrr: bool = False,
         background_unknown: bool = False,
         adjoint: str = "direct",
         max_steps: int | None = None,
@@ -399,6 +412,7 @@ class BayesV2Model:
         self.rtol = float(rtol)
         self.knots_k = tuple(map(float, knots_k))
         self.fit_eta = bool(fit_eta)
+        self.fit_rrr = bool(fit_rrr)
         self.background_unknown = bool(background_unknown)
         self.smooth_forcing = bool(smooth_forcing)
         self.heater_cp_table = (
@@ -425,7 +439,7 @@ class BayesV2Model:
         self._indices = idx
 
         p = self.theta0.size
-        base = 2 * k + 9 + n + int(self.fit_eta)
+        base = 2 * k + 9 + n + int(self.fit_rrr) + int(self.fit_eta)
         self._has_common = p == base + 1
         if p not in (base, base + 1):
             raise ValueError(f"theta0 length {p} incompatible with expected {base} (or {base + 1} with common offset)")
@@ -435,6 +449,7 @@ class BayesV2Model:
             raise ValueError("prior_cholesky diagonal must be strictly positive")
 
         self.dimension = p
+        self._rrr_idx = (p - 1 - int(self.fit_eta)) if self.fit_rrr else None
         self.parameter_names = (
             *(f"alpha_{i + 1}" for i in range(k)),
             *(f"beta_{i + 1}" for i in range(k)),
@@ -449,6 +464,7 @@ class BayesV2Model:
             "delta_P_fraction",
             *(f"delta_T_sensor_{i}_K" for i in self.sensor_nodes),
             *(("delta_T_common_K",) if self._has_common else ()),
+            *(("ln_RRR",) if self.fit_rrr else ()),
             *(("ln_eta",) if self.fit_eta else ()),
         )
         self._pchip = _pchip_coeffs(self.times_s, self.forcing[:, :3])
@@ -513,8 +529,10 @@ class BayesV2Model:
                 t_heater = _T_EXT_MIN + safe[..., :1] / assembly_j[3]
             return jnp.concatenate((t_heater, decode_cu(spec, alpha, prefix)), axis=-1)
 
+        rrr_idx = self._rrr_idx
+
         def rhs(t, state, args):
-            (offsets_3, power_scale, alpha, beta, coef, b0, prefix, lo, hi), held = args
+            (offsets_3, power_scale, alpha, beta, coef, b0, rrr, prefix, lo, hi), held = args
             j = _segment(grid_j, jnp.minimum(t, held))
             dt = t - grid_j[j]
             if smooth_forcing:
@@ -540,7 +558,7 @@ class BayesV2Model:
             th, top, _, bot = temp
             ghf, k_scale, eps_a, gwire = coef
             ht = ghf * (th - top)
-            tm, mb = k_scale * assembly_j[4:] * _k_diff(temp[1:3], temp[2:4])
+            tm, mb = k_scale * assembly_j[4:] * _k_diff(temp[1:3], temp[2:4], rrr)
             qc = jnp.exp(spline(beta, 0.5 * (bot + t2))) * (bot - t2)
             rad = eps_a * SIGMA * (screen - top) * (screen + top) * (screen**2 + top**2)
             wire = gwire * (intercept - th)
@@ -566,6 +584,7 @@ class BayesV2Model:
             b0 = phys[4]
             offsets_3 = jnp.stack((phys[7], phys[5], phys[6]))  # (dT2, dT_screen, dT_intercept)
             power_scale = _softplus_floor(1.0 + phys[8], 0.0, 0.02)
+            rrr = jnp.exp(jnp.clip(safe[rrr_idx], math.log(5.0), math.log(1000.0))) if rrr_idx is not None else None
 
             prefix = prefix_fn(alpha)
             lo = jnp.r_[0.0, assembly_j[:3] * prefix[0]]
@@ -588,7 +607,7 @@ class BayesV2Model:
                 t1=times[-1],
                 dt0=min(0.01, times[1] - times[0]),
                 y0=jnp.r_[h0, 0.0, 0.0, 0.0],
-                args=((offsets_3, power_scale, alpha, beta, coef, b0, prefix, lo, hi), jnp.inf),
+                args=((offsets_3, power_scale, alpha, beta, coef, b0, rrr, prefix, lo, hi), jnp.inf),
                 saveat=dfx.SaveAt(ts=grid_j),
                 stepsize_controller=controller,
                 adjoint=kind[adjoint](),
@@ -1611,8 +1630,9 @@ def from_journal_and_passport(
     tau_s: float = 25.0,
     rtol: float = 1e-6,
     fit_eta: bool = True,
+    fit_rrr: bool = True,
     alpha_sd: float = 0.04,
-    beta_sd: float = 0.65,
+    beta_sd: float = 0.90,
     gp_kernel: str = "matern12",
     gp_length_scale_lnt: float = 1.5,
 ) -> tuple[BayesV2Model, np.ndarray, np.ndarray, dict]:
@@ -1801,32 +1821,34 @@ def from_journal_and_passport(
     theta0 = np.array(
         [
             *([0.0] * k),
-            *np.linspace(0.2, 1.7, k).tolist(),
+            *np.linspace(0.5, 2.5, k).tolist(),
             math.log(3.5),
-            math.log(0.45),
-            math.log(1.5e-3),
+            math.log(1.0) if fit_rrr else math.log(0.45),
             math.log(2.0e-3),
+            math.log(5.0e-3),
             b0_prior,
             0.0,
             0.0,
             0.0,
             0.0,
             *([0.0] * len(sensor_nodes)),
+            *([math.log(50.0)] if fit_rrr else []),
             *([0.0] if fit_eta else []),
         ],
         dtype=float,
     )
     other_sds = [
-        0.45,
-        0.35,
-        0.60,
-        0.60,
-        0.05 if bg_unknown else 0.01,
+        0.55,
+        0.30 if fit_rrr else 0.35,
+        1.20,
+        1.40,
+        0.50 if bg_unknown else 0.02,
         0.50,
         0.50,
         0.05,
         0.005,
         *([0.03] * len(sensor_nodes)),
+        *([0.90] if fit_rrr else []),
         *([0.30] if fit_eta else []),
     ]
     chol = build_gp_prior_cholesky(
@@ -1853,6 +1875,7 @@ def from_journal_and_passport(
         rtol=rtol,
         knots_k=knots_k,
         fit_eta=fit_eta,
+        fit_rrr=fit_rrr,
         background_unknown=bg_unknown,
         smooth_forcing=True,
         heater_cp_table=heater_cp_table,
@@ -1863,6 +1886,7 @@ def from_journal_and_passport(
         "sensor_names": sensor_names,
         "assembly_si": assembly.tolist(),
         "heater_nonlinear_cp": heater_cp_table is not None,
+        "fit_rrr": fit_rrr,
         "interval_s": [a_s, b_s],
         "n_windows": len(windows_arr),
     }

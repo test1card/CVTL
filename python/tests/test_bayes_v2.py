@@ -45,11 +45,20 @@ def test_smooth_nist_enthalpy_roundtrip_and_jvp():
         fd_ai = (float(decode(h0, ap, prefix_fn(ap))) - float(decode(h0, am, prefix_fn(am)))) / (2 * eps)
         assert float(g_a[i]) == pytest.approx(fd_ai, rel=1e-6)
 
-    # Verify C-infinity k_diff JVP
+    # Verify C-infinity k_diff JVP (both default RRR=100 and Matthiessen RRR=30)
     val, dk = jax.jvp(lambda x: _k_diff(x, jnp.asarray(6.0)), (jnp.asarray(12.0),), (jnp.asarray(1.0),))
     fd_k = (float(_k_diff(jnp.asarray(12.0 + eps), jnp.asarray(6.0))) - float(_k_diff(jnp.asarray(12.0 - eps), jnp.asarray(6.0)))) / (2 * eps)
     assert float(val) > 0.0
     assert float(dk) == pytest.approx(fd_k, rel=1e-7)
+    val30, dr30 = jax.jvp(
+        lambda r: _k_diff(jnp.asarray(20.0), jnp.asarray(6.0), r), (jnp.asarray(30.0),), (jnp.asarray(1.0),)
+    )
+    fd_r30 = (
+        float(_k_diff(jnp.asarray(20.0), jnp.asarray(6.0), jnp.asarray(30.0 + eps)))
+        - float(_k_diff(jnp.asarray(20.0), jnp.asarray(6.0), jnp.asarray(30.0 - eps)))
+    ) / (2 * eps)
+    assert float(val30) < float(_k_diff(jnp.asarray(20.0), jnp.asarray(6.0), jnp.asarray(100.0)))
+    assert float(dr30) == pytest.approx(fd_r30, rel=1e-6)
 
     # Verify nonlinear heater cp_table enthalpy roundtrip and custom_jvp
     h_t = np.array([3.0, 5.0, 10.0, 20.0, 60.0, 150.0, 300.0])
@@ -205,6 +214,8 @@ def test_from_journal_and_passport_c1_schema_and_no_tf_check_leak():
     assert meta["sensor_names"] == ["Tf_hot", "Tf_mid", "Tf_tail"]
     assert meta["sensor_nodes"] == [1, 2, 3]
     assert meta["heater_nonlinear_cp"] is True
+    assert meta["fit_rrr"] is True
+    assert "ln_RRR" in model.parameter_names
     assert not np.any(np.isclose(y_obs[mask], 99.0))
     assert mask[0].sum() == 0
     run = model.forward(jnp.zeros(model.dimension))
