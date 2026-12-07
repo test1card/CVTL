@@ -7,7 +7,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from cvtl_v2._c1_plateaus import channel_trace, detect_stationary_plateaus
+from cvtl_v2._c1_plateaus import (
+    channel_trace,
+    detect_stationary_plateaus,
+    sensor_window_balance,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -314,3 +318,89 @@ def test_plateau_direction_labels_for_hysteresis_check():
         j, p, min_duration_s=300., plateaus=[(0, 396), (404, 796), (804, 1196), (1204, 1596), (1604, 1996), (2004, 2400)]
     )
     assert [r["direction"] for r in rows] == ["initial", "up", "up", "down", "repeat", "down"]
+
+
+def test_previous_channel_right_edge_max_gap_enforced_under_external_effective_midpoint():
+    """Regression: stale previous U/I (last sample at 3.99 s, max_gap=10 s) must NOT bridge to 601.9 s."""
+    j, p = _fixture(700, step=2)
+    j["origin"]["kind"], p["status"] = "external", "owner_accepted"
+    p["field_correction"].update(status="unknown", constant_W=None)
+    j["snapshot"]["calibration"]["aperture_assumption"] = "host_poll_center_unvalidated"
+    for ch in ("U_sense", "I_sense"):
+        j["channels"][ch]["aperture_model"] = "effective_midpoint"
+        j["channels"][ch]["max_gap_s"] = 10.0
+    # Keep only U/I samples up to t = 3.99 s
+    j["records"] = [r for r in j["records"] if r["channel"] not in {"U_sense", "I_sense"}]
+    for t_val in (0.0, 1.99, 3.99):
+        for ch, val in (("U_sense", 5.0), ("I_sense", 1.0)):
+            j["records"].append({
+                "channel": ch, "t_s": t_val, "value": val, "quality": "good",
+                "aperture_start_s": t_val - 0.01, "aperture_end_s": t_val + 0.01,
+                "available_at_s": t_val + 0.01,
+            })
+    manual, = detect_stationary_plateaus(
+        j, p, min_duration_s=300., plateaus=[(1.9, 601.9)], allow_unvalidated_aperture=True,
+    )
+    assert manual["status"] == "rejected"
+    assert any("measurement_gap:U_sense" in r or "measurement_gap:I_sense" in r for r in manual["reasons"])
+    assert manual["gap_spans"]
+    assert manual["E_h_J"] is None
+
+    # Diagnostic sensor_window_balance on [100, 200] s must also return empty (undetermined)
+    vals, _ = sensor_window_balance(
+        j, p, [{"window_id": "w1", "a_s": 100.0, "b_s": 200.0}], allow_unvalidated_aperture=True,
+    )
+    assert vals == {}
+
+
+def test_utc_forward_jump_excludes_crossing_auto_and_manual_plateaus():
+    """Regression: +6 s UTC forward jump (8 s dt < 10 s max_gap) must block crossing windows."""
+    j, p = _fixture(800, step=2)
+    j["origin"]["kind"], p["status"] = "external", "owner_accepted"
+    p["field_correction"].update(status="unknown", constant_W=None)
+    for ch in j["channels"]:
+        j["channels"][ch]["max_gap_s"] = 10.0
+    # Shift all timestamps after 200 s by +6 s (leaving a 8 s interval [200, 208])
+    for r in j["records"]:
+        if r["t_s"] > 200.0:
+            r["t_s"] += 6.0
+            r["aperture_start_s"] += 6.0
+            r["aperture_end_s"] += 6.0
+            r["available_at_s"] += 6.0
+    p["end_s"] = 806.0
+    j["snapshot"]["clock_anomalies"] = {
+        "dropped_nonmonotonic_records": 0,
+        "max_rollback_s": 0.0,
+        "tolerance_s": 1.0,
+        "rollback_channels": [],
+        "rollback_power_records": 0,
+        "forward_jump_count": 1,
+        "max_forward_jump_s": 8.0,
+        "forward_jumps": [{"channel": "T2", "t_from_s": 200.0, "t_to_s": 208.0, "dt_s": 8.0, "median_cadence_s": 2.0}],
+        "forward_jumps_sample": [{"channel": "T2", "t_from_s": 200.0, "t_to_s": 208.0, "dt_s": 8.0, "median_cadence_s": 2.0}],
+    }
+    manual, = detect_stationary_plateaus(j, p, min_duration_s=600., plateaus=[(0.0, 600.0)])
+    assert manual["status"] == "rejected"
+    assert any(r.startswith("utc_forward_jump_in_window:") for r in manual["reasons"])
+    # Auto plateaus must NOT cross [200, 208]
+    auto = detect_stationary_plateaus(j, p, min_duration_s=300.)
+    assert auto
+    assert all(r["b_s"] <= 200.0 + 1e-9 or r["a_s"] >= 208.0 - 1e-9 for r in auto)
+
+
+def test_t1_symmetric_hump_rejected_by_local_subwindow_slope():
+    """Regression: T1 = 30->32->30 K over 600 s (0 global slope, ±0.4 K/min local) must be rejected."""
+    j, p = _fixture(600, step=2)
+    t = np.arange(0., 601., 2.)
+    t1_hump = 30.0 + 2.0 * (1.0 - np.abs(t - 300.0) / 300.0)
+    _replace(j, "T1", t, t1_hump)
+    manual, = detect_stationary_plateaus(
+        j, p, min_duration_s=600., plateaus=[(0.0, 600.0)], t1_slope_limit_k_min=0.02,
+    )
+    assert manual["status"] == "rejected"
+    assert "temperature_local_slope_exceeds_limit:T1" in manual["reasons"]
+    assert manual["T1_max_local_slope_K_min"] == pytest.approx(0.4, abs=1e-3)
+    assert manual["T1_local_slope_satisfied_s"] == pytest.approx(0.0, abs=1e-6)
+    # Automatic detector must also reject the hump
+    auto = detect_stationary_plateaus(j, p, min_duration_s=600., t1_slope_limit_k_min=0.02)
+    assert auto == []
