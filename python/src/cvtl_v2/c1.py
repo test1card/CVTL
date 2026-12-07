@@ -203,11 +203,18 @@ def _outcomes(path, summary):
     lims = summary.get("limitations") or []
     lim_text = f" Ограничения: {', '.join(lims)}." if lims else ""
     anom = summary.get("clock_anomalies")
-    anom_text = (
-        f" Отброшено немонотонных отсчётов (NTP/дубликаты): {anom['dropped_nonmonotonic_records']} "
-        f"(макс. откат {anom['max_rollback_s']:.3f} с)."
-        if anom else ""
-    )
+    anom_text = ""
+    if anom:
+        anom_text = (
+            f" Отброшено немонотонных отсчётов (NTP/дубликаты): {anom['dropped_nonmonotonic_records']} "
+            f"(макс. откат {anom['max_rollback_s']:.3f} с)"
+        )
+        if anom.get("forward_jump_count", 0):
+            anom_text += (
+                f"; скачков UTC вперёд: {anom['forward_jump_count']} "
+                f"(макс. {anom['max_forward_jump_s']:.3f} с)"
+            )
+        anom_text += "."
     path.write_text("# Три исхода C1 · черновик\n\n"
         "| Исход | Результат и ограничение |\n|---|---|\n"
         f"| 1 · Пригодность регистрации и подтверждение OFF | Запись нормализована: "
@@ -229,7 +236,7 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
                     range_limit_k=.05, t1_slope_limit_k_min=None, t2_range_limit_k=None,
                     allow_unvalidated_aperture=False, cooldown_end_s=None, plot_window_s=None, conditions=None,
                     instrument_t2_u_k=None, instrument_p_rel=None, instrument_p_abs_w=None,
-                    max_clock_rollback_s=5.0):
+                    max_clock_rollback_s=1.0):
     """Publish an atomic directory; a failed run leaves no apparently complete report."""
     source, passport_path, out = map(Path, (input_path, passport_path, output_dir))
     mapping = Path(mapping_path) if mapping_path is not None else None
@@ -400,7 +407,7 @@ def main(argv=None):
     parser.add_argument("--instrument-t2-u-k", type=float, help="Optional instrumental 1-sigma T2 uncertainty (K)")
     parser.add_argument("--instrument-p-rel", type=float, help="Optional relative instrumental heater power uncertainty")
     parser.add_argument("--instrument-p-abs-w", type=float, help="Optional absolute instrumental heater power uncertainty (W)")
-    parser.add_argument("--max-clock-rollback-s", type=float, default=5.0,
+    parser.add_argument("--max-clock-rollback-s", type=float, default=1.0,
                         help="Max UTC clock rollback/duplicate drop tolerance for cryodaq-v1 (s)")
     args = vars(parser.parse_args(argv))
     source, passport, out = (args.pop(k) for k in ("input", "passport", "output"))

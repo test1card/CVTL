@@ -201,7 +201,7 @@ def test_cryodaq_v1_rejects_bad_unit_and_nonmonotonic(tmp_path):
     with pytest.raises(ContractError, match="unexpected unit"):
         adapt_cryodaq_v1_to_journal(csv_bad_unit, mapping_path)
 
-    # Large clock regression (> 5 s) must fail, while small NTP rollback / duplicate drops cleanly
+    # Clock regression (> 1.0 s) must fail, while small NTP rollback / duplicate drops cleanly
     csv_large_back = _write_cryodaq_v1_csv(
         tmp_path / "large_back.csv",
         [
@@ -313,3 +313,98 @@ def test_cryodaq_v1_sqlite_dir_zero_adc_noise_poll_jitter_vacuum_and_inst_u(tmp_
     assert float(prows[1]["P_heater_u_combined_W"]) == pytest.approx(0.025495, abs=1e-4)
     receipt = json.loads((out / "receipt.json").read_text(encoding="utf-8"))
     assert len(receipt["input_sha256"]["input"]) == 64
+
+
+def test_cryodaq_v1_causal_aperture_chronological_sqlite_sort_and_clock_anomalies(tmp_path):
+    """Regression: causal ADC aperture, chronological DB order (not filename), forward UTC jump, >1s rollback."""
+    t0 = 1797242400.0
+    # Deliberately name day1 AFTER day2 alphabetically to verify timestamp-based sorting!
+    day1_rows = [(t0 + sec, "LS218_1", "Т2 Криостат низ", 5.0, "K", "ok") for sec in range(0, 20, 2)]
+    # Inject a suspicious +8.0 s forward UTC jump inside day2 (cadence = 2 s, jump threshold = 7 s)
+    day2_secs = [20, 22, 24, 26, 34, 36, 38, 40]
+    day2_rows = [(t0 + sec, "LS218_1", "Т2 Криостат низ", 5.0, "K", "ok") for sec in day2_secs]
+
+    db_dir = tmp_path / "out_of_order_dbs"
+    db_dir.mkdir()
+    _create_cryodaq_sqlite(db_dir / "z_first_day.db", day1_rows)
+    _create_cryodaq_sqlite(db_dir / "a_second_day.db", day2_rows)
+
+    mapping_path = tmp_path / "mapping.json"
+    mapping_path.write_text(json.dumps(_base_mapping(), ensure_ascii=False), encoding="utf-8")
+
+    journal = adapt_cryodaq_v1_to_journal(db_dir, mapping_path)
+    recs = journal["records"]
+    assert len(recs) == len(day1_rows) + len(day2_rows)
+    # Causal ADC aperture: [rel_s - 0.2, rel_s], midpoint t_s = rel_s - 0.1, available_at_s = rel_s
+    for r in recs:
+        assert r["aperture_start_s"] < r["t_s"] < r["aperture_end_s"]
+        assert r["aperture_end_s"] == pytest.approx(r["available_at_s"])
+        assert r["aperture_end_s"] - r["aperture_start_s"] == pytest.approx(0.2)
+    # Forward jump of 8.0 s must be recorded in snapshot.clock_anomalies!
+    anomalies = journal["snapshot"]["clock_anomalies"]
+    assert anomalies["forward_jump_count"] == 1
+    assert anomalies["max_forward_jump_s"] == pytest.approx(8.0)
+
+    # Default max_clock_rollback_s tightened to 1.0 s: a 2.5 s rollback must now fail closed!
+    csv_2p5 = _write_cryodaq_v1_csv(
+        tmp_path / "rollback_2p5.csv",
+        [
+            (t0 + 10.0, "LS218_1", "Т2 Криостат низ", "5.0", "K", "ok"),
+            (t0 + 7.5, "LS218_1", "Т2 Криостат низ", "5.0", "K", "ok"),
+        ],
+    )
+    with pytest.raises(ContractError, match="non-increasing timestamp"):
+        adapt_cryodaq_v1_to_journal(csv_2p5, mapping_path)
+
+    # Verify run_c1_pipeline ALSO defaults to max_clock_rollback_s=1.0 (does not silently override to 5.0!)
+    p = load_passport(ROOT / "docs/bench/c1-fixture-passport.template.json")
+    for part in p["parts"]:
+        part["mass_kg"] = 0.1
+    p["assembly_id"] = "C1_V1_ROLLBACK"
+    p["status"] = "owner_accepted"
+    p["branches"] = [{"id": "A", "voltage_channel": "U_A", "current_channel": "I_A",
+                      "current_sign": 1, "physical_boundary": "heater_sense"}]
+    p["temperatures"]["screens"] = []
+    p["start_s"], p["end_s"] = 1.0, 20.0
+    p["window_lengths_s"], p["step_s"] = [10], 10
+    passport_path = tmp_path / "passport.json"
+    passport_path.write_text(json.dumps(p), encoding="utf-8")
+    with pytest.raises(ContractError, match="non-increasing timestamp"):
+        run_c1_pipeline(csv_2p5, passport_path, tmp_path / "out_2p5", input_format="cryodaq-v1", mapping_path=mapping_path)
+
+
+def test_cryodaq_v1_rejects_aliased_source_channel_and_empty_unit_on_ok(tmp_path):
+    """Regression: forbid mapping one physical channel to two canonical names and fail-closed on empty unit."""
+    t0 = datetime(2026, 12, 14, 10, 0, 0, tzinfo=UTC)
+    csv_ok = _write_cryodaq_v1_csv(
+        tmp_path / "ok.csv",
+        [(t0.isoformat(), "LS218_1", "Т2 Криостат низ", "4.95", "K", "ok")],
+    )
+    bad_map = _base_mapping()
+    bad_map["channels"]["Tf_check"] = dict(bad_map["channels"]["T2"], location="cu_check")
+    bad_map_path = tmp_path / "aliased_mapping.json"
+    bad_map_path.write_text(json.dumps(bad_map, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(ContractError, match="duplicate physical source channel"):
+        adapt_cryodaq_v1_to_journal(csv_ok, bad_map_path)
+
+    # Empty unit on an 'ok' mbar->Pa pressure row must NOT silently skip x100 conversion
+    mapping_path = tmp_path / "mapping.json"
+    mapping_path.write_text(json.dumps(_base_mapping(), ensure_ascii=False), encoding="utf-8")
+    csv_empty_unit = _write_cryodaq_v1_csv(
+        tmp_path / "empty_unit.csv",
+        [(t0.isoformat(), "VSP63D_1", "pressure", "3.5e-6", "", "ok")],
+    )
+    with pytest.raises(ContractError, match="missing unit"):
+        adapt_cryodaq_v1_to_journal(csv_empty_unit, mapping_path)
+
+    # Non-ok row (e.g. timeout) with empty unit must still cleanly yield quality='bad'
+    csv_timeout_empty = _write_cryodaq_v1_csv(
+        tmp_path / "timeout_empty_unit.csv",
+        [
+            (t0.isoformat(), "VSP63D_1", "pressure", "3.5e-6", "mbar", "ok"),
+            ((t0 + timedelta(seconds=2)).isoformat(), "VSP63D_1", "pressure", "", "", "timeout"),
+        ],
+    )
+    j = adapt_cryodaq_v1_to_journal(csv_timeout_empty, mapping_path)
+    assert j["records"][0]["value"] == pytest.approx(3.5e-4)
+    assert j["records"][1]["quality"] == "bad" and j["records"][1]["value"] is None

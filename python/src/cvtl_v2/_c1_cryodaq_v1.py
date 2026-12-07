@@ -98,6 +98,24 @@ def _is_sqlite_file(path: Path) -> bool:
         return False
 
 
+def _sqlite_min_timestamp_s(db_path: Path) -> float:
+    """Return earliest parsed timestamp in SQLite ``readings`` table for chronological DB ordering."""
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        cur = con.cursor()
+        tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "readings" not in tables:
+            return math.inf
+        row = cur.execute("SELECT MIN(timestamp) FROM readings").fetchone()
+        if row is None or row[0] is None:
+            return math.inf
+        return _parse_timestamp_s(row[0], f"{db_path.name}:MIN(timestamp)")
+    except (sqlite3.Error, ContractError):
+        return math.inf
+    finally:
+        con.close()
+
+
 def resolve_cryodaq_v1_inputs(source_path: str | Path) -> list[Path]:
     """Resolve a CryoDAQ v1 CSV file, SQLite database, or directory of daily SQLite/CSV exports."""
     path = Path(source_path)
@@ -105,11 +123,12 @@ def resolve_cryodaq_v1_inputs(source_path: str | Path) -> list[Path]:
         return [path]
     if not path.is_dir():
         raise ContractError(f"CryoDAQ v1 input path not found: {path}")
-    dbs = sorted(
+    dbs = [
         p for p in path.iterdir()
         if p.is_file() and (p.suffix.lower() in _SQLITE_SUFFIXES or _is_sqlite_file(p))
-    )
+    ]
     if dbs:
+        dbs.sort(key=lambda p: (_sqlite_min_timestamp_s(p), p.name))
         return dbs
     for rel in ("archive/tables/measured_values.csv", "tables/measured_values.csv", "measured_values.csv"):
         candidate = path / rel
@@ -149,7 +168,19 @@ def _parse_specs(mapping: dict):
             "max_gap_s": spec["max_gap_s"],
             "availability_basis": "aperture_end_not_observed",
         }
-        lookup.setdefault((inst, src_ch), []).append((name, spec, half_width, scale))
+        key = (inst, src_ch)
+        if key in lookup:
+            existing = lookup[key][0][0]
+            raise ContractError(
+                f"duplicate physical source channel {key!r} mapped to both {existing!r} and {name!r}"
+            )
+        for (other_inst, other_src), entries in lookup.items():
+            if other_src == src_ch and (inst is None or other_inst is None):
+                existing = entries[0][0]
+                raise ContractError(
+                    f"ambiguous wildcard physical source channel {src_ch!r} mapped to both {existing!r} and {name!r}"
+                )
+        lookup[key] = [(name, spec, half_width, scale)]
     return channels, lookup
 
 
@@ -234,13 +265,14 @@ def adapt_cryodaq_v1_to_journal(
     mapping_path: str | Path,
     output_path: str | Path | None = None,
     *,
-    max_clock_rollback_s: float = 5.0,
+    max_clock_rollback_s: float = 1.0,
 ):
     """Normalize CryoDAQ v1 long CSV or SQLite database(s) into canonical journal v1.
 
     Small UTC clock rollbacks or duplicate host timestamps (<= ``max_clock_rollback_s``)
     are dropped per channel and recorded under ``snapshot.clock_anomalies`` rather than
     aborting a multi-day cryorun; larger regressions still fail with ``ContractError``.
+    Suspicious forward UTC jumps are also diagnosed and recorded in ``snapshot.clock_anomalies``.
     """
     source_path, mapping_path = Path(source_path), Path(mapping_path)
     if not math.isfinite(max_clock_rollback_s) or max_clock_rollback_s < 0:
@@ -276,8 +308,11 @@ def adapt_cryodaq_v1_to_journal(
 
     t0_s = t0_override_s if t0_override_s is not None else min(r[0] for r in raw_rows)
     prev_t: dict[str, float] = {}
+    channel_times: dict[str, list[float]] = {}
     dropped_nonmonotonic = 0
     max_observed_rollback_s = 0.0
+    rollback_channels: set[str] = set()
+    rollback_power_records = 0
     per_channel_records: list[tuple[float, str, dict]] = []
 
     for ts_s, name, spec, half_width, scale, raw_val, raw_unit, raw_status in raw_rows:
@@ -286,6 +321,9 @@ def adapt_cryodaq_v1_to_journal(
             if t0_override_s is None and -rel_s <= max_clock_rollback_s:
                 dropped_nonmonotonic += 1
                 max_observed_rollback_s = max(max_observed_rollback_s, -rel_s)
+                rollback_channels.add(name)
+                if spec["unit"] in {"V", "A"}:
+                    rollback_power_records += 1
                 continue
             raise ContractError(f"timestamp before t0 on channel {name}: rel_s={rel_s:.6f}")
         rel_s = max(0.0, rel_s)
@@ -295,55 +333,97 @@ def adapt_cryodaq_v1_to_journal(
             if rollback <= max_clock_rollback_s:
                 dropped_nonmonotonic += 1
                 max_observed_rollback_s = max(max_observed_rollback_s, rollback)
+                rollback_channels.add(name)
+                if spec["unit"] in {"V", "A"}:
+                    rollback_power_records += 1
                 continue
             raise ContractError(
                 f"non-increasing timestamp on channel {name}: {rel_s} <= {prev_t[name]} "
                 f"(rollback {rollback:.3f}s > {max_clock_rollback_s:.3f}s)"
             )
         prev_t[name] = rel_s
+        hw = float(half_width)
+        # Causal ADC integration window ending at host read completion rel_s:
+        # [rel_s - 2*hw, rel_s] with effective midpoint t_s = rel_s - hw <= available_at_s = rel_s.
+        t_mid = rel_s - hw
+        channel_times.setdefault(name, []).append(t_mid)
 
         target_unit = spec["unit"]
         expected_src_unit = spec.get("source_unit")
-        if expected_src_unit is not None and raw_unit and raw_unit != expected_src_unit:
-            raise ContractError(f"unexpected unit {raw_unit!r} on {name} (expected {expected_src_unit!r})")
+        if expected_src_unit is not None:
+            if raw_unit and raw_unit != expected_src_unit:
+                raise ContractError(f"unexpected unit {raw_unit!r} on {name} (expected {expected_src_unit!r})")
+            if not raw_unit and raw_status == "ok":
+                raise ContractError(
+                    f"missing unit on ok record for {name} (expected {expected_src_unit!r})"
+                )
 
         factor = scale
         if factor is None:
-            if not raw_unit or raw_unit == target_unit:
+            eff_unit = raw_unit or expected_src_unit or ""
+            if not eff_unit or eff_unit == target_unit:
                 factor = 1.0
-            elif (raw_unit, target_unit) in _UNIT_SCALES:
-                factor = _UNIT_SCALES[(raw_unit, target_unit)]
+            elif (eff_unit, target_unit) in _UNIT_SCALES:
+                factor = _UNIT_SCALES[(eff_unit, target_unit)]
             else:
                 raise ContractError(
-                    f"no automatic unit conversion {raw_unit!r} -> {target_unit!r} for {name}; specify scale"
+                    f"no automatic unit conversion {eff_unit!r} -> {target_unit!r} for {name}; specify scale"
                 )
 
         value, quality = _parse_value(raw_val, raw_status, factor, name)
-        hw = float(half_width)
         per_channel_records.append((
-            rel_s,
+            t_mid,
             name,
             {
                 "channel": name,
-                "t_s": rel_s,
+                "t_s": t_mid,
                 "value": value,
                 "quality": quality,
-                "aperture_start_s": rel_s - hw,
-                "aperture_end_s": rel_s + hw,
-                "available_at_s": rel_s + hw,
+                "aperture_start_s": rel_s - 2.0 * hw,
+                "aperture_end_s": rel_s,
+                "available_at_s": rel_s,
             },
         ))
 
     per_channel_records.sort(key=lambda item: (item[0], item[1]))
     records = [item[2] for item in per_channel_records]
 
+    # Detect suspicious forward UTC jumps (e.g. NTP step forward < max_gap_s) per channel
+    forward_jumps: list[dict] = []
+    for ch_name, ts_list in channel_times.items():
+        if len(ts_list) < 6:
+            continue
+        dts = [ts_list[i + 1] - ts_list[i] for i in range(len(ts_list) - 1)]
+        sorted_dts = sorted(dts)
+        med_dt = sorted_dts[len(sorted_dts) // 2]
+        if med_dt <= 0:
+            continue
+        jump_thresh = max(3.5 * med_dt, med_dt + 2.5)
+        for i, dt_val in enumerate(dts):
+            if dt_val > jump_thresh:
+                forward_jumps.append({
+                    "channel": ch_name,
+                    "t_from_s": round(ts_list[i], 6),
+                    "t_to_s": round(ts_list[i + 1], 6),
+                    "dt_s": round(dt_val, 6),
+                    "median_cadence_s": round(med_dt, 6),
+                })
+
     snapshot = dict(mapping["snapshot"])
-    if dropped_nonmonotonic > 0:
-        snapshot["clock_anomalies"] = {
+    if dropped_nonmonotonic > 0 or forward_jumps:
+        anomalies: dict[str, object] = {
             "dropped_nonmonotonic_records": dropped_nonmonotonic,
             "max_rollback_s": round(max_observed_rollback_s, 6),
             "tolerance_s": max_clock_rollback_s,
+            "rollback_channels": sorted(rollback_channels),
+            "rollback_power_records": rollback_power_records,
         }
+        if forward_jumps:
+            anomalies["forward_jump_count"] = len(forward_jumps)
+            anomalies["max_forward_jump_s"] = max(j["dt_s"] for j in forward_jumps)
+            anomalies["forward_jumps"] = forward_jumps
+            anomalies["forward_jumps_sample"] = forward_jumps[:10]
+        snapshot["clock_anomalies"] = anomalies
 
     journal = {
         "schema_version": 1,

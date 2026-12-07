@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 
 _EPS_S = 1e-10  # contact_flow measurement-gap tolerance
-_ZERO_POWER_NOISE_TOL_W = 1e-4  # 0.1 mW ADC zero-offset floor on OFF / 0 W heater branches
+_ZERO_POWER_NOISE_TOL_W = 5e-4  # 0.5 mW ADC zero-offset floor on OFF / 0 W Keithley 2604B ranges
 _GAUSS_X = np.array([0.5 - math.sqrt(0.15), 0.5, 0.5 + math.sqrt(0.15)])
 _GAUSS_W = np.array([5 / 18, 4 / 9, 5 / 18])
 
@@ -48,6 +48,7 @@ class _Trace:
     gap: np.ndarray
     fault: str | None
     aperture_limitation: str | None = None
+    max_gap_s: float = math.inf
 
     def cell_values(self, knots):
         """One-sided reconstructions of the left and right sides of each cell."""
@@ -68,14 +69,23 @@ class _Trace:
         return np.interp(t, self.t, self.y)
 
     def issue_spans(self, a, b):
-        """Return actual unbridged raw gap spans, and timestamped bad records."""
-        lo = max(0, np.searchsorted(self.t, a, side="right") - 1)
-        hi = min(len(self.t) - 1, np.searchsorted(self.t, b, side="left"))
-        gaps = [{"channel": self.name, "a_s": float(self.t[i]), "b_s": float(self.t[i + 1]),
-                 "reason": "measurement_gap"} for i in np.flatnonzero(self.gap[lo:hi]) + lo]
+        """Return actual unbridged raw gap spans, stale previous endpoints, and bad records."""
+        if len(self.t) == 0:
+            return []
+        lo = max(0, int(np.searchsorted(self.t, a, side="right")) - 1)
+        hi = min(len(self.t) - 1, int(np.searchsorted(self.t, b, side="left")))
+        gaps = []
+        if self.previous and a >= self.t[0] and a - self.t[lo] > self.max_gap_s:
+            gaps.append({"channel": self.name, "a_s": float(self.t[lo]), "b_s": float(a),
+                         "reason": "measurement_gap"})
+        gaps += [{"channel": self.name, "a_s": float(self.t[i]), "b_s": float(self.t[i + 1]),
+                  "reason": "measurement_gap"} for i in np.flatnonzero(self.gap[lo:hi]) + lo]
         gaps += [{"channel": self.name, "a_s": float(self.t[i]), "b_s": float(self.t[i]),
                   "reason": "bad_quality_or_aperture"}
                  for i in np.flatnonzero(~self.point_ok[lo:hi + 1]) + lo]
+        if self.previous and b > self.t[-1] + self.max_gap_s:
+            gaps.append({"channel": self.name, "a_s": float(max(a, self.t[-1])), "b_s": float(b),
+                         "reason": "measurement_gap"})
         return gaps
 
 
@@ -126,7 +136,22 @@ def _trace(journal, name, unit, rows, *, allow_unvalidated_aperture=False):
     respect_max_gap = bool(allow_unvalidated_aperture and journal["origin"]["kind"] != "test_only")
     max_gap = channel_gap_limit_s(journal, name, t, respect_declared_max_gap=respect_max_gap) if c else 0.
     return _Trace(name, t, y, bool(c and c["reconstruction"] == "previous"), good,
-                  np.diff(t) > max_gap, fault, limitation)
+                  np.diff(t) > max_gap, fault, limitation, max_gap)
+
+
+def _forward_jumps(journal) -> list[dict]:
+    anom = journal.get("snapshot", {}).get("clock_anomalies")
+    if not isinstance(anom, dict):
+        return []
+    jumps = anom.get("forward_jumps")
+    if isinstance(jumps, list):
+        return jumps
+    sample = anom.get("forward_jumps_sample")
+    return sample if isinstance(sample, list) else []
+
+
+def _overlapping_forward_jumps(jumps: list[dict], a: float, b: float) -> list[dict]:
+    return [j for j in jumps if a < float(j["t_to_s"]) - _EPS_S and b > float(j["t_from_s"]) + _EPS_S]
 
 
 def _window_series(journal, trace, a, b):
@@ -140,6 +165,8 @@ def _window_series(journal, trace, a, b):
             raise oracle.NotDetermined(f"missing_endpoint:{trace.name}")
         lo = max(0, int(np.searchsorted(trace.t, a, side="right")) - 1)
         hi = min(len(trace.t) - 1, int(np.searchsorted(trace.t, b, side="left")))
+        if trace.previous and (a - trace.t[lo] > trace.max_gap_s or b > trace.t[-1] + trace.max_gap_s):
+            raise oracle.NotDetermined(f"measurement_gap:{trace.name}")
         if not trace.point_ok[lo:hi + 1].all():
             raise oracle.NotDetermined(f"bad_quality_or_aperture:{trace.name}")
         if trace.gap[lo:hi].any():
@@ -152,7 +179,7 @@ def _window_series(journal, trace, a, b):
     if spans:
         raise oracle.NotDetermined(f"{spans[0]['reason']}:{trace.name}")
     return _Trace(trace.name, t, y, previous == "previous", np.ones(len(t), dtype=bool),
-                  np.zeros(len(t) - 1, dtype=bool), None, trace.aperture_limitation)
+                  np.zeros(len(t) - 1, dtype=bool), None, trace.aperture_limitation, trace.max_gap_s)
 
 
 def _knots(traces, a, b):
@@ -219,19 +246,27 @@ class _Ranges:
         return hi - lo
 
 
-def _auto_windows(traces, temp, branches, start, end, duration, slope_limits, range_limits):
+def _auto_windows(traces, temp, branches, start, end, duration, slope_limits, range_limits, *, forward_jumps=()):
     if end - start + _EPS_S < duration:
         return []
     slope_limits = np.asarray(slope_limits, dtype=float)
     range_limits = np.asarray(range_limits, dtype=float)
     k = _knots(traces.values(), start, end)
+    if forward_jumps:
+        extra = [v for j in forward_jumps for v in (float(j["t_from_s"]), float(j["t_to_s"]))
+                 if start < v < end]
+        if extra:
+            k = np.unique(np.concatenate([k, extra]))
     cells, good = {}, np.ones(len(k) - 1, dtype=bool)
     for n, trace in traces.items():
         cells[n], cell_ok = trace.cell_values(k)
         good &= cell_ok
     power, plow, phigh, physical = _power(cells, branches)
     good &= physical
-    # Work in contiguous channels' joint support. No sums bridge a bad row/gap.
+    for j in forward_jumps:
+        jf, jt = float(j["t_from_s"]), float(j["t_to_s"])
+        good &= ~((k[:-1] < jt - _EPS_S) & (k[1:] > jf + _EPS_S))
+    # Work in contiguous channels' joint support. No sums bridge a bad row/gap/clock jump.
     edges = np.flatnonzero(np.diff(np.r_[False, good, False]))
     answer = []
     for lo, hi in edges.reshape(-1, 2):
@@ -252,15 +287,55 @@ def _auto_windows(traces, temp, branches, start, end, duration, slope_limits, ra
         moments = np.cumsum(np.vstack([np.zeros((1, 2 * len(temp) + 1)),
             np.column_stack([temp_integral, temp_first, (power[lo:hi] @ _GAUSS_W) * dt])]), axis=0)
 
+        def _sub_slopes_ok(idx_a, idx_b, t=t, moments=moments):
+            dt_sub = t[idx_b] - t[idx_a]
+            ok = np.ones(len(idx_a), dtype=bool)
+            pos = dt_sub > _EPS_S
+            if np.any(pos):
+                w_sub = dt_sub[pos, None]
+                s_sub = moments[idx_b[pos]] - moments[idx_a[pos]]
+                mt_sub = (t[idx_b[pos]] + t[idx_a[pos]])[:, None] / 2
+                sl_sub = (s_sub[:, len(temp):-1] - mt_sub * s_sub[:, :len(temp)]) * 720 / w_sub**3
+                ok[pos] = (np.abs(sl_sub) <= slope_limits[None, :] + 1e-10).all(axis=1)
+            return ok
+
         def passes(a, b, t=t, moments=moments, ranges=ranges, right_values=right_values):
             width = (t[b] - t[a])[:, None]
             sums = moments[b] - moments[a]
             mean_t = (t[b] + t[a])[:, None] / 2
             slopes = (sums[:, len(temp):-1] - mean_t * sums[:, :len(temp)]) * 720 / width**3
             spans = ranges.spans(a, b, np.column_stack([right_values[b], np.zeros(len(b))]))
-            return ((np.abs(slopes) <= slope_limits[None, :] + 1e-10).all(axis=1)
-                    & (spans[:, :-1] <= range_limits[None, :] + 1e-12).all(axis=1)
-                    & (spans[:, -1] <= np.maximum(0.02 * sums[:, -1] / width[:, 0], 0.01) + 1e-12))
+            ok = ((np.abs(slopes) <= slope_limits[None, :] + 1e-10).all(axis=1)
+                  & (spans[:, :-1] <= range_limits[None, :] + 1e-12).all(axis=1)
+                  & (spans[:, -1] <= np.maximum(0.02 * sums[:, -1] / width[:, 0], 0.01) + 1e-12))
+            if np.any(ok):
+                w0 = t[b] - t[a]
+                mid = np.clip(np.searchsorted(t, t[a] + 0.5 * w0), a, b)
+                q1 = np.clip(np.searchsorted(t, t[a] + 0.25 * w0), a, b)
+                q3 = np.clip(np.searchsorted(t, t[a] + 0.75 * w0), a, b)
+                ok &= _sub_slopes_ok(a, mid) & _sub_slopes_ok(mid, b) & _sub_slopes_ok(q1, q3)
+                long_w = ok & (w0 >= 180.0 - _EPS_S)
+                if np.any(long_w):
+                    p1 = np.clip(np.searchsorted(t, t[a[long_w]] + w0[long_w] / 3.0), a[long_w], b[long_w])
+                    p2 = np.clip(np.searchsorted(t, t[a[long_w]] + 2.0 * w0[long_w] / 3.0), a[long_w], b[long_w])
+                    ok[long_w] &= (
+                        _sub_slopes_ok(a[long_w], p1)
+                        & _sub_slopes_ok(p1, p2)
+                        & _sub_slopes_ok(p2, b[long_w])
+                    )
+                q_w = ok & (w0 >= 240.0 - _EPS_S)
+                if np.any(q_w):
+                    qa, qb, qw = a[q_w], b[q_w], w0[q_w]
+                    q1_ = np.clip(np.searchsorted(t, t[qa] + 0.25 * qw), qa, qb)
+                    q2_ = np.clip(np.searchsorted(t, t[qa] + 0.50 * qw), qa, qb)
+                    q3_ = np.clip(np.searchsorted(t, t[qa] + 0.75 * qw), qa, qb)
+                    ok[q_w] &= (
+                        _sub_slopes_ok(qa, q1_)
+                        & _sub_slopes_ok(q1_, q2_)
+                        & _sub_slopes_ok(q2_, q3_)
+                        & _sub_slopes_ok(q3_, qb)
+                    )
+            return ok
 
         valid = passes(starts, ends[starts])
         candidates = starts[valid]
@@ -285,7 +360,7 @@ def _auto_windows(traces, temp, branches, start, end, duration, slope_limits, ra
     return answer
 
 
-def _temp_stats(trace, a, b):
+def _temp_stats(trace, a, b, *, include_local_slope=True):
     k = _knots([trace], a, b)
     (left, right), _ = trace.cell_values(k)
     dt = np.diff(k)
@@ -298,13 +373,50 @@ def _temp_stats(trace, a, b):
     slope = (dt @ (center * midpoint + dt * (right - left) / 12)) * 720 / duration**3
     low = float(min(left.min(), right.min(), trace.at(b)))
     high = float(max(left.max(), right.max(), trace.at(b)))
-    return {"mean_K": float(left[0] + mean_centered), "std_K": math.sqrt(variance),
-            "slope_K_min": float(slope), "span_K": high - low, "min_K": low, "max_K": high}
+    out = {"mean_K": float(left[0] + mean_centered), "std_K": math.sqrt(variance),
+           "slope_K_min": float(slope), "span_K": high - low, "min_K": low, "max_K": high}
+    if include_local_slope:
+        sub_bounds = [
+            (a, a + 0.5 * duration),
+            (a + 0.25 * duration, a + 0.75 * duration),
+            (a + 0.5 * duration, b),
+        ]
+        if duration >= 180.0 - _EPS_S:
+            sub_bounds.extend([
+                (a, a + duration / 3.0),
+                (a + duration / 3.0, a + 2.0 * duration / 3.0),
+                (a + 2.0 * duration / 3.0, b),
+            ])
+        max_local = abs(float(slope))
+        for sa, sb in sub_bounds:
+            if sb - sa > _EPS_S:
+                sub_s = _temp_stats(trace, sa, sb, include_local_slope=False)["slope_K_min"]
+                max_local = max(max_local, abs(sub_s))
+        out["max_local_slope_K_min"] = max_local
+    return out
+
+
+def _local_slope_satisfied_s(trace, a, b, limit):
+    """Longest contiguous span of equal sub-windows inside [a, b] meeting |slope| <= limit."""
+    duration = b - a
+    n_seg = 4 if duration >= 240.0 - _EPS_S else 2
+    seg_len = duration / n_seg
+    best = cur = 0.0
+    for idx in range(n_seg):
+        sa = a + idx * seg_len
+        sb = b if idx == n_seg - 1 else a + (idx + 1) * seg_len
+        st = _temp_stats(trace, sa, sb, include_local_slope=True)
+        if st["max_local_slope_K_min"] <= limit + 1e-10:
+            cur += sb - sa
+            best = max(best, cur)
+        else:
+            cur = 0.0
+    return best
 
 
 def _summarize(journal, passport, traces, sources, required, objects, branches, a, b,
                duration, slope_limit, range_limit, source, *, t1_slope_limit=None, t2_range_limit=None,
-               vacuum_trace=None):
+               vacuum_trace=None, forward_jumps=()):
     oracle = _oracle()
     length = b - a
     reasons, issues, data, temperature = [], {}, {}, {}
@@ -312,6 +424,10 @@ def _summarize(journal, passport, traces, sources, required, objects, branches, 
         reasons.append("shorter_than_minimum_duration")
     if a < passport["start_s"] or b > passport["end_s"]:
         reasons.append("outside_passport_bounds")
+    hit_jumps = _overlapping_forward_jumps(list(forward_jumps), a, b)
+    if hit_jumps:
+        hit_chs = ",".join(sorted({str(j["channel"]) for j in hit_jumps}))
+        reasons.append(f"utc_forward_jump_in_window:{hit_chs}")
     for name, trace in traces.items():
         try:
             data[name] = _window_series(journal, trace, a, b)
@@ -326,17 +442,30 @@ def _summarize(journal, passport, traces, sources, required, objects, branches, 
         stats = temperature[n]
         if (n in objects or n == tmap["T2"]) and stats is not None:
             span_cap = t2_span_cap if n == tmap["T2"] else range_limit
-            if abs(stats["slope_K_min"]) > slope_limit + 1e-10:
+            global_slope_bad = abs(stats["slope_K_min"]) > slope_limit + 1e-10
+            span_bad = stats["span_K"] > span_cap + 1e-12
+            if global_slope_bad:
                 reasons.append(f"temperature_slope_exceeds_limit:{n}")
-            if stats["span_K"] > span_cap + 1e-12:
+            if span_bad:
                 reasons.append(f"temperature_span_exceeds_limit:{n}")
+            if not global_slope_bad and not span_bad and stats["max_local_slope_K_min"] > slope_limit + 1e-10:
+                reasons.append(f"temperature_local_slope_exceeds_limit:{n}")
+    t1_satisfied_s = None
     if t1_slope_limit is not None:
-        t1_stats = temperature.get(tmap["T1"])
+        t1_name = tmap["T1"]
+        t1_stats = temperature.get(t1_name)
         if t1_stats is None:
-            if not any(r.endswith(f":{tmap['T1']}") for r in reasons):
-                reasons.append(f"missing_t1_for_gate:{tmap['T1']}")
-        elif abs(t1_stats["slope_K_min"]) > t1_slope_limit + 1e-10:
-            reasons.append(f"temperature_slope_exceeds_limit:{tmap['T1']}")
+            if not any(r.endswith(f":{t1_name}") for r in reasons):
+                reasons.append(f"missing_t1_for_gate:{t1_name}")
+        else:
+            t1_satisfied_s = _local_slope_satisfied_s(data[t1_name], a, b, t1_slope_limit)
+            if abs(t1_stats["slope_K_min"]) > t1_slope_limit + 1e-10:
+                reasons.append(f"temperature_slope_exceeds_limit:{t1_name}")
+            elif (
+                t1_stats["max_local_slope_K_min"] > t1_slope_limit + 1e-10
+                or t1_satisfied_s + _EPS_S < length
+            ):
+                reasons.append(f"temperature_local_slope_exceeds_limit:{t1_name}")
     electrical = {n for v, i, _ in branches for n in (v, i)}
     mean = std = span = None
     if electrical <= data.keys():
@@ -386,11 +515,14 @@ def _summarize(journal, passport, traces, sources, required, objects, branches, 
            "screen_conditions": screens,
            "screen_statistics": {n: temperature[n] for n in tmap["screens"]},
            "channel_issues": issues, "gap_spans": sorted(
-               (span for trace in traces.values() for span in trace.issue_spans(a, b)),
+               [*(span for trace in traces.values() for span in trace.issue_spans(a, b)),
+                *({"channel": str(j["channel"]), "a_s": float(j["t_from_s"]), "b_s": float(j["t_to_s"]),
+                   "reason": "utc_forward_jump"} for j in hit_jumps)],
                key=lambda span: (span["a_s"], span["b_s"], span["channel"])),
+           "T1_local_slope_satisfied_s": t1_satisfied_s,
            **budget}
     for role in ("Tf", "T2", "T1"):
-        for key in ("mean_K", "std_K", "slope_K_min", "span_K", "min_K", "max_K"):
+        for key in ("mean_K", "std_K", "slope_K_min", "max_local_slope_K_min", "span_K", "min_K", "max_K"):
             out[f"{role}_{key}"] = (temperature[tmap[role]] or {}).get(key)
     return out
 
@@ -524,6 +656,10 @@ def detect_stationary_plateaus(journal, passport, *, min_duration_s=300., slope_
     traces = {n: _trace(journal, n, unit, grouped[n], allow_unvalidated_aperture=allow_unvalidated_aperture)
               for n, unit in units.items()}
     indexed = {**journal, "_series_index": {n: (grouped[n], trace.t) for n, trace in traces.items()}}
+    forward_jumps = [
+        j for j in _forward_jumps(journal)
+        if j.get("channel") in required and j.get("channel") != "Tf_check"
+    ]
     if plateaus is None:
         t2_span_cap = range_limit_k if t2_range_limit_k is None else t2_range_limit_k
         slope_limits = [t1_slope_limit_k_min if (n == tmap["T1"] and n not in core) else slope_limit_k_min
@@ -533,7 +669,7 @@ def detect_stationary_plateaus(journal, passport, *, min_duration_s=300., slope_
                         for n in auto_temp]
         bounds = _auto_windows({n: traces[n] for n in units if n in required}, auto_temp, branches,
                                passport["start_s"], passport["end_s"], min_duration_s,
-                               slope_limits, range_limits)
+                               slope_limits, range_limits, forward_jumps=forward_jumps)
         source = "automatic"
     else:
         bounds = []
@@ -552,7 +688,7 @@ def detect_stationary_plateaus(journal, passport, *, min_duration_s=300., slope_
     rows = [_summarize(indexed, passport, traces, sources, required, objects, branches, a, b,
                        min_duration_s, slope_limit_k_min, range_limit_k, source,
                        t1_slope_limit=t1_slope_limit_k_min, t2_range_limit=t2_range_limit_k,
-                       vacuum_trace=vacuum_trace) for a, b in bounds]
+                       vacuum_trace=vacuum_trace, forward_jumps=forward_jumps) for a, b in bounds]
     if source != "manual":
         rows = [row for row in rows if row["is_stationary_candidate"]]
     prev_power = None
@@ -594,12 +730,16 @@ def sensor_window_balance(journal, passport, windows, *, allow_unvalidated_apert
               for n, unit in units.items()}
     indexed = {**journal, "_series_index": {n: (grouped[n], trace.t) for n, trace in traces.items()}}
     limitations = sorted({tr.aperture_limitation for tr in traces.values() if tr.aperture_limitation})
+    forward_jumps = [
+        j for j in _forward_jumps(journal)
+        if j.get("channel") in units and j.get("channel") != "Tf_check"
+    ]
     electrical = [n for v, i, _ in branches for n in (v, i)]
     values = {}
     for row in windows:
         a, b = row["a_s"], row["b_s"]
         length = b - a
-        if length <= 0:
+        if length <= 0 or _overlapping_forward_jumps(forward_jumps, a, b):
             continue
         try:
             data = {n: _window_series(indexed, traces[n], a, b) for n in units}
