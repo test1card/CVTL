@@ -387,6 +387,22 @@ def test_utc_forward_jump_excludes_crossing_auto_and_manual_plateaus():
     assert auto
     assert all(r["b_s"] <= 200.0 + 1e-9 or r["a_s"] >= 208.0 - 1e-9 for r in auto)
 
+    # Codex PR #1 regression: a jump recorded ONLY on held-out Tf_check must NEVER affect window selection!
+    j2, p2 = _fixture(600, step=2)
+    j2["origin"]["kind"], p2["status"] = "external", "owner_accepted"
+    p2["field_correction"].update(status="unknown", constant_W=None)
+    j2["snapshot"]["clock_anomalies"] = {
+        "dropped_nonmonotonic_records": 0, "max_rollback_s": 0.0, "tolerance_s": 1.0,
+        "rollback_channels": [], "rollback_power_records": 0,
+        "forward_jump_count": 1, "max_forward_jump_s": 8.0,
+        "forward_jumps": [{"channel": "Tf_check", "t_from_s": 200.0, "t_to_s": 208.0, "dt_s": 8.0, "median_cadence_s": 2.0}],
+        "forward_jumps_sample": [{"channel": "Tf_check", "t_from_s": 200.0, "t_to_s": 208.0, "dt_s": 8.0, "median_cadence_s": 2.0}],
+    }
+    manual_chk, = detect_stationary_plateaus(j2, p2, min_duration_s=600., plateaus=[(0.0, 600.0)])
+    assert manual_chk["status"] == "accepted"
+    auto_chk = detect_stationary_plateaus(j2, p2, min_duration_s=600.)
+    assert len(auto_chk) == 1 and auto_chk[0]["start_s"] == 0.0 and auto_chk[0]["end_s"] == 600.0
+
 
 def test_t1_symmetric_hump_rejected_by_local_subwindow_slope():
     """Regression: T1 = 30->32->30 K over 600 s (0 global slope, ±0.4 K/min local) must be rejected."""

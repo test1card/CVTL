@@ -230,8 +230,8 @@ def evaluate_cryodaq_phase_b(
     r_loop_b_samples: list[float] = []
     lead_frac_a_samples: list[float] = []
     lead_frac_b_samples: list[float] = []
-    measured_per_lead_a = False
-    measured_per_lead_b = False
+    loop_sources_a: set[str] = set()
+    loop_sources_b: set[str] = set()
     max_branch_err_w = 0.0
     max_total_err_w = 0.0
     max_inactive_w = 0.0
@@ -285,15 +285,15 @@ def evaluate_cryodaq_phase_b(
             r_list: list[float],
             r_loop_list: list[float],
             lead_frac_list: list[float],
+            source_set: set[str],
             row_step_id: str,
             row_failures: list[str],
-        ) -> bool:
+        ) -> None:
             nonlocal max_branch_err_w
-            used_per_lead = False
             if abs(current) > 1e-3 and u_sense > 0 and power > inactive_limit_w:
                 r_list.append(u_sense / abs(current))
                 if pos_drop is not None and neg_drop is not None:
-                    used_per_lead = True
+                    source_set.add("measured_per_lead")
                     if pos_drop < -1e-2 or neg_drop < -1e-2:
                         row_failures.append(
                             f"{row_step_id}: отрицательное падение на проводе ветви {branch} "
@@ -310,8 +310,22 @@ def evaluate_cryodaq_phase_b(
                                 f"{row_step_id}: падение Force–Sense ветви {branch} ({max_one_lead:.2f} В на провод) "
                                 f"> {max_lead_drop_v:.1f} В"
                             )
-                    u_force_eff = u_sense + max(pos_drop, 0.0) + max(neg_drop, 0.0)
+                    u_force_from_leads = u_sense + max(pos_drop, 0.0) + max(neg_drop, 0.0)
+                    if u_force is not None:
+                        if u_force < u_sense - 1e-2:
+                            row_failures.append(
+                                f"{row_step_id}: U_force_{branch} ({u_force:.3f} В) < U_sense_{branch} ({u_sense:.3f} В)"
+                            )
+                        elif abs(u_force - u_force_from_leads) > 0.05:
+                            row_failures.append(
+                                f"{row_step_id}: расхождение U_force_{branch} ({u_force:.3f} В) с суммой "
+                                f"U_sense + падения на проводах ({u_force_from_leads:.3f} В)"
+                            )
+                        u_force_eff = max(u_force, u_force_from_leads)
+                    else:
+                        u_force_eff = u_force_from_leads
                 elif u_force is not None:
+                    source_set.add("measured_force_sense")
                     drop = u_force - u_sense
                     if drop < -1e-2:
                         row_failures.append(
@@ -328,7 +342,16 @@ def evaluate_cryodaq_phase_b(
                             )
                     u_force_eff = u_force
                 else:
-                    u_force_eff = u_sense + abs(current) * loop_resistance_ohm
+                    source_set.add("cli_assumed" if loop_resistance_ohm > 0 else "unmeasured_assumed_zero")
+                    est_drop = abs(current) * loop_resistance_ohm
+                    r_loop_list.append(loop_resistance_ohm)
+                    lead_frac_list.append(1.0)
+                    if est_drop > max_lead_drop_v:
+                        row_failures.append(
+                            f"{row_step_id}: расчётное падение Force–Sense ветви {branch} ({est_drop:.2f} В "
+                            f"при R_loop={loop_resistance_ohm:.3f} Ом) > {max_lead_drop_v:.1f} В"
+                        )
+                    u_force_eff = u_sense + est_drop
 
                 if not _within_2604b_dc_envelope(u_force_eff, current, k_v=1.0, k_i=1.0):
                     row_failures.append(
@@ -354,25 +377,22 @@ def evaluate_cryodaq_phase_b(
                 max_branch_err_w = max(max_branch_err_w, abs(err))
                 if not _within_tol(err, ref):
                     row_failures.append(f"{row_step_id}: ошибка ветви {branch} {err:+.4f} Вт превышает допуск")
-            return used_per_lead
 
         if mode in ("A", "A+B"):
-            if _check_active_branch(
+            _check_active_branch(
                 "A", u_a, i_a, p_a, u_fa, pos_a, neg_a, err_a, ref_a,
-                r_a_samples, r_loop_a_samples, lead_frac_a_samples, step_id, step_failures,
-            ):
-                measured_per_lead_a = True
+                r_a_samples, r_loop_a_samples, lead_frac_a_samples, loop_sources_a, step_id, step_failures,
+            )
         else:
             max_inactive_w = max(max_inactive_w, abs(p_a))
             if abs(p_a) > inactive_limit_w:
                 step_failures.append(f"{step_id}: остаток неактивной ветви A {p_a:.4f} Вт > {inactive_limit_w} Вт")
 
         if mode in ("B", "A+B"):
-            if _check_active_branch(
+            _check_active_branch(
                 "B", u_b, i_b, p_b, u_fb, pos_b, neg_b, err_b, ref_b,
-                r_b_samples, r_loop_b_samples, lead_frac_b_samples, step_id, step_failures,
-            ):
-                measured_per_lead_b = True
+                r_b_samples, r_loop_b_samples, lead_frac_b_samples, loop_sources_b, step_id, step_failures,
+            )
         else:
             max_inactive_w = max(max_inactive_w, abs(p_b))
             if abs(p_b) > inactive_limit_w:
@@ -416,6 +436,11 @@ def evaluate_cryodaq_phase_b(
     for m in missing_modes:
         failures.append(f"Отсутствует обязательный режим проверки: {m}")
 
+    def _format_loop_source(sources: set[str]) -> str:
+        if len(sources) == 1:
+            return next(iter(sources))
+        return "+".join(sorted(sources)) if sources else "unmeasured_assumed_zero"
+
     headroom: dict[str, object] = {}
     if r_a_samples:
         ra_mean = sum(r_a_samples) / len(r_a_samples)
@@ -425,12 +450,10 @@ def evaluate_cryodaq_phase_b(
         headroom["branch_a_ohm_min"] = round(min(r_a_samples), 3)
         headroom["branch_a_ohm_max"] = round(max(r_a_samples), 3)
         headroom["branch_a_loop_ohm"] = round(rla, 4)
-        headroom["branch_a_loop_ohm_source"] = (
-            "measured_per_lead" if measured_per_lead_a
-            else ("measured_force_sense" if r_loop_a_samples
-                  else ("cli_assumed" if loop_resistance_ohm > 0 else "unmeasured_assumed_zero"))
+        headroom["branch_a_loop_ohm_source"] = _format_loop_source(loop_sources_a)
+        headroom["branch_a_lead_drop_model"] = (
+            "measured_per_lead" if loop_sources_a == {"measured_per_lead"} else "conservative_single_lead"
         )
-        headroom["branch_a_lead_drop_model"] = "measured_per_lead" if measured_per_lead_a else "conservative_single_lead"
         headroom["branch_a_2604b"] = _worst_case_2604b_power_w(
             r_a_samples, loop_resistance_ohm=rla, k_v=k_v, k_i=k_i,
             max_lead_drop_v=max_lead_drop_v, max_lead_fraction=lfa,
@@ -446,12 +469,10 @@ def evaluate_cryodaq_phase_b(
         headroom["branch_b_ohm_min"] = round(min(r_b_samples), 3)
         headroom["branch_b_ohm_max"] = round(max(r_b_samples), 3)
         headroom["branch_b_loop_ohm"] = round(rlb, 4)
-        headroom["branch_b_loop_ohm_source"] = (
-            "measured_per_lead" if measured_per_lead_b
-            else ("measured_force_sense" if r_loop_b_samples
-                  else ("cli_assumed" if loop_resistance_ohm > 0 else "unmeasured_assumed_zero"))
+        headroom["branch_b_loop_ohm_source"] = _format_loop_source(loop_sources_b)
+        headroom["branch_b_lead_drop_model"] = (
+            "measured_per_lead" if loop_sources_b == {"measured_per_lead"} else "conservative_single_lead"
         )
-        headroom["branch_b_lead_drop_model"] = "measured_per_lead" if measured_per_lead_b else "conservative_single_lead"
         headroom["branch_b_2604b"] = _worst_case_2604b_power_w(
             r_b_samples, loop_resistance_ohm=rlb, k_v=k_v, k_i=k_i,
             max_lead_drop_v=max_lead_drop_v, max_lead_fraction=lfb,

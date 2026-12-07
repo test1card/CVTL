@@ -215,6 +215,62 @@ class CryoDaqPhaseBTests(unittest.TestCase):
             self.assertAlmostEqual(report_mix["keithley_2604b_headroom"]["combined_2604b_max_w"], 16.2)
             self.assertFalse(report_mix["keithley_2604b_headroom"]["reaches_target_peak_w"])
 
+    def test_codex_review_regressions_configured_loop_drop_force_mismatch_and_partial_force_rows(self):
+        """Regressions for Codex PR #1 findings: configured R_loop drop, u_force vs per-lead, partial fallback."""
+        # 1. Configured loop_resistance_ohm=4 at 0.8 A -> 3.2 V conservative single-lead drop > 3.0 V must FAIL
+        rows1 = _nominal_rows()
+        rows1[1]["a_voltage_v"], rows1[1]["a_current_a"], rows1[1]["a_reference_w"], rows1[1]["total_reference_w"] = (
+            "24.0", "0.8", "19.2", "19.2"
+        )
+        rows1[2]["b_voltage_v"], rows1[2]["b_current_a"], rows1[2]["b_reference_w"], rows1[2]["total_reference_w"] = (
+            "24.0", "0.8", "19.2", "19.2"
+        )
+        rows1[3]["a_voltage_v"], rows1[3]["a_current_a"], rows1[3]["a_reference_w"] = "24.0", "0.8", "19.2"
+        rows1[3]["b_voltage_v"], rows1[3]["b_current_a"], rows1[3]["b_reference_w"] = "24.0", "0.8", "19.2"
+        rows1[3]["total_reference_w"] = "38.4"
+        with tempfile.TemporaryDirectory() as tmp:
+            rep1 = evaluate_cryodaq_phase_b(_write_csv(Path(tmp) / "c1.csv", rows1), loop_resistance_ohm=4.0)
+            self.assertFalse(rep1["passed"])
+            self.assertTrue(any("расчётное падение Force–Sense" in f for f in rep1["failures"]))
+
+        # 2. Zero per-lead drops must NOT mask u_force = 45 V (exceeds nominal 40 V envelope + inconsistent)
+        rows2 = _nominal_rows()
+        for r in rows2:
+            r["a_force_voltage_v"] = "45.0" if r["mode"] in ("A", "A+B") else "0.0"
+            r["b_force_voltage_v"] = "45.0" if r["mode"] in ("B", "A+B") else "0.0"
+            r["a_force_pos_drop_v"] = "0.0"
+            r["a_force_neg_drop_v"] = "0.0"
+            r["b_force_pos_drop_v"] = "0.0"
+            r["b_force_neg_drop_v"] = "0.0"
+        cols2 = (*REQUIRED_COLUMNS, "a_force_voltage_v", "b_force_voltage_v",
+                 "a_force_pos_drop_v", "a_force_neg_drop_v", "b_force_pos_drop_v", "b_force_neg_drop_v")
+        with tempfile.TemporaryDirectory() as tmp:
+            rep2 = evaluate_cryodaq_phase_b(_write_csv(Path(tmp) / "c2.csv", rows2, fieldnames=cols2))
+            self.assertFalse(rep2["passed"])
+            self.assertTrue(any("расхождение U_force_" in f for f in rep2["failures"]))
+            self.assertTrue(any("DC-огибающую Keithley 2604B" in f for f in rep2["failures"]))
+
+        # 3. Partial force rows: blank force on A+B row must include configured loop_resistance_ohm=5 in worst-case headroom
+        rows3 = _nominal_rows()
+        rows3[1]["a_voltage_v"], rows3[1]["a_current_a"], rows3[1]["a_reference_w"], rows3[1]["total_reference_w"] = (
+            "4.0", "0.2", "0.8", "0.8"
+        )
+        rows3[2]["b_voltage_v"], rows3[2]["b_current_a"], rows3[2]["b_reference_w"], rows3[2]["total_reference_w"] = (
+            "4.0", "0.2", "0.8", "0.8"
+        )
+        rows3[3]["a_voltage_v"], rows3[3]["a_current_a"], rows3[3]["a_reference_w"] = "6.0", "0.3", "1.8"
+        rows3[3]["b_voltage_v"], rows3[3]["b_current_a"], rows3[3]["b_reference_w"] = "6.0", "0.3", "1.8"
+        rows3[3]["total_reference_w"] = "3.6"
+        for r in rows3:
+            r["a_force_voltage_v"] = r["a_voltage_v"] if r["mode"] == "A" else ""
+            r["b_force_voltage_v"] = r["b_voltage_v"] if r["mode"] == "B" else ""
+        cols3 = (*REQUIRED_COLUMNS, "a_force_voltage_v", "b_force_voltage_v")
+        with tempfile.TemporaryDirectory() as tmp:
+            rep3 = evaluate_cryodaq_phase_b(_write_csv(Path(tmp) / "c3.csv", rows3, fieldnames=cols3), loop_resistance_ohm=5.0)
+            self.assertFalse(rep3["passed"])
+            self.assertAlmostEqual(rep3["keithley_2604b_headroom"]["branch_a_loop_ohm"], 5.0)
+            self.assertLess(rep3["keithley_2604b_headroom"]["combined_2604b_max_w"], 12.0)
+
 
 if __name__ == "__main__":
     unittest.main()

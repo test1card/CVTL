@@ -641,7 +641,10 @@ def detect_stationary_plateaus(journal, passport, *, min_duration_s=300., slope_
     traces = {n: _trace(journal, n, unit, grouped[n], allow_unvalidated_aperture=allow_unvalidated_aperture)
               for n, unit in units.items()}
     indexed = {**journal, "_series_index": {n: (grouped[n], trace.t) for n, trace in traces.items()}}
-    forward_jumps = _forward_jumps(journal)
+    forward_jumps = [
+        j for j in _forward_jumps(journal)
+        if j.get("channel") in required and j.get("channel") != "Tf_check"
+    ]
     if plateaus is None:
         t2_span_cap = range_limit_k if t2_range_limit_k is None else t2_range_limit_k
         slope_limits = [t1_slope_limit_k_min if (n == tmap["T1"] and n not in core) else slope_limit_k_min
@@ -712,7 +715,10 @@ def sensor_window_balance(journal, passport, windows, *, allow_unvalidated_apert
               for n, unit in units.items()}
     indexed = {**journal, "_series_index": {n: (grouped[n], trace.t) for n, trace in traces.items()}}
     limitations = sorted({tr.aperture_limitation for tr in traces.values() if tr.aperture_limitation})
-    forward_jumps = _forward_jumps(journal)
+    forward_jumps = [
+        j for j in _forward_jumps(journal)
+        if j.get("channel") in units and j.get("channel") != "Tf_check"
+    ]
     electrical = [n for v, i, _ in branches for n in (v, i)]
     values = {}
     for row in windows:
