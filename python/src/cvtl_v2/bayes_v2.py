@@ -1631,12 +1631,21 @@ def weighted_quantiles(values: np.ndarray, weights: np.ndarray, qs: tuple[float,
         col_v = v2[:, col]
         if not np.all(np.isfinite(col_v)):
             raise ValueError("positive-weight entries in weighted_quantiles must be finite")
-        # Aggregate identical values first so midpoint empirical CDF is strictly permutation-invariant
+        # Aggregate identical values first for strict permutation invariance, then
+        # evaluate the weighted empirical inverse CDF (Hyndman-Fan type 2, averaging
+        # left/right quantiles at exact CDF jumps) so dominant point masses are never
+        # smeared across gaps to adjacent values.
         uniq_v, inv = np.unique(col_v, return_inverse=True)
         uniq_w = np.bincount(inv, weights=w_pos)
         cw = np.cumsum(uniq_w)
-        cw_mid = cw - 0.5 * uniq_w
-        out[:, col] = np.interp(qs, cw_mid, uniq_v)
+        cw[-1] = 1.0
+        n_u = len(uniq_v)
+        q_arr = np.clip(np.asarray(qs, dtype=float), 0.0, 1.0)
+        idx_l = np.clip(np.searchsorted(cw, q_arr - 1e-12, side="left"), 0, n_u - 1)
+        idx_r = np.clip(np.searchsorted(cw, q_arr + 1e-12, side="left"), 0, n_u - 1)
+        q_vals = 0.5 * (uniq_v[idx_l] + uniq_v[idx_r])
+        q_vals = np.where(q_arr <= 0.0, uniq_v[0], np.where(q_arr >= 1.0, uniq_v[-1], q_vals))
+        out[:, col] = q_vals
     return out[:, 0] if is_1d else out
 
 

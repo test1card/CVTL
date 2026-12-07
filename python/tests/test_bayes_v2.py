@@ -768,10 +768,13 @@ def test_pr3_external_audit_inference_kalman_psis_diagnostics_and_sbc():
     ll_mv_exact = float(multivariate_normal.logpdf([p[2] for p in pts], mean=np.zeros(n_pts), cov=cov_full))
     assert ll_mv_async == pytest.approx(ll_mv_exact, abs=1e-11)
 
-    # 3. Permutation-invariant weighted_quantiles on tied values [0, 0, 100]
+    # 3. Permutation-invariant & point-mass-preserving weighted_quantiles on tied values [0, 0, 100]
     q_a = weighted_quantiles(np.array([0.0, 0.0, 100.0]), np.array([0.998, 0.001, 0.001]), (0.05, 0.50, 0.95))
     q_b = weighted_quantiles(np.array([0.0, 0.0, 100.0]), np.array([0.001, 0.998, 0.001]), (0.05, 0.50, 0.95))
     np.testing.assert_allclose(q_a, q_b, atol=1e-15)
+    np.testing.assert_allclose(q_a, np.array([0.0, 0.0, 0.0]), atol=1e-15)
+    q_even = weighted_quantiles(np.array([10.0, 20.0, 30.0, 40.0]), np.full(4, 0.25), (0.0, 0.25, 0.50, 1.0))
+    np.testing.assert_allclose(q_even, np.array([10.0, 15.0, 25.0, 40.0]), atol=1e-15)
 
     # 4. Strict _psis_khat (blocks NaN/+inf, allows -inf), Vehtari 2024 threshold, and systematic_resample
     with pytest.raises(ValueError, match="NaN or \\+inf"):
