@@ -420,3 +420,19 @@ def test_t1_symmetric_hump_rejected_by_local_subwindow_slope():
     # Automatic detector must also reject the hump
     auto = detect_stationary_plateaus(j, p, min_duration_s=600., t1_slope_limit_k_min=0.02)
     assert auto == []
+
+
+def test_t1_quarter_window_cosine_rejected_consistently_with_satisfied_duration():
+    """Unstable 150 s cosine T1 with T1_local_slope_satisfied_s == 0 must be rejected."""
+    j, p = _fixture(600, step=2)
+    times = np.arange(0., 601., 2.)
+    t1_cos = 30.0 + 0.1 * np.cos(2.0 * np.pi * times / 150.0)
+    _replace(j, "T1", times, t1_cos)
+    manual, = detect_stationary_plateaus(
+        j, p, plateaus=[(0., 600.)], min_duration_s=600., t1_slope_limit_k_min=0.02,
+    )
+    assert manual["T1_local_slope_satisfied_s"] == pytest.approx(0.0, abs=1e-6)
+    assert manual["status"] == "rejected"
+    assert "temperature_local_slope_exceeds_limit:T1" in manual["reasons"]
+    auto = detect_stationary_plateaus(j, p, min_duration_s=600., t1_slope_limit_k_min=0.02)
+    assert auto == []

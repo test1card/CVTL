@@ -324,6 +324,50 @@ def evaluate_cryodaq_phase_b(
                         u_force_eff = max(u_force, u_force_from_leads)
                     else:
                         u_force_eff = u_force_from_leads
+                elif pos_drop is not None or neg_drop is not None:
+                    source_set.add("measured_partial_lead")
+                    known_drop = pos_drop if pos_drop is not None else neg_drop
+                    assert known_drop is not None
+                    row_failures.append(
+                        f"{row_step_id}: задано падение только на одном проводе ветви {branch} "
+                        "(требуются обе колонки pos/neg)"
+                    )
+                    reported_drop_exceed = False
+                    if known_drop < -1e-2:
+                        row_failures.append(
+                            f"{row_step_id}: отрицательное падение на проводе ветви {branch} "
+                            f"({known_drop:.3f} В)"
+                        )
+                    elif abs(known_drop) > max_lead_drop_v:
+                        reported_drop_exceed = True
+                        row_failures.append(
+                            f"{row_step_id}: падение Force–Sense ветви {branch} ({abs(known_drop):.2f} В на провод) "
+                            f"> {max_lead_drop_v:.1f} В"
+                        )
+                    known_pos = max(known_drop, 0.0)
+                    if u_force is not None:
+                        if u_force < u_sense - 1e-2:
+                            row_failures.append(
+                                f"{row_step_id}: U_force_{branch} ({u_force:.3f} В) < U_sense_{branch} ({u_sense:.3f} В)"
+                            )
+                        elif u_force < u_sense + known_pos - 0.05:
+                            row_failures.append(
+                                f"{row_step_id}: U_force_{branch} ({u_force:.3f} В) меньше "
+                                f"U_sense + измеренное падение на проводе ({u_sense + known_pos:.3f} В)"
+                            )
+                        drop_eff = max(max(u_force - u_sense, 0.0), known_pos)
+                        u_force_eff = max(u_force, u_sense + known_pos)
+                    else:
+                        est_drop = abs(current) * loop_resistance_ohm
+                        drop_eff = max(known_pos, est_drop)
+                        u_force_eff = u_sense + drop_eff
+                    r_loop_list.append(drop_eff / abs(current))
+                    lead_frac_list.append(1.0)
+                    if not reported_drop_exceed and drop_eff > max_lead_drop_v:
+                        row_failures.append(
+                            f"{row_step_id}: падение Force–Sense ветви {branch} ({drop_eff:.2f} В) "
+                            f"> {max_lead_drop_v:.1f} В"
+                        )
                 elif u_force is not None:
                     source_set.add("measured_force_sense")
                     drop = u_force - u_sense

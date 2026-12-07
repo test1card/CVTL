@@ -323,6 +323,18 @@ def _auto_windows(traces, temp, branches, start, end, duration, slope_limits, ra
                         & _sub_slopes_ok(p1, p2)
                         & _sub_slopes_ok(p2, b[long_w])
                     )
+                q_w = ok & (w0 >= 240.0 - _EPS_S)
+                if np.any(q_w):
+                    qa, qb, qw = a[q_w], b[q_w], w0[q_w]
+                    q1_ = np.clip(np.searchsorted(t, t[qa] + 0.25 * qw), qa, qb)
+                    q2_ = np.clip(np.searchsorted(t, t[qa] + 0.50 * qw), qa, qb)
+                    q3_ = np.clip(np.searchsorted(t, t[qa] + 0.75 * qw), qa, qb)
+                    ok[q_w] &= (
+                        _sub_slopes_ok(qa, q1_)
+                        & _sub_slopes_ok(q1_, q2_)
+                        & _sub_slopes_ok(q2_, q3_)
+                        & _sub_slopes_ok(q3_, qb)
+                    )
             return ok
 
         valid = passes(starts, ends[starts])
@@ -449,7 +461,10 @@ def _summarize(journal, passport, traces, sources, required, objects, branches, 
             t1_satisfied_s = _local_slope_satisfied_s(data[t1_name], a, b, t1_slope_limit)
             if abs(t1_stats["slope_K_min"]) > t1_slope_limit + 1e-10:
                 reasons.append(f"temperature_slope_exceeds_limit:{t1_name}")
-            elif t1_stats["max_local_slope_K_min"] > t1_slope_limit + 1e-10:
+            elif (
+                t1_stats["max_local_slope_K_min"] > t1_slope_limit + 1e-10
+                or t1_satisfied_s + _EPS_S < length
+            ):
                 reasons.append(f"temperature_local_slope_exceeds_limit:{t1_name}")
     electrical = {n for v, i, _ in branches for n in (v, i)}
     mean = std = span = None

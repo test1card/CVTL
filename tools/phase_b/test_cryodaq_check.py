@@ -271,6 +271,19 @@ class CryoDaqPhaseBTests(unittest.TestCase):
             self.assertAlmostEqual(rep3["keithley_2604b_headroom"]["branch_a_loop_ohm"], 5.0)
             self.assertLess(rep3["keithley_2604b_headroom"]["combined_2604b_max_w"], 12.0)
 
+        # 4. Single per-lead drop populated (other blank) must NEVER be discarded
+        rows4 = _nominal_rows()
+        for r in rows4:
+            r["a_force_pos_drop_v"] = "4.0" if r["mode"] in ("A", "A+B") else ""
+            r["a_force_neg_drop_v"] = ""
+        cols4 = (*REQUIRED_COLUMNS, "a_force_pos_drop_v", "a_force_neg_drop_v")
+        with tempfile.TemporaryDirectory() as tmp:
+            rep4 = evaluate_cryodaq_phase_b(_write_csv(Path(tmp) / "c4.csv", rows4, fieldnames=cols4))
+            self.assertFalse(rep4["passed"])
+            self.assertTrue(any("только на одном проводе" in f for f in rep4["failures"]))
+            self.assertTrue(any("> 3.0 В" in f for f in rep4["failures"]))
+            self.assertGreater(rep4["keithley_2604b_headroom"]["branch_a_loop_ohm"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
