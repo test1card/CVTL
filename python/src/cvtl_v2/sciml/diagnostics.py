@@ -1,0 +1,526 @@
+"""MCMC split-rank diagnostics, prior predictive checks, PPC, SBC, and suitability decisions."""
+
+from __future__ import annotations
+
+import math
+import warnings
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from .inference import (
+    fit_map_laplace_v2,
+    laplace_student_t_is,
+    systematic_resample,
+    weighted_quantiles,
+)
+from .model import BayesV2Model, evaluate_targets_batch
+from .observation import _innovations, _simulate_ar1_obs
+
+
+def prior_predictive_check(model: BayesV2Model, *, draws: int = 128, seed: int = 0) -> dict:
+    """Sample theta ~ prior BEFORE seeing data; verify physical plausibility of T(t) and q_c."""
+    rng = np.random.default_rng(seed)
+    zs = rng.normal(0.0, 1.0, size=(draws, model.dimension))
+    fn_fwd = jax.jit(lambda batch: jax.lax.map(lambda z: (model.forward(z).ok, model.targets(z)), batch))
+    ok_arr, targets_arr = map(np.asarray, fn_fwd(jnp.asarray(zs, dtype=jnp.float64)))
+    valid = ok_arr.astype(bool) & np.all(np.isfinite(targets_arr), axis=(1, 2))
+    qc = targets_arr[valid, :, 0]
+    comb = targets_arr[valid, :, 1]
+    return {
+        "draws": draws,
+        "valid_fraction": float(np.mean(valid)),
+        "qc_quantiles_W": (
+            {str(q): np.quantile(qc, q, axis=0).tolist() for q in (0.05, 0.50, 0.95)}
+            if qc.size
+            else {}
+        ),
+        "comb_quantiles_W": (
+            {str(q): np.quantile(comb, q, axis=0).tolist() for q in (0.05, 0.50, 0.95)}
+            if comb.size
+            else {}
+        ),
+    }
+
+def prior_sensitivity_audit(
+    model: BayesV2Model,
+    observations: np.ndarray,
+    mask: np.ndarray,
+    *,
+    powers: tuple[float, ...] = (0.25, 1.0, 4.0),
+    is_draws: int = 256,
+    seed: int = 0,
+) -> dict:
+    """Power-scaling prior sensitivity (Kallioinen et al. 2024): p(z)^gamma for gamma in powers."""
+    results = {}
+    for idx, gamma in enumerate(powers):
+        fit = fit_map_laplace_v2(
+            model, observations, mask, seed=seed + idx, starts=2, prior_power=gamma, compute_exact_hessian=True
+        )
+        is_res = laplace_student_t_is(
+            model, fit, observations, mask, draws=is_draws, seed=seed + 100 + idx, prior_power=gamma
+        )
+        targs = evaluate_targets_batch(model, is_res["samples"])
+        comb = targs[:, :, 1]  # (draws, M)
+        qs = weighted_quantiles(comb, is_res["weights"], (0.05, 0.50, 0.95))
+        q05, med, q95 = qs[0], qs[1], qs[2]
+        results[str(gamma)] = {
+            "gamma": gamma,
+            "map_converged": fit.converged,
+            "gradient_norm": fit.gradient_norm,
+            "newton_decrement": fit.newton_decrement,
+            "pareto_k": is_res["pareto_k"],
+            "ess": is_res["ess"],
+            "is_valid": is_res["is_valid"],
+            "comb_median_W": med.tolist(),
+            "comb_width90_W": (q95 - q05).tolist(),
+        }
+
+    nom = results["1.0"]
+    nom_med = np.asarray(nom["comb_median_W"])
+    nom_w90 = np.maximum(np.asarray(nom["comb_width90_W"]), 1e-6)
+    max_rel_shift = {}
+    for key, val in results.items():
+        if key == "1.0":
+            continue
+        shift = np.abs(np.asarray(val["comb_median_W"]) - nom_med)
+        max_rel_shift[key] = {
+            "max_abs_shift_W": float(np.max(shift)),
+            "median_rel_to_width90": float(np.median(shift / nom_w90)),
+            "max_rel_to_width90": float(np.max(shift / nom_w90)),
+        }
+    return {"by_gamma": results, "sensitivity_vs_nominal": max_rel_shift}
+
+def residual_and_ppc_diagnostics(
+    model: BayesV2Model,
+    z_draws: np.ndarray,
+    observations: np.ndarray,
+    mask: np.ndarray,
+    *,
+    weights: np.ndarray | None = None,
+    max_lag: int = 8,
+    front_half_window_s: float = 30.0,
+    ppc_draws: int = 32,
+    seed: int = 0,
+) -> dict:
+    """Standardized residual, pairwise cross-channel correlation, eta=1 check, front/quiet RMSE, and y_rep PPC."""
+    z_arr = np.asarray(z_draws, dtype=float)
+    if weights is not None:
+        w = np.asarray(weights, dtype=float)
+        w = w / np.sum(w)
+        z_med = weighted_quantiles(z_arr, w, (0.50,))[0]
+    else:
+        w = np.full(len(z_arr), 1.0 / len(z_arr), dtype=float)
+        z_med = np.median(z_arr, axis=0)
+
+    theta_med = np.asarray(model.theta(jnp.asarray(z_med)), dtype=float)
+    pred_med = np.asarray(model.predict(jnp.asarray(z_med)), dtype=float)
+    obs = np.asarray(observations, dtype=float)
+    use = np.asarray(mask, dtype=bool)
+    if use.any() and not np.all(np.isfinite(obs[use])):
+        raise ValueError("observations must be finite at all mask=True entries")
+    sw, sc, tau = map(float, model.noise_params(jnp.asarray(theta_med)))
+    resid = np.where(use, obs - pred_med, 0.0)
+
+    # Exact Kalman whitened innovations per sensor using physical obs_times_s when available
+    std_innovs = []
+    std_innovs_eta1 = []
+    acfs = []
+    for col in range(obs.shape[1]):
+        t_col = model.obs_times_s[:, col] if model.obs_times_s is not None else model.times_s
+        si, _ = _innovations(
+            jnp.asarray(resid[:, col]),
+            jnp.asarray(t_col),
+            sw,
+            sc,
+            tau,
+            jnp.asarray(use[:, col]),
+        )
+        si1, _ = _innovations(
+            jnp.asarray(resid[:, col]),
+            jnp.asarray(t_col),
+            model.white_sd,
+            model.corr_sd,
+            model.tau_s,
+            jnp.asarray(use[:, col]),
+        )
+        si_np = np.asarray(si, dtype=float)[use[:, col]]
+        std_innovs.append(si_np)
+        std_innovs_eta1.append(np.asarray(si1, dtype=float)[use[:, col]])
+        c_acf = []
+        if si_np.size > max_lag + 2:
+            x = si_np - si_np.mean()
+            denom = float(x @ x)
+            for lag in range(1, max_lag + 1):
+                c_acf.append(float((x[:-lag] @ x[lag:]) / denom) if denom > 0 else 0.0)
+        acfs.append(c_acf)
+
+    # Pairwise empirical cross-channel residual correlation matrix (never hides pair correlation when a 3rd channel is missing!)
+    n_ch = obs.shape[1]
+    corr_mat = np.full((n_ch, n_ch), np.nan, dtype=float)
+    pair_counts = np.zeros((n_ch, n_ch), dtype=int)
+    offdiag_abs: list[float] = []
+    for a_c in range(n_ch):
+        cnt_a = int(np.sum(use[:, a_c]))
+        pair_counts[a_c, a_c] = cnt_a
+        if cnt_a >= 2:
+            corr_mat[a_c, a_c] = 1.0
+        for b_c in range(a_c + 1, n_ch):
+            pair_mask = use[:, a_c] & use[:, b_c]
+            cnt_ab = int(np.sum(pair_mask))
+            pair_counts[a_c, b_c] = pair_counts[b_c, a_c] = cnt_ab
+            if cnt_ab >= 3:
+                ra = resid[pair_mask, a_c] - float(np.mean(resid[pair_mask, a_c]))
+                rb = resid[pair_mask, b_c] - float(np.mean(resid[pair_mask, b_c]))
+                na, nb = float(np.linalg.norm(ra)), float(np.linalg.norm(rb))
+                if na > 0.0 and nb > 0.0:
+                    c_ab = float((ra @ rb) / (na * nb))
+                    corr_mat[a_c, b_c] = corr_mat[b_c, a_c] = c_ab
+                    offdiag_abs.append(abs(c_ab))
+    max_offdiag_corr = float(max(offdiag_abs)) if offdiag_abs else (0.0 if n_ch <= 1 else float("nan"))
+
+    # Separate REAL power-step fronts (> max(20 mW, 2%)) from quiet regions, excluding masked zeros!
+    dp = np.abs(np.diff(model.forcing[:, 3]))
+    p_scale = np.maximum(np.abs(model.forcing[:-1, 3]), np.abs(model.forcing[1:, 3]))
+    jumps = model.times_s[1:][dp > np.maximum(0.02, 0.02 * p_scale)]
+    near_front = np.zeros(len(model.times_s), dtype=bool)
+    for jt in jumps:
+        near_front |= np.abs(model.times_s - jt) <= front_half_window_s
+    r_front = resid[near_front[:, None] & use]
+    r_quiet = resid[(~near_front)[:, None] & use]
+
+    eta_summary = None
+    if model.fit_eta:
+        thetas = np.asarray([np.asarray(model.theta(jnp.asarray(z))) for z in z_arr])
+        etas = np.asarray([float(model._eta_from_theta(jnp.asarray(th))) for th in thetas])
+        eq = weighted_quantiles(etas, w, (0.05, 0.50, 0.95))
+        eta_summary = {"q05": float(eq[0]), "median": float(eq[1]), "q95": float(eq[2])}
+
+    # Genuine posterior predictive check (Gelman, Meng & Stern 1996):
+    # compare T(y_rep^(s), z^(s)) >= T(y_obs, z^(s)) at the SAME posterior draw z^(s) (no plug-in bias!)
+    raw_rmse = float(np.sqrt(np.mean(resid[use] ** 2))) if use.any() else float("nan")
+    ppc_rmse_p = float("nan")
+    if ppc_draws > 0 and use.any():
+        rng = np.random.default_rng(seed)
+        z_rep_draws = systematic_resample(z_arr, w, min(ppc_draws, len(z_arr)), rng)
+        exceeds = []
+        for z_s in z_rep_draws:
+            pred_s = np.asarray(model.predict(jnp.asarray(z_s)), dtype=float)
+            if not np.all(np.isfinite(pred_s[use])):
+                continue
+            y_rep = _simulate_ar1_obs(model, z_s, use, rng, pred=pred_s)
+            if not np.all(np.isfinite(y_rep[use])):
+                continue
+            rep_rmse_s = float(np.sqrt(np.mean((y_rep[use] - pred_s[use]) ** 2)))
+            obs_rmse_s = float(np.sqrt(np.mean((obs[use] - pred_s[use]) ** 2)))
+            if math.isfinite(rep_rmse_s) and math.isfinite(obs_rmse_s):
+                exceeds.append(rep_rmse_s >= obs_rmse_s)
+        if exceeds:
+            ppc_rmse_p = float(np.mean(exceeds))
+
+    all_si = np.concatenate(std_innovs) if std_innovs else np.empty(0)
+    all_si1 = np.concatenate(std_innovs_eta1) if std_innovs_eta1 else np.empty(0)
+    return {
+        "raw_rmse_K": raw_rmse,
+        "front_rmse_K": float(np.sqrt(np.mean(r_front**2))) if r_front.size else float("nan"),
+        "quiet_rmse_K": float(np.sqrt(np.mean(r_quiet**2))) if r_quiet.size else float("nan"),
+        "whitened_innov_sd": float(np.std(all_si)) if all_si.size else float("nan"),
+        "whitened_innov_sd_at_eta1": float(np.std(all_si1)) if all_si1.size else float("nan"),
+        "whitened_acf_by_sensor": acfs,
+        "max_abs_acf_lag1": float(max((abs(a[0]) for a in acfs if a), default=0.0)),
+        "residual_channel_corr": corr_mat.tolist(),
+        "residual_channel_pair_counts": pair_counts.tolist(),
+        "max_offdiag_channel_corr": max_offdiag_corr,
+        "ppc_rmse_p_value": ppc_rmse_p,
+        "eta_posterior": eta_summary,
+    }
+
+def posterior_sbc(
+    model: BayesV2Model,
+    posterior_z_draws: np.ndarray,
+    mask: np.ndarray,
+    *,
+    observations_obs: np.ndarray | None = None,
+    posterior_weights: np.ndarray | None = None,
+    n_reps: int = 32,
+    is_draws: int = 256,
+    starts: int = 2,
+    lbfgs_maxiter: int = 70,
+    newton_steps: int = 8,
+    seed: int = 0,
+) -> dict:
+    """Exact Local Posterior SBC (Sailynoja et al. 2025) around observed data y_obs.
+
+    Draws z* ~ p(z | y_obs), simulates y* ~ p(y | z*), and fits the JOINT posterior
+    p(z | y_obs, y*) proportional to p(z) p(y_obs | z) p(y* | z) when ``observations_obs``
+    is supplied (mathematically guaranteeing uniform ranks for an exact sampler).
+    """
+    rng = np.random.default_rng(seed)
+    z_pool = np.asarray(posterior_z_draws, dtype=float)
+    if posterior_weights is not None:
+        z_stars = systematic_resample(z_pool, np.asarray(posterior_weights, dtype=float), n_reps, rng)
+    else:
+        idx_pick = rng.choice(len(z_pool), size=n_reps, replace=len(z_pool) < n_reps)
+        z_stars = z_pool[idx_pick]
+    if observations_obs is None:
+        warnings.warn(
+            "posterior_sbc called without observations_obs; conditioning on y_obs is required for exact Sailynoja (2025) rank uniformity",
+            UserWarning,
+            stacklevel=2,
+        )
+    mask_np = np.asarray(mask, dtype=bool)
+    mask_j = jnp.asarray(mask_np, dtype=bool)
+    extra_obs = None if observations_obs is None else (np.asarray(observations_obs, dtype=float), mask_np)
+    o2_j = None if extra_obs is None else jnp.asarray(extra_obs[0], dtype=jnp.float64)
+
+    # Hoist JIT compilation outside the replicate loop to avoid per-rep XLA retracing
+    if o2_j is not None:
+        @jax.jit
+        def _batch_ll(zs, o_star):
+            return jax.lax.map(lambda z: model.log_likelihood(z, o_star, mask_j) + model.log_likelihood(z, o2_j, mask_j), zs)
+
+        @jax.jit
+        def _single_ll(z, o_star):
+            return model.log_likelihood(z, o_star, mask_j) + model.log_likelihood(z, o2_j, mask_j)
+    else:
+        @jax.jit
+        def _batch_ll(zs, o_star):
+            return jax.lax.map(lambda z: model.log_likelihood(z, o_star, mask_j), zs)
+
+        @jax.jit
+        def _single_ll(z, o_star):
+            return model.log_likelihood(z, o_star, mask_j)
+
+    ranks_param = []
+    ranks_ll = []
+    cov90_comb_by_rep: list[list[bool]] = []
+    widths90_comb_by_rep: list[list[float]] = []
+    khats = []
+    replicate_status: list[dict] = []
+    valid_rep_mask: list[bool] = []
+    valid_is_reps = 0
+    converged = 0
+
+    for rep in range(n_reps):
+        z_star = np.asarray(z_stars[rep], dtype=float)
+        y_star = _simulate_ar1_obs(model, z_star, mask_np, rng)
+        fit = fit_map_laplace_v2(
+            model,
+            y_star,
+            mask_np,
+            seed=seed + rep,
+            starts=starts,
+            lbfgs_maxiter=lbfgs_maxiter,
+            newton_steps=newton_steps,
+            extra_observations=extra_obs,
+        )
+        if fit.converged:
+            converged += 1
+        is_res = laplace_student_t_is(
+            model,
+            fit,
+            y_star,
+            mask_np,
+            draws=is_draws,
+            seed=seed + 1000 + rep,
+            extra_observations=extra_obs,
+        )
+        rep_valid = bool(is_res["is_valid"])
+        if rep_valid:
+            valid_is_reps += 1
+        valid_rep_mask.append(rep_valid)
+        replicate_status.append({
+            "rep": rep,
+            "map_converged": bool(fit.converged),
+            "is_valid": rep_valid,
+            "invalid_reasons": list(is_res["invalid_reasons"]),
+            "pareto_k": float(is_res["pareto_k"]),
+            "ess": float(is_res["ess"]),
+        })
+        khats.append(is_res["pareto_k"])
+        w = is_res["weights"]
+        r_vec = np.array([float(np.sum(w[is_res["samples"][:, d] < z_star[d]])) for d in range(model.dimension)])
+        ranks_param.append(r_vec)
+
+        t_star = np.asarray(model.targets(jnp.asarray(z_star)), dtype=float)[:, 1]
+        t_post = evaluate_targets_batch(model, is_res["samples"])[:, :, 1]
+        qs = weighted_quantiles(t_post, w, (0.05, 0.95))
+        rep_cov = []
+        rep_w90 = []
+        for m in range(t_star.size):
+            rep_cov.append(float(qs[0, m]) <= t_star[m] <= float(qs[1, m]))
+            rep_w90.append(float(qs[1, m] - qs[0, m]))
+        cov90_comb_by_rep.append(rep_cov)
+        widths90_comb_by_rep.append(rep_w90)
+
+        # Modrak et al. (2023) joint log-likelihood test quantity
+        obs_j = jnp.asarray(y_star, dtype=jnp.float64)
+        ll_star = float(_single_ll(jnp.asarray(z_star, dtype=jnp.float64), obs_j))
+        ll_post = np.asarray(_batch_ll(jnp.asarray(is_res["samples"], dtype=jnp.float64), obs_j), dtype=float)
+        ranks_ll.append(float(np.sum(w[ll_post < ll_star])))
+
+    ranks_param_arr = np.asarray(ranks_param, dtype=float)
+    ranks_ll_arr = np.asarray(ranks_ll, dtype=float)
+    cov90_comb = [c for row in cov90_comb_by_rep for c in row]
+    widths90_comb = [wv for row in widths90_comb_by_rep for wv in row]
+    param_cov90 = np.mean((ranks_param_arr >= 0.05) & (ranks_param_arr <= 0.95), axis=0)
+
+    # Separate valid-only aggregation (strictly IS-valid replicates, never conflated with unconditional denominator)
+    valid_idx = [i for i, ok in enumerate(valid_rep_mask) if ok]
+    if valid_idx:
+        rp_val = ranks_param_arr[valid_idx]
+        rl_val = ranks_ll_arr[valid_idx]
+        cov_val = [c for i in valid_idx for c in cov90_comb_by_rep[i]]
+        w90_val = [wv for i in valid_idx for wv in widths90_comb_by_rep[i]]
+        pcov_val = np.mean((rp_val >= 0.05) & (rp_val <= 0.95), axis=0)
+        valid_only = {
+            "n_valid_reps": len(valid_idx),
+            "n_total_reps": n_reps,
+            "valid_fraction": float(len(valid_idx) / n_reps),
+            "comb_cov90": float(np.mean(cov_val)),
+            "comb_hits": int(sum(cov_val)),
+            "comb_total": len(cov_val),
+            "comb_mean_width90_W": float(np.mean(w90_val)),
+            "param_cov90_mean": float(np.mean(pcov_val)),
+            "param_cov90_by_name": {
+                name: float(val) for name, val in zip(model.parameter_names, pcov_val, strict=True)
+            },
+            "ranks_param": rp_val.tolist(),
+            "ranks_loglik": rl_val.tolist(),
+            "loglik_cov90": float(np.mean((rl_val >= 0.05) & (rl_val <= 0.95))),
+        }
+    else:
+        valid_only = {
+            "n_valid_reps": 0,
+            "n_total_reps": n_reps,
+            "valid_fraction": 0.0,
+            "comb_cov90": float("nan"),
+            "comb_hits": 0,
+            "comb_total": 0,
+            "comb_mean_width90_W": float("nan"),
+            "param_cov90_mean": float("nan"),
+            "param_cov90_by_name": {name: float("nan") for name in model.parameter_names},
+            "ranks_param": [],
+            "ranks_loglik": [],
+            "loglik_cov90": float("nan"),
+        }
+
+    return {
+        "mode": "exact_posterior_sbc_sailynoja2025" if extra_obs is not None else "unconditioned_warning_missing_y_obs",
+        "n_reps": n_reps,
+        "map_converged_reps": converged,
+        "valid_is_reps": valid_is_reps,
+        "replicate_status": replicate_status,
+        "median_pareto_k": float(np.nanmedian(khats)),
+        "max_pareto_k": float(np.nanmax(khats)),
+        "comb_cov90": float(np.mean(cov90_comb)),
+        "comb_hits": int(sum(cov90_comb)),
+        "comb_total": len(cov90_comb),
+        "comb_mean_width90_W": float(np.mean(widths90_comb)),
+        "param_cov90_mean": float(np.mean(param_cov90)),
+        "param_cov90_by_name": {
+            name: float(val) for name, val in zip(model.parameter_names, param_cov90, strict=True)
+        },
+        "ranks_param": ranks_param_arr.tolist(),
+        "ranks_loglik": ranks_ll_arr.tolist(),
+        "loglik_cov90": float(np.mean((ranks_ll_arr >= 0.05) & (ranks_ll_arr <= 0.95))),
+        "valid_only": valid_only,
+    }
+
+
+def assess_inference_suitability(
+    *,
+    map_res: object | None = None,
+    is_res: dict | None = None,
+    nuts_res: dict | None = None,
+    ppc_res: dict | None = None,
+    adapter_meta: dict | None = None,
+    rhat_max_limit: float = 1.05,
+    ess_min_limit: float = 100.0,
+) -> dict:
+    """Separate computational convergence, physical identifiability, and metrological readiness.
+
+    Fail-closed decision layer ensuring invalid IS/NUTS runs or unidentifiable inputs are
+    never silently reported as publishable uncertainty intervals.
+    """
+    comp_reasons: list[str] = []
+    ident_reasons: list[str] = []
+    metro_reasons: list[str] = []
+
+    if map_res is not None:
+        if not bool(getattr(map_res, "converged", False)):
+            comp_reasons.append("map_not_converged")
+        min_eig = float(getattr(map_res, "min_hessian_eig", float("nan")))
+        if not math.isfinite(min_eig) or min_eig <= 0.0:
+            comp_reasons.append("map_hessian_not_positive_definite")
+        n_modes = int(getattr(map_res, "n_distinct_modes", 1))
+        if n_modes > 1:
+            ident_reasons.append(f"multimodal_map_basins:{n_modes}")
+
+    if is_res is not None and not bool(is_res.get("is_valid", False)):
+        reasons_list = is_res.get("invalid_reasons") or ["unknown"]
+        comp_reasons.append(f"psis_is_invalid:{';'.join(str(r) for r in reasons_list)}")
+
+    if nuts_res is not None:
+        max_rhat = float(nuts_res.get("max_rhat", float("nan")))
+        min_ess_b = float(nuts_res.get("min_ess_bulk", float("nan")))
+        min_ess_t = float(nuts_res.get("min_ess_tail", float("nan")))
+        n_div = int(nuts_res.get("n_divergences", 0))
+        bad_coords = list(nuts_res.get("diagnostic_invalid_coords", ()))
+        if bad_coords:
+            comp_reasons.append(f"nuts_invalid_diagnostic_coords:{bad_coords}")
+        if not math.isfinite(max_rhat) or max_rhat > rhat_max_limit:
+            comp_reasons.append(f"nuts_rhat_exceeds_limit:{max_rhat:.4f}")
+        if not math.isfinite(min_ess_b) or min_ess_b < ess_min_limit:
+            comp_reasons.append(f"nuts_ess_bulk_below_limit:{min_ess_b:.1f}")
+        if not math.isfinite(min_ess_t) or min_ess_t < ess_min_limit:
+            comp_reasons.append(f"nuts_ess_tail_below_limit:{min_ess_t:.1f}")
+        if n_div > 0:
+            comp_reasons.append(f"nuts_divergences:{n_div}")
+
+    if is_res is None and nuts_res is None:
+        comp_reasons.append("no_posterior_sampler_result")
+
+    if adapter_meta is not None:
+        if not bool(adapter_meta.get("scale_identifiable", False)):
+            ident_reasons.append("scale_not_identifiable")
+        if int(adapter_meta.get("n_usable_obs", 0)) <= 0:
+            ident_reasons.append("zero_usable_observations")
+        if bool(adapter_meta.get("pure_cooldown_zero_power", False)):
+            ident_reasons.append("pure_cooldown_zero_power_no_watt_anchor")
+        if bool(adapter_meta.get("screen_fallback_to_t1", False)):
+            metro_reasons.append("screen_temperature_fallback_to_t1")
+        if bool(adapter_meta.get("t1_fallback_to_t2", False)):
+            metro_reasons.append("t1_temperature_fallback_to_t2")
+
+    if ppc_res is not None:
+        ppc_p = float(ppc_res.get("ppc_rmse_p_value", float("nan")))
+        if not math.isfinite(ppc_p):
+            metro_reasons.append("ppc_rmse_p_value_nonfinite")
+        elif ppc_p < 0.02 or ppc_p > 0.98:
+            metro_reasons.append(f"ppc_rmse_p_value_extreme:{ppc_p:.3f}")
+        max_lag1 = float(ppc_res.get("max_abs_acf_lag1", float("nan")))
+        if math.isfinite(max_lag1) and max_lag1 > 0.6:
+            metro_reasons.append(f"residual_strong_autocorrelation:{max_lag1:.3f}")
+
+    computational_ok = len(comp_reasons) == 0
+    identifiability_ok = len(ident_reasons) == 0
+    metrological_ok = len(metro_reasons) == 0
+
+    if not computational_ok:
+        overall = "rejected"
+    elif identifiability_ok and metrological_ok:
+        overall = "suitable"
+    else:
+        overall = "diagnostic_only"
+
+    return {
+        "overall_status": overall,
+        "computational_ok": computational_ok,
+        "identifiability_ok": identifiability_ok,
+        "metrological_ok": metrological_ok,
+        "computational_reasons": comp_reasons,
+        "identifiability_reasons": ident_reasons,
+        "metrological_reasons": metro_reasons,
+    }
