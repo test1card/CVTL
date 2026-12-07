@@ -5,6 +5,9 @@ description = "Deterministic enthalpy model of the CVTL thermal boundary"
 requires-python = ">=3.12,<3.13"
 dependencies = ["jax", "diffrax>=0.7.2", "equinox", "numpy", "scipy", "pyyaml", "jsonschema", "matplotlib"]
 
+[project.optional-dependencies]
+nuts = ["blackjax>=1.2"]
+
 [dependency-groups]
 dev = ["pytest", "ruff"]
 

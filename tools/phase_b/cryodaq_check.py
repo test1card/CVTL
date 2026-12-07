@@ -542,6 +542,23 @@ def evaluate_cryodaq_phase_b(
                 f"номинал {combined_nom:.2f} Вт) ниже целевой пиковой мощности ({target_peak_power_w:.2f} Вт)"
             )
 
+    warnings_out: list[str] = []
+    if headroom.get("branch_a_loop_ohm_source") and "unmeasured_assumed_zero" in str(headroom["branch_a_loop_ohm_source"]):
+        warnings_out.append(
+            "Ветвь A: сопротивление проводов Force–Sense не измерено (принято 0 Ом); "
+            "для подтверждения запаса 2604B заполните a_force_voltage_v или a_force_pos/neg_drop_v."
+        )
+    if headroom.get("branch_b_loop_ohm_source") and "unmeasured_assumed_zero" in str(headroom["branch_b_loop_ohm_source"]):
+        warnings_out.append(
+            "Ветвь B: сопротивление проводов Force–Sense не измерено (принято 0 Ом); "
+            "для подтверждения запаса 2604B заполните b_force_voltage_v или b_force_pos/neg_drop_v."
+        )
+    headroom["loop_resistance_measured"] = (
+        bool(r_a_samples and r_b_samples)
+        and "unmeasured_assumed_zero" not in str(headroom.get("branch_a_loop_ohm_source", ""))
+        and "unmeasured_assumed_zero" not in str(headroom.get("branch_b_loop_ohm_source", ""))
+    )
+
     return {
         "schema_version": 1,
         "kind": "trimmed_phase_b_cryodaq",
@@ -556,6 +573,7 @@ def evaluate_cryodaq_phase_b(
         "keithley_2604b_headroom": headroom,
         "passed": not failures,
         "failures": failures,
+        "warnings": warnings_out,
         "rows": rows_out,
     }
 

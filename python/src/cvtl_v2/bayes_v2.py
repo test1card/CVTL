@@ -40,7 +40,7 @@ from scipy.special import gammaln
 from scipy.stats import norm, rankdata
 
 from . import _oed_thermal as oed
-from .contracts import ContractError, _check_json, _validate_pair
+from .contracts import ContractError, validate_journal, validate_pair, validate_passport
 from .materials import _NIST_CATALOG, _segment
 from .thermal import SIGMA, _JumpKvaerno5
 
@@ -2618,11 +2618,17 @@ def from_journal_and_passport(
     fastener mass or unrecognized passport parts), honors channel reconstruction modes, and
     preserves exact sensor timestamps without nearest-neighbor phase lag.
     """
-    _check_json(journal, public=True)
-    _check_json(passport, public=True)
-    _validate_pair(journal, passport)
+    validate_journal(journal)
+    validate_passport(passport)
+    validate_pair(journal, passport)
     if passport.get("boundary") != "object_to_stage2":
         raise ContractError("BayesV2 requires boundary == object_to_stage2")
+    for br in passport["branches"]:
+        if br.get("physical_boundary") != "heater_sense":
+            raise ContractError(
+                f"branch {br.get('id')!r} requires physical_boundary == 'heater_sense', "
+                f"got {br.get('physical_boundary')!r}"
+            )
 
     tmap = passport["temperatures"]
     bg = passport["background"]

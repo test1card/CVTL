@@ -175,6 +175,21 @@ def _read_passport(raw: bytes, path: Path) -> dict:
     return passport
 
 
+def validate_journal(journal: dict) -> None:
+    """Validate an in-memory journal v1 dict against the canonical schema and timing rules."""
+    _validate_journal(journal)
+
+
+def validate_passport(passport: dict) -> None:
+    """Validate an in-memory passport v1 dict against the canonical schema."""
+    _validate("passport", passport)
+
+
+def validate_pair(journal: dict, passport: dict) -> None:
+    """Validate cross-document compatibility between a journal v1 and passport v1."""
+    _validate_pair(journal, passport)
+
+
 def load_journal(path: str | Path) -> dict:
     """Load the canonical JSON journal; never accept oracle or holdout fields."""
     path = Path(path)

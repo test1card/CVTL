@@ -215,9 +215,15 @@ def test_from_journal_and_passport_c1_schema_and_no_tf_check_leak():
 
     # Unrecognized extra part or invalid ss_fasteners channel must fail closed (never silently ignored!)
     bad_extra = copy.deepcopy(passport)
-    bad_extra["parts"].append({"id": "cu_cover", "material": "ofhc_rrr100", "mass_kg": 0.0614, "temperature_channel": "Tf_tail"})
+    bad_extra["parts"].append({**copy.deepcopy(passport["parts"][0]), "id": "cu_cover", "mass_kg": 0.0614})
     with pytest.raises(ContractError, match="unrecognized extra parts"):
         from_journal_and_passport(journal, bad_extra)
+
+    # Canonical physical_boundary check: source_terminals must NEVER bypass from_journal_and_passport!
+    bad_boundary = copy.deepcopy(passport)
+    bad_boundary["branches"][0]["physical_boundary"] = "source_terminals"
+    with pytest.raises(ContractError):
+        from_journal_and_passport(journal, bad_boundary)
 
     bad_ss_ch = copy.deepcopy(passport)
     for part in bad_ss_ch["parts"]:
@@ -600,7 +606,8 @@ def test_pr2_external_audit_physics_quadrature_pulse_passport_and_tf_check():
                                 "aperture_start_s": tf, "aperture_end_s": tf, "available_at_s": tf})
         return {
             "schema_version": 1, "run_id": "pr2-audit", "assembly_id": "C1_PR2_AUDIT",
-            "origin": {"kind": "external"}, "snapshot": {"calibration": {"aperture": "point"}},
+            "origin": {"kind": "external"},
+            "snapshot": {"assembly": "C1", "scheme": "s", "calibration": {"aperture": "point"}, "software": "v1", "clock": "s"},
             "channels": channels, "records": records, "commands": [],
         }
 
@@ -870,7 +877,8 @@ def test_pr3_external_audit_inference_kalman_psis_diagnostics_and_sbc():
             recs_sc.append({"channel": ch, "t_s": tv, "value": 5.3, "quality": "good",
                             "aperture_start_s": tv, "aperture_end_s": tv, "available_at_s": tv})
     j_sc = {"schema_version": 1, "run_id": "scale-test", "assembly_id": "C1_SCALE_TEST",
-            "origin": {"kind": "external"}, "snapshot": {"calibration": {"aperture": "point"}},
+            "origin": {"kind": "external"},
+            "snapshot": {"assembly": "C1", "scheme": "s", "calibration": {"aperture": "point"}, "software": "v1", "clock": "s"},
             "channels": ch_sc, "records": recs_sc, "commands": []}
     _, _, mk_sc, meta_sc = from_journal_and_passport(j_sc, p_sc, start_s=100.0, end_s=200.0, grid_step_s=10.0, window_lengths_s=(60.0,))
     assert int(mk_sc.sum()) == 0
@@ -893,7 +901,8 @@ def test_pr3_external_audit_inference_kalman_psis_diagnostics_and_sbc():
                         "aperture_start_s": tv, "aperture_end_s": tv, "available_at_s": tv})
     p_zc = dict(p_sc, start_s=0.0, end_s=100.0)
     j_zc = {"schema_version": 1, "run_id": "zc-test", "assembly_id": "C1_SCALE_TEST",
-            "origin": {"kind": "external"}, "snapshot": {"calibration": {"aperture": "point"}},
+            "origin": {"kind": "external"},
+            "snapshot": {"assembly": "C1", "scheme": "s", "calibration": {"aperture": "point"}, "software": "v1", "clock": "s"},
             "channels": ch_zc, "records": recs_zc, "commands": []}
     m_zc50, _, _, meta_zc50 = from_journal_and_passport(j_zc, p_zc, grid_step_s=50.0, window_lengths_s=(50.0,), window_step_s=50.0)
     m_zc100, _, _, meta_zc100 = from_journal_and_passport(j_zc, p_zc, grid_step_s=100.0, window_lengths_s=(50.0,), window_step_s=50.0)

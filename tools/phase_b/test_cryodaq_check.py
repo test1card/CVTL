@@ -65,6 +65,8 @@ class CryoDaqPhaseBTests(unittest.TestCase):
             self.assertAlmostEqual(report["keithley_2604b_headroom"]["combined_2604b_nominal_max_w"], 40.0)
             self.assertAlmostEqual(report["keithley_2604b_headroom"]["combined_2604b_max_w"], 32.4)
             self.assertTrue(report["keithley_2604b_headroom"]["reaches_target_peak_w"])
+            self.assertFalse(report["keithley_2604b_headroom"]["loop_resistance_measured"])
+            self.assertEqual(len(report["warnings"]), 2)
 
     def test_10_ohm_fails_real_2604b_dc_envelope_no_false_pass(self):
         """Regression: 10 Ohm per branch must FAIL 22 W target on real 6V/3A & 40V/1A DC envelope."""
