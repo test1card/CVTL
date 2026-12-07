@@ -52,10 +52,11 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-      - run: python3 -B -m unittest tools/contact_flow/test_analyze.py tools/phase_b/test_cryodaq_check.py
+      - working-directory: python
+        run: uv sync --locked --dev
+      - run: uv run --project python --locked python -B -m unittest tools/contact_flow/test_analyze.py tools/phase_b/test_cryodaq_check.py
       - working-directory: python
         run: |
-          uv sync --locked --dev
           uv run --locked ruff check src tests ../tools/phase_b/cryodaq_check.py ../tools/phase_b/test_cryodaq_check.py
           uv run --locked pytest -p no:cacheprovider --ignore=tests/test_bayes_v2.py
           uv run --locked pytest -p no:cacheprovider tests/test_bayes_v2.py -k "not double_likelihood_sbc and not round2_audit"
