@@ -425,6 +425,9 @@ def test_audit_regressions_map_is_gate_diagnostics_and_double_likelihood_sbc():
         n_reps=1, is_draws=32, starts=1, lbfgs_maxiter=40, newton_steps=4, seed=5,
     )
     assert sbc["mode"] == "exact_posterior_sbc_sailynoja2025"
+    assert "valid_only" in sbc and "replicate_status" in sbc
+    assert len(sbc["replicate_status"]) == 1
+    assert sbc["valid_only"]["n_total_reps"] == 1
 
 
 def test_round2_audit_regressions_ramps_ad_spd_quantiles_and_balance():
@@ -694,3 +697,210 @@ def test_pr2_external_audit_physics_quadrature_pulse_passport_and_tf_check():
     m_bal = Model(materials=(cu,), mass_fractions=(1.0,), links=(), heater_w=p_sig, mode=STAGE2_BOUNDARY, stage2_k=t_sig)
     with pytest.raises(ValueError, match="below 1e-12 s"):
         solve_windows(m_bal, (0.5, 1.0, 1.0, 0.0), (5.0,), [0.0, 10.0, 20.0], [[10.0, 10.0 + 5e-13]])
+
+
+def test_pr3_external_audit_inference_kalman_psis_diagnostics_and_sbc():
+    """Regressions for all external-audit Section 4 (PR 3) Bayesian inference & diagnostic defects."""
+    from scipy.stats import multivariate_normal
+
+    from cvtl_v2.bayes_v2 import (
+        _build_obs_event_schedule,
+        _psis_khat,
+        _split_rank_diagnostics,
+        correlated_ar1_loglik_jax,
+        fit_map_laplace_v2,
+        residual_and_ppc_diagnostics,
+        systematic_resample,
+        vehtari_khat_threshold,
+        weighted_quantiles,
+    )
+
+    # 1. MAP must reject saddle point log p = -x^2/2 + y^2/2 - y^4/4 at (0, 0) (min_eig = -1.0)
+    class _SaddleModel:
+        dimension = 2
+
+        def log_posterior(self, z, _obs, _mask, prior_power=1.0):
+            return -0.5 * z[0] ** 2 + 0.5 * z[1] ** 2 - 0.25 * z[1] ** 4
+
+        def gn_jacobian(self, z, _mask):
+            return jnp.eye(2, dtype=jnp.float64)
+
+    fit_saddle = fit_map_laplace_v2(
+        _SaddleModel(), np.zeros((2, 1)), np.ones((2, 1), dtype=bool),
+        starts=1, newton_steps=0, compute_exact_hessian=True,
+    )
+    assert not fit_saddle.converged
+    assert fit_saddle.min_hessian_eig == pytest.approx(-1.0, abs=1e-4)
+
+    # 2a. 1D OU Kalman likelihood with jittered physical obs_times_s = [11.8, 18.2] matches exact dense MVN
+    sw, sc, tau = 0.015, 0.020, 25.0
+    r_jit = np.array([[0.04], [-0.04]], dtype=float)
+    t_jit = np.array([[11.8], [18.2]], dtype=float)
+    m_jit = np.array([[True], [True]], dtype=bool)
+    ll_kalman = float(correlated_ar1_loglik_jax(jnp.asarray(r_jit), jnp.asarray(t_jit), sw, sc, tau, jnp.asarray(m_jit), 0.0))
+    dt_phys = 18.2 - 11.8
+    cov_2d = np.array([[sw**2 + sc**2, sc**2 * math.exp(-dt_phys / tau)],
+                       [sc**2 * math.exp(-dt_phys / tau), sw**2 + sc**2]])
+    ll_exact = float(multivariate_normal.logpdf([0.04, -0.04], mean=[0.0, 0.0], cov=cov_2d))
+    assert ll_kalman == pytest.approx(ll_exact, abs=1e-12)
+
+    # 2b. Multivariate equicorrelated OU + white with asynchronous obs_times_s matches exact dense MVN
+    rho = 0.5
+    t_async = np.array([[10.0, 10.5], [16.2, 16.2], [25.0, 27.3]], dtype=float)
+    r_async = np.array([[0.02, -0.01], [0.03, 0.015], [-0.02, 0.025]], dtype=float)
+    m_async = np.array([[True, True], [True, True], [True, False]], dtype=bool)
+    ev = _build_obs_event_schedule(t_async)
+    ev_j = (jnp.asarray(ev[0]), jnp.asarray(ev[1]), jnp.asarray(ev[2]))
+    ll_mv_async = float(
+        correlated_ar1_loglik_jax(jnp.asarray(r_async), jnp.asarray(t_async), sw, sc, tau, jnp.asarray(m_async), rho, event_schedule=ev_j)
+    )
+    pts = [(t_async[i, c], c, r_async[i, c]) for i in range(3) for c in range(2) if m_async[i, c]]
+    n_pts = len(pts)
+    cov_full = np.zeros((n_pts, n_pts), dtype=float)
+    for a in range(n_pts):
+        for b in range(n_pts):
+            ta, ca, _ = pts[a]
+            tb, cb, _ = pts[b]
+            ch_cov = 1.0 if ca == cb else rho
+            cov_full[a, b] = (sc**2) * ch_cov * math.exp(-abs(ta - tb) / tau)
+            if abs(ta - tb) <= 1e-9:
+                cov_full[a, b] += (sw**2) * ch_cov
+    ll_mv_exact = float(multivariate_normal.logpdf([p[2] for p in pts], mean=np.zeros(n_pts), cov=cov_full))
+    assert ll_mv_async == pytest.approx(ll_mv_exact, abs=1e-11)
+
+    # 3. Permutation-invariant & point-mass-preserving weighted_quantiles on tied values [0, 0, 100]
+    q_a = weighted_quantiles(np.array([0.0, 0.0, 100.0]), np.array([0.998, 0.001, 0.001]), (0.05, 0.50, 0.95))
+    q_b = weighted_quantiles(np.array([0.0, 0.0, 100.0]), np.array([0.001, 0.998, 0.001]), (0.05, 0.50, 0.95))
+    np.testing.assert_allclose(q_a, q_b, atol=1e-15)
+    np.testing.assert_allclose(q_a, np.array([0.0, 0.0, 0.0]), atol=1e-15)
+    q_even = weighted_quantiles(np.array([10.0, 20.0, 30.0, 40.0]), np.full(4, 0.25), (0.0, 0.25, 0.50, 1.0))
+    np.testing.assert_allclose(q_even, np.array([10.0, 15.0, 25.0, 40.0]), atol=1e-15)
+
+    # 4. Strict _psis_khat (blocks NaN/+inf, allows -inf), Vehtari 2024 threshold, and systematic_resample
+    with pytest.raises(ValueError, match="NaN or \\+inf"):
+        _psis_khat(np.r_[np.zeros(127), np.nan])
+    with pytest.raises(ValueError, match="NaN or \\+inf"):
+        _psis_khat(np.r_[np.zeros(127), np.inf])
+    w_neginf, kh_neginf = _psis_khat(np.r_[np.zeros(127), -np.inf])
+    assert w_neginf[-1] == 0.0 and np.isfinite(kh_neginf)
+    assert vehtari_khat_threshold(512) == pytest.approx(1.0 - 1.0 / math.log10(512.0), abs=1e-6)
+    with pytest.raises(ValueError, match="positive finite sum"):
+        systematic_resample(np.array([1.0, 2.0, 3.0]), np.array([0.0, 0.0, 0.0]), 6, np.random.default_rng(0))
+
+    # 5. _split_rank_diagnostics returns NaN (never fake Rhat=1, ESS=800) on NaN or constant chains
+    rng = np.random.default_rng(123)
+    chains = rng.normal(0.0, 1.0, size=(4, 200, 3))
+    chains[0, 50, 0] = np.nan
+    chains[:, :, 1] = 42.0
+    rhat, ess_b, ess_t = _split_rank_diagnostics(chains)
+    assert np.isnan(rhat[0]) and np.isnan(ess_b[0]) and np.isnan(ess_t[0])
+    assert np.isnan(rhat[1]) and np.isnan(ess_b[1]) and np.isnan(ess_t[1])
+    assert np.isfinite(rhat[2]) and np.isfinite(ess_b[2]) and np.isfinite(ess_t[2])
+
+    # 6. Noise parameter validation in BayesV2Model.__init__ & pairwise residual_channel_corr + PPC NaN guard
+    times = np.arange(0.0, 101.0, 10.0)
+    forcing = np.column_stack((np.full_like(times, 5.0), np.full_like(times, 30.0), np.full_like(times, 30.0), np.full_like(times, 2.0)))
+    assembly = np.array([0.12, 0.70, 0.15, 10.0, 0.010, 0.045], dtype=float)
+    initial_k = np.array([6.0, 5.5, 5.3, 5.2], dtype=float)
+    windows = np.array([[10.0, 90.0]], dtype=float)
+    knots = (4.0, 15.0, 60.0, 300.0)
+    theta0 = np.array([0., 0., 0., 0., 0.3, 0.9, 1.4, 1.7, math.log(3.5), math.log(0.45), math.log(1.5e-3), math.log(2e-3),
+                       0., 0., 0., 0., 0., 0., 0., 0., 0.], dtype=float)
+    chol = build_gp_prior_cholesky(knots, alpha_sd=0.04, beta_sd=0.50, other_sds=[0.2] * 13)
+    for bad_kw in ({"white_sd": -0.01, "corr_sd": 0.02, "tau_s": 20.0},
+                   {"white_sd": 0.01, "corr_sd": -0.02, "tau_s": 20.0},
+                   {"white_sd": 0.0, "corr_sd": 0.0, "tau_s": 20.0},
+                   {"white_sd": 0.01, "corr_sd": 0.02, "tau_s": 0.0}):
+        with pytest.raises(ValueError):
+            BayesV2Model(times, forcing, assembly, initial_k, (1, 2, 3), windows, theta0, chol, knots_k=knots, **bad_kw)
+
+    m_diag = BayesV2Model(times, forcing, assembly, initial_k, (1, 2, 3), windows, theta0, chol,
+                          white_sd=0.015, corr_sd=0.02, tau_s=20.0, knots_k=knots, fit_eta=True)
+    z0 = np.zeros((8, m_diag.dimension), dtype=float)
+    pred0 = np.asarray(m_diag.predict(jnp.asarray(z0[0])), dtype=float)
+    ramp_err = np.arange(len(times), dtype=float) * 0.01
+    obs_pair = pred0.copy()
+    obs_pair[:, 0] += ramp_err
+    obs_pair[:, 1] += ramp_err
+    mask_pair = np.ones_like(obs_pair, dtype=bool)
+    mask_pair[0, :] = False
+    mask_pair[:, 2] = False  # 3rd channel completely missing!
+    diag = residual_and_ppc_diagnostics(m_diag, z0, obs_pair, mask_pair, ppc_draws=4, seed=0)
+    assert diag["residual_channel_corr"][0][1] == pytest.approx(1.0, abs=1e-12)
+    assert diag["max_offdiag_channel_corr"] == pytest.approx(1.0, abs=1e-12)
+    assert math.isnan(diag["residual_channel_corr"][0][2])
+    assert diag["residual_channel_pair_counts"][0][1] == len(times) - 1
+    assert diag["residual_channel_pair_counts"][0][2] == 0
+
+    obs_nan = obs_pair.copy()
+    obs_nan[2, 0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        residual_and_ppc_diagnostics(m_diag, z0, obs_nan, mask_pair, ppc_draws=4, seed=0)
+
+    # 7. Honest scale_identifiable: 20 mW excitation with zero usable object observations -> False
+    from pathlib import Path
+
+    from cvtl_v2.bayes_v2 import from_journal_and_passport
+    from cvtl_v2.contracts import load_passport
+
+    root = Path(__file__).resolve().parents[2]
+    p_sc = load_passport(root / "docs/bench/c1-fixture-passport.template.json")
+    for part, mass in zip(p_sc["parts"], (0.118, 0.705, 0.152, 0.045, 0.025), strict=True):
+        part["mass_kg"] = mass
+    p_sc["assembly_id"] = "C1_SCALE_TEST"
+    p_sc["status"] = "owner_accepted"
+    p_sc["branches"] = [{"id": "A", "voltage_channel": "U_A", "current_channel": "I_A", "current_sign": 1, "physical_boundary": "heater_sense"}]
+    p_sc["temperatures"]["screens"] = ["T_screen_1"]
+    p_sc["start_s"], p_sc["end_s"] = 0.0, 200.0
+    ch_sc = {
+        ch: {"unit": "K", "location": ch, "reconstruction": "linear", "aperture_model": "point", "max_gap_s": 20.0}
+        for ch in ("T2", "T1", "T_screen_1", "Tf_hot", "Tf_mid", "Tf_tail")
+    }
+    ch_sc["U_A"] = {"unit": "V", "location": "heater_sense", "reconstruction": "previous", "aperture_model": "point", "max_gap_s": 20.0}
+    ch_sc["I_A"] = {"unit": "A", "location": "heater_sense", "reconstruction": "previous", "aperture_model": "point", "max_gap_s": 20.0}
+    recs_sc = []
+    for tv in np.arange(0.0, 201.0, 5.0):
+        tf = float(tv)
+        for ch, val in (("T2", 5.0), ("T1", 35.0), ("T_screen_1", 30.0), ("U_A", 0.02), ("I_A", 1.0)):
+            recs_sc.append({"channel": ch, "t_s": tf, "value": val, "quality": "good",
+                            "aperture_start_s": tf, "aperture_end_s": tf, "available_at_s": tf})
+    # Put object sensor samples ONLY at t = 0.0 and t = 1.0 (outside [100, 200] interval -> 0 usable obs!)
+    for tv in (0.0, 1.0):
+        for ch in ("Tf_hot", "Tf_mid", "Tf_tail"):
+            recs_sc.append({"channel": ch, "t_s": tv, "value": 5.3, "quality": "good",
+                            "aperture_start_s": tv, "aperture_end_s": tv, "available_at_s": tv})
+    j_sc = {"schema_version": 1, "run_id": "scale-test", "assembly_id": "C1_SCALE_TEST",
+            "origin": {"kind": "external"}, "snapshot": {"calibration": {"aperture": "point"}},
+            "channels": ch_sc, "records": recs_sc, "commands": []}
+    _, _, mk_sc, meta_sc = from_journal_and_passport(j_sc, p_sc, start_s=100.0, end_s=200.0, grid_step_s=10.0, window_lengths_s=(60.0,))
+    assert int(mk_sc.sum()) == 0
+    assert meta_sc["has_watt_excitation"] is True
+    assert meta_sc["n_usable_obs"] == 0
+    assert meta_sc["scale_identifiable"] is False
+
+    # 8. Codex PR #2 regression: builder preserves signed sub-noise energy across grid_step_s without per-cell clipping
+    ch_zc = {k: dict(v, max_gap_s=200.0) for k, v in ch_sc.items()}
+    ch_zc["U_A"] = {"unit": "V", "location": "heater_sense", "reconstruction": "linear", "aperture_model": "point", "max_gap_s": 200.0}
+    ch_zc["I_A"] = {"unit": "A", "location": "heater_sense", "reconstruction": "linear", "aperture_model": "point", "max_gap_s": 200.0}
+    recs_zc = []
+    for tv in (0.0, 100.0):
+        for ch, val in (("T2", 5.0), ("T1", 35.0), ("T_screen_1", 30.0), ("Tf_hot", 5.3), ("Tf_mid", 5.25), ("Tf_tail", 5.2)):
+            recs_zc.append({"channel": ch, "t_s": tv, "value": val, "quality": "good",
+                            "aperture_start_s": tv, "aperture_end_s": tv, "available_at_s": tv})
+        recs_zc.append({"channel": "U_A", "t_s": tv, "value": 1.0, "quality": "good",
+                        "aperture_start_s": tv, "aperture_end_s": tv, "available_at_s": tv})
+        recs_zc.append({"channel": "I_A", "t_s": tv, "value": -4e-4 if tv == 0.0 else 4e-4, "quality": "good",
+                        "aperture_start_s": tv, "aperture_end_s": tv, "available_at_s": tv})
+    p_zc = dict(p_sc, start_s=0.0, end_s=100.0)
+    j_zc = {"schema_version": 1, "run_id": "zc-test", "assembly_id": "C1_SCALE_TEST",
+            "origin": {"kind": "external"}, "snapshot": {"calibration": {"aperture": "point"}},
+            "channels": ch_zc, "records": recs_zc, "commands": []}
+    m_zc50, _, _, meta_zc50 = from_journal_and_passport(j_zc, p_zc, grid_step_s=50.0, window_lengths_s=(50.0,), window_step_s=50.0)
+    m_zc100, _, _, meta_zc100 = from_journal_and_passport(j_zc, p_zc, grid_step_s=100.0, window_lengths_s=(50.0,), window_step_s=50.0)
+    assert meta_zc50["exact_energy_total_J"] == pytest.approx(0.0, abs=1e-15)
+    assert meta_zc100["exact_energy_total_J"] == pytest.approx(0.0, abs=1e-15)
+    # Integrated forcing power over [0, 100] matches exact_energy_total_J (0.0 J) on BOTH grids!
+    e_grid50 = float(np.sum(m_zc50.forcing[:-1, 3] * np.diff(m_zc50.times_s)))
+    e_grid100 = float(np.sum(m_zc100.forcing[:-1, 3] * np.diff(m_zc100.times_s)))
+    assert e_grid50 == pytest.approx(0.0, abs=1e-14)
+    assert e_grid100 == pytest.approx(0.0, abs=1e-14)

@@ -538,16 +538,73 @@ def _multivariate_innovations(residuals, times_s, white_sd, corr_sd, tau_s, mask
     return white_vs, log_dets
 
 
-def correlated_ar1_loglik_jax(residuals, times_s, white_sd, corr_sd, tau_s, mask, channel_corr: float = 0.0):
+def _build_obs_event_schedule(obs_times_s: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pack a (N, C) physical observation timestamp matrix into chronological event groups.
+
+    Channels sharing a timestamp within 1e-9 s occupy the same event row (preserving
+    simultaneous white-noise cross-correlation); asynchronous timestamps occupy distinct
+    chronological event rows so the OU latent process advances by exact physical dt.
+    Every (i, c) slot appears in exactly one event row.
+    """
+    n_t, n_c = obs_times_s.shape
+    entries = sorted(
+        (float(obs_times_s[i, c]), c, i) for i in range(n_t) for c in range(n_c)
+    )
+    ev_times: list[float] = []
+    ev_rows: list[list[int]] = []
+    ev_valid: list[list[bool]] = []
+    for t_val, c_idx, r_idx in entries:
+        if ev_times and abs(t_val - ev_times[-1]) <= 1e-9 and not ev_valid[-1][c_idx]:
+            ev_rows[-1][c_idx] = r_idx
+            ev_valid[-1][c_idx] = True
+        else:
+            row_arr = [0] * n_c
+            val_arr = [False] * n_c
+            row_arr[c_idx] = r_idx
+            val_arr[c_idx] = True
+            ev_times.append(t_val)
+            ev_rows.append(row_arr)
+            ev_valid.append(val_arr)
+    return (
+        np.asarray(ev_times, dtype=float),
+        np.asarray(ev_rows, dtype=np.int32),
+        np.asarray(ev_valid, dtype=bool),
+    )
+
+
+def correlated_ar1_loglik_jax(
+    residuals,
+    times_s,
+    white_sd,
+    corr_sd,
+    tau_s,
+    mask,
+    channel_corr: float = 0.0,
+    event_schedule=None,
+):
     """Exact multivariate Gaussian log-likelihood for C equicorrelated OU + white channels."""
     use = jnp.asarray(mask, dtype=bool)
+    times_j = jnp.asarray(times_s, dtype=jnp.float64)
     if channel_corr <= 0.0 or residuals.shape[1] == 1:
-        terms = jax.vmap(
-            lambda r, m: ar1_loglik_jax(r, times_s, white_sd, corr_sd, tau_s, m),
-            in_axes=(1, 1),
-        )(residuals, use)
+        if times_j.ndim == 2:
+            terms = jax.vmap(
+                lambda r, t, m: ar1_loglik_jax(r, t, white_sd, corr_sd, tau_s, m),
+                in_axes=(1, 1, 1),
+            )(residuals, times_j, use)
+        else:
+            terms = jax.vmap(
+                lambda r, m: ar1_loglik_jax(r, times_j, white_sd, corr_sd, tau_s, m),
+                in_axes=(1, 1),
+            )(residuals, use)
         return terms.sum()
-    white_vs, log_dets = _multivariate_innovations(residuals, times_s, white_sd, corr_sd, tau_s, use, channel_corr)
+    if event_schedule is not None:
+        ev_t, ev_rows, ev_valid = event_schedule
+        cols = jnp.arange(residuals.shape[1])[None, :]
+        r_ev = residuals[ev_rows, cols]
+        m_ev = ev_valid & use[ev_rows, cols]
+        white_vs, log_dets = _multivariate_innovations(r_ev, ev_t, white_sd, corr_sd, tau_s, m_ev, channel_corr)
+    else:
+        white_vs, log_dets = _multivariate_innovations(residuals, times_j, white_sd, corr_sd, tau_s, use, channel_corr)
     n_obs = jnp.sum(use)
     return -0.5 * (jnp.sum(white_vs**2) + jnp.sum(log_dets) + n_obs * jnp.log(2.0 * jnp.pi))
 
@@ -653,6 +710,12 @@ class BayesV2Model:
         self.white_sd = float(white_sd)
         self.corr_sd = float(corr_sd)
         self.tau_s = float(tau_s)
+        if not (math.isfinite(self.white_sd) and math.isfinite(self.corr_sd) and math.isfinite(self.tau_s)):
+            raise ValueError("white_sd, corr_sd, and tau_s must be finite")
+        if self.white_sd < 0.0 or self.corr_sd < 0.0 or (self.white_sd + self.corr_sd) <= 0.0:
+            raise ValueError("white_sd and corr_sd must be nonnegative with white_sd + corr_sd > 0")
+        if self.tau_s <= 0.0:
+            raise ValueError("tau_s must be strictly positive")
         self.rtol = float(rtol)
         self.knots_k = tuple(map(float, knots_k))
         self.fit_eta = bool(fit_eta)
@@ -681,8 +744,20 @@ class BayesV2Model:
         if self.eta_min < 0.0:
             raise ValueError("eta_min must be nonnegative")
         self.obs_times_s = None if obs_times_s is None else np.asarray(obs_times_s, dtype=float)
-        if self.obs_times_s is not None and self.obs_times_s.shape != (len(self.times_s), len(self.sensor_nodes)):
-            raise ValueError("obs_times_s must have shape (len(times_s), len(sensor_nodes))")
+        if self.obs_times_s is not None:
+            if self.obs_times_s.shape != (len(self.times_s), len(self.sensor_nodes)):
+                raise ValueError("obs_times_s must have shape (len(times_s), len(sensor_nodes))")
+            if not np.all(np.isfinite(self.obs_times_s)):
+                raise ValueError("obs_times_s must contain only finite timestamps")
+            self._obs_event_schedule = _build_obs_event_schedule(self.obs_times_s)
+            self._obs_event_schedule_j = (
+                jnp.asarray(self._obs_event_schedule[0], dtype=jnp.float64),
+                jnp.asarray(self._obs_event_schedule[1], dtype=jnp.int32),
+                jnp.asarray(self._obs_event_schedule[2], dtype=bool),
+            )
+        else:
+            self._obs_event_schedule = None
+            self._obs_event_schedule_j = None
 
         k = len(self.knots_k)
         n = len(self.sensor_nodes)
@@ -855,7 +930,7 @@ class BayesV2Model:
             intercept = _softplus_floor(base_3[2] + offsets_3[2], _T_EXT_MIN, 0.05)
             # Exact right-held interval power (clamped via held ONLY -> ~1e-8 uW conservation!)
             j_p = _segment(grid_j, jnp.minimum(t, held))
-            p_base = jnp.maximum(f_j[j_p, 3], 0.0)
+            p_base = f_j[j_p, 3]
             power = p_base * power_scale
 
             temp = decode(state[:4], alpha, prefix, lo, hi)
@@ -1033,8 +1108,16 @@ class BayesV2Model:
             safe_pred = jnp.where(jnp.isfinite(pred), pred, 0.0)
             residual = jnp.where(use & jnp.isfinite(observations), observations, 0.0) - safe_pred
             sw, sc, tau = self.noise_params(theta)
+            ll_times = jnp.asarray(self.obs_times_s) if self.obs_times_s is not None else jnp.asarray(self.times_s)
             return correlated_ar1_loglik_jax(
-                residual, jnp.asarray(self.times_s), sw, sc, tau, use, self.channel_corr
+                residual,
+                ll_times,
+                sw,
+                sc,
+                tau,
+                use,
+                self.channel_corr,
+                event_schedule=self._obs_event_schedule_j,
             )
 
         return jax.lax.cond(valid, eval_ll, lambda _: jnp.asarray(-jnp.inf, dtype=jnp.float64), None)
@@ -1047,20 +1130,34 @@ class BayesV2Model:
         """Forward-mode JVP of whitened innovations wrt z + exact analytical Fisher row for ln_eta."""
         theta = self.theta(z)
         sw, sc, tau = self.noise_params(theta)
-        times_j = jnp.asarray(self.times_s)
+        times_j = jnp.asarray(self.obs_times_s) if self.obs_times_s is not None else jnp.asarray(self.times_s)
         use = jnp.asarray(mask, dtype=bool)
         corr = self.channel_corr
+        ev_sched_j = self._obs_event_schedule_j
 
         def transformed(val):
             th = self.theta(val)
             preds = self._predict(self._simulate_jvp(th), th)
             if corr > 0.0 and preds.shape[1] > 1:
-                white_vs, _ = _multivariate_innovations(preds, times_j, sw, sc, tau, use, corr)
+                if ev_sched_j is not None:
+                    ev_t, ev_rows, ev_valid = ev_sched_j
+                    cols = jnp.arange(preds.shape[1])[None, :]
+                    white_vs, _ = _multivariate_innovations(
+                        preds[ev_rows, cols], ev_t, sw, sc, tau, ev_valid & use[ev_rows, cols], corr
+                    )
+                else:
+                    white_vs, _ = _multivariate_innovations(preds, times_j, sw, sc, tau, use, corr)
                 return white_vs.ravel()
-            innovs = jax.vmap(
-                lambda x, m: _innovations(x, times_j, sw, sc, tau, m)[0],
-                in_axes=(1, 1),
-            )(preds, use)
+            if times_j.ndim == 2:
+                innovs = jax.vmap(
+                    lambda x, t, m: _innovations(x, t, sw, sc, tau, m)[0],
+                    in_axes=(1, 1, 1),
+                )(preds, times_j, use)
+            else:
+                innovs = jax.vmap(
+                    lambda x, m: _innovations(x, times_j, sw, sc, tau, m)[0],
+                    in_axes=(1, 1),
+                )(preds, use)
             return innovs.ravel()
 
         jac = jax.lax.map(
@@ -1139,7 +1236,17 @@ def verify_gradient_ad_vs_fd(
         pred = model._predict(run, th)
         sw, sc, tau = model.noise_params(th)
         resid = jnp.where(mask_j & jnp.isfinite(obs_j), obs_j - pred, 0.0)
-        ll = correlated_ar1_loglik_jax(resid, jnp.asarray(model.times_s), sw, sc, tau, mask_j, model.channel_corr)
+        ll_times = jnp.asarray(model.obs_times_s) if model.obs_times_s is not None else jnp.asarray(model.times_s)
+        ll = correlated_ar1_loglik_jax(
+            resid,
+            ll_times,
+            sw,
+            sc,
+            tau,
+            mask_j,
+            model.channel_corr,
+            event_schedule=model._obs_event_schedule_j,
+        )
         return ll - 0.5 * jnp.sum(x**2)
 
     val, grad_ad = vg(jnp.asarray(z_arr))
@@ -1254,22 +1361,24 @@ def fit_map_laplace_v2(
         z_np: np.ndarray, grad_at_z: np.ndarray | None = None, h_step: float = 1e-4, central: bool = True
     ) -> np.ndarray:
         d = z_np.size
-        eye = np.eye(d, dtype=float) * h_step
-        if central or grad_at_z is None:
-            z_pm = jnp.asarray(np.vstack((z_np[None, :] + eye, z_np[None, :] - eye)), dtype=jnp.float64)
-            v_pm, g_pm = _vg_batch(z_pm)
-            v_pm_np, g_pm_np = np.asarray(v_pm, dtype=float), np.asarray(g_pm, dtype=float)
-            if not (np.all(np.isfinite(v_pm_np)) and np.all(np.isfinite(g_pm_np))):
-                return np.full((d, d), np.nan, dtype=float)
-            h_mat = (g_pm_np[:d] - g_pm_np[d:]) / (2.0 * h_step)
-        else:
-            z_p = jnp.asarray(z_np[None, :] + eye, dtype=jnp.float64)
-            v_p, g_p = _vg_batch(z_p)
-            v_p_np, g_p_np = np.asarray(v_p, dtype=float), np.asarray(g_p, dtype=float)
-            if not (np.all(np.isfinite(v_p_np)) and np.all(np.isfinite(g_p_np))):
-                return np.full((d, d), np.nan, dtype=float)
-            h_mat = (g_p_np - grad_at_z[None, :]) / h_step
-        return 0.5 * (h_mat + h_mat.T)
+        for hs in (h_step, h_step * 0.1, h_step * 0.01):
+            eye = np.eye(d, dtype=float) * hs
+            if central or grad_at_z is None:
+                z_pm = jnp.asarray(np.vstack((z_np[None, :] + eye, z_np[None, :] - eye)), dtype=jnp.float64)
+                v_pm, g_pm = _vg_batch(z_pm)
+                v_pm_np, g_pm_np = np.asarray(v_pm, dtype=float), np.asarray(g_pm, dtype=float)
+                if not (np.all(np.isfinite(v_pm_np)) and np.all(np.isfinite(g_pm_np))):
+                    continue
+                h_mat = (g_pm_np[:d] - g_pm_np[d:]) / (2.0 * hs)
+            else:
+                z_p = jnp.asarray(z_np[None, :] + eye, dtype=jnp.float64)
+                v_p, g_p = _vg_batch(z_p)
+                v_p_np, g_p_np = np.asarray(v_p, dtype=float), np.asarray(g_p, dtype=float)
+                if not (np.all(np.isfinite(v_p_np)) and np.all(np.isfinite(g_p_np))):
+                    continue
+                h_mat = (g_p_np - grad_at_z[None, :]) / hs
+            return 0.5 * (h_mat + h_mat.T)
+        return np.full((d, d), np.nan, dtype=float)
 
     @jax.jit
     def gn_mat(z):
@@ -1405,8 +1514,8 @@ def fit_map_laplace_v2(
 
     cov, chol, cond_h, min_eig, jitter_used = _scale_invariant_spd_inverse(h_mat, prior_power=p_pow)
     newton_dec = float(math.sqrt(max(0.0, float(grad_best @ (cov @ grad_best)))))
-    # Require strictly positive definite Hessian before accepting newton_dec convergence (rejects saddle points!)
-    converged = bool(gnorm_best <= tolerance or (min_eig > 0.0 and newton_dec <= newton_dec_tol))
+    # Strictly require positive definite Hessian (min_eig > 0) on BOTH branches so saddle points are NEVER accepted!
+    converged = bool(min_eig > 0.0 and (gnorm_best <= tolerance or newton_dec <= newton_dec_tol))
     return MapLaplaceV2(
         position=z_best,
         covariance=cov,
@@ -1424,9 +1533,22 @@ def fit_map_laplace_v2(
     )
 
 
+def vehtari_khat_threshold(draws: int) -> float:
+    """Vehtari et al. (2024) sample-size-aware Pareto-k threshold min(0.7, 1 - 1/log10(S))."""
+    if draws <= 10:
+        return 0.0
+    return float(min(0.7, 1.0 - 1.0 / math.log10(float(draws))))
+
+
 def _psis_khat(log_weights: np.ndarray) -> tuple[np.ndarray, float]:
-    """Vehtari et al. (2024) PSIS with Zhang & Stephens (2009) empirical-Bayes GPD tail fit."""
+    """Vehtari et al. (2024) PSIS with Zhang & Stephens (2009) empirical-Bayes GPD tail fit.
+
+    Explicitly allows ``-inf`` (zero-density infeasible draws) alongside finite log-weights,
+    and fails closed on ``NaN`` or ``+inf``.
+    """
     lw = np.asarray(log_weights, dtype=float)
+    if np.any(np.isnan(lw)) or np.any(np.isposinf(lw)):
+        raise ValueError("log_weights must not contain NaN or +inf (only finite values or -inf)")
     finite = np.isfinite(lw)
     n = int(np.sum(finite))
     if n == 0:
@@ -1509,24 +1631,44 @@ def weighted_quantiles(values: np.ndarray, weights: np.ndarray, qs: tuple[float,
         col_v = v2[:, col]
         if not np.all(np.isfinite(col_v)):
             raise ValueError("positive-weight entries in weighted_quantiles must be finite")
-        order = np.argsort(col_v)
-        cw = np.cumsum(w_pos[order])
-        # Midpoint CDF centers avoid systematic downward quantile bias for discrete weights
-        cw_mid = cw - 0.5 * w_pos[order]
-        out[:, col] = np.interp(qs, cw_mid, col_v[order])
+        # Aggregate identical values first for strict permutation invariance, then
+        # evaluate the weighted empirical inverse CDF (Hyndman-Fan type 2, averaging
+        # left/right quantiles at exact CDF jumps) so dominant point masses are never
+        # smeared across gaps to adjacent values.
+        uniq_v, inv = np.unique(col_v, return_inverse=True)
+        uniq_w = np.bincount(inv, weights=w_pos)
+        cw = np.cumsum(uniq_w)
+        cw[-1] = 1.0
+        n_u = len(uniq_v)
+        q_arr = np.clip(np.asarray(qs, dtype=float), 0.0, 1.0)
+        idx_l = np.clip(np.searchsorted(cw, q_arr - 1e-12, side="left"), 0, n_u - 1)
+        idx_r = np.clip(np.searchsorted(cw, q_arr + 1e-12, side="left"), 0, n_u - 1)
+        q_vals = 0.5 * (uniq_v[idx_l] + uniq_v[idx_r])
+        q_vals = np.where(q_arr <= 0.0, uniq_v[0], np.where(q_arr >= 1.0, uniq_v[-1], q_vals))
+        out[:, col] = q_vals
     return out[:, 0] if is_1d else out
 
 
 def systematic_resample(samples: np.ndarray, weights: np.ndarray, n_out: int, rng: np.random.Generator) -> np.ndarray:
     """Low-variance systematic resampling (replaces noisy multinomial rng.choice)."""
+    if n_out <= 0:
+        raise ValueError("n_out must be positive")
+    samp = np.asarray(samples)
     w = np.asarray(weights, dtype=float)
-    w = w / np.sum(w)
+    if w.ndim != 1 or len(w) == 0 or len(w) != len(samp):
+        raise ValueError("weights must be a nonempty 1D array matching samples length")
+    if not np.all(np.isfinite(w)) or np.any(w < 0.0):
+        raise ValueError("weights must be finite and nonnegative")
+    w_sum = float(np.sum(w))
+    if w_sum <= 0.0 or not np.isfinite(w_sum):
+        raise ValueError("weights must have positive finite sum")
+    w = w / w_sum
     cdf = np.cumsum(w)
     cdf[-1] = 1.0
     u0 = rng.uniform(0.0, 1.0 / n_out)
     u = u0 + np.arange(n_out, dtype=float) / n_out
     idx = np.searchsorted(cdf, u)
-    return np.asarray(samples)[np.clip(idx, 0, len(samples) - 1)]
+    return samp[np.clip(idx, 0, len(samp) - 1)]
 
 
 def laplace_student_t_is(
@@ -1595,6 +1737,7 @@ def laplace_student_t_is(
 
     # Fail-closed IS validity gate (Vehtari et al. 2024): refuse collapsed or unconverged IS!
     ess_req = float(min(200.0, 0.25 * draws)) if min_ess is None else float(min_ess)
+    vehtari_lim = vehtari_khat_threshold(draws)
     invalid_reasons: list[str] = []
     if not fit.converged:
         invalid_reasons.append(f"map_not_converged(nd={fit.newton_decrement:.4g})")
@@ -1613,6 +1756,9 @@ def laplace_student_t_is(
         "valid_draws": int(np.sum(np.isfinite(log_p))),
         "ess": ess,
         "pareto_k": khat,
+        "khat_limit_used": khat_limit,
+        "vehtari_khat_limit": round(vehtari_lim, 4),
+        "passes_vehtari_sample_khat_limit": bool(np.isfinite(khat) and khat <= vehtari_lim),
         "df": df,
         "is_valid": is_valid,
         "invalid_reasons": invalid_reasons,
@@ -1620,11 +1766,23 @@ def laplace_student_t_is(
 
 
 def _split_rank_diagnostics(samples: np.ndarray):
-    """Vehtari et al. (2021) rank-normalized split-Rhat, bulk-ESS, and true quantile tail-ESS."""
+    """Vehtari et al. (2021) rank-normalized split-Rhat, bulk-ESS, and true quantile tail-ESS.
+
+    Returns ``NaN`` (never fake Rhat=1, ESS=M*N) for any coordinate containing non-finite
+    draws or zero within-chain / total variance.
+    """
     _chains, draws, dim = samples.shape
     half = draws // 2
     split = np.concatenate((samples[:, :half], samples[:, half : 2 * half]), axis=0)
     m, n = split.shape[:2]
+
+    flat_raw = split.reshape(m * n, dim)
+    coord_finite = np.all(np.isfinite(flat_raw), axis=0)
+    coord_nonconst = np.zeros(dim, dtype=bool)
+    for j in range(dim):
+        if coord_finite[j] and float(np.ptp(flat_raw[:, j])) > 0.0:
+            coord_nonconst[j] = True
+    valid_coord = coord_finite & coord_nonconst
 
     def rhat_and_ess(arr):
         mean_c = arr.mean(axis=1)
@@ -1632,16 +1790,16 @@ def _split_rank_diagnostics(samples: np.ndarray):
         w = var_c.mean(axis=0)
         b = n * mean_c.var(axis=0, ddof=1)
         var_hat = ((n - 1) / n) * w + b / n
-        rhat = np.sqrt(np.divide(var_hat, w, out=np.ones(dim), where=w > 0))
+        rhat = np.sqrt(np.divide(var_hat, w, out=np.full(dim, np.nan), where=(w > 0.0) & np.isfinite(w)))
         # Geyer initial monotone positive sequence ESS with ddof-consistent autocovariance
         centered = arr - mean_c[:, None, :]
         fft_len = 1 << (2 * n - 1).bit_length()
         spec = np.fft.rfft(centered, n=fft_len, axis=1)
         acov = np.fft.irfft(spec * np.conj(spec), n=fft_len, axis=1)[:, :n, :] / max(n - 1, 1)
         mean_acov = acov.mean(axis=0)
-        ess = np.full(dim, float(m * n))
+        ess = np.full(dim, np.nan, dtype=float)
         for j in range(dim):
-            if var_hat[j] <= 0:
+            if not (np.isfinite(w[j]) and w[j] > 0.0 and np.isfinite(var_hat[j]) and var_hat[j] > 0.0):
                 continue
             rho = 1.0 - (w[j] - mean_acov[:, j]) / var_hat[j]
             rho[0] = 1.0
@@ -1657,13 +1815,14 @@ def _split_rank_diagnostics(samples: np.ndarray):
             ess[j] = min(float(m * n), float(m * n / max(tau, 1.0)))
         return rhat, ess
 
-    flat = split.reshape(m * n, dim)
+    safe_split = np.where(np.isfinite(split), split, 0.0)
+    flat = safe_split.reshape(m * n, dim)
     ranks = rankdata(flat, method="average", axis=0)
     z_rank = norm.ppf((ranks - 0.375) / (m * n + 0.25)).reshape(m, n, dim)
     r_bulk, ess_bulk = rhat_and_ess(z_rank)
 
     # Folded rank-normal gives tail-Rhat (Vehtari et al. 2021)
-    folded = np.abs(split - np.median(flat, axis=0))
+    folded = np.abs(safe_split - np.median(flat, axis=0))
     flat_f = folded.reshape(m * n, dim)
     ranks_f = rankdata(flat_f, method="average", axis=0)
     z_fold = norm.ppf((ranks_f - 0.375) / (m * n + 0.25)).reshape(m, n, dim)
@@ -1672,10 +1831,14 @@ def _split_rank_diagnostics(samples: np.ndarray):
     # True tail-ESS = min(ESS(I[x <= q05]), ESS(I[x <= q95])) (Vehtari et al. 2021 Eq. 11)
     q05 = np.quantile(flat, 0.05, axis=0)
     q95 = np.quantile(flat, 0.95, axis=0)
-    _, ess_q05 = rhat_and_ess((split <= q05[None, None, :]).astype(float))
-    _, ess_q95 = rhat_and_ess((split <= q95[None, None, :]).astype(float))
+    _, ess_q05 = rhat_and_ess((safe_split <= q05[None, None, :]).astype(float))
+    _, ess_q95 = rhat_and_ess((safe_split <= q95[None, None, :]).astype(float))
     ess_tail = np.minimum(ess_q05, ess_q95)
-    return np.maximum(r_bulk, r_tail), ess_bulk, ess_tail
+
+    rhat_out = np.where(valid_coord, np.maximum(r_bulk, r_tail), np.nan)
+    ess_bulk_out = np.where(valid_coord, ess_bulk, np.nan)
+    ess_tail_out = np.where(valid_coord, ess_tail, np.nan)
+    return rhat_out, ess_bulk_out, ess_tail_out
 
 
 def sample_preconditioned_nuts(
@@ -1776,18 +1939,24 @@ def sample_preconditioned_nuts(
     )
     max_steps_bound = (1 << max_depth) - 1
     treedepth_sat_frac = float(np.mean(stp_arr >= max_steps_bound))
+    invalid_diag = [
+        model.parameter_names[j]
+        for j in range(model.dimension)
+        if not (np.isfinite(rhat[j]) and np.isfinite(ess_bulk[j]) and np.isfinite(ess_tail[j]))
+    ]
     return {
         "samples": z_arr,
         "samples_flat": z_arr.reshape(-1, model.dimension),
         "rhat": rhat,
-        "max_rhat": float(np.nanmax(rhat)),
-        "min_ess_bulk": float(np.nanmin(ess_bulk)),
-        "min_ess_tail": float(np.nanmin(ess_tail)),
+        "max_rhat": float(np.max(rhat)),
+        "min_ess_bulk": float(np.min(ess_bulk)),
+        "min_ess_tail": float(np.min(ess_tail)),
         "ess_bulk": ess_bulk,
         "ess_tail": ess_tail,
+        "diagnostic_invalid_coords": invalid_diag,
         "divergences": int(np.sum(div_arr)),
         "ebfmi": ebfmi,
-        "min_ebfmi": float(np.nanmin(ebfmi)),
+        "min_ebfmi": float(np.min(ebfmi)),
         "mean_accept": float(np.mean(acc_arr)),
         "mean_leapfrog_steps": float(np.mean(stp_arr)),
         "treedepth_saturated_frac": treedepth_sat_frac,
@@ -1883,14 +2052,16 @@ def _simulate_ar1_obs(
     *,
     pred: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Draw synthetic observation y ~ p(y | z) using exact continuous-time correlated OU + white noise."""
+    """Draw synthetic observation y ~ p(y | z) using exact continuous-time correlated OU + white noise.
+
+    Uses the exact same physical event schedule as ``model.log_likelihood`` when
+    ``model.obs_times_s`` is present so generator, likelihood, and PPC share one time convention.
+    """
     theta = np.asarray(model.theta(jnp.asarray(z)), dtype=float)
     if pred is None:
         pred = np.asarray(model.predict(jnp.asarray(z)), dtype=float)
     sw, sc, tau = map(float, model.noise_params(jnp.asarray(theta)))
     n_t, n_s = pred.shape
-    dt = np.diff(model.times_s)
-    phi = np.exp(-dt / tau)
     if model.channel_corr > 0.0 and n_s > 1:
         rho = model.channel_corr
         sigma_ch = (1.0 - rho) * np.eye(n_s) + rho * np.ones((n_s, n_s))
@@ -1898,6 +2069,28 @@ def _simulate_ar1_obs(
     else:
         l_ch = np.eye(n_s)
 
+    if model._obs_event_schedule is not None:
+        ev_t, ev_rows, ev_valid = model._obs_event_schedule
+        n_e = len(ev_t)
+        dt = np.maximum(np.diff(ev_t), 0.0)
+        phi = np.exp(-dt / tau)
+        corr_ev = np.zeros((n_e, n_s), dtype=float)
+        if sc > 0:
+            corr_ev[0] = (sc * rng.normal(0.0, 1.0, n_s)) @ l_ch.T
+            for i in range(1, n_e):
+                sd_step = sc * math.sqrt(max(1.0 - phi[i - 1] ** 2, 0.0))
+                corr_ev[i] = phi[i - 1] * corr_ev[i - 1] + (sd_step * rng.normal(0.0, 1.0, n_s)) @ l_ch.T
+        white_ev = (sw * rng.normal(0.0, 1.0, size=(n_e, n_s))) @ l_ch.T if sw > 0 else np.zeros((n_e, n_s))
+        noise = np.zeros((n_t, n_s), dtype=float)
+        for e_idx in range(n_e):
+            for c_idx in range(n_s):
+                if ev_valid[e_idx, c_idx]:
+                    noise[ev_rows[e_idx, c_idx], c_idx] = corr_ev[e_idx, c_idx] + white_ev[e_idx, c_idx]
+        obs = pred + noise
+        return np.where(mask, obs, np.nan)
+
+    dt = np.diff(model.times_s)
+    phi = np.exp(-dt / tau)
     corr = np.zeros((n_t, n_s), dtype=float)
     if sc > 0:
         corr[0] = (sc * rng.normal(0.0, 1.0, n_s)) @ l_ch.T
@@ -1921,7 +2114,7 @@ def residual_and_ppc_diagnostics(
     ppc_draws: int = 32,
     seed: int = 0,
 ) -> dict:
-    """Standardized residual, cross-channel correlation, eta=1 check, step-front vs quiet RMSE, and y_rep PPC."""
+    """Standardized residual, pairwise cross-channel correlation, eta=1 check, front/quiet RMSE, and y_rep PPC."""
     z_arr = np.asarray(z_draws, dtype=float)
     if weights is not None:
         w = np.asarray(weights, dtype=float)
@@ -1935,17 +2128,20 @@ def residual_and_ppc_diagnostics(
     pred_med = np.asarray(model.predict(jnp.asarray(z_med)), dtype=float)
     obs = np.asarray(observations, dtype=float)
     use = np.asarray(mask, dtype=bool)
+    if use.any() and not np.all(np.isfinite(obs[use])):
+        raise ValueError("observations must be finite at all mask=True entries")
     sw, sc, tau = map(float, model.noise_params(jnp.asarray(theta_med)))
     resid = np.where(use, obs - pred_med, 0.0)
 
-    # Exact Kalman whitened innovations per sensor (both at fitted eta and at fixed eta=1 to defeat tautology!)
+    # Exact Kalman whitened innovations per sensor using physical obs_times_s when available
     std_innovs = []
     std_innovs_eta1 = []
     acfs = []
     for col in range(obs.shape[1]):
+        t_col = model.obs_times_s[:, col] if model.obs_times_s is not None else model.times_s
         si, _ = _innovations(
             jnp.asarray(resid[:, col]),
-            jnp.asarray(model.times_s),
+            jnp.asarray(t_col),
             sw,
             sc,
             tau,
@@ -1953,7 +2149,7 @@ def residual_and_ppc_diagnostics(
         )
         si1, _ = _innovations(
             jnp.asarray(resid[:, col]),
-            jnp.asarray(model.times_s),
+            jnp.asarray(t_col),
             model.white_sd,
             model.corr_sd,
             model.tau_s,
@@ -1970,21 +2166,29 @@ def residual_and_ppc_diagnostics(
                 c_acf.append(float((x[:-lag] @ x[lag:]) / denom) if denom > 0 else 0.0)
         acfs.append(c_acf)
 
-    # Empirical cross-channel residual correlation matrix (detects unmodeled common-mode / EIV!)
-    both_all = use.all(axis=1)
-    if obs.shape[1] > 1 and int(np.sum(both_all)) >= 3:
-        r_mat = resid[both_all]
-        r_centered = r_mat - r_mat.mean(axis=0, keepdims=True)
-        norms = np.linalg.norm(r_centered, axis=0)
-        if np.all(norms > 0):
-            corr_mat = (r_centered.T @ r_centered) / np.outer(norms, norms)
-            max_offdiag_corr = float(np.max(np.abs(corr_mat - np.eye(obs.shape[1]))))
-        else:
-            corr_mat = np.eye(obs.shape[1])
-            max_offdiag_corr = 0.0
-    else:
-        corr_mat = np.eye(obs.shape[1])
-        max_offdiag_corr = 0.0
+    # Pairwise empirical cross-channel residual correlation matrix (never hides pair correlation when a 3rd channel is missing!)
+    n_ch = obs.shape[1]
+    corr_mat = np.full((n_ch, n_ch), np.nan, dtype=float)
+    pair_counts = np.zeros((n_ch, n_ch), dtype=int)
+    offdiag_abs: list[float] = []
+    for a_c in range(n_ch):
+        cnt_a = int(np.sum(use[:, a_c]))
+        pair_counts[a_c, a_c] = cnt_a
+        if cnt_a >= 2:
+            corr_mat[a_c, a_c] = 1.0
+        for b_c in range(a_c + 1, n_ch):
+            pair_mask = use[:, a_c] & use[:, b_c]
+            cnt_ab = int(np.sum(pair_mask))
+            pair_counts[a_c, b_c] = pair_counts[b_c, a_c] = cnt_ab
+            if cnt_ab >= 3:
+                ra = resid[pair_mask, a_c] - float(np.mean(resid[pair_mask, a_c]))
+                rb = resid[pair_mask, b_c] - float(np.mean(resid[pair_mask, b_c]))
+                na, nb = float(np.linalg.norm(ra)), float(np.linalg.norm(rb))
+                if na > 0.0 and nb > 0.0:
+                    c_ab = float((ra @ rb) / (na * nb))
+                    corr_mat[a_c, b_c] = corr_mat[b_c, a_c] = c_ab
+                    offdiag_abs.append(abs(c_ab))
+    max_offdiag_corr = float(max(offdiag_abs)) if offdiag_abs else (0.0 if n_ch <= 1 else float("nan"))
 
     # Separate REAL power-step fronts (> max(20 mW, 2%)) from quiet regions, excluding masked zeros!
     dp = np.abs(np.diff(model.forcing[:, 3]))
@@ -2016,9 +2220,12 @@ def residual_and_ppc_diagnostics(
             if not np.all(np.isfinite(pred_s[use])):
                 continue
             y_rep = _simulate_ar1_obs(model, z_s, use, rng, pred=pred_s)
+            if not np.all(np.isfinite(y_rep[use])):
+                continue
             rep_rmse_s = float(np.sqrt(np.mean((y_rep[use] - pred_s[use]) ** 2)))
             obs_rmse_s = float(np.sqrt(np.mean((obs[use] - pred_s[use]) ** 2)))
-            exceeds.append(rep_rmse_s >= obs_rmse_s)
+            if math.isfinite(rep_rmse_s) and math.isfinite(obs_rmse_s):
+                exceeds.append(rep_rmse_s >= obs_rmse_s)
         if exceeds:
             ppc_rmse_p = float(np.mean(exceeds))
 
@@ -2033,6 +2240,7 @@ def residual_and_ppc_diagnostics(
         "whitened_acf_by_sensor": acfs,
         "max_abs_acf_lag1": float(max((abs(a[0]) for a in acfs if a), default=0.0)),
         "residual_channel_corr": corr_mat.tolist(),
+        "residual_channel_pair_counts": pair_counts.tolist(),
         "max_offdiag_channel_corr": max_offdiag_corr,
         "ppc_rmse_p_value": ppc_rmse_p,
         "eta_posterior": eta_summary,
@@ -2097,9 +2305,11 @@ def posterior_sbc(
 
     ranks_param = []
     ranks_ll = []
-    cov90_comb = []
-    widths90_comb = []
+    cov90_comb_by_rep: list[list[bool]] = []
+    widths90_comb_by_rep: list[list[float]] = []
     khats = []
+    replicate_status: list[dict] = []
+    valid_rep_mask: list[bool] = []
     valid_is_reps = 0
     converged = 0
 
@@ -2127,8 +2337,18 @@ def posterior_sbc(
             seed=seed + 1000 + rep,
             extra_observations=extra_obs,
         )
-        if is_res["is_valid"]:
+        rep_valid = bool(is_res["is_valid"])
+        if rep_valid:
             valid_is_reps += 1
+        valid_rep_mask.append(rep_valid)
+        replicate_status.append({
+            "rep": rep,
+            "map_converged": bool(fit.converged),
+            "is_valid": rep_valid,
+            "invalid_reasons": list(is_res["invalid_reasons"]),
+            "pareto_k": float(is_res["pareto_k"]),
+            "ess": float(is_res["ess"]),
+        })
         khats.append(is_res["pareto_k"])
         w = is_res["weights"]
         r_vec = np.array([float(np.sum(w[is_res["samples"][:, d] < z_star[d]])) for d in range(model.dimension)])
@@ -2137,9 +2357,13 @@ def posterior_sbc(
         t_star = np.asarray(model.targets(jnp.asarray(z_star)), dtype=float)[:, 1]
         t_post = evaluate_targets_batch(model, is_res["samples"])[:, :, 1]
         qs = weighted_quantiles(t_post, w, (0.05, 0.95))
+        rep_cov = []
+        rep_w90 = []
         for m in range(t_star.size):
-            cov90_comb.append(float(qs[0, m]) <= t_star[m] <= float(qs[1, m]))
-            widths90_comb.append(float(qs[1, m] - qs[0, m]))
+            rep_cov.append(float(qs[0, m]) <= t_star[m] <= float(qs[1, m]))
+            rep_w90.append(float(qs[1, m] - qs[0, m]))
+        cov90_comb_by_rep.append(rep_cov)
+        widths90_comb_by_rep.append(rep_w90)
 
         # Modrak et al. (2023) joint log-likelihood test quantity
         obs_j = jnp.asarray(y_star, dtype=jnp.float64)
@@ -2149,15 +2373,61 @@ def posterior_sbc(
 
     ranks_param_arr = np.asarray(ranks_param, dtype=float)
     ranks_ll_arr = np.asarray(ranks_ll, dtype=float)
+    cov90_comb = [c for row in cov90_comb_by_rep for c in row]
+    widths90_comb = [wv for row in widths90_comb_by_rep for wv in row]
     param_cov90 = np.mean((ranks_param_arr >= 0.05) & (ranks_param_arr <= 0.95), axis=0)
+
+    # Separate valid-only aggregation (strictly IS-valid replicates, never conflated with unconditional denominator)
+    valid_idx = [i for i, ok in enumerate(valid_rep_mask) if ok]
+    if valid_idx:
+        rp_val = ranks_param_arr[valid_idx]
+        rl_val = ranks_ll_arr[valid_idx]
+        cov_val = [c for i in valid_idx for c in cov90_comb_by_rep[i]]
+        w90_val = [wv for i in valid_idx for wv in widths90_comb_by_rep[i]]
+        pcov_val = np.mean((rp_val >= 0.05) & (rp_val <= 0.95), axis=0)
+        valid_only = {
+            "n_valid_reps": len(valid_idx),
+            "n_total_reps": n_reps,
+            "valid_fraction": float(len(valid_idx) / n_reps),
+            "comb_cov90": float(np.mean(cov_val)),
+            "comb_hits": int(sum(cov_val)),
+            "comb_total": len(cov_val),
+            "comb_mean_width90_W": float(np.mean(w90_val)),
+            "param_cov90_mean": float(np.mean(pcov_val)),
+            "param_cov90_by_name": {
+                name: float(val) for name, val in zip(model.parameter_names, pcov_val, strict=True)
+            },
+            "ranks_param": rp_val.tolist(),
+            "ranks_loglik": rl_val.tolist(),
+            "loglik_cov90": float(np.mean((rl_val >= 0.05) & (rl_val <= 0.95))),
+        }
+    else:
+        valid_only = {
+            "n_valid_reps": 0,
+            "n_total_reps": n_reps,
+            "valid_fraction": 0.0,
+            "comb_cov90": float("nan"),
+            "comb_hits": 0,
+            "comb_total": 0,
+            "comb_mean_width90_W": float("nan"),
+            "param_cov90_mean": float("nan"),
+            "param_cov90_by_name": {name: float("nan") for name in model.parameter_names},
+            "ranks_param": [],
+            "ranks_loglik": [],
+            "loglik_cov90": float("nan"),
+        }
+
     return {
         "mode": "exact_posterior_sbc_sailynoja2025" if extra_obs is not None else "unconditioned_warning_missing_y_obs",
         "n_reps": n_reps,
         "map_converged_reps": converged,
         "valid_is_reps": valid_is_reps,
+        "replicate_status": replicate_status,
         "median_pareto_k": float(np.nanmedian(khats)),
         "max_pareto_k": float(np.nanmax(khats)),
         "comb_cov90": float(np.mean(cov90_comb)),
+        "comb_hits": int(sum(cov90_comb)),
+        "comb_total": len(cov90_comb),
         "comb_mean_width90_W": float(np.mean(widths90_comb)),
         "param_cov90_mean": float(np.mean(param_cov90)),
         "param_cov90_by_name": {
@@ -2166,6 +2436,7 @@ def posterior_sbc(
         "ranks_param": ranks_param_arr.tolist(),
         "ranks_loglik": ranks_ll_arr.tolist(),
         "loglik_cov90": float(np.mean((ranks_ll_arr >= 0.05) & (ranks_ll_arr <= 0.95))),
+        "valid_only": valid_only,
     }
 
 
@@ -2582,7 +2853,7 @@ def from_journal_and_passport(
     t_u_ex, e_cum_ex, _ = _branch_energy_and_steps(branch_series, a_s, b_s, extra_knots=times)
     e_idx = np.searchsorted(t_u_ex, times)
     e_at_grid = e_cum_ex[np.clip(e_idx, 0, len(e_cum_ex) - 1)]
-    p_intervals = np.maximum(np.diff(e_at_grid) / np.diff(times), 0.0)
+    p_intervals = np.diff(e_at_grid) / np.diff(times)
     power_g = np.r_[p_intervals, p_intervals[-1]]
     pure_cooldown_zero_power = bool(np.max(power_g) < 0.01)
 
@@ -2711,6 +2982,9 @@ def from_journal_and_passport(
         eta_min=eta_min,
         obs_times_s=obs_times_s,
     )
+    has_watt_excitation = bool(np.max(power_g) >= 0.01)
+    n_usable_obs = int(np.sum(mask))
+    has_fixed_thermal_anchors = bool(heater_cp_table is not None or np.any(np.asarray(ss_masses) > 0.0))
     meta = {
         "run_id": journal["run_id"],
         "topology": resolved_topology,
@@ -2725,7 +2999,10 @@ def from_journal_and_passport(
         "t1_fallback_to_t2": t1_fallback_to_t2,
         "allow_default_material_models": allow_default_material_models,
         "pure_cooldown_zero_power": pure_cooldown_zero_power,
-        "scale_identifiable": not pure_cooldown_zero_power,
+        "has_watt_excitation": has_watt_excitation,
+        "n_usable_obs": n_usable_obs,
+        "has_fixed_thermal_anchors": has_fixed_thermal_anchors,
+        "scale_identifiable": bool(has_watt_excitation and n_usable_obs > 0),
         "heater_nonlinear_cp": heater_cp_table is not None,
         "fit_rrr": fit_rrr,
         "interval_s": [a_s, b_s],
