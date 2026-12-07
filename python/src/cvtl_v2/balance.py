@@ -29,6 +29,8 @@ def _windows(windows_s):
     if (windows.ndim != 2 or windows.shape[1] != 2 or len(windows) == 0
             or not np.isfinite(windows).all() or np.any(windows[:, 1] <= windows[:, 0])):
         raise ValueError("provide positive finite [a, b] windows in seconds")
+    if np.any(windows[:, 1] - windows[:, 0] < 1e-12):
+        raise ValueError("window length below 1e-12 s grid resolution")
     return windows
 
 
@@ -43,7 +45,29 @@ def solve_windows(model, parameters, initial_k, times_s, windows_s, **solver_opt
         raise ValueError("invalid time grid")
     if windows.min() < times[0] or windows.max() > times[-1]:
         raise ValueError("windows outside solve interval")
-    run = solve(model, parameters, initial_k, np.union1d(times, windows), **solver_options)
+    merged = np.union1d(times, windows)
+    # Coalesce floating-point near-duplicates within 1e-12 s against the last kept point:
+    # priority: solve endpoints {times[0], times[-1]} > window endpoints > interior grid knots.
+    win_set = set(np.unique(windows.ravel()).tolist())
+    end_set = {float(times[0]), float(times[-1])}
+    if merged.size > 1 and np.any(np.diff(merged) < 1e-12):
+        def _prio(t_val: float) -> int:
+            if t_val in end_set:
+                return 2
+            if t_val in win_set:
+                return 1
+            return 0
+
+        kept = [float(merged[0])]
+        for t_raw in merged[1:]:
+            t_cur = float(t_raw)
+            if t_cur - kept[-1] < 1e-12:
+                if _prio(t_cur) > _prio(kept[-1]):
+                    kept[-1] = t_cur
+            else:
+                kept.append(t_cur)
+        merged = np.asarray(kept, dtype=np.float64)
+    run = solve(model, parameters, initial_k, merged, **solver_options)
     return run, window_balance(model, run, windows)
 
 
@@ -52,7 +76,10 @@ def window_balance(model, run, windows_s):
     windows = _windows(windows_s)
     ends = jnp.asarray(windows)
     i = jnp.clip(jnp.searchsorted(run.times_s, ends), 0, len(run.times_s) - 1)
-    supported = jnp.all(run.times_s[i] == ends, axis=1)
+    i_prev = jnp.maximum(i - 1, 0)
+    use_prev = jnp.abs(run.times_s[i_prev] - ends) < jnp.abs(run.times_s[i] - ends)
+    i = jnp.where(use_prev, i_prev, i)
+    supported = jnp.all(jnp.abs(run.times_s[i] - ends) <= 1e-12, axis=1)
     if not isinstance(supported, jax.core.Tracer) and not bool(jnp.all(supported)):
         raise ValueError("window endpoints must be present in the solve's save times")
     change = run.states_j[i[:, 1]] - run.states_j[i[:, 0]]

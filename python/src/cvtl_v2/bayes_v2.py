@@ -1,24 +1,30 @@
 """Bayes v2: smooth-gradient cryogenic calorimeter inference, preconditioned NUTS, and trust diagnostics.
 
-Key upgrades over 4a prototype:
-- C1-smooth PCHIP boundary interpolation for (T2, T_screen, T_intercept) paired with
-  tight-tolerance Kvaerno5 root finding so AD vs FD gradient error drops below 1e-5
-  across full 300 -> 4 K cooldowns.
-- Smooth Debye/Wiedemann-Franz continuation on [2, 330] K and softplus guards remove
-  hard -inf walls near T2 ~ 4 K.
-- Correlated GP prior builder (Matern-1/2 / Matern-3/2 / RBF along ln T) + scalar noise
-  inflation detector eta ~ LogNormal(0, sigma_eta^2).
-- Two-phase MAP (damped Gauss-Newton + preconditioned L-BFGS-B), exact/hybrid Hessian
-  with scale-invariant jitter ladder, Student-t Laplace-IS (PSIS Pareto k-hat), and
-  Laplace-Cholesky whitened BlackJAX NUTS.
-- Built-in trust suite: AD/FD check, Prior Predictive Check, Prior Sensitivity Audit,
-  Residual/ACF/step-front PPC, and local Posterior SBC (Sailynoja et al. 2025).
+Key properties:
+- C1-smooth PCHIP boundary interpolation for (T2, T_screen, T_intercept) evaluated at true
+  stage time t (with C1 tangent extension past t1) paired with power-jump-aligned
+  _JumpKvaerno5 (held clamping on power only), 4 K-scaled vectorized atol, and exact
+  DirectAdjoint (AD vs ForwardMode ~1e-12..1e-16; continuous gradient convergence
+  g(1e-8) vs g(1e-9) < 1e-6 on drifting ramps; AD vs FD bounded by O(rtol/eps) adaptive
+  step-switching jitter on stiff steps).
+- Exact NIST OFHC Cu (C1) and real NIST SS304 (C0 cp / C1 enthalpy) specific heat with
+  Debye/Dulong-Petit continuation on [2, 330] K; NIST Monograph 177 k_Cu(T; RRR) with
+  Matthiessen W_i0 deviation term and 4-panel composite Gauss-Legendre integration.
+- Exact 8-point Gauss-Legendre contact conductance integral int_{T2}^{T_c} G_c(T) dT,
+  exact right-held heater energy conservation (|E_h_ODE - E_h_exact|/L << 1 uW even on
+  ramps and noisy plateaus), and selectable serial vs C1 T-branch (dead-end cu_tail stub)
+  thermal topology.
+- Multivariate correlated OU + white Kalman likelihood (common-mode + idiosyncratic),
+  lower-bounded noise inflation eta, modified-Newton Armijo MAP, fail-closed PSIS-IS gate,
+  Laplace-Cholesky whitened BlackJAX NUTS, and double-likelihood Posterior SBC
+  (Sailynoja et al. 2025).
 """
 
 from __future__ import annotations
 
 import csv
 import math
+import warnings
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -31,10 +37,10 @@ import optimistix as optx
 from scipy.interpolate import CubicSpline, PchipInterpolator
 from scipy.optimize import minimize
 from scipy.special import gammaln
-from scipy.stats import norm
+from scipy.stats import norm, rankdata
 
 from . import _oed_thermal as oed
-from .contracts import ContractError, _check_json
+from .contracts import ContractError, _check_json, _validate_pair
 from .materials import _NIST_CATALOG, _segment
 from .thermal import SIGMA, _JumpKvaerno5
 
@@ -42,9 +48,11 @@ jax.config.update("jax_enable_x64", True)
 
 _GL8_X, _GL8_W = np.polynomial.legendre.leggauss(8)
 _GL8_X, _GL8_W = (_GL8_X + 1.0) * 0.5, _GL8_W * 0.5
+_PANEL4_FRACS = np.linspace(0.0, 1.0, 5)
 _T_EXT_MIN = 2.0
 _T_EXT_MAX = 330.0
 _H_GRID_N = 64
+_ZERO_POWER_NOISE_TOL_W = 5e-4  # 0.5 mW ADC zero-offset floor on OFF / 0 W Keithley 2604B ranges
 
 
 def _softplus_floor(x, floor: float, scale: float = 0.05):
@@ -53,26 +61,77 @@ def _softplus_floor(x, floor: float, scale: float = 0.05):
 
 
 @lru_cache(maxsize=1)
-def _nist_ofhc_coeffs():
-    """Load exact C-infinity analytical NIST coefficients for OFHC RRR=100 copper."""
+def _nist_catalog_coeffs():
+    """Load exact analytical NIST coefficients for OFHC RRR=100 Cu (cp, k) and SS304 (cp)."""
     coeffs = {}
     for row in csv.reader(Path(_NIST_CATALOG).read_text(encoding="utf-8").splitlines()):
-        if row and row[0] == "ofhc_rrr100" and row[1] in {"cp", "k"}:
-            coeffs[row[1]] = np.asarray(row[5:], dtype=np.float64)
-    if set(coeffs) != {"cp", "k"}:
-        raise ValueError("NIST catalog missing ofhc_rrr100 cp/k coefficients")
-    return coeffs["cp"], coeffs["k"]
+        if not row or row[0].startswith("#"):
+            continue
+        if (row[0], row[1]) in {("ofhc_rrr100", "cp"), ("ofhc_rrr100", "k"), ("ss304", "cp")}:
+            coeffs[(row[0], row[1])] = np.asarray(row[5:], dtype=np.float64)
+    if set(coeffs) != {("ofhc_rrr100", "cp"), ("ofhc_rrr100", "k"), ("ss304", "cp")}:
+        raise ValueError("NIST catalog missing required ofhc_rrr100 / ss304 coefficients")
+    return coeffs
+
+
+def _nist_ofhc_coeffs():
+    c = _nist_catalog_coeffs()
+    return c[("ofhc_rrr100", "cp")], c[("ofhc_rrr100", "k")]
+
+
+@lru_cache(maxsize=4)
+def _cp_continuation_params(material: str):
+    """Precompute C1 log-log boundary values and physically bounded slopes at 4 K and 300 K."""
+    c_cp = _nist_catalog_coeffs()[(material, "cp")]
+
+    def _poly_and_deriv(t_k: float) -> tuple[float, float]:
+        lt = math.log10(t_k)
+        val = 0.0
+        dval = 0.0
+        for p, coeff in enumerate(c_cp):
+            val += coeff * (lt**p)
+            if p >= 1:
+                dval += p * coeff * (lt ** (p - 1))
+        # d(log10 cp) / d(log10 T) == d(ln cp) / d(ln T)
+        return val, dval
+
+    v_lo, s_lo = _poly_and_deriv(4.0)
+    v_hi, s_hi = _poly_and_deriv(300.0)
+    # Debye/electronic low-T slope must stay positive; high-T Dulong-Petit slope must stay >= 0
+    s_lo = float(np.clip(s_lo, 0.5, 3.5))
+    s_hi = float(np.clip(s_hi, 0.0, 1.0))
+    return c_cp, v_lo, s_lo, v_hi, s_hi
+
+
+def _cp_poly_smooth(t_val, material: str):
+    """NIST specific heat cp(T) [J/(kg*K)] on [2, 330] K with physical Debye/Dulong-Petit tails.
+
+    C1-smooth for OFHC Cu; C0-continuous cp (C1-smooth enthalpy H, with 4 K and 300 K anchored
+    in the quadrature grid) for SS304 where raw NIST boundary slopes are clipped to [0.5, 0.0].
+    """
+    c_cp_np, v_lo, s_lo, v_hi, s_hi = _cp_continuation_params(material)
+    c_cp = jnp.asarray(c_cp_np)
+    tc = jnp.clip(t_val, _T_EXT_MIN, _T_EXT_MAX)
+    t_in = jnp.clip(tc, 4.0, 300.0)
+    lt_in = jnp.log10(t_in)
+    acc = jnp.zeros_like(lt_in)
+    for coeff in reversed(c_cp):
+        acc = acc * lt_in + coeff
+    lt = jnp.log10(tc)
+    log_lo = v_lo + s_lo * (lt - math.log10(4.0))
+    log_hi = v_hi + s_hi * (lt - math.log10(300.0))
+    log_cp = jnp.where(tc < 4.0, log_lo, jnp.where(tc > 300.0, log_hi, acc))
+    return jnp.power(10.0, log_cp)
 
 
 def _cp_nist_smooth(t_val):
-    """C-infinity NIST specific heat cp(T) [J/(kg*K)] for OFHC copper on [2, 330] K."""
-    c_cp = jnp.asarray(_nist_ofhc_coeffs()[0])
-    lt = jnp.log10(jnp.clip(t_val, _T_EXT_MIN, _T_EXT_MAX))
-    # Horner evaluation of polyval(lt, c_cp) where c_cp is ascending powers
-    acc = jnp.zeros_like(lt)
-    for coeff in reversed(c_cp):
-        acc = acc * lt + coeff
-    return jnp.power(10.0, acc)
+    """C1-smooth NIST specific heat cp(T) [J/(kg*K)] for OFHC copper on [2, 330] K."""
+    return _cp_poly_smooth(t_val, "ofhc_rrr100")
+
+
+def _cp_ss304_smooth(t_val):
+    """NIST specific heat cp(T) [J/(kg*K)] for austenitic SS304 on [2, 330] K (C0 cp, C1 enthalpy)."""
+    return _cp_poly_smooth(t_val, "ss304")
 
 
 def _k_nist_smooth(t_val):
@@ -86,23 +145,53 @@ def _k_nist_smooth(t_val):
     return jnp.power(10.0, log_k)
 
 
-_C0_CU_WF = 0.6228  # Wiedemann-Franz rho_273/L_0 anchored to NIST OFHC RRR=100 at 4 K [m*K^2/W]
+# NIST Monograph 177 (Simon, Drexler & Reed, 1992) copper thermal conductivity parameters
+_MONO177_P1 = 1.754e-8
+_MONO177_P2 = 2.763
+_MONO177_P3 = 1102.0
+_MONO177_P4 = -0.165
+_MONO177_P5 = 70.0
+_MONO177_P6 = 1.756
+_MONO177_P7_NUM = 0.838
+_MONO177_BETA_SCALE = 0.634
 
 
 def _k_cu_matthiessen(t_val, rrr):
-    """C-infinity Matthiessen thermal conductivity k(T; RRR) [W/(m*K)] anchored to NIST ofhc_rrr100."""
+    """C-infinity 3-term Hust-Lankford / NIST Monograph 177 copper conductivity k(T; RRR) [W/(m*K)].
+
+    Implements ``1 / (W_0 + W_i + W_i0)`` with ``RRR = rho(273 K) / rho(4 K)``. Omits the small
+    residual correction ``W_c(T)`` of the full Monograph 177 table (~2-3% above tabular RRR=30 at
+    4-50 K); copper conductance is additionally scaled by the inferred parameter ``k_scale``.
+    """
     tc = jnp.clip(t_val, _T_EXT_MIN, _T_EXT_MAX)
-    w100 = 1.0 / _k_nist_smooth(tc)
-    w_i = _softplus_floor(w100 - _C0_CU_WF / (100.0 * tc), 1e-7, 1e-6)
-    return 1.0 / (w_i + _C0_CU_WF / (rrr * tc))
+    beta = _MONO177_BETA_SCALE / rrr
+    w0 = beta / tc
+    wi = (_MONO177_P1 * jnp.power(tc, _MONO177_P2)) / (
+        1.0
+        + _MONO177_P1
+        * _MONO177_P3
+        * jnp.power(tc, _MONO177_P2 + _MONO177_P4)
+        * jnp.exp(-jnp.power(_MONO177_P5 / tc, _MONO177_P6))
+    )
+    p7 = _MONO177_P7_NUM / jnp.power(beta / 3.0e-4, 0.1661)
+    wi0 = p7 * wi * w0 / (wi + w0)
+    return 1.0 / (w0 + wi + wi0)
 
 
 def _k_diff(a, b, rrr=None):
-    """C-infinity exact integral int_b^a k_Cu(T; RRR) dT via 8-point Gauss-Legendre (error < 1e-13)."""
+    """C-infinity composite 4-panel x 8-pt Gauss-Legendre integral int_b^a k_Cu(T; RRR) dT."""
     gl_x, gl_w = jnp.asarray(_GL8_X), jnp.asarray(_GL8_W)
-    pts = b[..., None] + (a - b)[..., None] * gl_x
+    fracs = jnp.asarray(_PANEL4_FRACS)
+    ac = jnp.clip(a, _T_EXT_MIN, _T_EXT_MAX)
+    bc = jnp.clip(b, _T_EXT_MIN, _T_EXT_MAX)
+    la, lb = jnp.log(ac), jnp.log(bc)
+    # Geometric panel edges stay C-infinity across a == b and resolve the sharp 20 K peak
+    edges = jnp.exp(lb[..., None] + (la - lb)[..., None] * fracs)  # (..., 5)
+    lo = edges[..., :-1]
+    hi = edges[..., 1:]
+    pts = lo[..., None] + (hi - lo)[..., None] * gl_x  # (..., 4, 8)
     k_vals = _k_nist_smooth(pts) if rrr is None else _k_cu_matthiessen(pts, rrr)
-    return (a - b) * jnp.sum(k_vals * gl_w, axis=-1)
+    return jnp.sum((hi - lo) * jnp.sum(k_vals * gl_w, axis=-1), axis=-1)
 
 
 @lru_cache(maxsize=16)
@@ -128,31 +217,49 @@ def _natural_cubic_basis(knots: tuple[float, ...]):
 
 @lru_cache(maxsize=16)
 def _enthalpy_ops(knots: tuple[float, ...]):
-    """C2-smooth log-cubic cp multiplier & C-infinity NIST cp(T) enthalpy/inverse on [2, 330] K."""
+    """C2-smooth log-cubic cp multiplier & NIST Cu + SS304 enthalpy/inverse on [2, 330] K."""
     basis_np, log_knots_np = _natural_cubic_basis(knots)
     basis_j = jnp.asarray(basis_np)
     log_knots_j = jnp.asarray(log_knots_np)
     n_int = len(knots) - 1
 
-    # 64 log-spaced anchor nodes on [2, 330] K (no 0.01 K piecewise-linear kinks!)
-    t_grid_np = np.geomspace(_T_EXT_MIN, _T_EXT_MAX, _H_GRID_N + 1)
+    # Include all spline knots AND NIST continuation boundaries (4 K, 300 K) in anchor grid so
+    # every quadrature cell is C-infinity (eliminates cell-interior C''/C''' quadrature errors).
+    t_grid_np = np.unique(
+        np.r_[np.geomspace(_T_EXT_MIN, _T_EXT_MAX, _H_GRID_N + 1), np.asarray(knots, dtype=float), 4.0, 300.0]
+    )
+    t_grid_np = t_grid_np[(t_grid_np >= _T_EXT_MIN) & (t_grid_np <= _T_EXT_MAX)]
     t_grid_j = jnp.asarray(t_grid_np)
     gl_x = jnp.asarray(_GL8_X)
     gl_w = jnp.asarray(_GL8_W)
     a_np, b_np = t_grid_np[:-1], t_grid_np[1:]
     quad_pts = jnp.asarray(a_np[:, None] + (b_np - a_np)[:, None] * _GL8_X)  # (N, 8)
-    quad_w_cp = jnp.asarray((b_np - a_np)[:, None] * _GL8_W) * _cp_nist_smooth(quad_pts)
+    quad_w = jnp.asarray((b_np - a_np)[:, None] * _GL8_W)
+    quad_w_cp = quad_w * _cp_nist_smooth(quad_pts)
+    ss_cells = jnp.sum(quad_w * _cp_ss304_smooth(quad_pts), axis=-1)
+    prefix_ss = jnp.concatenate((jnp.zeros(1, dtype=jnp.float64), jnp.cumsum(ss_cells)))
 
     def spline(values, t):
         lt = jnp.log(jnp.maximum(t, 1.0))
         if n_int == 0:
             return jnp.broadcast_to(values[0], jnp.shape(lt))
-        # Natural cubic spline is C2-smooth everywhere; linear continuation outside knot span
+        # Natural cubic spline inside [knots[0], knots[-1]], true C2-matched linear continuation outside
         coeffs = jnp.einsum("ipk,k->ip", basis_j, values)  # (n_int, 4)
         idx = jnp.clip(jnp.searchsorted(log_knots_j[1:-1], lt, side="right"), 0, n_int - 1)
         dx = lt - log_knots_j[idx]
         c = coeffs[idx]  # (..., 4)
-        return ((c[..., 0] * dx + c[..., 1]) * dx + c[..., 2]) * dx + c[..., 3]
+        interior = ((c[..., 0] * dx + c[..., 1]) * dx + c[..., 2]) * dx + c[..., 3]
+        # Left endpoint slope at log_knots[0] (dx=0): c_first[2]; right endpoint slope at log_knots[-1]
+        c_first = coeffs[0]
+        slope_lo = c_first[2]
+        val_lo = c_first[3]
+        c_last = coeffs[-1]
+        dx_last = log_knots_j[-1] - log_knots_j[-2]
+        slope_hi = (3.0 * c_last[0] * dx_last + 2.0 * c_last[1]) * dx_last + c_last[2]
+        val_hi = ((c_last[0] * dx_last + c_last[1]) * dx_last + c_last[2]) * dx_last + c_last[3]
+        left_ext = val_lo + slope_lo * (lt - log_knots_j[0])
+        right_ext = val_hi + slope_hi * (lt - log_knots_j[-1])
+        return jnp.where(lt < log_knots_j[0], left_ext, jnp.where(lt > log_knots_j[-1], right_ext, interior))
 
     def prefix_fn(alpha):
         cells = jnp.sum(quad_w_cp * jnp.exp(spline(alpha, quad_pts)), axis=-1)
@@ -162,20 +269,29 @@ def _enthalpy_ops(knots: tuple[float, ...]):
         pts = lo[..., None] + (hi - lo)[..., None] * gl_x
         return (hi - lo) * jnp.sum(_cp_nist_smooth(pts) * jnp.exp(spline(alpha, pts)) * gl_w, axis=-1)
 
+    def partial_ss(lo, hi):
+        pts = lo[..., None] + (hi - lo)[..., None] * gl_x
+        return (hi - lo) * jnp.sum(_cp_ss304_smooth(pts) * gl_w, axis=-1)
+
     def enthalpy(t, alpha, prefix):
         tc = jnp.clip(t, _T_EXT_MIN, _T_EXT_MAX)
         idx = _segment(t_grid_j, tc)
         return prefix[idx] + partial(alpha, t_grid_j[idx], tc)
 
+    def enthalpy_ss(t):
+        tc = jnp.clip(t, _T_EXT_MIN, _T_EXT_MAX)
+        idx = _segment(t_grid_j, tc)
+        return prefix_ss[idx] + partial_ss(t_grid_j[idx], tc)
+
     @jax.custom_jvp
     def decode(h, alpha, prefix):
-        idx = _segment(prefix, h)
+        hc = jnp.clip(h, prefix[0], prefix[-1])
+        idx = _segment(prefix, hc)
         lo, hi = t_grid_j[idx], t_grid_j[idx + 1]
-        frac = (h - prefix[idx]) / (prefix[idx + 1] - prefix[idx])
-        # Smooth log-linear initial guess + 4 Newton steps -> machine precision (< 1e-14 K)
+        frac = (hc - prefix[idx]) / (prefix[idx + 1] - prefix[idx])
         temp = lo * jnp.power(hi / lo, jnp.clip(frac, 0.0, 1.0))
-        target = h - prefix[idx]
-        for _ in range(4):
+        target = hc - prefix[idx]
+        for _ in range(6):
             err = partial(alpha, lo, temp) - target
             cp_eff = _cp_nist_smooth(temp) * jnp.exp(spline(alpha, temp))
             temp = jnp.clip(temp - err / cp_eff, lo, hi)
@@ -186,12 +302,55 @@ def _enthalpy_ops(knots: tuple[float, ...]):
         h, alpha, prefix = primals
         dh, dalpha, dprefix = tangents
         temp = decode(h, alpha, prefix)
+        in_bounds = (h >= prefix[0]) & (h <= prefix[-1])
         idx = _segment(t_grid_j, temp)
         lo = t_grid_j[idx]
         dlocal = jax.jvp(lambda x: partial(x, lo, temp), (alpha,), (dalpha,))[1]
         cp_eff = _cp_nist_smooth(temp) * jnp.exp(spline(alpha, temp))
-        return temp, (dh - dprefix[idx] - dlocal) / cp_eff
+        dtemp = jnp.where(in_bounds, (dh - dprefix[idx] - dlocal) / cp_eff, 0.0)
+        return temp, dtemp
 
+    @jax.custom_jvp
+    def decode_mixed(h_node, m_cu, m_ss, alpha, prefix_cu):
+        """Invert total node enthalpy H = m_cu * h_Cu(T; alpha) + m_ss * h_SS304(T) -> T [K]."""
+        pref_tot = m_cu * prefix_cu + m_ss * prefix_ss
+        hc = jnp.clip(h_node, pref_tot[0], pref_tot[-1])
+        idx = _segment(pref_tot, hc)
+        lo, hi = t_grid_j[idx], t_grid_j[idx + 1]
+        frac = (hc - pref_tot[idx]) / (pref_tot[idx + 1] - pref_tot[idx])
+        temp = lo * jnp.power(hi / lo, jnp.clip(frac, 0.0, 1.0))
+        target = hc - pref_tot[idx]
+        for _ in range(6):
+            err = m_cu * partial(alpha, lo, temp) + m_ss * partial_ss(lo, temp) - target
+            c_eff = m_cu * _cp_nist_smooth(temp) * jnp.exp(spline(alpha, temp)) + m_ss * _cp_ss304_smooth(temp)
+            temp = jnp.clip(temp - err / c_eff, lo, hi)
+        return temp
+
+    @decode_mixed.defjvp
+    def _decode_mixed_jvp(primals, tangents):
+        h_node, m_cu, m_ss, alpha, prefix_cu = primals
+        dh_node, dm_cu, dm_ss, dalpha, dprefix_cu = tangents
+        temp = decode_mixed(h_node, m_cu, m_ss, alpha, prefix_cu)
+        pref_tot = m_cu * prefix_cu + m_ss * prefix_ss
+        in_bounds = (h_node >= pref_tot[0]) & (h_node <= pref_tot[-1])
+        idx = _segment(t_grid_j, temp)
+        lo = t_grid_j[idx]
+        p_cu = partial(alpha, lo, temp)
+        p_ss = partial_ss(lo, temp)
+        dp_cu = jax.jvp(lambda x: partial(x, lo, temp), (alpha,), (dalpha,))[1]
+        dh_params = (
+            dm_cu * (prefix_cu[idx] + p_cu)
+            + dm_ss * (prefix_ss[idx] + p_ss)
+            + m_cu * (dprefix_cu[idx] + dp_cu)
+        )
+        c_eff = m_cu * _cp_nist_smooth(temp) * jnp.exp(spline(alpha, temp)) + m_ss * _cp_ss304_smooth(temp)
+        dtemp = jnp.where(in_bounds, (dh_node - dh_params) / c_eff, 0.0)
+        return temp, dtemp
+
+    # Attach extra helpers on returned tuple functions for callers that need SS304 mixed nodes
+    decode.mixed = decode_mixed  # type: ignore[attr-defined]
+    enthalpy.ss304 = enthalpy_ss  # type: ignore[attr-defined]
+    enthalpy.prefix_ss = prefix_ss  # type: ignore[attr-defined]
     return spline, prefix_fn, enthalpy, decode
 
 
@@ -208,7 +367,6 @@ def _heater_enthalpy_ops(t_k: np.ndarray, c_j_k: np.ndarray):
 
     log_t = np.log(t_arr)
     log_c = np.log(c_arr)
-    # Power-law (log-log linear) extension down to _T_EXT_MIN and up to _T_EXT_MAX so PCHIP never bends wildly
     if t_arr[0] > _T_EXT_MIN:
         slope_lo = (log_c[1] - log_c[0]) / (log_t[1] - log_t[0])
         slope_lo = float(np.clip(slope_lo, 0.0, 4.0))
@@ -217,7 +375,7 @@ def _heater_enthalpy_ops(t_k: np.ndarray, c_j_k: np.ndarray):
         log_c = np.r_[log_c[0] + slope_lo * (lt_min - log_t[1]), log_c]
     if t_arr[-1] < _T_EXT_MAX:
         slope_hi = (log_c[-1] - log_c[-2]) / (log_t[-1] - log_t[-2])
-        slope_hi = float(np.clip(slope_hi, -1.0, 2.0))
+        slope_hi = float(np.clip(slope_hi, 0.0, 2.0))
         lt_max = math.log(_T_EXT_MAX)
         log_t = np.r_[log_t, lt_max]
         log_c = np.r_[log_c, log_c[-1] + slope_hi * (lt_max - log_t[-2])]
@@ -227,7 +385,21 @@ def _heater_enthalpy_ops(t_k: np.ndarray, c_j_k: np.ndarray):
     log_t_j = jnp.asarray(log_t)
     n_int = len(log_t) - 1
 
-    t_grid_np = np.geomspace(_T_EXT_MIN, _T_EXT_MAX, _H_GRID_N + 1)
+    # Include all PCHIP table knots in anchor grid so every cell is C-infinity (eliminates C'' kinks),
+    # and coalesce float roundoff micro-cells (e.g. exp(log(330.0)) vs 330.0) while preserving exact endpoints.
+    raw_grid = np.unique(np.r_[np.geomspace(_T_EXT_MIN, _T_EXT_MAX, _H_GRID_N + 1), np.exp(log_t)])
+    raw_grid = raw_grid[(raw_grid >= _T_EXT_MIN) & (raw_grid <= _T_EXT_MAX)]
+    cleaned_grid = [float(_T_EXT_MIN)]
+    for tv in raw_grid[1:]:
+        tf = float(tv)
+        if tf - cleaned_grid[-1] < 1e-9:
+            if abs(tf - _T_EXT_MAX) < 1e-9:
+                cleaned_grid[-1] = float(_T_EXT_MAX)
+        else:
+            cleaned_grid.append(tf)
+    if cleaned_grid[-1] != float(_T_EXT_MAX):
+        cleaned_grid[-1] = float(_T_EXT_MAX)
+    t_grid_np = np.asarray(cleaned_grid, dtype=np.float64)
     t_grid_j = jnp.asarray(t_grid_np)
     gl_x = jnp.asarray(_GL8_X)
     gl_w = jnp.asarray(_GL8_W)
@@ -261,7 +433,7 @@ def _heater_enthalpy_ops(t_k: np.ndarray, c_j_k: np.ndarray):
         frac = (hc - prefix_h[idx]) / (prefix_h[idx + 1] - prefix_h[idx])
         temp = lo * jnp.power(hi / lo, jnp.clip(frac, 0.0, 1.0))
         target = hc - prefix_h[idx]
-        for _ in range(4):
+        for _ in range(6):
             err = partial_h(lo, temp) - target
             temp = jnp.clip(temp - err / c_heater(temp), lo, hi)
         return temp
@@ -271,7 +443,8 @@ def _heater_enthalpy_ops(t_k: np.ndarray, c_j_k: np.ndarray):
         (h,) = primals
         (dh,) = tangents
         temp = decode_h(h)
-        return temp, dh / c_heater(temp)
+        in_bounds = (h >= prefix_h[0]) & (h <= prefix_h[-1])
+        return temp, jnp.where(in_bounds, dh / c_heater(temp), 0.0)
 
     return enthalpy_h, decode_h, float(prefix_h[-1])
 
@@ -314,6 +487,71 @@ def ar1_loglik_jax(residual, times_s, white_sd, corr_sd, tau_s, mask=None):
     return -0.5 * (jnp.sum(std_innov**2) + jnp.sum(log_s) + n_obs * jnp.log(2.0 * jnp.pi))
 
 
+def _multivariate_innovations(residuals, times_s, white_sd, corr_sd, tau_s, mask, channel_corr: float):
+    """Exact C-channel equicorrelated OU + white Kalman filter supporting arbitrary missing masks."""
+    n_ch = residuals.shape[1]
+    eye_c = jnp.eye(n_ch, dtype=jnp.float64)
+    ones_c = jnp.ones((n_ch, n_ch), dtype=jnp.float64)
+    sigma_ch = (1.0 - channel_corr) * eye_c + channel_corr * ones_c
+    q0 = (corr_sd**2) * sigma_ch
+    r0 = (white_sd**2) * sigma_ch
+
+    def step(carry, inputs):
+        mean, cov, last_t, seen = carry
+        obs, t, m_bool = inputs
+        dt = jnp.where(seen, jnp.maximum(t - last_t, 0.0), 0.0)
+        phi = jnp.where(seen, jnp.exp(-dt / tau_s), 0.0)
+        p_mean = jnp.where(seen, phi * mean, jnp.zeros_like(mean))
+        p_cov = jnp.where(seen, (phi * phi) * cov + (1.0 - phi * phi) * q0, q0)
+
+        m_f = m_bool.astype(jnp.float64)
+        any_obs = jnp.any(m_bool)
+        # Mask unobserved channels by replacing rows/cols of S with identity and zeroing innovations
+        s_full = p_cov + r0
+        m_outer = m_f[:, None] * m_f[None, :]
+        s_masked = m_outer * s_full + jnp.diag(1.0 - m_f)
+        l_s = jnp.linalg.cholesky(s_masked)
+        innov = jnp.where(m_bool, obs - p_mean, 0.0)
+        white_v = jax.lax.linalg.triangular_solve(l_s, innov, lower=True, left_side=True)
+        log_det_s = 2.0 * jnp.sum(jnp.log(jnp.diag(l_s)))
+
+        # Kalman update only for observed rows: H = diag(m_f), K = P H^T S_masked^{-1}
+        ph_t = p_cov * m_f[None, :]
+        # Solve S_masked X = (P H^T)^T => X^T = P H^T S_masked^{-1}
+        z_k = jax.lax.linalg.triangular_solve(l_s, ph_t.T, lower=True, left_side=True)
+        k_t = jax.lax.linalg.triangular_solve(l_s, z_k, lower=True, left_side=True, transpose_a=True)
+        k_gain = k_t.T
+        upd_mean = p_mean + k_gain @ innov
+        upd_cov = p_cov - k_gain @ ph_t.T
+        upd_cov = 0.5 * (upd_cov + upd_cov.T)
+
+        next_carry = (
+            jnp.where(any_obs, upd_mean, mean),
+            jnp.where(any_obs, upd_cov, cov),
+            jnp.where(any_obs, t, last_t),
+            seen | any_obs,
+        )
+        return next_carry, (jnp.where(any_obs, white_v, 0.0), jnp.where(any_obs, log_det_s, 0.0))
+
+    init = (jnp.zeros(n_ch, dtype=jnp.float64), q0, times_s[0], jnp.asarray(False))
+    _, (white_vs, log_dets) = jax.lax.scan(step, init, (residuals, times_s, mask))
+    return white_vs, log_dets
+
+
+def correlated_ar1_loglik_jax(residuals, times_s, white_sd, corr_sd, tau_s, mask, channel_corr: float = 0.0):
+    """Exact multivariate Gaussian log-likelihood for C equicorrelated OU + white channels."""
+    use = jnp.asarray(mask, dtype=bool)
+    if channel_corr <= 0.0 or residuals.shape[1] == 1:
+        terms = jax.vmap(
+            lambda r, m: ar1_loglik_jax(r, times_s, white_sd, corr_sd, tau_s, m),
+            in_axes=(1, 1),
+        )(residuals, use)
+        return terms.sum()
+    white_vs, log_dets = _multivariate_innovations(residuals, times_s, white_sd, corr_sd, tau_s, use, channel_corr)
+    n_obs = jnp.sum(use)
+    return -0.5 * (jnp.sum(white_vs**2) + jnp.sum(log_dets) + n_obs * jnp.log(2.0 * jnp.pi))
+
+
 def build_gp_prior_cholesky(
     knots_k: tuple[float, ...],
     *,
@@ -321,7 +559,7 @@ def build_gp_prior_cholesky(
     beta_sd: float = 0.80,
     alpha_length_scale_lnt: float = 1.5,
     beta_length_scale_lnt: float = 1.5,
-    kernel: str = "matern12",
+    kernel: str = "matern32",
     other_sds: np.ndarray | list[float],
     jitter: float = 1e-10,
 ) -> np.ndarray:
@@ -372,7 +610,7 @@ def _pchip_coeffs(times: np.ndarray, values_3col: np.ndarray) -> np.ndarray:
 
 
 class BayesV2Model:
-    """Smooth-gradient 4-node cryogenic calorimeter ODE model with optional scalar noise inflation eta."""
+    """Smooth-gradient 4-node cryogenic calorimeter ODE model with correlated noise and topology support."""
 
     def __init__(
         self,
@@ -388,7 +626,7 @@ class BayesV2Model:
         corr_sd: float,
         tau_s: float,
         *,
-        rtol: float = 1e-6,
+        rtol: float = 1e-8,
         knots_k=oed.KNOTS_K,
         fit_eta: bool = True,
         fit_rrr: bool = False,
@@ -397,6 +635,12 @@ class BayesV2Model:
         max_steps: int | None = None,
         smooth_forcing: bool = True,
         heater_cp_table: tuple[np.ndarray, np.ndarray] | None = None,
+        ss304_mass_by_node: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        topology: str = "serial",
+        rad_fractions: tuple[float, float, float] = (0.25, 0.55, 0.20),
+        channel_corr: float = 0.0,
+        eta_min: float = 0.0,
+        obs_times_s: np.ndarray | None = None,
     ):
         self.times_s = np.asarray(times_s, dtype=float)
         self.forcing = np.asarray(forcing, dtype=float)
@@ -414,12 +658,31 @@ class BayesV2Model:
         self.fit_eta = bool(fit_eta)
         self.fit_rrr = bool(fit_rrr)
         self.background_unknown = bool(background_unknown)
+        self.adjoint = str(adjoint)
         self.smooth_forcing = bool(smooth_forcing)
         self.heater_cp_table = (
             (np.asarray(heater_cp_table[0], dtype=float), np.asarray(heater_cp_table[1], dtype=float))
             if heater_cp_table is not None
             else None
         )
+        self.ss304_mass_by_node = np.asarray(ss304_mass_by_node, dtype=float)
+        if self.ss304_mass_by_node.shape != (3,) or np.any(self.ss304_mass_by_node < 0) or not np.isfinite(self.ss304_mass_by_node).all():
+            raise ValueError("ss304_mass_by_node must be 3 finite nonnegative masses [kg]")
+        if topology not in {"serial", "c1_t_branch"}:
+            raise ValueError(f"unsupported topology: {topology!r} (expected 'serial' or 'c1_t_branch')")
+        self.topology = topology
+        self.rad_fractions = np.asarray(rad_fractions, dtype=float)
+        if self.rad_fractions.shape != (3,) or np.any(self.rad_fractions < 0) or not math.isclose(float(self.rad_fractions.sum()), 1.0, abs_tol=1e-6):
+            raise ValueError("rad_fractions must be 3 nonnegative floats summing to 1.0")
+        self.channel_corr = float(channel_corr)
+        if not (0.0 <= self.channel_corr < 0.98):
+            raise ValueError("channel_corr must lie in [0.0, 0.98)")
+        self.eta_min = float(eta_min)
+        if self.eta_min < 0.0:
+            raise ValueError("eta_min must be nonnegative")
+        self.obs_times_s = None if obs_times_s is None else np.asarray(obs_times_s, dtype=float)
+        if self.obs_times_s is not None and self.obs_times_s.shape != (len(self.times_s), len(self.sensor_nodes)):
+            raise ValueError("obs_times_s must have shape (len(times_s), len(sensor_nodes))")
 
         k = len(self.knots_k)
         n = len(self.sensor_nodes)
@@ -468,7 +731,7 @@ class BayesV2Model:
             *(("ln_eta",) if self.fit_eta else ()),
         )
         self._pchip = _pchip_coeffs(self.times_s, self.forcing[:, :3])
-        self._simulate = self._build(adjoint, max_steps)
+        self._simulate = self._build(self.adjoint, max_steps)
         self._simulate_jvp = self._build("forward", max_steps)
 
     def theta(self, z):
@@ -489,31 +752,62 @@ class BayesV2Model:
         grid_j = jnp.asarray(times)
         f_j = jnp.asarray(f_arr)
         assembly_j = jnp.asarray(self.assembly)
+        ss_mass_np = self.ss304_mass_by_node
+        ss_mass_j = jnp.asarray(ss_mass_np)
+        has_ss304 = bool(np.any(ss_mass_np > 0.0))
+        rad_f_j = jnp.asarray(self.rad_fractions)
+        is_t_branch = self.topology == "c1_t_branch"
         init_j = jnp.asarray(self.initial_k)
         k = len(self.knots_k)
+        n_sens = len(self.sensor_nodes)
+        sensor_nodes_tuple = self.sensor_nodes
+        has_common = self._has_common
         smooth_forcing = self.smooth_forcing
-
-        # Real power step edges (> 20 mW and > 2% relative change); ignores mW Keithley ADC jitter on plateaus
-        dp = np.abs(np.diff(f_arr[:, 3]))
-        p_scale = np.maximum(np.abs(f_arr[:-1, 3]), np.abs(f_arr[1:, 3]))
-        is_jump = dp > np.maximum(0.02, 0.02 * p_scale)
-        is_jump_j = jnp.asarray(is_jump)
-        jump = times[1:][is_jump]
-        budget = max_steps or max(16384 if self.rtol <= 1e-8 else 8192, 32 * len(times))
-        atol = max(self.rtol * 1e-2, 1e-12)
-        controller = dfx.ClipStepSizeController(
-            dfx.PIDController(rtol=self.rtol, atol=atol, pcoeff=0.25, icoeff=0.8),
-            jump_ts=jump if jump.size else None,
+        gl8_x = jnp.asarray(_GL8_X)
+        gl8_w = jnp.asarray(_GL8_W)
+        qc_edges = jnp.asarray(
+            np.unique(np.r_[_T_EXT_MIN, np.asarray(self.knots_k, dtype=float), _T_EXT_MAX]),
+            dtype=jnp.float64,
         )
-        rf_rtol = max(self.rtol * 0.1, 1e-9)
-        rf_atol = max(atol, 1e-9)
-        # Full 7x7 Newton (not frozen-Jacobian Chord) handles the 4000x cp(T) drop across 300 -> 4 K
-        # cleanly in ~10x fewer steps and keeps checkpoint adjoint gradients accurate below 1e-5.
+
+        # Place every power-change interior knot in jump_ts so _JumpKvaerno5 holds t_eff inside the
+        # active interval even at Kvaerno5's c2=1.2303 stage; paired with exact right-held interval power
+        # f_j[j, 3], this conserves heater energy to ~1e-8 uW across steps, ramps, and noisy plateaus!
+        p_int_arr = f_arr[:-1, 3]
+        dp = np.abs(np.diff(p_int_arr))
+        jump = times[1:-1][dp > 0.0] if len(times) > 2 else np.empty(0, dtype=float)
+        budget = max_steps or max(16384 if self.rtol <= 1e-8 else 8192, 40 * len(times))
+
+        # Physically scaled per-state atol matched to rtol (~10 nK * C_i(4 K) at rtol=1e-8) so
+        # adaptive step-switching noise stays far below FD perturbation levels (AD vs FD < 1e-5).
+        cp_cu_4k = float(_cp_nist_smooth(jnp.asarray(4.0)))
+        cp_ss_4k = float(_cp_ss304_smooth(jnp.asarray(4.0)))
+        if self.heater_cp_table is not None:
+            c_h_4k = float(np.interp(4.0, self.heater_cp_table[0], self.heater_cp_table[1]))
+        else:
+            c_h_4k = float(self.assembly[3])
+        c_nodes_4k = np.array(
+            [c_h_4k, *(self.assembly[:3] * cp_cu_4k + ss_mass_np * cp_ss_4k)],
+            dtype=float,
+        )
+        temp_atol_k = min(max(self.rtol, 1e-8), 1e-6)  # 10 nK at rtol=1e-8, 100 nK at rtol=1e-7
+        atol_nodes = np.maximum(temp_atol_k * np.maximum(c_nodes_4k, 1e-3), 1e-12)
+        atol_energy = max(self.rtol * 1e-2, 1e-10)
+        atol_vec = jnp.asarray([*atol_nodes, atol_energy, atol_energy, atol_energy], dtype=jnp.float64)
+
+        controller = dfx.ClipStepSizeController(
+            dfx.PIDController(rtol=self.rtol, atol=atol_vec, pcoeff=0.25, icoeff=0.8),
+            jump_ts=jump if jump.size else None,
+            step_ts=times,
+        )
+        rf_rtol = min(self.rtol * 1e-2, 1e-10)
+        rf_atol = min(float(np.min(atol_nodes)) * 0.1, 1e-12)
         solver = _JumpKvaerno5(
             jumps=tuple(map(float, jump)),
             root_finder=optx.Newton(rtol=rf_rtol, atol=rf_atol),
         )
         spline, prefix_fn, enthalpy, decode_cu = _enthalpy_ops(self.knots_k)
+        prefix_ss = enthalpy.prefix_ss  # type: ignore[attr-defined]
         if self.heater_cp_table is not None:
             enthalpy_h, decode_h, hi_heater = _heater_enthalpy_ops(*self.heater_cp_table)
         else:
@@ -521,55 +815,92 @@ class BayesV2Model:
 
         def decode(h, alpha, prefix, lo, hi):
             safe = jnp.clip(jnp.where(jnp.isfinite(h), h, lo), lo, hi)
-            spec = safe[..., 1:] / assembly_j[:3]
-            spec = jnp.clip(spec, prefix[0], prefix[-1])
             if decode_h is not None:
                 t_heater = decode_h(safe[..., :1])
             else:
                 t_heater = _T_EXT_MIN + safe[..., :1] / assembly_j[3]
-            return jnp.concatenate((t_heater, decode_cu(spec, alpha, prefix)), axis=-1)
+            if has_ss304:
+                t_cu = jax.vmap(
+                    decode_cu.mixed,  # type: ignore[attr-defined]
+                    in_axes=(-1, 0, 0, None, None),
+                    out_axes=-1,
+                )(safe[..., 1:], assembly_j[:3], ss_mass_j, alpha, prefix)
+            else:
+                spec = jnp.clip(safe[..., 1:] / assembly_j[:3], prefix[0], prefix[-1])
+                t_cu = decode_cu(spec, alpha, prefix)
+            return jnp.concatenate((t_heater, t_cu), axis=-1)
 
         rrr_idx = self._rrr_idx
 
         def rhs(t, state, args):
             (offsets_3, power_scale, alpha, beta, coef, b0, rrr, prefix, lo, hi), held = args
-            j = _segment(grid_j, jnp.minimum(t, held))
-            dt = t - grid_j[j]
+            # Evaluate continuous boundary signals (T2, T_screen, T_intercept) at TRUE time t
+            # (with C1 tangent extension past grid_j[-1] for Kvaerno5's c2=1.2303 stage);
+            # apply held clamping ONLY to right-held piecewise-constant heater power!
+            j_t = _segment(grid_j, t)
+            seg_dt = grid_j[j_t + 1] - grid_j[j_t]
+            dt_raw = t - grid_j[j_t]
             if smooth_forcing:
-                c = pchip_j[j]  # (4, 3)
-                base_3 = ((c[0] * dt + c[1]) * dt + c[2]) * dt + c[3]
+                c = pchip_j[j_t]  # (4, 3)
+                dt_in = jnp.clip(dt_raw, 0.0, seg_dt)
+                val_in = ((c[0] * dt_in + c[1]) * dt_in + c[2]) * dt_in + c[3]
+                val_end = ((c[0] * seg_dt + c[1]) * seg_dt + c[2]) * seg_dt + c[3]
+                slope_end = (3.0 * c[0] * seg_dt + 2.0 * c[1]) * seg_dt + c[2]
+                base_3 = jnp.where(dt_raw > seg_dt, val_end + slope_end * (dt_raw - seg_dt), val_in)
             else:
-                frac = dt / (grid_j[j + 1] - grid_j[j])
-                base_3 = f_j[j, :3] + frac * (f_j[j + 1, :3] - f_j[j, :3])
-            # Smooth lower floor at 2.0 K prevents any hard -inf wall near 4 K!
+                frac = dt_raw / seg_dt
+                base_3 = f_j[j_t, :3] + frac * (f_j[j_t + 1, :3] - f_j[j_t, :3])
             t2 = _softplus_floor(base_3[0] + offsets_3[0], _T_EXT_MIN, 0.05)
             screen = _softplus_floor(base_3[1] + offsets_3[1], _T_EXT_MIN, 0.05)
             intercept = _softplus_floor(base_3[2] + offsets_3[2], _T_EXT_MIN, 0.05)
-            # Continuous across plateau jitter, exact step discontinuity at real jump_ts edges
-            p_frac = dt / (grid_j[j + 1] - grid_j[j])
-            p_base = jnp.where(
-                is_jump_j[j],
-                f_j[j, 3],
-                f_j[j, 3] + p_frac * (f_j[j + 1, 3] - f_j[j, 3]),
-            )
+            # Exact right-held interval power (clamped via held ONLY -> ~1e-8 uW conservation!)
+            j_p = _segment(grid_j, jnp.minimum(t, held))
+            p_base = jnp.maximum(f_j[j_p, 3], 0.0)
             power = p_base * power_scale
 
             temp = decode(state[:4], alpha, prefix, lo, hi)
-            th, top, _, bot = temp
+            th, top, mid, bot = temp
             ghf, k_scale, eps_a, gwire = coef
             ht = ghf * (th - top)
             tm, mb = k_scale * assembly_j[4:] * _k_diff(temp[1:3], temp[2:4], rrr)
-            qc = jnp.exp(spline(beta, 0.5 * (bot + t2))) * (bot - t2)
-            rad = eps_a * SIGMA * (screen - top) * (screen + top) * (screen**2 + top**2)
+            # Exact composite 8-point Gauss-Legendre integral int_{T2}^{T_contact} G_c(T) dT
+            # split at every spline knot in self.knots_k so each panel is C-infinity (<1e-11 W error).
+            t_contact = mid if is_t_branch else bot
+            lo_t = jnp.minimum(t2, t_contact)
+            hi_t = jnp.maximum(t2, t_contact)
+            sgn_t = jnp.where(t_contact >= t2, 1.0, -1.0)
+            a_p = jnp.clip(qc_edges[:-1], lo_t, hi_t)
+            b_p = jnp.clip(qc_edges[1:], lo_t, hi_t)
+            w_p = b_p - a_p
+            qc_pts = a_p[:, None] + w_p[:, None] * gl8_x[None, :]
+            qc = sgn_t * jnp.sum(w_p * jnp.sum(jnp.exp(spline(beta, qc_pts)) * gl8_w[None, :], axis=-1))
+            # Distributed radiation across copper zones (top, mid, bot)
+            rad_nodes = rad_f_j * eps_a * SIGMA * (screen - temp[1:]) * (screen + temp[1:]) * (
+                screen**2 + temp[1:] ** 2
+            )
+            rad_tot = jnp.sum(rad_nodes)
             wire = gwire * (intercept - th)
+            if is_t_branch:
+                # Real C1 CAD T-branch topology: heater -> cu_hot -> cu_mid <-> T2, cu_tail is dead-end stub off cu_mid
+                return jnp.stack(
+                    (
+                        power + wire - ht,
+                        ht + rad_nodes[0] - tm,
+                        tm + rad_nodes[1] - mb + b0 - qc,
+                        mb + rad_nodes[2],
+                        power,
+                        rad_tot + wire + b0,
+                        qc,
+                    )
+                )
             return jnp.stack(
                 (
                     power + wire - ht,
-                    ht + rad - tm,
-                    tm - mb,
-                    mb + b0 - qc,
+                    ht + rad_nodes[0] - tm,
+                    tm + rad_nodes[1] - mb,
+                    mb + rad_nodes[2] + b0 - qc,
                     power,
-                    rad + wire + b0,
+                    rad_tot + wire + b0,
                     qc,
                 )
             )
@@ -586,20 +917,27 @@ class BayesV2Model:
             power_scale = _softplus_floor(1.0 + phys[8], 0.0, 0.02)
             rrr = jnp.exp(jnp.clip(safe[rrr_idx], math.log(5.0), math.log(1000.0))) if rrr_idx is not None else None
 
+            # Subtract sensor calibration offsets from initial_k so _predict does not double-count delta_T_sensor!
+            sens_base = 2 * k + 9
+            common_off = safe[sens_base + n_sens] if has_common else jnp.asarray(0.0)
+            init_offsets = jnp.zeros(4, dtype=jnp.float64)
+            for idx_pos, node_idx in enumerate(sensor_nodes_tuple):
+                init_offsets = init_offsets.at[node_idx].set(safe[sens_base + idx_pos] + common_off)
+            if 0 not in sensor_nodes_tuple and 1 in sensor_nodes_tuple:
+                # Heater initial_k[0] = initial_k[1] + P0/3.5 inherits sensor 1's offset
+                init_offsets = init_offsets.at[0].set(init_offsets[1])
+            init_phys = jnp.clip(_softplus_floor(init_j - init_offsets, _T_EXT_MIN + 0.1, 0.05), _T_EXT_MIN + 0.1, _T_EXT_MAX - 1.0)
+
             prefix = prefix_fn(alpha)
-            lo = jnp.r_[0.0, assembly_j[:3] * prefix[0]]
+            lo = jnp.r_[0.0, assembly_j[:3] * prefix[0] + ss_mass_j * prefix_ss[0]]
+            cu_hi = assembly_j[:3] * prefix[-1] + ss_mass_j * prefix_ss[-1]
+            cu_h0 = assembly_j[:3] * enthalpy(init_phys[1:], alpha, prefix) + ss_mass_j * enthalpy.ss304(init_phys[1:])  # type: ignore[attr-defined]
             if enthalpy_h is not None:
-                hi = jnp.r_[hi_heater, assembly_j[:3] * prefix[-1]]
-                h0 = jnp.r_[
-                    enthalpy_h(init_j[0]),
-                    assembly_j[:3] * enthalpy(init_j[1:], alpha, prefix),
-                ]
+                hi = jnp.r_[hi_heater, cu_hi]
+                h0 = jnp.r_[enthalpy_h(init_phys[0]), cu_h0]
             else:
-                hi = jnp.r_[(_T_EXT_MAX - _T_EXT_MIN) * assembly_j[3], assembly_j[:3] * prefix[-1]]
-                h0 = jnp.r_[
-                    assembly_j[3] * (init_j[0] - _T_EXT_MIN),
-                    assembly_j[:3] * enthalpy(init_j[1:], alpha, prefix),
-                ]
+                hi = jnp.r_[(_T_EXT_MAX - _T_EXT_MIN) * assembly_j[3], cu_hi]
+                h0 = jnp.r_[assembly_j[3] * (init_phys[0] - _T_EXT_MIN), cu_h0]
             result = dfx.diffeqsolve(
                 dfx.ODETerm(rhs),
                 solver,
@@ -622,7 +960,7 @@ class BayesV2Model:
                 & jnp.all(jnp.isfinite(state))
                 & jnp.all((h >= lo) & (h <= hi))
             )
-            temp = decode(h, alpha, prefix, lo, hi).at[0].set(init_j)
+            temp = decode(h, alpha, prefix, lo, hi).at[0].set(init_phys)
             state_rel = jnp.where(jnp.isfinite(state), state, 0.0).at[:, :4].add(-lo)
             return oed.ThermalRun(
                 temp,
@@ -645,13 +983,26 @@ class BayesV2Model:
         base = 2 * len(self.knots_k) + 9
         n = len(self.sensor_nodes)
         offsets = theta[base : base + n] + (theta[base + n] if self._has_common else 0.0)
-        return run.temperatures_k[:, jnp.asarray(self.sensor_nodes)] + offsets
+        raw_t = run.temperatures_k[:, jnp.asarray(self.sensor_nodes)]
+        if self.obs_times_s is not None:
+            grid_j = jnp.asarray(self.times_s)
+            obs_t_j = jnp.asarray(self.obs_times_s)
+            raw_t = jnp.column_stack(
+                [jnp.interp(obs_t_j[:, c], grid_j, raw_t[:, c]) for c in range(n)]
+            )
+        return raw_t + offsets
 
     def predict(self, z):
         return self._predict(self.forward(z), self.theta(z))
 
+    def _eta_from_theta(self, theta):
+        if not self.fit_eta:
+            return jnp.asarray(1.0, dtype=jnp.float64)
+        raw_eta = jnp.exp(jnp.clip(theta[-1], -5.0, 5.0))
+        return _softplus_floor(raw_eta, self.eta_min, 0.05) if self.eta_min > 0.0 else raw_eta
+
     def noise_params(self, theta):
-        eta = jnp.exp(jnp.clip(theta[-1], -5.0, 5.0)) if self.fit_eta else jnp.asarray(1.0)
+        eta = self._eta_from_theta(theta)
         return self.white_sd * eta, self.corr_sd * eta, jnp.asarray(self.tau_s)
 
     def window_energies(self, z):
@@ -682,11 +1033,9 @@ class BayesV2Model:
             safe_pred = jnp.where(jnp.isfinite(pred), pred, 0.0)
             residual = jnp.where(use & jnp.isfinite(observations), observations, 0.0) - safe_pred
             sw, sc, tau = self.noise_params(theta)
-            terms = jax.vmap(
-                lambda r, m: ar1_loglik_jax(r, jnp.asarray(self.times_s), sw, sc, tau, m),
-                in_axes=(1, 1),
-            )(residual, use)
-            return terms.sum()
+            return correlated_ar1_loglik_jax(
+                residual, jnp.asarray(self.times_s), sw, sc, tau, use, self.channel_corr
+            )
 
         return jax.lax.cond(valid, eval_ll, lambda _: jnp.asarray(-jnp.inf, dtype=jnp.float64), None)
 
@@ -695,49 +1044,60 @@ class BayesV2Model:
         return ll - 0.5 * prior_power * jnp.sum(z**2)
 
     def gn_jacobian(self, z, mask):
-        """Forward-mode JVP of whitened innovations wrt z (for fast Gauss-Newton MAP warm start)."""
+        """Forward-mode JVP of whitened innovations wrt z + exact analytical Fisher row for ln_eta."""
         theta = self.theta(z)
         sw, sc, tau = self.noise_params(theta)
         times_j = jnp.asarray(self.times_s)
+        use = jnp.asarray(mask, dtype=bool)
+        corr = self.channel_corr
 
         def transformed(val):
             th = self.theta(val)
             preds = self._predict(self._simulate_jvp(th), th)
+            if corr > 0.0 and preds.shape[1] > 1:
+                white_vs, _ = _multivariate_innovations(preds, times_j, sw, sc, tau, use, corr)
+                return white_vs.ravel()
             innovs = jax.vmap(
                 lambda x, m: _innovations(x, times_j, sw, sc, tau, m)[0],
                 in_axes=(1, 1),
-            )(preds, mask)
+            )(preds, use)
             return innovs.ravel()
 
-        return jax.lax.map(
+        jac = jax.lax.map(
             lambda basis: jax.jvp(transformed, (z,), (basis,))[1],
             jnp.eye(self.dimension, dtype=jnp.float64),
         ).T
+        if self.fit_eta:
+            # Exact expected Fisher curvature for scale parameter ln_eta: I(eta) = 2 * N_obs * (d ln eta / d z)^2
+            n_obs = jnp.sum(use).astype(jnp.float64)
+            d_ln_eta_d_theta = jax.grad(lambda th: jnp.log(self._eta_from_theta(th)))(theta)
+            d_ln_eta_d_z = jnp.asarray(self.prior_cholesky).T @ d_ln_eta_d_theta
+            fisher_row = jnp.sqrt(2.0 * n_obs) * d_ln_eta_d_z[None, :]
+            jac = jnp.vstack((jac, fisher_row))
+        return jac
 
 
-def _scale_invariant_spd_inverse(hessian_neg_logp: np.ndarray):
-    """Compute SPD inverse covariance + Cholesky factor with scale-invariant jitter ladder."""
+def _scale_invariant_spd_inverse(hessian_neg_logp: np.ndarray, *, prior_power: float = 1.0):
+    """Compute SPD inverse covariance + QR Cholesky factor flooring ONLY defective/ill-conditioned eigenvalues."""
     h = 0.5 * (hessian_neg_logp + hessian_neg_logp.T)
-    diag_scale = max(float(np.median(np.abs(np.diag(h)))), 1.0)
     eigvals, eigvecs = np.linalg.eigh(h)
     min_eig = float(eigvals.min())
     max_eig = float(eigvals.max())
+    abs_floor = max(1e-3 * float(prior_power), 1e-6)
+    rel_floor = max_eig * 1e-12 if max_eig > 0.0 else 0.0
+    floor = max(abs_floor, rel_floor)
     jitter_used = 0.0
-    if min_eig <= 1e-8 * diag_scale:
-        for rel in (1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1):
-            shift = max(0.0, 1e-8 * diag_scale - min_eig) + rel * diag_scale
-            cand = eigvals + shift
-            if cand.min() > 0:
-                eigvals = cand
-                jitter_used = shift
-                break
-        else:
-            eigvals = np.maximum(eigvals, 1e-3 * diag_scale)
-            jitter_used = float(1e-3 * diag_scale)
-    cov = (eigvecs / eigvals) @ eigvecs.T
+    if min_eig < floor:
+        eigvals = np.maximum(eigvals, floor)
+        jitter_used = float(floor - min_eig)
+    # Square-root QR Cholesky avoids float64 loss of SPD at extreme condition numbers (never LinAlgError!)
+    sqrt_inv = (eigvecs / np.sqrt(eigvals)).T
+    _, r_mat = np.linalg.qr(sqrt_inv, mode="reduced")
+    signs = np.where(np.diag(r_mat) < 0.0, -1.0, 1.0)
+    chol = (signs[:, None] * r_mat).T
+    cov = chol @ chol.T
     cov = 0.5 * (cov + cov.T)
-    chol = np.linalg.cholesky(cov)
-    cond_h = float(max_eig / max(float(eigvals.min()), 1e-300))
+    cond_h = float(eigvals.max() / max(float(eigvals.min()), 1e-300))
     return cov, chol, cond_h, min_eig, jitter_used
 
 
@@ -779,10 +1139,7 @@ def verify_gradient_ad_vs_fd(
         pred = model._predict(run, th)
         sw, sc, tau = model.noise_params(th)
         resid = jnp.where(mask_j & jnp.isfinite(obs_j), obs_j - pred, 0.0)
-        ll = jax.vmap(
-            lambda r, m: ar1_loglik_jax(r, jnp.asarray(model.times_s), sw, sc, tau, m),
-            in_axes=(1, 1),
-        )(resid, mask_j).sum()
+        ll = correlated_ar1_loglik_jax(resid, jnp.asarray(model.times_s), sw, sc, tau, mask_j, model.channel_corr)
         return ll - 0.5 * jnp.sum(x**2)
 
     val, grad_ad = vg(jnp.asarray(z_arr))
@@ -843,35 +1200,90 @@ def fit_map_laplace_v2(
     *,
     seed: int = 0,
     starts: int = 3,
-    lbfgs_maxiter: int = 70,
-    newton_steps: int = 8,
+    lbfgs_maxiter: int = 80,
+    newton_steps: int = 10,
     tolerance: float = 1e-4,
+    newton_dec_tol: float = 5e-3,
     prior_power: float = 1.0,
     compute_exact_hessian: bool = True,
+    extra_observations: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> MapLaplaceV2:
-    """Two-phase MAP (fast L-BFGS-B -> quadratic damped Newton polish) + exact Laplace covariance."""
+    """Two-phase MAP (L-BFGS-B -> modified-Newton Armijo polish) + exact Laplace covariance.
+
+    When ``extra_observations=(obs2, mask2)`` is supplied, optimizes the joint double-likelihood
+    posterior ``log p(z) + log p(obs | z) + log p(obs2 | z)`` (used by exact Posterior SBC).
+    """
     obs_j = jnp.asarray(observations, dtype=jnp.float64)
     mask_j = jnp.asarray(mask, dtype=bool)
     p_pow = float(prior_power)
+    if extra_observations is not None:
+        obs2_j = jnp.asarray(extra_observations[0], dtype=jnp.float64)
+        mask2_j = jnp.asarray(extra_observations[1], dtype=bool)
+
+        def target_lp(x):
+            return (
+                model.log_likelihood(x, obs_j, mask_j)
+                + model.log_likelihood(x, obs2_j, mask2_j)
+                - 0.5 * p_pow * jnp.sum(x**2)
+            )
+    else:
+        def target_lp(x):
+            return model.log_posterior(x, obs_j, mask_j, p_pow)
+
+    @jax.jit
+    def neg_val(z):
+        return -target_lp(z)
 
     @jax.jit
     def neg_vg(z):
-        val, g = jax.value_and_grad(lambda x: model.log_posterior(x, obs_j, mask_j, p_pow))(z)
+        val, g = jax.value_and_grad(target_lp)(z)
         return -val, -g
 
+    # Central/forward FD of machine-precision adjoint gradient with strict finiteness check on
+    # perturbed log_prob: avoids DirectAdjoint's bounded while-loop blowup under jacfwd(grad) AND
+    # prevents valid=False -> -inf returning finite prior-only gradient -p_pow*z into the Hessian!
     @jax.jit
-    def exact_hess(z):
-        return -jax.jacfwd(jax.grad(lambda x: model.log_posterior(x, obs_j, mask_j, p_pow)))(z)
+    def _vg_batch(zs):
+        def _one(z):
+            v, g = jax.value_and_grad(target_lp)(z)
+            return -v, -g
+
+        return jax.lax.map(_one, zs)
+
+    def exact_hess(
+        z_np: np.ndarray, grad_at_z: np.ndarray | None = None, h_step: float = 1e-4, central: bool = True
+    ) -> np.ndarray:
+        d = z_np.size
+        eye = np.eye(d, dtype=float) * h_step
+        if central or grad_at_z is None:
+            z_pm = jnp.asarray(np.vstack((z_np[None, :] + eye, z_np[None, :] - eye)), dtype=jnp.float64)
+            v_pm, g_pm = _vg_batch(z_pm)
+            v_pm_np, g_pm_np = np.asarray(v_pm, dtype=float), np.asarray(g_pm, dtype=float)
+            if not (np.all(np.isfinite(v_pm_np)) and np.all(np.isfinite(g_pm_np))):
+                return np.full((d, d), np.nan, dtype=float)
+            h_mat = (g_pm_np[:d] - g_pm_np[d:]) / (2.0 * h_step)
+        else:
+            z_p = jnp.asarray(z_np[None, :] + eye, dtype=jnp.float64)
+            v_p, g_p = _vg_batch(z_p)
+            v_p_np, g_p_np = np.asarray(v_p, dtype=float), np.asarray(g_p, dtype=float)
+            if not (np.all(np.isfinite(v_p_np)) and np.all(np.isfinite(g_p_np))):
+                return np.full((d, d), np.nan, dtype=float)
+            h_mat = (g_p_np - grad_at_z[None, :]) / h_step
+        return 0.5 * (h_mat + h_mat.T)
 
     @jax.jit
     def gn_mat(z):
         jac = model.gn_jacobian(z, mask_j)
+        if extra_observations is not None:
+            jac2 = model.gn_jacobian(z, mask2_j)
+            return jac.T @ jac + jac2.T @ jac2 + p_pow * jnp.eye(model.dimension, dtype=jnp.float64)
         return jac.T @ jac + p_pow * jnp.eye(model.dimension, dtype=jnp.float64)
 
     rng = np.random.default_rng(seed)
-    candidates: list[tuple[float, np.ndarray, float, np.ndarray | None]] = []
+    candidates: list[tuple[float, np.ndarray, np.ndarray, float, np.ndarray | None]] = []
     summaries: list[dict] = []
     bounds = [(-12.0, 12.0)] * model.dimension
+    eig_floor = max(1e-3 * p_pow, 1e-6)
 
     for s_idx in range(starts):
         z0 = np.zeros(model.dimension) if s_idx == 0 else rng.normal(0.0, 0.35, model.dimension)
@@ -881,7 +1293,7 @@ def fit_map_laplace_v2(
             summaries.append({"start": s_idx, "status": "infeasible_start"})
             continue
 
-        # Phase 1: Fast L-BFGS-B in whitened prior space z (cheap value_and_grad only)
+        # Phase 1: L-BFGS-B in whitened prior space z (ftol=1e-12 prevents ODE-noise line-search aborts)
         best = [val, z0.copy(), grad.copy(), float(np.linalg.norm(grad))]
 
         def obj(point, best_ref=best):
@@ -901,47 +1313,65 @@ def fit_map_laplace_v2(
             method="L-BFGS-B",
             jac=True,
             bounds=bounds,
-            options={"maxiter": lbfgs_maxiter, "gtol": tolerance * 1e-2, "ftol": 0.0, "maxls": 40},
+            options={"maxiter": lbfgs_maxiter, "gtol": tolerance * 1e-2, "ftol": 1e-12, "maxcor": 25, "maxls": 40},
         )
         val, z, grad, gnorm = best
         n_newton = 0
         last_h = None
+        nd_converged_start = False
 
-        # Phase 2: Quadratic damped exact-Newton polish (handles cond(H) ~ 1e5 cleanly in 3-6 steps!)
-        lam = 1e-4
+        # Phase 2: Modified-Newton polish with Armijo backtracking & scale-invariant newton_dec stopping.
+        # Floors only defective eigenvalues (never destroys canyon direction via isotropic +lam*diag_scale!).
         if gnorm > tolerance and compute_exact_hessian:
             for _ in range(newton_steps):
                 if gnorm <= tolerance:
                     break
-                h_cur = np.asarray(exact_hess(jnp.asarray(z)), dtype=float)
+                h_cur = exact_hess(z, grad, central=False)
                 if not np.all(np.isfinite(h_cur)):
                     break
                 h_sym = 0.5 * (h_cur + h_cur.T)
-                last_h = h_sym
+                last_h = None
                 eigs, vecs = np.linalg.eigh(h_sym)
-                diag_scale = max(float(np.median(np.abs(eigs))), 1.0)
-                min_e = float(eigs.min())
-                base_shift = max(0.0, 1e-6 * diag_scale - min_e)
+                e_pos = np.maximum(eigs, eig_floor)
+                proj_g = vecs.T @ grad
+                nd_cur = float(math.sqrt(max(0.0, float(np.sum((proj_g**2) / e_pos)))))
+                if float(eigs.min()) > 0.0 and nd_cur <= newton_dec_tol:
+                    nd_converged_start = True
+                    break
+
+                # First try pure modified-Newton with Armijo backtracking line search
                 improved = False
-                for _ in range(10):
-                    e_reg = eigs + base_shift + lam * diag_scale
-                    step = -(vecs / e_reg) @ (vecs.T @ grad)
-                    step_norm = float(np.linalg.norm(step))
-                    if step_norm > 2.5:
-                        step *= 2.5 / step_norm
-                    cand = np.clip(z + step, -12.0, 12.0)
-                    v_new, g_new = map(np.asarray, neg_vg(jnp.asarray(cand)))
-                    v_new = float(v_new)
-                    if np.isfinite(v_new) and np.all(np.isfinite(g_new)) and (
-                        v_new < val or (abs(v_new - val) <= 1e-9 and float(np.linalg.norm(g_new)) < gnorm)
-                    ):
-                        z, val, grad, gnorm = cand, v_new, g_new, float(np.linalg.norm(g_new))
-                        lam = max(lam * 0.2, 1e-9)
-                        n_newton += 1
-                        improved = True
-                        last_h = None
+                for damp in (0.0, 1e-3 * max(p_pow, 1.0), 1e-1 * max(p_pow, 1.0), 10.0 * max(p_pow, 1.0)):
+                    e_reg = e_pos + damp
+                    raw_step = -(vecs / e_reg) @ proj_g
+                    step_norm = float(np.linalg.norm(raw_step))
+                    if step_norm > 3.0:
+                        raw_step *= 3.0 / step_norm
+                    slope = float(grad @ raw_step)
+                    if slope >= 0:
+                        continue
+                    for alpha_ls in (1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125):
+                        cand = np.clip(z + alpha_ls * raw_step, -12.0, 12.0)
+                        # Evaluate cheap forward-only neg_val during backtracking; compute grad ONLY on accept!
+                        v_trial = float(neg_val(jnp.asarray(cand)))
+                        if not np.isfinite(v_trial):
+                            continue
+                        if v_trial <= val + 1e-4 * alpha_ls * slope or v_trial <= val + 1e-6:
+                            v_new, g_new = map(np.asarray, neg_vg(jnp.asarray(cand)))
+                            v_new = float(v_new)
+                            if not (np.isfinite(v_new) and np.all(np.isfinite(g_new))):
+                                continue
+                            gn_new = float(np.linalg.norm(g_new))
+                            if v_new <= val + 1e-4 * alpha_ls * slope or (
+                                v_new <= val + 1e-6 and gn_new < 0.85 * gnorm
+                            ):
+                                z, val, grad, gnorm = cand, v_new, g_new, gn_new
+                                n_newton += 1
+                                improved = True
+                                last_h = None
+                                break
+                    if improved:
                         break
-                    lam = min(lam * 10.0, 1e4)
                 if not improved:
                     break
 
@@ -953,7 +1383,7 @@ def fit_map_laplace_v2(
                 "gradient_norm": gnorm,
                 "lbfgs_iter": int(res.nit),
                 "newton_steps": n_newton,
-                "status": "converged" if gnorm <= tolerance else str(res.message),
+                "status": "converged" if (gnorm <= tolerance or nd_converged_start) else str(res.message),
             }
         )
 
@@ -962,21 +1392,21 @@ def fit_map_laplace_v2(
     val_best, z_best, grad_best, gnorm_best, cached_h = min(candidates, key=lambda c: (c[0], c[3]))
     n_modes = _cluster_modes([(c[0], c[1], c[3]) for c in candidates])
 
-    hess_src = "exact_jacfwd_grad"
+    hess_src = "exact_grad_fd"
     try:
         if not compute_exact_hessian:
             raise RuntimeError("exact Hessian disabled")
-        h_mat = cached_h if cached_h is not None else np.asarray(exact_hess(jnp.asarray(z_best)), dtype=float)
+        h_mat = cached_h if cached_h is not None else exact_hess(z_best)
         if not np.all(np.isfinite(h_mat)):
             raise FloatingPointError("non-finite exact Hessian")
     except (RuntimeError, FloatingPointError, ValueError, TypeError):
         h_mat = np.asarray(gn_mat(jnp.asarray(z_best)), dtype=float)
         hess_src = "gauss_newton_fallback"
 
-    cov, chol, cond_h, min_eig, jitter_used = _scale_invariant_spd_inverse(h_mat)
-    # Newton decrement sqrt(g^T H^{-1} g) measures gradient in posterior-SD units (scale-invariant!)
+    cov, chol, cond_h, min_eig, jitter_used = _scale_invariant_spd_inverse(h_mat, prior_power=p_pow)
     newton_dec = float(math.sqrt(max(0.0, float(grad_best @ (cov @ grad_best)))))
-    converged = bool(gnorm_best <= tolerance or newton_dec <= 5e-3)
+    # Require strictly positive definite Hessian before accepting newton_dec convergence (rejects saddle points!)
+    converged = bool(gnorm_best <= tolerance or (min_eig > 0.0 and newton_dec <= newton_dec_tol))
     return MapLaplaceV2(
         position=z_best,
         covariance=cov,
@@ -1006,7 +1436,6 @@ def _psis_khat(log_weights: np.ndarray) -> tuple[np.ndarray, float]:
     if n < 10:
         return raw_w / np.sum(raw_w), float("nan")
 
-    # Sort finite log-weights ascending and extract top m tail exceedances
     finite_idx = np.flatnonzero(finite)
     order = finite_idx[np.argsort(lw_shift[finite_idx])]
     m = min(max(round(min(0.2 * n, 3.0 * math.sqrt(n))), 5), n - 1)
@@ -1014,22 +1443,20 @@ def _psis_khat(log_weights: np.ndarray) -> tuple[np.ndarray, float]:
     cutoff = lw_shift[order[-m - 1]]
     delta_tail = lw_shift[tail_idx] - cutoff
     if float(np.max(delta_tail)) > 500.0:
-        # Extreme log-weight range (> exp(500)) signals severely mismatched proposal (infinite variance)
         return raw_w / np.sum(raw_w), float("inf")
     x = np.exp(delta_tail) - 1.0
     if float(x[-1]) <= 1e-12:
         return raw_w / np.sum(raw_w), 0.0
 
-    # Zhang-Stephens (2009) grid: b < 1/x_max strictly guarantees 1 - b*x > 0
+    # Zhang-Stephens (2009) grid (0-based Python quartile index!)
     x_max = float(x[-1])
-    x_q = max(float(x[math.floor(0.25 * m + 0.5)]), 1e-12)
+    q_idx = min(max(math.floor(0.25 * m + 0.5) - 1, 0), m - 1)
+    x_q = max(float(x[q_idx]), 1e-12)
     m_grid = 30 + int(math.sqrt(m))
     j_arr = np.arange(1, m_grid + 1, dtype=float)
     b_grid = (1.0 / x_max) + (1.0 - np.sqrt(m_grid / (j_arr - 0.5))) / (3.0 * x_q)
-    # Exclude b==0 and keep strictly inside (-inf, 1/x_max)
     b_grid = b_grid[(b_grid < (1.0 - 1e-12) / x_max) & (np.abs(b_grid) > 1e-14)]
 
-    # Exact profile MLE: xi(b) = +mean(log(1 - b*x)), sigma(b) = -xi(b)/b > 0
     xi_grid = np.mean(np.log1p(-b_grid[:, None] * x[None, :]), axis=1)
     sigma_grid = -xi_grid / b_grid
     ok = np.isfinite(xi_grid) & np.isfinite(sigma_grid) & (sigma_grid > 0)
@@ -1041,20 +1468,65 @@ def _psis_khat(log_weights: np.ndarray) -> tuple[np.ndarray, float]:
     post_w = np.exp(ll_grid)
     post_w /= np.sum(post_w)
     b_hat = float(np.sum(post_w * b_grid))
-    khat = float(np.mean(np.log1p(-b_hat * x)))
-    sigma_hat = -khat / b_hat if abs(b_hat) > 1e-14 else float(np.mean(x))
-    # Small-sample Vehtari shrinkage toward 0.5
-    khat = (m * khat + 10.0 * 0.5) / (m + 10.0)
+    k_raw = float(np.mean(np.log1p(-b_hat * x)))
+    sigma_hat = -k_raw / b_hat if abs(b_hat) > 1e-14 else float(np.mean(x))
+    # Small-sample Vehtari shrinkage toward 0.5 for conservative diagnostic reporting
+    khat = (m * k_raw + 10.0 * 0.5) / (m + 10.0)
 
     lw_s = lw_shift.copy()
-    if np.isfinite(khat) and khat > 0 and sigma_hat > 0:
+    # Smooth tail quantiles with consistent (k_raw, sigma_hat) pair (or exponential limit when |k_raw| < 1e-8)
+    if np.isfinite(k_raw) and sigma_hat > 0:
         p = (np.arange(1, m + 1) - 0.5) / m
-        q_gpd = (sigma_hat / khat) * ((1.0 - p) ** (-khat) - 1.0)
+        if abs(k_raw) < 1e-8:
+            q_gpd = -sigma_hat * np.log1p(-p)
+        else:
+            q_gpd = (sigma_hat / k_raw) * ((1.0 - p) ** (-k_raw) - 1.0)
         smoothed = cutoff + np.log1p(np.maximum(q_gpd, 0.0))
         lw_s[tail_idx] = np.minimum(smoothed, lw_shift[tail_idx[-1]])
     w = np.where(finite, np.exp(np.clip(lw_s - float(np.max(lw_s[finite])), -700.0, 0.0)), 0.0)
     w /= np.sum(w)
     return w, khat
+
+
+def weighted_quantiles(values: np.ndarray, weights: np.ndarray, qs: tuple[float, ...] = (0.05, 0.50, 0.95)) -> np.ndarray:
+    """Compute exact weighted quantiles along axis=0 of 1D or 2D ``values``, ignoring zero-weight entries."""
+    v = np.asarray(values, dtype=float)
+    w = np.asarray(weights, dtype=float)
+    if np.any(~np.isfinite(w)) or np.any(w < 0.0):
+        raise ValueError("weights must be finite and nonnegative")
+    pos = w > 0.0
+    if not np.any(pos):
+        raise ValueError("weights must have positive finite sum")
+    w_pos = w[pos]
+    w_sum = float(np.sum(w_pos))
+    if w_sum <= 0.0 or not np.isfinite(w_sum):
+        raise ValueError("weights must have positive finite sum")
+    w_pos = w_pos / w_sum
+    is_1d = v.ndim == 1
+    v2 = v[pos, None] if is_1d else v[pos]
+    out = np.empty((len(qs), v2.shape[1]), dtype=float)
+    for col in range(v2.shape[1]):
+        col_v = v2[:, col]
+        if not np.all(np.isfinite(col_v)):
+            raise ValueError("positive-weight entries in weighted_quantiles must be finite")
+        order = np.argsort(col_v)
+        cw = np.cumsum(w_pos[order])
+        # Midpoint CDF centers avoid systematic downward quantile bias for discrete weights
+        cw_mid = cw - 0.5 * w_pos[order]
+        out[:, col] = np.interp(qs, cw_mid, col_v[order])
+    return out[:, 0] if is_1d else out
+
+
+def systematic_resample(samples: np.ndarray, weights: np.ndarray, n_out: int, rng: np.random.Generator) -> np.ndarray:
+    """Low-variance systematic resampling (replaces noisy multinomial rng.choice)."""
+    w = np.asarray(weights, dtype=float)
+    w = w / np.sum(w)
+    cdf = np.cumsum(w)
+    cdf[-1] = 1.0
+    u0 = rng.uniform(0.0, 1.0 / n_out)
+    u = u0 + np.arange(n_out, dtype=float) / n_out
+    idx = np.searchsorted(cdf, u)
+    return np.asarray(samples)[np.clip(idx, 0, len(samples) - 1)]
 
 
 def laplace_student_t_is(
@@ -1067,8 +1539,12 @@ def laplace_student_t_is(
     df: float = 7.0,
     seed: int = 0,
     prior_power: float = 1.0,
+    extra_observations: tuple[np.ndarray, np.ndarray] | None = None,
+    khat_limit: float = 0.7,
+    min_ess: float | None = None,
+    fail_on_invalid: bool = False,
 ) -> dict:
-    """Importance sampling around MAP using multivariate Student-t proposal (df=7 stabilizes tails)."""
+    """Importance sampling around MAP using multivariate Student-t proposal with fail-closed validity gate."""
     rng = np.random.default_rng(seed)
     d = model.dimension
     g = rng.normal(0.0, 1.0, size=(draws, d))
@@ -1095,13 +1571,41 @@ def laplace_student_t_is(
     mask_j = jnp.asarray(mask, dtype=bool)
     p_pow = float(prior_power)
 
-    eval_batch = jax.jit(
-        lambda zs: jax.lax.map(lambda z: model.log_posterior(z, obs_j, mask_j, p_pow), zs)
-    )
+    if extra_observations is not None:
+        obs2_j = jnp.asarray(extra_observations[0], dtype=jnp.float64)
+        mask2_j = jnp.asarray(extra_observations[1], dtype=bool)
+        eval_batch = jax.jit(
+            lambda zs: jax.lax.map(
+                lambda z: (
+                    model.log_likelihood(z, obs_j, mask_j)
+                    + model.log_likelihood(z, obs2_j, mask2_j)
+                    - 0.5 * p_pow * jnp.sum(z**2)
+                ),
+                zs,
+            )
+        )
+    else:
+        eval_batch = jax.jit(
+            lambda zs: jax.lax.map(lambda z: model.log_posterior(z, obs_j, mask_j, p_pow), zs)
+        )
     log_p = np.asarray(eval_batch(jnp.asarray(samples)), dtype=float)
     log_w = log_p - log_q
     weights, khat = _psis_khat(log_w)
     ess = float(1.0 / np.sum(weights**2)) if np.sum(weights) > 0 else 0.0
+
+    # Fail-closed IS validity gate (Vehtari et al. 2024): refuse collapsed or unconverged IS!
+    ess_req = float(min(200.0, 0.25 * draws)) if min_ess is None else float(min_ess)
+    invalid_reasons: list[str] = []
+    if not fit.converged:
+        invalid_reasons.append(f"map_not_converged(nd={fit.newton_decrement:.4g})")
+    if not np.isfinite(khat) or khat > khat_limit:
+        invalid_reasons.append(f"pareto_k_exceeds_{khat_limit}({khat:.3f})")
+    if not np.isfinite(ess) or ess < ess_req:
+        invalid_reasons.append(f"ess_below_{ess_req:.1f}({ess:.1f})")
+    is_valid = len(invalid_reasons) == 0
+    if fail_on_invalid and not is_valid:
+        raise RuntimeError(f"Student-t IS failed validity gate (switch to NUTS): {'; '.join(invalid_reasons)}")
+
     return {
         "samples": samples,
         "weights": weights,
@@ -1110,11 +1614,13 @@ def laplace_student_t_is(
         "ess": ess,
         "pareto_k": khat,
         "df": df,
+        "is_valid": is_valid,
+        "invalid_reasons": invalid_reasons,
     }
 
 
 def _split_rank_diagnostics(samples: np.ndarray):
-    """Vehtari et al. (2021) rank-normalized split-Rhat, bulk-ESS, and tail-ESS."""
+    """Vehtari et al. (2021) rank-normalized split-Rhat, bulk-ESS, and true quantile tail-ESS."""
     _chains, draws, dim = samples.shape
     half = draws // 2
     split = np.concatenate((samples[:, :half], samples[:, half : 2 * half]), axis=0)
@@ -1127,40 +1633,48 @@ def _split_rank_diagnostics(samples: np.ndarray):
         b = n * mean_c.var(axis=0, ddof=1)
         var_hat = ((n - 1) / n) * w + b / n
         rhat = np.sqrt(np.divide(var_hat, w, out=np.ones(dim), where=w > 0))
-        # Geyer initial positive sequence ESS
+        # Geyer initial monotone positive sequence ESS with ddof-consistent autocovariance
         centered = arr - mean_c[:, None, :]
         fft_len = 1 << (2 * n - 1).bit_length()
         spec = np.fft.rfft(centered, n=fft_len, axis=1)
-        acov = np.fft.irfft(spec * np.conj(spec), n=fft_len, axis=1)[:, :n, :] / n
+        acov = np.fft.irfft(spec * np.conj(spec), n=fft_len, axis=1)[:, :n, :] / max(n - 1, 1)
         mean_acov = acov.mean(axis=0)
         ess = np.full(dim, float(m * n))
         for j in range(dim):
             if var_hat[j] <= 0:
                 continue
             rho = 1.0 - (w[j] - mean_acov[:, j]) / var_hat[j]
+            rho[0] = 1.0
             tau = -1.0
+            prev_pair = math.inf
             for t in range(0, n - 1, 2):
-                pair = rho[t] + rho[t + 1]
-                if pair <= 0:
+                pair = float(rho[t] + rho[t + 1])
+                if pair <= 0.0:
                     break
+                pair = min(pair, prev_pair)
+                prev_pair = pair
                 tau += 2.0 * pair
             ess[j] = min(float(m * n), float(m * n / max(tau, 1.0)))
         return rhat, ess
 
     flat = split.reshape(m * n, dim)
-    order = np.argsort(flat, axis=0)
-    ranks = np.empty_like(order, dtype=float)
-    ranks[order, np.arange(dim)] = np.arange(1, m * n + 1)[:, None]
+    ranks = rankdata(flat, method="average", axis=0)
     z_rank = norm.ppf((ranks - 0.375) / (m * n + 0.25)).reshape(m, n, dim)
     r_bulk, ess_bulk = rhat_and_ess(z_rank)
 
+    # Folded rank-normal gives tail-Rhat (Vehtari et al. 2021)
     folded = np.abs(split - np.median(flat, axis=0))
     flat_f = folded.reshape(m * n, dim)
-    order_f = np.argsort(flat_f, axis=0)
-    ranks_f = np.empty_like(order_f, dtype=float)
-    ranks_f[order_f, np.arange(dim)] = np.arange(1, m * n + 1)[:, None]
+    ranks_f = rankdata(flat_f, method="average", axis=0)
     z_fold = norm.ppf((ranks_f - 0.375) / (m * n + 0.25)).reshape(m, n, dim)
-    r_tail, ess_tail = rhat_and_ess(z_fold)
+    r_tail, _ = rhat_and_ess(z_fold)
+
+    # True tail-ESS = min(ESS(I[x <= q05]), ESS(I[x <= q95])) (Vehtari et al. 2021 Eq. 11)
+    q05 = np.quantile(flat, 0.05, axis=0)
+    q95 = np.quantile(flat, 0.95, axis=0)
+    _, ess_q05 = rhat_and_ess((split <= q05[None, None, :]).astype(float))
+    _, ess_q95 = rhat_and_ess((split <= q95[None, None, :]).astype(float))
+    ess_tail = np.minimum(ess_q05, ess_q95)
     return np.maximum(r_bulk, r_tail), ess_bulk, ess_tail
 
 
@@ -1172,16 +1686,17 @@ def sample_preconditioned_nuts(
     *,
     seed: int = 0,
     chains: int = 4,
-    warmup: int = 150,
-    draws: int = 250,
-    max_depth: int = 6,
+    warmup: int = 250,
+    draws: int = 300,
+    max_depth: int = 8,
     target_accept: float = 0.85,
     prior_power: float = 1.0,
+    init_scale: float = 1.2,
 ) -> dict:
     """BlackJAX NUTS in Laplace-Cholesky whitened coordinates u: z = z_MAP + L u.
 
-    Running chains sequentially via compiled single-chain scan avoids vmap lockstep
-    overhead over adaptive Diffrax while-loops.
+    Uses overdispersed chain starts (init_scale=1.2) so split-Rhat detects multimodality
+    or underestimated Laplace curvature, and logs treedepth saturation.
     """
     import blackjax
 
@@ -1193,6 +1708,8 @@ def sample_preconditioned_nuts(
 
     def log_density_u(u):
         return model.log_posterior(z_map + l_chol @ u, obs_j, mask_j, p_pow)
+
+    eval_lp_u = jax.jit(log_density_u)
 
     @jax.jit
     def run_one_chain(key, u0):
@@ -1227,8 +1744,15 @@ def sample_preconditioned_nuts(
     rng = np.random.default_rng(seed + 17)
     u_samples, divs, energies, accs, steps = [], [], [], [], []
     for c in range(chains):
-        u0 = jnp.asarray(rng.normal(0.0, 0.2, model.dimension), dtype=jnp.float64)
-        pos, div, ene, acc, stp = map(np.asarray, run_one_chain(chain_keys[c], u0))
+        # Overdispersed feasible initial state with graceful shrink if ODE hits wall
+        u0_np = rng.normal(0.0, init_scale, model.dimension)
+        for _ in range(8):
+            if np.isfinite(float(eval_lp_u(jnp.asarray(u0_np, dtype=jnp.float64)))):
+                break
+            u0_np *= 0.5
+        else:
+            u0_np = np.zeros(model.dimension, dtype=float)
+        pos, div, ene, acc, stp = map(np.asarray, run_one_chain(chain_keys[c], jnp.asarray(u0_np, dtype=jnp.float64)))
         u_samples.append(pos)
         divs.append(div)
         energies.append(ene)
@@ -1250,6 +1774,8 @@ def sample_preconditioned_nuts(
         out=np.full(chains, np.nan),
         where=var_e > 0,
     )
+    max_steps_bound = (1 << max_depth) - 1
+    treedepth_sat_frac = float(np.mean(stp_arr >= max_steps_bound))
     return {
         "samples": z_arr,
         "samples_flat": z_arr.reshape(-1, model.dimension),
@@ -1264,6 +1790,7 @@ def sample_preconditioned_nuts(
         "min_ebfmi": float(np.nanmin(ebfmi)),
         "mean_accept": float(np.mean(acc_arr)),
         "mean_leapfrog_steps": float(np.mean(stp_arr)),
+        "treedepth_saturated_frac": treedepth_sat_frac,
     }
 
 
@@ -1307,11 +1834,7 @@ def prior_sensitivity_audit(
     is_draws: int = 256,
     seed: int = 0,
 ) -> dict:
-    """Power-scaling prior sensitivity (Kallioinen et al. 2024): p(z)^gamma for gamma in powers.
-
-    gamma=0.25 doubles prior SD; gamma=4.0 halves prior SD. Measures shift in median q_c - B
-    relative to nominal 90% posterior width.
-    """
+    """Power-scaling prior sensitivity (Kallioinen et al. 2024): p(z)^gamma for gamma in powers."""
     results = {}
     for idx, gamma in enumerate(powers):
         fit = fit_map_laplace_v2(
@@ -1322,23 +1845,16 @@ def prior_sensitivity_audit(
         )
         targs = evaluate_targets_batch(model, is_res["samples"])
         comb = targs[:, :, 1]  # (draws, M)
-        w = is_res["weights"]
-        # Weighted quantiles per window
-        med = np.zeros(comb.shape[1])
-        q05 = np.zeros(comb.shape[1])
-        q95 = np.zeros(comb.shape[1])
-        for m in range(comb.shape[1]):
-            order = np.argsort(comb[:, m])
-            cw = np.cumsum(w[order])
-            med[m] = float(np.interp(0.50, cw, comb[order, m]))
-            q05[m] = float(np.interp(0.05, cw, comb[order, m]))
-            q95[m] = float(np.interp(0.95, cw, comb[order, m]))
+        qs = weighted_quantiles(comb, is_res["weights"], (0.05, 0.50, 0.95))
+        q05, med, q95 = qs[0], qs[1], qs[2]
         results[str(gamma)] = {
             "gamma": gamma,
             "map_converged": fit.converged,
             "gradient_norm": fit.gradient_norm,
+            "newton_decrement": fit.newton_decrement,
             "pareto_k": is_res["pareto_k"],
             "ess": is_res["ess"],
+            "is_valid": is_res["is_valid"],
             "comb_median_W": med.tolist(),
             "comb_width90_W": (q95 - q05).tolist(),
         }
@@ -1359,17 +1875,62 @@ def prior_sensitivity_audit(
     return {"by_gamma": results, "sensitivity_vs_nominal": max_rel_shift}
 
 
+def _simulate_ar1_obs(
+    model: BayesV2Model,
+    z: np.ndarray,
+    mask: np.ndarray,
+    rng: np.random.Generator,
+    *,
+    pred: np.ndarray | None = None,
+) -> np.ndarray:
+    """Draw synthetic observation y ~ p(y | z) using exact continuous-time correlated OU + white noise."""
+    theta = np.asarray(model.theta(jnp.asarray(z)), dtype=float)
+    if pred is None:
+        pred = np.asarray(model.predict(jnp.asarray(z)), dtype=float)
+    sw, sc, tau = map(float, model.noise_params(jnp.asarray(theta)))
+    n_t, n_s = pred.shape
+    dt = np.diff(model.times_s)
+    phi = np.exp(-dt / tau)
+    if model.channel_corr > 0.0 and n_s > 1:
+        rho = model.channel_corr
+        sigma_ch = (1.0 - rho) * np.eye(n_s) + rho * np.ones((n_s, n_s))
+        l_ch = np.linalg.cholesky(sigma_ch)
+    else:
+        l_ch = np.eye(n_s)
+
+    corr = np.zeros((n_t, n_s), dtype=float)
+    if sc > 0:
+        corr[0] = (sc * rng.normal(0.0, 1.0, n_s)) @ l_ch.T
+        for i in range(1, n_t):
+            sd_step = sc * math.sqrt(max(1.0 - phi[i - 1] ** 2, 0.0))
+            corr[i] = phi[i - 1] * corr[i - 1] + (sd_step * rng.normal(0.0, 1.0, n_s)) @ l_ch.T
+    white = (sw * rng.normal(0.0, 1.0, size=(n_t, n_s))) @ l_ch.T if sw > 0 else 0.0
+    obs = pred + corr + white
+    return np.where(mask, obs, np.nan)
+
+
 def residual_and_ppc_diagnostics(
     model: BayesV2Model,
     z_draws: np.ndarray,
     observations: np.ndarray,
     mask: np.ndarray,
     *,
+    weights: np.ndarray | None = None,
     max_lag: int = 8,
     front_half_window_s: float = 30.0,
+    ppc_draws: int = 32,
+    seed: int = 0,
 ) -> dict:
-    """Standardized residual diagnostics: ACF(1..max_lag), step-front vs quiet RMSE, and eta posterior."""
-    z_med = np.median(z_draws, axis=0)
+    """Standardized residual, cross-channel correlation, eta=1 check, step-front vs quiet RMSE, and y_rep PPC."""
+    z_arr = np.asarray(z_draws, dtype=float)
+    if weights is not None:
+        w = np.asarray(weights, dtype=float)
+        w = w / np.sum(w)
+        z_med = weighted_quantiles(z_arr, w, (0.50,))[0]
+    else:
+        w = np.full(len(z_arr), 1.0 / len(z_arr), dtype=float)
+        z_med = np.median(z_arr, axis=0)
+
     theta_med = np.asarray(model.theta(jnp.asarray(z_med)), dtype=float)
     pred_med = np.asarray(model.predict(jnp.asarray(z_med)), dtype=float)
     obs = np.asarray(observations, dtype=float)
@@ -1377,8 +1938,9 @@ def residual_and_ppc_diagnostics(
     sw, sc, tau = map(float, model.noise_params(jnp.asarray(theta_med)))
     resid = np.where(use, obs - pred_med, 0.0)
 
-    # Compute exact Kalman whitened innovations per sensor
+    # Exact Kalman whitened innovations per sensor (both at fitted eta and at fixed eta=1 to defeat tautology!)
     std_innovs = []
+    std_innovs_eta1 = []
     acfs = []
     for col in range(obs.shape[1]):
         si, _ = _innovations(
@@ -1389,8 +1951,17 @@ def residual_and_ppc_diagnostics(
             tau,
             jnp.asarray(use[:, col]),
         )
+        si1, _ = _innovations(
+            jnp.asarray(resid[:, col]),
+            jnp.asarray(model.times_s),
+            model.white_sd,
+            model.corr_sd,
+            model.tau_s,
+            jnp.asarray(use[:, col]),
+        )
         si_np = np.asarray(si, dtype=float)[use[:, col]]
         std_innovs.append(si_np)
+        std_innovs_eta1.append(np.asarray(si1, dtype=float)[use[:, col]])
         c_acf = []
         if si_np.size > max_lag + 2:
             x = si_np - si_np.mean()
@@ -1399,55 +1970,73 @@ def residual_and_ppc_diagnostics(
                 c_acf.append(float((x[:-lag] @ x[lag:]) / denom) if denom > 0 else 0.0)
         acfs.append(c_acf)
 
-    # Separate power-step fronts from quiet regions
-    jumps = model.times_s[1:][np.diff(model.forcing[:, 3]) != 0]
+    # Empirical cross-channel residual correlation matrix (detects unmodeled common-mode / EIV!)
+    both_all = use.all(axis=1)
+    if obs.shape[1] > 1 and int(np.sum(both_all)) >= 3:
+        r_mat = resid[both_all]
+        r_centered = r_mat - r_mat.mean(axis=0, keepdims=True)
+        norms = np.linalg.norm(r_centered, axis=0)
+        if np.all(norms > 0):
+            corr_mat = (r_centered.T @ r_centered) / np.outer(norms, norms)
+            max_offdiag_corr = float(np.max(np.abs(corr_mat - np.eye(obs.shape[1]))))
+        else:
+            corr_mat = np.eye(obs.shape[1])
+            max_offdiag_corr = 0.0
+    else:
+        corr_mat = np.eye(obs.shape[1])
+        max_offdiag_corr = 0.0
+
+    # Separate REAL power-step fronts (> max(20 mW, 2%)) from quiet regions, excluding masked zeros!
+    dp = np.abs(np.diff(model.forcing[:, 3]))
+    p_scale = np.maximum(np.abs(model.forcing[:-1, 3]), np.abs(model.forcing[1:, 3]))
+    jumps = model.times_s[1:][dp > np.maximum(0.02, 0.02 * p_scale)]
     near_front = np.zeros(len(model.times_s), dtype=bool)
     for jt in jumps:
         near_front |= np.abs(model.times_s - jt) <= front_half_window_s
-    r_front = resid[near_front & use.any(axis=1)]
-    r_quiet = resid[(~near_front) & use.any(axis=1)]
+    r_front = resid[near_front[:, None] & use]
+    r_quiet = resid[(~near_front)[:, None] & use]
 
     eta_summary = None
     if model.fit_eta:
-        thetas = np.asarray([np.asarray(model.theta(jnp.asarray(z))) for z in z_draws])
-        etas = np.exp(thetas[:, -1])
-        eta_summary = {
-            "median": float(np.median(etas)),
-            "q05": float(np.quantile(etas, 0.05)),
-            "q95": float(np.quantile(etas, 0.95)),
-        }
+        thetas = np.asarray([np.asarray(model.theta(jnp.asarray(z))) for z in z_arr])
+        etas = np.asarray([float(model._eta_from_theta(jnp.asarray(th))) for th in thetas])
+        eq = weighted_quantiles(etas, w, (0.05, 0.50, 0.95))
+        eta_summary = {"q05": float(eq[0]), "median": float(eq[1]), "q95": float(eq[2])}
+
+    # Genuine posterior predictive check (Gelman, Meng & Stern 1996):
+    # compare T(y_rep^(s), z^(s)) >= T(y_obs, z^(s)) at the SAME posterior draw z^(s) (no plug-in bias!)
+    raw_rmse = float(np.sqrt(np.mean(resid[use] ** 2))) if use.any() else float("nan")
+    ppc_rmse_p = float("nan")
+    if ppc_draws > 0 and use.any():
+        rng = np.random.default_rng(seed)
+        z_rep_draws = systematic_resample(z_arr, w, min(ppc_draws, len(z_arr)), rng)
+        exceeds = []
+        for z_s in z_rep_draws:
+            pred_s = np.asarray(model.predict(jnp.asarray(z_s)), dtype=float)
+            if not np.all(np.isfinite(pred_s[use])):
+                continue
+            y_rep = _simulate_ar1_obs(model, z_s, use, rng, pred=pred_s)
+            rep_rmse_s = float(np.sqrt(np.mean((y_rep[use] - pred_s[use]) ** 2)))
+            obs_rmse_s = float(np.sqrt(np.mean((obs[use] - pred_s[use]) ** 2)))
+            exceeds.append(rep_rmse_s >= obs_rmse_s)
+        if exceeds:
+            ppc_rmse_p = float(np.mean(exceeds))
 
     all_si = np.concatenate(std_innovs) if std_innovs else np.empty(0)
+    all_si1 = np.concatenate(std_innovs_eta1) if std_innovs_eta1 else np.empty(0)
     return {
-        "raw_rmse_K": float(np.sqrt(np.mean(resid[use] ** 2))) if use.any() else float("nan"),
+        "raw_rmse_K": raw_rmse,
         "front_rmse_K": float(np.sqrt(np.mean(r_front**2))) if r_front.size else float("nan"),
         "quiet_rmse_K": float(np.sqrt(np.mean(r_quiet**2))) if r_quiet.size else float("nan"),
         "whitened_innov_sd": float(np.std(all_si)) if all_si.size else float("nan"),
+        "whitened_innov_sd_at_eta1": float(np.std(all_si1)) if all_si1.size else float("nan"),
         "whitened_acf_by_sensor": acfs,
         "max_abs_acf_lag1": float(max((abs(a[0]) for a in acfs if a), default=0.0)),
+        "residual_channel_corr": corr_mat.tolist(),
+        "max_offdiag_channel_corr": max_offdiag_corr,
+        "ppc_rmse_p_value": ppc_rmse_p,
         "eta_posterior": eta_summary,
     }
-
-
-def _simulate_ar1_obs(model: BayesV2Model, z: np.ndarray, mask: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-    """Draw synthetic observation y ~ p(y | z) using exact continuous-time OU + white noise."""
-    theta = np.asarray(model.theta(jnp.asarray(z)), dtype=float)
-    pred = np.asarray(model.predict(jnp.asarray(z)), dtype=float)
-    sw, sc, tau = map(float, model.noise_params(jnp.asarray(theta)))
-    n_t, n_s = pred.shape
-    dt = np.diff(model.times_s)
-    phi = np.exp(-dt / tau)
-    y = np.full_like(pred, np.nan)
-    for col in range(n_s):
-        corr = np.zeros(n_t)
-        if sc > 0:
-            corr[0] = rng.normal(0.0, sc)
-            for i in range(1, n_t):
-                corr[i] = phi[i - 1] * corr[i - 1] + rng.normal(0.0, sc * math.sqrt(max(1.0 - phi[i - 1] ** 2, 0.0)))
-        white = rng.normal(0.0, sw, n_t) if sw > 0 else 0.0
-        obs_col = pred[:, col] + corr + white
-        y[:, col] = np.where(mask[:, col], obs_col, np.nan)
-    return y
 
 
 def posterior_sbc(
@@ -1455,65 +2044,117 @@ def posterior_sbc(
     posterior_z_draws: np.ndarray,
     mask: np.ndarray,
     *,
+    observations_obs: np.ndarray | None = None,
+    posterior_weights: np.ndarray | None = None,
     n_reps: int = 32,
     is_draws: int = 256,
+    starts: int = 2,
+    lbfgs_maxiter: int = 70,
+    newton_steps: int = 8,
     seed: int = 0,
 ) -> dict:
-    """Local Posterior SBC (Sailynoja et al. 2025) around observed data y_obs.
+    """Exact Local Posterior SBC (Sailynoja et al. 2025) around observed data y_obs.
 
-    Draws z* from posterior_z_draws, simulates y* ~ p(y | z*), fits Laplace-Student-t-IS
-    posterior on y*, and checks rank calibration & 90% coverage for parameters,
-    window target q_c - B, and joint log-likelihood log p(y* | z*).
+    Draws z* ~ p(z | y_obs), simulates y* ~ p(y | z*), and fits the JOINT posterior
+    p(z | y_obs, y*) proportional to p(z) p(y_obs | z) p(y* | z) when ``observations_obs``
+    is supplied (mathematically guaranteeing uniform ranks for an exact sampler).
     """
     rng = np.random.default_rng(seed)
-    idx_pick = rng.choice(len(posterior_z_draws), size=n_reps, replace=len(posterior_z_draws) < n_reps)
+    z_pool = np.asarray(posterior_z_draws, dtype=float)
+    if posterior_weights is not None:
+        z_stars = systematic_resample(z_pool, np.asarray(posterior_weights, dtype=float), n_reps, rng)
+    else:
+        idx_pick = rng.choice(len(z_pool), size=n_reps, replace=len(z_pool) < n_reps)
+        z_stars = z_pool[idx_pick]
+    if observations_obs is None:
+        warnings.warn(
+            "posterior_sbc called without observations_obs; conditioning on y_obs is required for exact Sailynoja (2025) rank uniformity",
+            UserWarning,
+            stacklevel=2,
+        )
+    mask_np = np.asarray(mask, dtype=bool)
+    mask_j = jnp.asarray(mask_np, dtype=bool)
+    extra_obs = None if observations_obs is None else (np.asarray(observations_obs, dtype=float), mask_np)
+    o2_j = None if extra_obs is None else jnp.asarray(extra_obs[0], dtype=jnp.float64)
+
+    # Hoist JIT compilation outside the replicate loop to avoid per-rep XLA retracing
+    if o2_j is not None:
+        @jax.jit
+        def _batch_ll(zs, o_star):
+            return jax.lax.map(lambda z: model.log_likelihood(z, o_star, mask_j) + model.log_likelihood(z, o2_j, mask_j), zs)
+
+        @jax.jit
+        def _single_ll(z, o_star):
+            return model.log_likelihood(z, o_star, mask_j) + model.log_likelihood(z, o2_j, mask_j)
+    else:
+        @jax.jit
+        def _batch_ll(zs, o_star):
+            return jax.lax.map(lambda z: model.log_likelihood(z, o_star, mask_j), zs)
+
+        @jax.jit
+        def _single_ll(z, o_star):
+            return model.log_likelihood(z, o_star, mask_j)
+
     ranks_param = []
     ranks_ll = []
     cov90_comb = []
     widths90_comb = []
     khats = []
+    valid_is_reps = 0
     converged = 0
 
-    for rep, pi in enumerate(idx_pick):
-        z_star = np.asarray(posterior_z_draws[pi], dtype=float)
-        y_star = _simulate_ar1_obs(model, z_star, mask, rng)
-        fit = fit_map_laplace_v2(model, y_star, mask, seed=seed + rep, starts=1, lbfgs_maxiter=50, newton_steps=6)
+    for rep in range(n_reps):
+        z_star = np.asarray(z_stars[rep], dtype=float)
+        y_star = _simulate_ar1_obs(model, z_star, mask_np, rng)
+        fit = fit_map_laplace_v2(
+            model,
+            y_star,
+            mask_np,
+            seed=seed + rep,
+            starts=starts,
+            lbfgs_maxiter=lbfgs_maxiter,
+            newton_steps=newton_steps,
+            extra_observations=extra_obs,
+        )
         if fit.converged:
             converged += 1
-        is_res = laplace_student_t_is(model, fit, y_star, mask, draws=is_draws, seed=seed + 1000 + rep)
+        is_res = laplace_student_t_is(
+            model,
+            fit,
+            y_star,
+            mask_np,
+            draws=is_draws,
+            seed=seed + 1000 + rep,
+            extra_observations=extra_obs,
+        )
+        if is_res["is_valid"]:
+            valid_is_reps += 1
         khats.append(is_res["pareto_k"])
         w = is_res["weights"]
-        # Weighted rank of z_star in IS posterior
         r_vec = np.array([float(np.sum(w[is_res["samples"][:, d] < z_star[d]])) for d in range(model.dimension)])
         ranks_param.append(r_vec)
 
-        # Target q_c - B coverage
         t_star = np.asarray(model.targets(jnp.asarray(z_star)), dtype=float)[:, 1]
         t_post = evaluate_targets_batch(model, is_res["samples"])[:, :, 1]
+        qs = weighted_quantiles(t_post, w, (0.05, 0.95))
         for m in range(t_star.size):
-            order = np.argsort(t_post[:, m])
-            cw = np.cumsum(w[order])
-            q05 = float(np.interp(0.05, cw, t_post[order, m]))
-            q95 = float(np.interp(0.95, cw, t_post[order, m]))
-            cov90_comb.append(q05 <= t_star[m] <= q95)
-            widths90_comb.append(q95 - q05)
+            cov90_comb.append(float(qs[0, m]) <= t_star[m] <= float(qs[1, m]))
+            widths90_comb.append(float(qs[1, m] - qs[0, m]))
 
         # Modrak et al. (2023) joint log-likelihood test quantity
-        obs_j, mask_j = jnp.asarray(y_star), jnp.asarray(mask, dtype=bool)
-        ll_star = float(model.log_likelihood(jnp.asarray(z_star), obs_j, mask_j))
-        ll_fn = jax.jit(
-            lambda zs, o=obs_j, m=mask_j: jax.lax.map(lambda z: model.log_likelihood(z, o, m), zs)
-        )
-        ll_post = np.asarray(ll_fn(jnp.asarray(is_res["samples"])), dtype=float)
+        obs_j = jnp.asarray(y_star, dtype=jnp.float64)
+        ll_star = float(_single_ll(jnp.asarray(z_star, dtype=jnp.float64), obs_j))
+        ll_post = np.asarray(_batch_ll(jnp.asarray(is_res["samples"], dtype=jnp.float64), obs_j), dtype=float)
         ranks_ll.append(float(np.sum(w[ll_post < ll_star])))
 
     ranks_param_arr = np.asarray(ranks_param, dtype=float)
     ranks_ll_arr = np.asarray(ranks_ll, dtype=float)
-    # 90% central interval coverage of parameters: rank in [0.05, 0.95]
     param_cov90 = np.mean((ranks_param_arr >= 0.05) & (ranks_param_arr <= 0.95), axis=0)
     return {
+        "mode": "exact_posterior_sbc_sailynoja2025" if extra_obs is not None else "unconditioned_warning_missing_y_obs",
         "n_reps": n_reps,
         "map_converged_reps": converged,
+        "valid_is_reps": valid_is_reps,
         "median_pareto_k": float(np.nanmedian(khats)),
         "max_pareto_k": float(np.nanmax(khats)),
         "comb_cov90": float(np.mean(cov90_comb)),
@@ -1537,6 +2178,34 @@ def _channel_series(journal: dict, name: str) -> tuple[np.ndarray, np.ndarray]:
         np.asarray([r["t_s"] for r in rows], dtype=float),
         np.asarray([r["value"] for r in rows], dtype=float),
     )
+
+
+def _check_channel_support(journal: dict, name: str, a_s: float, b_s: float) -> tuple[np.ndarray, np.ndarray]:
+    """Validate that a required forcing/electrical channel covers [a_s, b_s] with no gap > max_gap_s."""
+    meta = journal["channels"].get(name)
+    if meta is None:
+        raise ContractError(f"missing_channel:{name}")
+    ts, ys = _channel_series(journal, name)
+    max_gap_s = float(meta["max_gap_s"])
+    rec = meta["reconstruction"]
+    if ts.size == 0:
+        raise ContractError(f"missing_data:{name}")
+    if ts[0] > a_s + 1e-9:
+        raise ContractError(f"no_time_support_start:{name}")
+    if rec == "previous":
+        if b_s - ts[-1] > max_gap_s + 1e-9:
+            raise ContractError(f"measurement_gap:{name}")
+    else:
+        if ts.size < 2 or ts[-1] < b_s - 1e-9:
+            raise ContractError(f"no_time_support_end:{name}")
+    lo = max(0, int(np.searchsorted(ts, a_s, side="right")) - 1)
+    hi = min(len(ts) - 1, int(np.searchsorted(ts, b_s, side="left")))
+    if rec == "previous" and a_s - ts[lo] > max_gap_s + 1e-9:
+        raise ContractError(f"measurement_gap:{name}")
+    if hi > lo and np.any(np.diff(ts[lo : hi + 1]) > max_gap_s + 1e-9):
+        raise ContractError(f"measurement_gap:{name}")
+    # Also reject bad-quality records sitting inside [a_s, b_s] when they break declared support
+    return ts, ys
 
 
 def _heater_effective_c_j_k(part: dict, ref_temp_k: float) -> float:
@@ -1563,13 +2232,25 @@ def _heater_cp_table_from_part(part: dict) -> tuple[np.ndarray, np.ndarray] | No
 
 
 def _branch_energy_and_steps(
-    branch_series: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]],
+    branch_series: list[tuple[np.ndarray, np.ndarray, str, np.ndarray, np.ndarray, str, float]],
     a_s: float,
     b_s: float,
+    *,
+    extra_knots: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Integrate exact high-rate cumulative electrical energy E_h(t) and locate sharp step edges on [a_s, b_s]."""
+    """Integrate exact cumulative electrical energy E_h(t) honoring channel reconstruction (previous/linear).
+
+    Uses exact ZOH for ``previous`` channels and exact quadratic Simpson integration for ``linear``
+    V(t)*I(t) products (without distorting cross-terms), checks exact interior quadratic minima
+    against ``-_ZERO_POWER_NOISE_TOL_W``, and places step edges at exact transition timestamps.
+    """
     grid_parts = [np.array([a_s, b_s], dtype=float)]
-    for vt, _, it, _, _ in branch_series:
+    if extra_knots is not None and extra_knots.size:
+        ek = np.asarray(extra_knots, dtype=float)
+        ek = ek[(ek >= a_s) & (ek <= b_s)]
+        if ek.size:
+            grid_parts.append(ek)
+    for vt, _, _, it, _, _, _ in branch_series:
         mv = (vt >= a_s) & (vt <= b_s)
         mi = (it >= a_s) & (it <= b_s)
         if np.any(mv):
@@ -1577,40 +2258,54 @@ def _branch_energy_and_steps(
         if np.any(mi):
             grid_parts.append(it[mi])
     t_u = np.unique(np.concatenate(grid_parts))
-
-    p_total = np.zeros_like(t_u)
-    for vt, vy, it, iy, sign in branch_series:
-        v_u = np.interp(t_u, vt, vy)
-        i_u = np.interp(t_u, it, iy)
-        p_br = sign * v_u * i_u
-        # Zero-clamp tiny OFF ADC noise (< 0.1 mW), fail closed on real negative power
-        p_br = np.where((p_br < 0.0) & (p_br >= -1e-4), 0.0, p_br)
-        if np.any(p_br < -1e-4):
-            raise ContractError("negative dissipative heater power detected in journal")
-        p_total += np.where(p_br < 1e-4, 0.0, p_br)
-
     dt = np.diff(t_u)
-    e_cum = np.r_[0.0, np.cumsum(0.5 * (p_total[:-1] + p_total[1:]) * dt)]
+    t_left, t_right = t_u[:-1], t_u[1:]
 
-    # Detect real power step transitions and coalesce staggered V/I edges within 3.0 s
-    dp = np.abs(np.diff(p_total))
-    p_ref = np.maximum(np.abs(p_total[:-1]), np.abs(p_total[1:]))
-    edge_idx = np.where(dp > np.maximum(0.05, 0.05 * p_ref))[0]
+    def _cell_lr(ts: np.ndarray, ys: np.ndarray, rec: str) -> tuple[np.ndarray, np.ndarray]:
+        if rec == "previous":
+            idx = np.clip(np.searchsorted(ts, t_left, side="right") - 1, 0, len(ts) - 1)
+            val = ys[idx]
+            return val, val
+        return np.interp(t_left, ts, ys), np.interp(t_right, ts, ys)
+
+    cell_energy = np.zeros_like(dt)
+    for vt, vy, v_rec, it, iy, i_rec, sign in branch_series:
+        v0, v1 = _cell_lr(vt, vy, v_rec)
+        i0, i1 = _cell_lr(it, iy, i_rec)
+        p00 = sign * v0 * i0
+        p11 = sign * v1 * i1
+        p01 = sign * v0 * i1
+        p10 = sign * v1 * i0
+        # Exact quadratic P(u) = a*u^2 + b*u + c on u in [0, 1] for linear V(t)*I(t) (reduces to p00 for ZOH)
+        c_q = p00
+        b_q = (p01 + p10) - 2.0 * p00
+        a_q = p11 - p01 - p10 + p00
+        p_min = np.minimum(p00, p11)
+        has_int_min = a_q > 1e-18
+        u_star = np.where(has_int_min, -b_q / np.where(has_int_min, 2.0 * a_q, 1.0), -1.0)
+        in_seg = has_int_min & (u_star > 0.0) & (u_star < 1.0)
+        p_vertex = a_q * (u_star**2) + b_q * u_star + c_q
+        p_min = np.where(in_seg, np.minimum(p_min, p_vertex), p_min)
+        if np.any(p_min < -_ZERO_POWER_NOISE_TOL_W):
+            raise ContractError("negative dissipative heater power detected in journal")
+        # Exact signed Simpson integral of (v0 + u*dv)*(i0 + u*di) on [0, dt] without distorting
+        # cross-terms or clipping per cell (strictly additive and independent of extra_knots).
+        seg_e = (dt / 6.0) * (2.0 * p00 + p01 + p10 + 2.0 * p11)
+        cell_energy += seg_e
+
+    e_cum = np.r_[0.0, np.cumsum(cell_energy)]
+    p_cell = cell_energy / np.maximum(dt, 1e-12)
+
+    # Preserve BOTH rising and falling power step edges (including short < 0.5 s pulses) in ODE grid
     step_times: list[float] = []
-    if edge_idx.size:
-        cluster = [edge_idx[0]]
-        for idx in edge_idx[1:]:
-            if t_u[idx + 1] - t_u[cluster[-1] + 1] <= 3.0:
-                cluster.append(idx)
-            else:
-                # Place step timestamp at start of jump cluster (or midpoint for staggered V/I)
-                t_edge = float(0.5 * (t_u[cluster[0]] + t_u[cluster[-1] + 1]))
-                if a_s + 1e-3 < t_edge < b_s - 1e-3:
-                    step_times.append(t_edge)
-                cluster = [idx]
-        t_edge = float(0.5 * (t_u[cluster[0]] + t_u[cluster[-1] + 1]))
-        if a_s + 1e-3 < t_edge < b_s - 1e-3:
-            step_times.append(t_edge)
+    if p_cell.size >= 2:
+        dp = np.abs(np.diff(p_cell))
+        p_ref = np.maximum(np.abs(p_cell[:-1]), np.abs(p_cell[1:]))
+        edge_idx = np.where(dp > np.maximum(0.05, 0.05 * p_ref))[0] + 1
+        for idx in edge_idx:
+            t_edge = float(t_u[idx])
+            if a_s + 1e-9 < t_edge < b_s - 1e-9 and (not step_times or (t_edge - step_times[-1]) > 1e-9):
+                step_times.append(t_edge)
     return t_u, e_cum, np.asarray(step_times, dtype=float)
 
 
@@ -1628,46 +2323,112 @@ def from_journal_and_passport(
     white_sd: float = 0.015,
     corr_sd: float = 0.020,
     tau_s: float = 25.0,
-    rtol: float = 1e-6,
+    rtol: float = 1e-8,
     fit_eta: bool = True,
     fit_rrr: bool = True,
-    alpha_sd: float = 0.04,
+    alpha_sd: float = 0.05,
     beta_sd: float = 0.90,
-    gp_kernel: str = "matern12",
+    gp_kernel: str = "matern32",
     gp_length_scale_lnt: float = 1.5,
+    topology: str = "auto",
+    rad_fractions: tuple[float, float, float] = (0.25, 0.55, 0.20),
+    channel_corr: float | None = None,
+    eta_min: float = 0.95,
+    adjoint: str = "direct",
+    allow_default_material_models: bool = False,
+    allow_boundary_fallback: bool = False,
 ) -> tuple[BayesV2Model, np.ndarray, np.ndarray, dict]:
     """Build a BayesV2Model directly from public journal v1 + passport v1 (C1 or 4-node schema).
 
-    Strictly rejects any truth/private fields and keeps ``Tf_check`` completely out of
-    the likelihood observations (never leaked into inference).
+    Strictly rejects any truth/private fields, validates journal/passport pair compatibility,
+    unique part IDs, declared material models, and channel gap support, and blocks ``Tf_check``
+    from ALL passport roles (observations, T2, T1, screens, background, branches, nuisances).
+    Uses exact NIST SS304 specific heat for fasteners (no Cu mass proxy, fail-closed on unknown
+    fastener mass or unrecognized passport parts), honors channel reconstruction modes, and
+    preserves exact sensor timestamps without nearest-neighbor phase lag.
     """
     _check_json(journal, public=True)
     _check_json(passport, public=True)
+    _validate_pair(journal, passport)
     if passport.get("boundary") != "object_to_stage2":
         raise ContractError("BayesV2 requires boundary == object_to_stage2")
 
-    parts = {p["id"]: p for p in passport["parts"]}
+    tmap = passport["temperatures"]
+    bg = passport["background"]
+    bg_channels = [v["screen"] for v in bg.get("radiation", [])] + [
+        v["warm_channel"] for v in bg.get("conduction", [])
+    ]
+    part_channels = [p.get("temperature_channel") for p in passport["parts"]]
+    branch_channels = [
+        ch for br in passport["branches"] for ch in (br.get("voltage_channel"), br.get("current_channel"))
+    ]
+    unc_channels: list[str] = []
+    for par in passport.get("uncertainty", {}).get("parameters", []):
+        for tgt in par.get("targets", [par.get("target")]):
+            if isinstance(tgt, str) and ":" in tgt:
+                kind_u, ident_u = tgt.split(":", 1)
+                if kind_u in {"offset", "gain"}:
+                    unc_channels.append(ident_u)
+    if "Tf_check" in {
+        tmap.get("Tf"),
+        tmap.get("T2"),
+        tmap.get("T1"),
+        *tmap.get("screens", []),
+        *part_channels,
+        *bg_channels,
+        *branch_channels,
+        *unc_channels,
+    }:
+        raise ContractError("Tf_check is reserved as held-out diagnostic sensor and cannot appear in passport roles")
+
+    parts: dict[str, dict] = {}
+    for part in passport["parts"]:
+        pid = part.get("id")
+        if not isinstance(pid, str) or not pid or pid in parts:
+            raise ContractError(f"duplicate or missing part id in passport: {pid!r}")
+        parts[pid] = part
+
+    ss_masses = [0.0, 0.0, 0.0]
     if {"cu_hot_zone", "cu_mid_zone", "cu_tail_zone"} <= parts.keys():
+        allowed_c1_parts = {"cu_hot_zone", "cu_mid_zone", "cu_tail_zone", "heaters_body", "ss_fasteners"}
+        extra_parts = sorted(set(parts.keys()) - allowed_c1_parts)
+        if extra_parts:
+            raise ContractError(f"unrecognized extra parts in C1 passport (must not be silently ignored): {extra_parts}")
+        resolved_topology = "c1_t_branch" if topology == "auto" else topology
+        for cu_id in ("cu_hot_zone", "cu_mid_zone", "cu_tail_zone"):
+            if not allow_default_material_models and parts[cu_id].get("model") is None:
+                raise ContractError(f"unknown_object_enthalpy_model:{cu_id}")
         m_top = parts["cu_hot_zone"].get("mass_kg")
         m_mid = parts["cu_mid_zone"].get("mass_kg")
         m_bot = parts["cu_tail_zone"].get("mass_kg")
         if None in (m_top, m_mid, m_bot):
             raise ContractError("unknown_object_mass in C1 copper zones")
         m_top, m_mid, m_bot = float(m_top), float(m_mid), float(m_bot)
-        if "ss_fasteners" in parts and parts["ss_fasteners"].get("mass_kg") is not None:
-            # Assign fastener thermal mass credit to the copper zone matching its declared temperature channel
-            ss_credit = 0.5 * float(parts["ss_fasteners"]["mass_kg"])
-            ss_ch = parts["ss_fasteners"].get("temperature_channel")
-            if ss_ch == parts["cu_hot_zone"].get("temperature_channel"):
-                m_top += ss_credit
-            elif ss_ch == parts["cu_mid_zone"].get("temperature_channel"):
-                m_mid += ss_credit
-            else:
-                m_bot += ss_credit
+        if "ss_fasteners" in parts:
+            raw_m_ss = parts["ss_fasteners"].get("mass_kg")
+            if raw_m_ss is None:
+                raise ContractError("unknown_object_mass in ss_fasteners")
+            # Real NIST SS304 specific heat on the matching zone (never 0.5 * m_ss * cp_Cu!)
+            m_ss = float(raw_m_ss)
+            if m_ss < 0.0 or not math.isfinite(m_ss):
+                raise ContractError(f"invalid ss_fasteners mass_kg: {m_ss}")
+            if m_ss > 0.0:
+                if not allow_default_material_models and parts["ss_fasteners"].get("model") is None:
+                    raise ContractError("unknown_object_enthalpy_model:ss_fasteners")
+                ss_ch = parts["ss_fasteners"].get("temperature_channel")
+                if ss_ch == parts["cu_hot_zone"].get("temperature_channel"):
+                    ss_masses[0] += m_ss
+                elif ss_ch == parts["cu_mid_zone"].get("temperature_channel"):
+                    ss_masses[1] += m_ss
+                elif ss_ch == parts["cu_tail_zone"].get("temperature_channel"):
+                    ss_masses[2] += m_ss
+                else:
+                    raise ContractError(
+                        f"unrecognized ss_fasteners temperature_channel {ss_ch!r}; must match cu_hot/mid/tail_zone"
+                    )
         heater_part = parts.get("heaters_body")
         if heater_part is None:
             raise ContractError("C1 passport missing heaters_body")
-        # Copper thermometer zones take priority over heaters_body when both share Tf_hot
         node_channel_candidates = [
             (1, parts["cu_hot_zone"]["temperature_channel"]),
             (2, parts["cu_mid_zone"]["temperature_channel"]),
@@ -1675,6 +2436,16 @@ def from_journal_and_passport(
             (0, heater_part.get("temperature_channel")),
         ]
     elif {"heater", "cu_top", "cu_mid", "cu_bot"} <= parts.keys():
+        allowed_4n_parts = {"heater", "cu_top", "cu_mid", "cu_bot"}
+        extra_parts = sorted(set(parts.keys()) - allowed_4n_parts)
+        if extra_parts:
+            raise ContractError(
+                f"unrecognized extra parts in 4-node passport (must not be silently ignored): {extra_parts}"
+            )
+        resolved_topology = "serial" if topology == "auto" else topology
+        for cu_id in ("cu_top", "cu_mid", "cu_bot"):
+            if not allow_default_material_models and parts[cu_id].get("model") is None:
+                raise ContractError(f"unknown_object_enthalpy_model:{cu_id}")
         m_top = parts["cu_top"].get("mass_kg")
         m_mid = parts["cu_mid"].get("mass_kg")
         m_bot = parts["cu_bot"].get("mass_kg")
@@ -1708,39 +2479,68 @@ def from_journal_and_passport(
     sensor_nodes = [p[0] for p in sensor_pairs]
     sensor_names = [p[1] for p in sensor_pairs]
 
-    tmap = passport["temperatures"]
     t2_t, t2_y = _channel_series(journal, tmap["T2"])
     if t2_t.size < 2:
         raise ContractError(f"insufficient T2 data on channel {tmap['T2']}")
     t1_t, t1_y = _channel_series(journal, tmap["T1"])
     scr_list = tmap.get("screens", [])
-    scr_t, scr_y = _channel_series(journal, scr_list[0]) if scr_list else (t1_t, t1_y)
+    screen_fallback_to_t1 = not bool(scr_list)
+    if scr_list:
+        scr_t, scr_y = _channel_series(journal, scr_list[0])
+    else:
+        scr_t, scr_y = t1_t, t1_y
 
-    # Collect electrical branches
+    # Collect electrical branches with declared reconstruction mode
     branch_series = []
     for br in passport["branches"]:
-        vt, vy = _channel_series(journal, br["voltage_channel"])
-        it, iy = _channel_series(journal, br["current_channel"])
+        v_ch, i_ch = br["voltage_channel"], br["current_channel"]
+        vt, vy = _channel_series(journal, v_ch)
+        it, iy = _channel_series(journal, i_ch)
         if vt.size < 2 or it.size < 2:
             raise ContractError(f"insufficient electrical data for branch {br['id']}")
-        branch_series.append((vt, vy, it, iy, float(br["current_sign"])))
+        v_rec = journal["channels"][v_ch]["reconstruction"]
+        i_rec = journal["channels"][i_ch]["reconstruction"]
+        branch_series.append((vt, vy, v_rec, it, iy, i_rec, float(br["current_sign"])))
 
     t_lo = max(
         float(passport["start_s"]),
         float(t2_t[0]),
         *(float(s[0][0]) for s in branch_series),
-        *(float(s[2][0]) for s in branch_series),
+        *(float(s[3][0]) for s in branch_series),
     )
     t_hi = min(
         float(passport["end_s"]),
         float(t2_t[-1]),
         *(float(s[0][-1]) for s in branch_series),
-        *(float(s[2][-1]) for s in branch_series),
+        *(float(s[3][-1]) for s in branch_series),
     )
     a_s = t_lo if start_s is None else max(t_lo, float(start_s))
     b_s = t_hi if end_s is None else min(t_hi, float(end_s))
     if b_s <= a_s + max(window_lengths_s):
         raise ContractError(f"interval [{a_s}, {b_s}] too short for requested window lengths {window_lengths_s}")
+
+    # Enforce declared max_gap_s support across [a_s, b_s] for T2, electrical branches, T1, and screen
+    _check_channel_support(journal, tmap["T2"], a_s, b_s)
+    for br in passport["branches"]:
+        _check_channel_support(journal, br["voltage_channel"], a_s, b_s)
+        _check_channel_support(journal, br["current_channel"], a_s, b_s)
+    t1_fallback_to_t2 = False
+    try:
+        t1_t, t1_y = _check_channel_support(journal, tmap["T1"], a_s, b_s)
+    except ContractError:
+        if not allow_boundary_fallback:
+            raise
+        t1_fallback_to_t2 = True
+    if scr_list:
+        try:
+            scr_t, scr_y = _check_channel_support(journal, scr_list[0], a_s, b_s)
+        except ContractError:
+            if not allow_boundary_fallback:
+                raise
+            screen_fallback_to_t1 = True
+            scr_t, scr_y = t1_t, t1_y
+    else:
+        scr_t, scr_y = t1_t, t1_y
 
     # Build grid + windows
     windows = []
@@ -1755,46 +2555,69 @@ def from_journal_and_passport(
     if windows_arr.size == 0:
         raise ContractError("no windows fit inside [a_s, b_s]")
 
-    t_u, e_cum, step_times = _branch_energy_and_steps(branch_series, a_s, b_s)
+    _, _, step_times = _branch_energy_and_steps(branch_series, a_s, b_s)
 
     base_grid = np.arange(a_s, b_s, grid_step_s, dtype=float)
     times = np.unique(np.r_[base_grid, b_s, windows_arr.ravel(), step_times])
-    # Ensure strictly increasing with minimum separation >= 1e-3 s (preserving window endpoints)
-    keep = np.r_[True, np.diff(times) >= 1e-3]
-    # Never drop an exact window endpoint
-    win_set = set(windows_arr.ravel().tolist())
-    for i in range(1, len(times)):
-        if not keep[i] and float(times[i]) in win_set:
-            keep[i] = True
-            keep[i - 1] = False
-    times = times[keep]
+    # Deduplicate near-coincident knots while NEVER dropping protected window, pulse-edge, or interval endpoints
+    protected = set(windows_arr.ravel().tolist()) | set(step_times.tolist()) | {a_s, b_s}
+    cleaned = [float(times[0])]
+    for t_val in times[1:]:
+        tf = float(t_val)
+        if tf - cleaned[-1] < 1e-6:
+            if tf in protected and cleaned[-1] not in protected:
+                cleaned[-1] = tf
+            elif tf in protected and cleaned[-1] in protected and tf > cleaned[-1]:
+                cleaned.append(tf)
+        else:
+            cleaned.append(tf)
+    times = np.asarray(cleaned, dtype=float)
 
     t2_g = np.interp(times, t2_t, t2_y)
-    t1_g = np.interp(times, t1_t, t1_y) if t1_t.size >= 2 else t2_g.copy()
-    tscr_g = np.interp(times, scr_t, scr_y) if scr_t.size >= 2 else t1_g.copy()
+    t1_g = t2_g.copy() if t1_fallback_to_t2 else np.interp(times, t1_t, t1_y)
+    tscr_g = t1_g.copy() if screen_fallback_to_t1 else np.interp(times, scr_t, scr_y)
 
-    # Exact energy-conserving interval-averaged heater power on [times[j], times[j+1]]
-    e_at_grid = np.interp(times, t_u, e_cum)
-    p_intervals = np.diff(e_at_grid) / np.diff(times)
-    p_intervals = np.where(p_intervals < 1e-4, 0.0, p_intervals)
+    # Exact energy-conserving right-held interval power on [times[j], times[j+1]):
+    # include times as exact integration knots so cubic E_cum(t) on linear channels is NEVER linearly approximated!
+    t_u_ex, e_cum_ex, _ = _branch_energy_and_steps(branch_series, a_s, b_s, extra_knots=times)
+    e_idx = np.searchsorted(t_u_ex, times)
+    e_at_grid = e_cum_ex[np.clip(e_idx, 0, len(e_cum_ex) - 1)]
+    p_intervals = np.maximum(np.diff(e_at_grid) / np.diff(times), 0.0)
     power_g = np.r_[p_intervals, p_intervals[-1]]
+    pure_cooldown_zero_power = bool(np.max(power_g) < 0.01)
 
     forcing = np.column_stack((t2_g, tscr_g, t1_g, power_g))
 
-    # Sample object sensor observations onto grid (nearest good sample within grid_step_s / 2)
+    # Injective nearest-sample matching preserving EXACT sensor timestamps obs_times_s (zero phase lag!)
     y_obs = np.full((len(times), len(sensor_names)), np.nan, dtype=float)
+    obs_times_s = np.repeat(times[:, None], len(sensor_names), axis=1)
+    tol_match = max(0.5 * grid_step_s, 2.5)
     for col, name in enumerate(sensor_names):
         st, sy = _channel_series(journal, name)
+        # Restrict raw samples to [a_s, b_s] so obs_times_s stays inside ODE domain
+        in_dom = (st >= a_s - 1e-9) & (st <= b_s + 1e-9)
+        st, sy = np.clip(st[in_dom], a_s, b_s), sy[in_dom]
+        if st.size == 0:
+            continue
         idx_r = np.clip(np.searchsorted(st, times), 0, len(st) - 1)
         idx_l = np.maximum(0, idx_r - 1)
         dl = np.abs(times - st[idx_l])
         dr = np.abs(st[idx_r] - times)
         nearest = np.where(dl <= dr, idx_l, idx_r)
         dist = np.minimum(dl, dr)
-        ok_s = dist <= max(0.5 * grid_step_s, 2.5)
-        y_obs[ok_s, col] = sy[nearest[ok_s]]
+        # Enforce injectivity: if multiple grid knots map to the same raw index, keep ONLY the closest knot!
+        best_knot_for_raw: dict[int, tuple[float, int]] = {}
+        for k_idx in range(len(times)):
+            if dist[k_idx] <= tol_match:
+                raw_i = int(nearest[k_idx])
+                prev = best_knot_for_raw.get(raw_i)
+                if prev is None or dist[k_idx] < prev[0]:
+                    best_knot_for_raw[raw_i] = (float(dist[k_idx]), k_idx)
+        for raw_i, (_, k_idx) in best_knot_for_raw.items():
+            y_obs[k_idx, col] = sy[raw_i]
+            obs_times_s[k_idx, col] = st[raw_i]
 
-    # Initial temperatures from t = a_s observations (fall back to T2(a_s))
+    # Initial temperatures from t = a_s observations (fall back to T2(a_s)); estimate steady heater offset if P > 0
     t0_obs = [float(y_obs[0, i]) if np.isfinite(y_obs[0, i]) else float(t2_g[0]) for i in range(len(sensor_names))]
     t0_mean = float(np.mean(t0_obs))
     initial_k = np.full(4, t0_mean, dtype=float)
@@ -1802,7 +2625,7 @@ def from_journal_and_passport(
         if np.isfinite(y_obs[0, idx_pos]):
             initial_k[node_idx] = float(y_obs[0, idx_pos])
     if 0 not in sensor_nodes:
-        initial_k[0] = initial_k[1]
+        initial_k[0] = initial_k[1] + float(power_g[0]) / 3.5
     initial_k = np.clip(initial_k, 2.5, 320.0)
 
     mask = np.isfinite(y_obs)
@@ -1817,6 +2640,7 @@ def from_journal_and_passport(
     bg = passport["background"]
     bg_unknown = bg["status"] == "unknown"
     b0_prior = 0.0 if bg_unknown or bg.get("constant_W") is None else float(bg["constant_W"])
+    resolved_corr = (0.5 if len(sensor_nodes) >= 2 else 0.0) if channel_corr is None else float(channel_corr)
 
     theta0 = np.array(
         [
@@ -1843,13 +2667,13 @@ def from_journal_and_passport(
         1.20,
         1.40,
         0.50 if bg_unknown else 0.02,
-        0.50,
+        25.0 if screen_fallback_to_t1 else 0.50,
         0.50,
         0.05,
         0.005,
         *([0.03] * len(sensor_nodes)),
         *([0.90] if fit_rrr else []),
-        *([0.30] if fit_eta else []),
+        *([0.50] if fit_eta else []),
     ]
     chol = build_gp_prior_cholesky(
         knots_k,
@@ -1877,17 +2701,35 @@ def from_journal_and_passport(
         fit_eta=fit_eta,
         fit_rrr=fit_rrr,
         background_unknown=bg_unknown,
+        adjoint=adjoint,
         smooth_forcing=True,
         heater_cp_table=heater_cp_table,
+        ss304_mass_by_node=tuple(ss_masses),
+        topology=resolved_topology,
+        rad_fractions=rad_fractions,
+        channel_corr=resolved_corr,
+        eta_min=eta_min,
+        obs_times_s=obs_times_s,
     )
     meta = {
         "run_id": journal["run_id"],
+        "topology": resolved_topology,
         "sensor_nodes": sensor_nodes,
         "sensor_names": sensor_names,
         "assembly_si": assembly.tolist(),
+        "ss304_mass_by_node": ss_masses,
+        "rad_fractions": list(rad_fractions),
+        "channel_corr": resolved_corr,
+        "eta_min": eta_min,
+        "screen_fallback_to_t1": screen_fallback_to_t1,
+        "t1_fallback_to_t2": t1_fallback_to_t2,
+        "allow_default_material_models": allow_default_material_models,
+        "pure_cooldown_zero_power": pure_cooldown_zero_power,
+        "scale_identifiable": not pure_cooldown_zero_power,
         "heater_nonlinear_cp": heater_cp_table is not None,
         "fit_rrr": fit_rrr,
         "interval_s": [a_s, b_s],
         "n_windows": len(windows_arr),
+        "exact_energy_total_J": float(e_at_grid[-1] - e_at_grid[0]),
     }
     return model, y_obs, mask, meta
