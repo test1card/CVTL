@@ -51,21 +51,47 @@ def test_assess_inference_suitability_separates_comp_ident_and_metrology():
     assert not bad_is["computational_ok"]
     assert any("psis_is_invalid" in r for r in bad_is["computational_reasons"])
 
-    # Bad NUTS (NaN R-hat / divergences) -> rejected
+    # Omitted evidence must fail closed (NEVER return 'suitable')
+    omitted = assess_inference_suitability(is_res={"is_valid": True})
+    assert omitted["overall_status"] == "rejected"
+    assert not omitted["computational_ok"]
+    assert not omitted["identifiability_ok"]
+    assert not omitted["metrological_ok"]
+    assert "missing_map_result" in omitted["computational_reasons"]
+    assert "missing_adapter_metadata" in omitted["identifiability_reasons"]
+    assert "missing_ppc_diagnostics" in omitted["metrological_reasons"]
+
+    # Bad NUTS with exact sample_preconditioned_nuts() key 'divergences' -> rejected even with good Rhat/ESS
+    div_only_nuts = assess_inference_suitability(
+        map_res=good_map,
+        nuts_res={
+            "max_rhat": 1.01,
+            "min_ess_bulk": 400.0,
+            "min_ess_tail": 350.0,
+            "divergences": 2,
+            "diagnostic_invalid_coords": [],
+        },
+        ppc_res=good_ppc,
+        adapter_meta=good_meta,
+    )
+    assert div_only_nuts["overall_status"] == "rejected"
+    assert "nuts_divergences:2" in div_only_nuts["computational_reasons"]
+
+    # Bad NUTS (NaN R-hat / low ESS / divergences / invalid coords) -> rejected
     bad_nuts = assess_inference_suitability(
         map_res=good_map,
         nuts_res={
             "max_rhat": float("nan"),
             "min_ess_bulk": 50.0,
             "min_ess_tail": 40.0,
-            "n_divergences": 2,
-            "diagnostic_invalid_coords": [0],
+            "divergences": 2,
+            "diagnostic_invalid_coords": ["alpha_0"],
         },
         ppc_res=good_ppc,
         adapter_meta=good_meta,
     )
     assert bad_nuts["overall_status"] == "rejected"
-    assert len(bad_nuts["computational_reasons"]) >= 4
+    assert len(bad_nuts["computational_reasons"]) >= 5
 
     # Pure cooldown / unidentifiable scale -> diagnostic_only (NOT suitable)
     unident = assess_inference_suitability(
@@ -114,7 +140,12 @@ def test_sciml_offline_cli_receipt_boundary_gate_and_tf_check_invariance(tmp_pat
     passport["temperatures"]["screens"] = ["T_screen_1"]
     passport["start_s"], passport["end_s"] = 0.0, 180.0
 
-    def _write_case(case_dir: Path, tf_check_val: float, target_qty: str = "q_c") -> tuple[Path, Path, Path]:
+    def _write_case(
+        case_dir: Path,
+        tf_check_val: float,
+        target_qty: str = "q_c",
+        node_count: int = 4,
+    ) -> tuple[Path, Path, Path]:
         case_dir.mkdir(parents=True, exist_ok=True)
         ts = np.arange(0.0, 181.0, 10.0)
         channels = {
@@ -174,7 +205,7 @@ def test_sciml_offline_cli_receipt_boundary_gate_and_tf_check_invariance(tmp_pat
             "schema_version": 1,
             "target_quantity": target_qty,
             "model": {
-                "node_count": 4,
+                "node_count": node_count,
                 "boundary_mode": "stage2_boundary",
                 "parameters": {"white_sd_k": 0.015, "corr_sd_k": 0.020, "tau_s": 25.0},
                 "spline_nodes": [4.0, 15.0, 60.0, 300.0],
@@ -190,10 +221,16 @@ def test_sciml_offline_cli_receipt_boundary_gate_and_tf_check_invariance(tmp_pat
         c_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
         return j_path, p_path, c_path
 
-    # Unsupported target_quantity ('Q_2') must fail closed
+    # Unsupported target_quantity ('Q_2') or node_count (!= 4) must fail closed before writing receipt
     j_q2, p_q2, c_q2 = _write_case(tmp_path / "bad_q2", tf_check_val=12.5, target_qty="Q_2")
     with pytest.raises(ContractError, match="target_quantity == 'q_c'"):
         run_sciml_offline(j_q2, p_q2, c_q2, output_dir=tmp_path / "out_q2", starts=1, is_draws=32)
+    assert not (tmp_path / "out_q2" / "receipt.json").exists()
+
+    j_n1, p_n1, c_n1 = _write_case(tmp_path / "bad_n1", tf_check_val=12.5, node_count=1)
+    with pytest.raises(ContractError, match="node_count == 4"):
+        run_sciml_offline(j_n1, p_n1, c_n1, output_dir=tmp_path / "out_n1", starts=1, is_draws=32)
+    assert not (tmp_path / "out_n1" / "receipt.json").exists()
 
     # Two identical runs differing ONLY in held-out Tf_check (12.5 K vs 199.0 K) must give identical estimates
     j1, p1, c1 = _write_case(tmp_path / "run1", tf_check_val=12.5)
@@ -203,6 +240,7 @@ def test_sciml_offline_cli_receipt_boundary_gate_and_tf_check_invariance(tmp_pat
         p1,
         c1,
         output_dir=tmp_path / "out1",
+        command=["python", "-m", "cvtl_v2.sciml", "journal.json", "passport.json"],
         grid_step_s=30.0,
         starts=1,
         lbfgs_maxiter=15,
@@ -215,6 +253,7 @@ def test_sciml_offline_cli_receipt_boundary_gate_and_tf_check_invariance(tmp_pat
         p2,
         c2,
         output_dir=tmp_path / "out2",
+        command=["python", "-m", "cvtl_v2.sciml", "journal.json", "passport.json"],
         grid_step_s=30.0,
         starts=1,
         lbfgs_maxiter=15,
@@ -228,3 +267,112 @@ def test_sciml_offline_cli_receipt_boundary_gate_and_tf_check_invariance(tmp_pat
     assert r1["windows"] == r2["windows"]
     assert r1["map_summary"] == r2["map_summary"]
     assert "Tf_check" not in r1["adapter_meta"]["sensor_names"]
+    assert r1["effective_run_options"]["grid_step_s"] == 30.0
+    assert r1["effective_run_options"]["compute_exact_hessian"] is False
+    assert r1["effective_run_options"]["node_count"] == 4
+    assert r1["command"].startswith("python -m cvtl_v2.sciml")
+
+
+def test_sciml_offline_cli_handles_collapsed_zero_weights_without_crash(tmp_path: Path, monkeypatch):
+    from cvtl_v2.sciml import cli as sciml_cli
+
+    root = Path(__file__).resolve().parents[2]
+    passport = load_passport(root / "docs/bench/c1-fixture-passport.template.json")
+    for part, m in zip(passport["parts"], (0.118, 0.705, 0.152, 0.045, 0.025), strict=True):
+        part["mass_kg"] = m
+    passport["assembly_id"] = "C1_ZERO_W"
+    passport["status"] = "owner_accepted"
+    passport["branches"] = [
+        {"id": "A", "voltage_channel": "U_A", "current_channel": "I_A", "current_sign": 1, "physical_boundary": "heater_sense"}
+    ]
+    passport["temperatures"]["screens"] = ["T_screen_1"]
+    passport["start_s"], passport["end_s"] = 0.0, 120.0
+    ts = np.arange(0.0, 121.0, 30.0)
+    channels = {
+        ch: {"unit": "K", "location": ch, "reconstruction": "linear", "aperture_model": "point", "max_gap_s": 60.0}
+        for ch in ("T1", "T2", "T_screen_1", "Tf_hot", "Tf_mid", "Tf_tail")
+    }
+    channels["U_A"] = {"unit": "V", "location": "heater_sense", "reconstruction": "previous", "aperture_model": "point", "max_gap_s": 60.0}
+    channels["I_A"] = {"unit": "A", "location": "heater_sense", "reconstruction": "previous", "aperture_model": "point", "max_gap_s": 60.0}
+    records = [
+        {
+            "channel": ch,
+            "t_s": float(t),
+            "value": float(val),
+            "quality": "good",
+            "aperture_start_s": float(t),
+            "aperture_end_s": float(t),
+            "available_at_s": float(t),
+        }
+        for t in ts
+        for ch, val in (("T1", 32.0), ("T2", 12.0), ("T_screen_1", 32.0), ("Tf_hot", 12.6), ("Tf_mid", 12.5), ("Tf_tail", 12.45), ("U_A", 2.0), ("I_A", 0.5))
+    ]
+    journal = {
+        "schema_version": 1,
+        "run_id": "zero-w-run",
+        "assembly_id": "C1_ZERO_W",
+        "origin": {"kind": "external"},
+        "snapshot": {"assembly": "C1", "scheme": "s", "calibration": {"aperture": "point"}, "software": "v1", "clock": "s"},
+        "channels": channels,
+        "records": records,
+        "commands": [],
+    }
+    j_path, p_path = tmp_path / "journal.json", tmp_path / "passport.json"
+    j_bytes = json.dumps(journal).encode("utf-8")
+    p_bytes = json.dumps(passport).encode("utf-8")
+    j_path.write_bytes(j_bytes)
+    p_path.write_bytes(p_bytes)
+    cfg = {
+        "schema_version": 1,
+        "target_quantity": "q_c",
+        "model": {
+            "node_count": 4,
+            "boundary_mode": "stage2_boundary",
+            "parameters": {"white_sd_k": 0.015, "corr_sd_k": 0.020, "tau_s": 25.0},
+            "spline_nodes": [4.0, 15.0, 60.0, 300.0],
+        },
+        "noise_model": "ar1",
+        "windows": {"lengths_s": [60.0], "step_s": 60.0},
+        "seed": 3,
+        "holdout_policy": {"exclude_holdout_sections": True, "exclude_c2": True},
+        "journal_ref": {"path": "journal.json", "sha256": hashlib.sha256(j_bytes).hexdigest()},
+        "passport_ref": {"path": "passport.json", "sha256": hashlib.sha256(p_bytes).hexdigest()},
+    }
+    c_path = tmp_path / "inference-config.yaml"
+    c_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    fake_map = SimpleNamespace(
+        position=np.zeros(22),
+        cholesky=np.eye(22),
+        converged=False,
+        log_prob=float("-inf"),
+        gradient_norm=float("nan"),
+        newton_decrement=float("nan"),
+        min_hessian_eig=float("nan"),
+        n_distinct_modes=1,
+    )
+    monkeypatch.setattr(sciml_cli, "fit_map_laplace_v2", lambda *a, **kw: fake_map)
+    monkeypatch.setattr(
+        sciml_cli,
+        "laplace_student_t_is",
+        lambda *a, **kw: {
+            "samples": np.zeros((4, 22)),
+            "weights": np.zeros(4),
+            "pareto_k": float("inf"),
+            "vehtari_khat_limit": 0.7,
+            "ess": 0.0,
+            "is_valid": False,
+            "invalid_reasons": ["all_log_weights_nonfinite"],
+        },
+    )
+    out_dir = tmp_path / "out_collapsed"
+    rep = run_sciml_offline(j_path, p_path, c_path, output_dir=out_dir, grid_step_s=30.0, starts=1, is_draws=4)
+    assert (out_dir / "receipt.json").exists()
+    assert (out_dir / "sciml_report.json").exists()
+    assert rep["suitability"]["overall_status"] == "rejected"
+    assert rep["omitted_reason"] == "collapsed_posterior_zero_weights"
+    assert rep["windows"] == []
+    assert rep["ppc_summary"] is None
+    # Verify persisted JSON is strictly valid RFC-8259 JSON (no NaN/Inf tokens)
+    parsed = json.loads((out_dir / "sciml_report.json").read_text(encoding="utf-8"))
+    assert parsed["suitability"]["overall_status"] == "rejected"
