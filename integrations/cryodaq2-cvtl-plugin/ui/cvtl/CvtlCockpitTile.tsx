@@ -235,6 +235,20 @@ export function CvtlCockpitTile(_props: TileProps) {
               <Show when={snap().calDeltaMw !== null}>
                 <span>Δq_отклика: {fmt(snap().calDeltaMw, 'мВт')}</span>
               </Show>
+              <Show when={snap().calT1MismatchK !== null}>
+                <span data-testid="cvtl-t1-mismatch-value">
+                  ΔT1 (дин − полка): {fmt(snap().calT1MismatchK, 'K')}
+                </span>
+              </Show>
+              <Show when={snap().calT1MismatchWarning}>
+                <span
+                  class="cvtl-pill tone-caution"
+                  data-testid="cvtl-t1-mismatch-warning"
+                  role="status"
+                >
+                  ⚠ ΔT1 &gt; 2 K — возможен сдвиг фона B_obj
+                </span>
+              </Show>
             </div>
           </div>
           <svg
@@ -403,6 +417,16 @@ export function CvtlCockpitTile(_props: TileProps) {
                 value={draft().triggerDropK}
                 title="Минимальное падение T₂ от старта (К)"
                 onInput={(e) => updateField('triggerDropK', e.currentTarget.value)}
+              />
+            </label>
+            <label class="cvtl-field">
+              Мин. C_vb на холодном крае, Дж/К
+              <input
+                type="text"
+                value={draft().minHeatCapacityJK}
+                placeholder="0 (NIST) или 250"
+                title="Нижний порог C_eff(T) = max(m·c_p(T), C_min) ниже 30 К; 0 = чистый NIST, напр. 250 для плавного прохода"
+                onInput={(e) => updateField('minHeatCapacityJK', e.currentTarget.value)}
               />
             </label>
             <label class="cvtl-check">

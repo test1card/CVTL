@@ -15,6 +15,7 @@ const MAX_SLOPE_RING: usize = 360; // >= 6 min at 1 Hz for OLS dT2/dt
 const TEMP_BIN_MIN_K: f64 = 3.0;
 const TEMP_BIN_STEP_K: f64 = 0.5;
 const TEMP_BIN_COUNT: usize = 600; // 3.0..303.0 K in 0.5 K bins -> fixed O(1) array!
+const T1_MISMATCH_WARN_K: f64 = 2.0; // Stage-1 T1 divergence threshold between dynamic descent and cold shelf
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,6 +63,9 @@ pub struct CvtlRunConfig {
     pub body_material: MaterialKind,
     pub body_mass_kg: f64,
     pub body_heat_w: f64,
+    /// Optional cold-end effective heat capacity floor (J/K). `0.0` = pure physical NIST material;
+    /// when `> 0.0`, VirtualBody uses `C_eff(T) = max(m * c_p(T), min_heat_capacity_j_per_k)`.
+    pub min_heat_capacity_j_per_k: f64,
     pub bridge: BridgeModel,
     pub fixture_masses: C1FixtureMasses,
     pub enable_fixture_compensation: bool,
@@ -113,6 +117,7 @@ impl Default for CvtlRunConfig {
             body_material: MaterialKind::CopperOfhc,
             body_mass_kg: 1.5,
             body_heat_w: 0.0,
+            min_heat_capacity_j_per_k: 0.0,
             bridge: BridgeModel::Constant {
                 conductance_w_per_k: 2.0,
             },
@@ -149,6 +154,7 @@ pub struct SensorFrame {
     /// Optional source timestamp of T2 (UTC microseconds) used to deduplicate repeated `/latest` polls.
     pub t2_utc_us: Option<i64>,
     pub t1_k: Option<f64>,
+    pub t1_age_s: f64,
     pub tf_hot_k: Option<f64>,
     pub tf_hot_age_s: f64,
     pub tf_mid_k: Option<f64>,
@@ -179,6 +185,12 @@ pub struct CalibrationPoint {
     pub q_dyn_w: Option<f64>,
     /// Dynamic minus stationary response calibration residual in mW (parasitic B_obj cancels!).
     pub delta_resp_mw: Option<f64>,
+    /// Binned Stage-1 temperature T1 (K) recorded during dynamic descent near `t2_k`.
+    pub t1_dyn_k: Option<f64>,
+    /// Mean Stage-1 temperature T1 (K) measured during the cold-end confirmation shelf.
+    pub t1_shelf_k: Option<f64>,
+    /// Signed Stage-1 mismatch `t1_dyn_k - t1_shelf_k` (K); |ΔT1| > 2.0 K can bias Δq_resp.
+    pub t1_mismatch_k: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -198,6 +210,8 @@ pub struct CvtlTelemetry {
     pub t2_slope_k_per_min: Option<f64>,
     pub tf_check_asym_mk: Option<f64>,
     pub cal_delta_mw: Option<f64>,
+    /// Stage-1 temperature mismatch `t1_dyn_k - t1_shelf_k` (K) for the latest calibration point.
+    pub cal_t1_mismatch_k: Option<f64>,
     pub status_reason: String,
 }
 
@@ -207,13 +221,17 @@ struct BalanceSample {
     h_c1_j: f64,
     e_h_cum_j: f64,
     t2_cum_ks: f64,
+    t1_cum_ks: f64,
     gap_epoch: u64,
+    t1_gap_epoch: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 struct TempBin {
     count: u32,
     sum_qc_w: f64,
+    t1_count: u32,
+    sum_t1_k: f64,
 }
 
 fn ols_slope_k_per_min(samples: &VecDeque<(f64, f64)>, window_s: f64) -> Option<f64> {
@@ -262,7 +280,9 @@ pub struct CvtlEngine {
     monotone_p_ceiling_w: f64,
     e_h_cum_j: f64,
     t2_cum_ks: f64,
+    t1_cum_ks: f64,
     balance_gap_epoch: u64,
+    t1_gap_epoch: u64,
     balance_ring: VecDeque<BalanceSample>,
     t2_ring: VecDeque<(f64, f64)>,
     dyn_bins: Box<[TempBin; TEMP_BIN_COUNT]>,
@@ -271,6 +291,8 @@ pub struct CvtlEngine {
     confirm_stable_since_s: Option<f64>,
     confirm_p_meas_sum_w: f64,
     confirm_p_meas_count: u32,
+    confirm_t1_sum_k: f64,
+    confirm_t1_count: u32,
     calibration_points: Vec<CalibrationPoint>,
     last_reason: String,
 }
@@ -289,7 +311,9 @@ impl CvtlEngine {
             monotone_p_ceiling_w: p_max,
             e_h_cum_j: 0.0,
             t2_cum_ks: 0.0,
+            t1_cum_ks: 0.0,
             balance_gap_epoch: 0,
+            t1_gap_epoch: 0,
             balance_ring: VecDeque::with_capacity(MAX_BALANCE_RING),
             t2_ring: VecDeque::with_capacity(MAX_SLOPE_RING),
             dyn_bins: Box::new([TempBin::default(); TEMP_BIN_COUNT]),
@@ -298,9 +322,41 @@ impl CvtlEngine {
             confirm_stable_since_s: None,
             confirm_p_meas_sum_w: 0.0,
             confirm_p_meas_count: 0,
+            confirm_t1_sum_k: 0.0,
+            confirm_t1_count: 0,
             calibration_points: Vec::new(),
             last_reason: "ожидание взведения".into(),
         }
+    }
+
+    fn make_virtual_body(&self, initial_temp_k: f64) -> VirtualBody {
+        VirtualBody::with_min_heat_capacity(
+            self.cfg.body_material,
+            self.cfg.body_mass_kg,
+            self.cfg.body_heat_w,
+            self.cfg.bridge,
+            initial_temp_k,
+            self.cfg.min_heat_capacity_j_per_k,
+        )
+    }
+
+    fn format_t1_mismatch_warning(t1_dyn_k: f64, t1_shelf_k: f64, mismatch_k: f64) -> String {
+        format!(
+            "внимание: расхождение T1 ({t1_dyn_k:.1} K дин. vs {t1_shelf_k:.1} K полка, ΔT1={mismatch_k:+.1} K > {T1_MISMATCH_WARN_K:.1} K) — возможен сдвиг Δq_отклика"
+        )
+    }
+
+    fn worst_t1_mismatch_warning(&self) -> Option<String> {
+        self.calibration_points
+            .iter()
+            .filter_map(|pt| match (pt.t1_dyn_k, pt.t1_shelf_k, pt.t1_mismatch_k) {
+                (Some(td), Some(ts), Some(diff)) if diff.abs() > T1_MISMATCH_WARN_K => {
+                    Some((diff.abs(), td, ts, diff))
+                }
+                _ => None,
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, td, ts, diff)| Self::format_t1_mismatch_warning(td, ts, diff))
     }
 
     pub fn state(&self) -> CvtlState {
@@ -315,6 +371,10 @@ impl CvtlEngine {
         &self.calibration_points
     }
 
+    pub fn status_reason(&self) -> &str {
+        &self.last_reason
+    }
+
     /// Arm the one-button CVTL state machine: validates config, resets VirtualBody to live port temp,
     /// keeps heater OFF, and waits for cryocooler cooldown trigger.
     pub fn arm(&mut self, mut cfg: CvtlRunConfig, port_temp_k: Option<f64>) -> Result<(), String> {
@@ -325,6 +385,9 @@ impl CvtlEngine {
         }
         if !cfg.body_mass_kg.is_finite() || cfg.body_mass_kg <= 0.0 {
             return Err("body_mass_kg must be positive finite".into());
+        }
+        if !cfg.min_heat_capacity_j_per_k.is_finite() || cfg.min_heat_capacity_j_per_k < 0.0 {
+            return Err("min_heat_capacity_j_per_k must be non-negative finite".into());
         }
         if !cfg.p_max_w.is_finite() || cfg.p_max_w <= 0.0 {
             return Err("p_max_w must be positive finite".into());
@@ -367,23 +430,19 @@ impl CvtlEngine {
         self.confirm_stable_since_s = None;
         self.confirm_p_meas_sum_w = 0.0;
         self.confirm_p_meas_count = 0;
+        self.confirm_t1_sum_k = 0.0;
+        self.confirm_t1_count = 0;
         self.calibration_points.clear();
         self.dyn_bins.fill(TempBin::default());
         // Reset balance history on re-arm so fixture mass/channel updates never inject artificial dH/dt steps.
         self.balance_ring.clear();
         self.e_h_cum_j = 0.0;
         self.t2_cum_ks = 0.0;
+        self.t1_cum_ks = 0.0;
         self.balance_gap_epoch = self.balance_gap_epoch.saturating_add(1);
+        self.t1_gap_epoch = self.t1_gap_epoch.saturating_add(1);
         self.armed_baseline_t_k = port_temp_k;
-        self.body = port_temp_k.map(|t0| {
-            VirtualBody::new(
-                self.cfg.body_material,
-                self.cfg.body_mass_kg,
-                self.cfg.body_heat_w,
-                self.cfg.bridge,
-                t0,
-            )
-        });
+        self.body = port_temp_k.map(|t0| self.make_virtual_body(t0));
         self.last_reason = "взведён · ждёт запуска криокулера".into();
         Ok(())
     }
@@ -396,7 +455,7 @@ impl CvtlEngine {
         CvtlAction::Stop { reason: msg }
     }
 
-    fn record_dynamic_bin(&mut self, t2_k: f64, qc_w: f64) {
+    fn record_dynamic_bin(&mut self, t2_k: f64, qc_w: f64, t1_k: Option<f64>) {
         if !t2_k.is_finite() || !qc_w.is_finite() || t2_k < TEMP_BIN_MIN_K {
             return;
         }
@@ -405,11 +464,18 @@ impl CvtlEngine {
             let b = &mut self.dyn_bins[idx as usize];
             b.count = b.count.saturating_add(1);
             b.sum_qc_w += qc_w;
+            if let Some(t1) = t1_k.filter(|v| v.is_finite() && *v > 1.5) {
+                b.t1_count = b.t1_count.saturating_add(1);
+                b.sum_t1_k += t1;
+            }
         }
     }
 
     /// Interpolate/lookup recorded non-stationary `q_c - B_obj` near `t2_k` (±1.0 K neighborhood).
     pub fn dynamic_qc_at_t2(&self, t2_k: f64) -> Option<f64> {
+        if !t2_k.is_finite() {
+            return None;
+        }
         let center = ((t2_k - TEMP_BIN_MIN_K) / TEMP_BIN_STEP_K).round() as isize;
         let mut count = 0_u64;
         let mut sum = 0.0_f64;
@@ -428,8 +494,33 @@ impl CvtlEngine {
         }
     }
 
-    /// Returns `(dH_dt_W, q_c_minus_B_W, mean_T2_K)` over `window_s`, or `None` if any gap occurred.
-    fn window_balance(&self, window_s: f64) -> Option<(f64, f64, f64)> {
+    /// Lookup recorded non-stationary Stage-1 temperature `T1` near `t2_k` (±1.0 K neighborhood).
+    pub fn dynamic_t1_at_t2(&self, t2_k: f64) -> Option<f64> {
+        if !t2_k.is_finite() {
+            return None;
+        }
+        let center = ((t2_k - TEMP_BIN_MIN_K) / TEMP_BIN_STEP_K).round() as isize;
+        let mut count = 0_u64;
+        let mut sum = 0.0_f64;
+        for d in -2..=2 {
+            let idx = center + d;
+            if idx >= 0 && (idx as usize) < TEMP_BIN_COUNT {
+                let b = self.dyn_bins[idx as usize];
+                count += u64::from(b.t1_count);
+                sum += b.sum_t1_k;
+            }
+        }
+        if count > 0 {
+            Some(sum / (count as f64))
+        } else {
+            None
+        }
+    }
+
+    /// Returns `(dH_dt_W, q_c_minus_B_W, mean_T2_K, mean_T1_K)` over `window_s`,
+    /// or `None` if any balance gap occurred. `mean_T1_K` is `Some` only when `T1` stayed
+    /// fresh with zero gaps across the entire window.
+    fn window_balance(&self, window_s: f64) -> Option<(f64, f64, f64, Option<f64>)> {
         let last = self.balance_ring.back()?;
         let target_t = last.t_s - window_s;
         let first = self
@@ -447,8 +538,14 @@ impl CvtlEngine {
         let dh_dt = (last.h_c1_j - first.h_c1_j) / dt;
         let p_avg = (last.e_h_cum_j - first.e_h_cum_j) / dt;
         let t2_mean = (last.t2_cum_ks - first.t2_cum_ks) / dt;
+        let t1_mean =
+            if last.t1_gap_epoch == self.t1_gap_epoch && first.t1_gap_epoch == last.t1_gap_epoch {
+                Some((last.t1_cum_ks - first.t1_cum_ks) / dt)
+            } else {
+                None
+            };
         // q_c - B_obj = (E_h - dH_C1) / L
-        Some((dh_dt, p_avg - dh_dt, t2_mean))
+        Some((dh_dt, p_avg - dh_dt, t2_mean, t1_mean))
     }
 
     /// Advance the CVTL engine by one telemetry tick.
@@ -485,6 +582,9 @@ impl CvtlEngine {
         let fresh_t2 = frame
             .t2_k
             .filter(|t| t.is_finite() && *t > 1.5 && frame.t2_age_s <= self.cfg.max_sensor_age_s);
+        let fresh_t1 = frame
+            .t1_k
+            .filter(|t| t.is_finite() && *t > 1.5 && frame.t1_age_s <= self.cfg.max_sensor_age_s);
         let fresh_tf_mid = frame.tf_mid_k.filter(|t| {
             t.is_finite() && *t > 1.5 && frame.tf_mid_age_s <= self.cfg.max_sensor_age_s
         });
@@ -498,6 +598,15 @@ impl CvtlEngine {
         // Any tick delay > max_sensor_age_s, missing/stale power, or missing/stale fixture temp
         // invalidates balance windows spanning this gap (never silently integrate 0 W or cached T!).
         let tick_gap = dt_raw_s > self.cfg.max_sensor_age_s;
+        // Accumulate fresh T1 over the same balance windows with an independent gap epoch so
+        // missing/stale T1 invalidates only window-mean T1 (never the primary C1 heat balance).
+        if let (false, Some(t1)) = (tick_gap, fresh_t1) {
+            if dt_raw_s > 0.0 {
+                self.t1_cum_ks += t1 * dt_raw_s;
+            }
+        } else {
+            self.t1_gap_epoch = self.t1_gap_epoch.saturating_add(1);
+        }
         if let (false, Some(pm), Some(t2), Some(tf_mid)) =
             (tick_gap, p_meas_both, fresh_t2, fresh_tf_mid)
         {
@@ -518,7 +627,9 @@ impl CvtlEngine {
                 h_c1_j: h_j,
                 e_h_cum_j: self.e_h_cum_j,
                 t2_cum_ks: self.t2_cum_ks,
+                t1_cum_ks: self.t1_cum_ks,
                 gap_epoch: self.balance_gap_epoch,
+                t1_gap_epoch: self.t1_gap_epoch,
             });
         } else {
             self.balance_gap_epoch = self.balance_gap_epoch.saturating_add(1);
@@ -613,13 +724,7 @@ impl CvtlEngine {
                         self.armed_baseline_t_k = Some(tp);
                     }
                     if self.body.is_none() {
-                        self.body = Some(VirtualBody::new(
-                            self.cfg.body_material,
-                            self.cfg.body_mass_kg,
-                            self.cfg.body_heat_w,
-                            self.cfg.bridge,
-                            tp,
-                        ));
+                        self.body = Some(self.make_virtual_body(tp));
                     }
                     let drop = self.armed_baseline_t_k.unwrap_or(tp) - tp;
                     let slope_ok = t2_slope.is_some_and(|s| s <= -self.cfg.trigger_slope_k_per_min);
@@ -632,13 +737,7 @@ impl CvtlEngine {
                         } else {
                             self.armed_baseline_t_k.unwrap_or(tp)
                         };
-                        self.body = Some(VirtualBody::new(
-                            self.cfg.body_material,
-                            self.cfg.body_mass_kg,
-                            self.cfg.body_heat_w,
-                            self.cfg.bridge,
-                            start_body_t,
-                        ));
+                        self.body = Some(self.make_virtual_body(start_body_t));
                         self.monotone_p_ceiling_w = self.cfg.p_max_w;
                         self.state = CvtlState::Running;
                         self.last_reason = format!(
@@ -651,7 +750,7 @@ impl CvtlEngine {
             CvtlState::Running => {
                 if let (Some(tp), Some(body)) = (port_t, self.body.as_mut()) {
                     let fixture_offset_w = if self.cfg.enable_fixture_compensation {
-                        bal60.map_or(0.0, |(dh_dt, _, _)| dh_dt - self.cfg.fixture_parasitic_w)
+                        bal60.map_or(0.0, |(dh_dt, _, _, _)| dh_dt - self.cfg.fixture_parasitic_w)
                     } else {
                         0.0
                     };
@@ -694,10 +793,10 @@ impl CvtlEngine {
                         };
                     }
 
-                    // Record non-stationary dynamic curve bin q_c - B_obj against the WINDOW-MEAN T2
-                    // (not instantaneous endpoint T2, avoiding ~0.5 K registration bias during cooldown!).
-                    if let Some((_, qc60, t2_win_mean)) = bal60 {
-                        self.record_dynamic_bin(t2_win_mean, qc60);
+                    // Record non-stationary dynamic curve bin q_c - B_obj and WINDOW-MEAN T1 against
+                    // WINDOW-MEAN T2 (avoiding endpoint registration bias for both T2 and T1 during cooldown!).
+                    if let Some((_, qc60, t2_win_mean, t1_win_mean)) = bal60 {
+                        self.record_dynamic_bin(t2_win_mean, qc60, t1_win_mean);
                     }
 
                     // Transition at cold end with HARD monotone ceiling (ZERO upward reversal!)
@@ -718,6 +817,8 @@ impl CvtlEngine {
                             self.confirm_stable_since_s = None;
                             self.confirm_p_meas_sum_w = 0.0;
                             self.confirm_p_meas_count = 0;
+                            self.confirm_t1_sum_k = 0.0;
+                            self.confirm_t1_count = 0;
                             self.last_reason = if start_idx > 0 {
                                 format!(
                                     "холодная калибровка: пропущено {start_idx} недостижимых полок выше {:.2} Вт (запрет реверса)",
@@ -781,9 +882,9 @@ impl CvtlEngine {
                     // Require target power reached, measured power settled on target, flat T2, AND
                     // valid near-zero fixture enthalpy derivative |dH_C1/dt| across 60 s and 15 s windows.
                     let bal15 = self.window_balance(15.0);
-                    let fixture_steady = bal60.is_some_and(|(dh_dt, _, _)| {
+                    let fixture_steady = bal60.is_some_and(|(dh_dt, _, _, _)| {
                         dh_dt.is_finite() && dh_dt.abs() <= self.cfg.confirm_dh_dt_limit_w
-                    }) && bal15.is_some_and(|(dh_dt, _, _)| {
+                    }) && bal15.is_some_and(|(dh_dt, _, _, _)| {
                         dh_dt.is_finite() && dh_dt.abs() <= self.cfg.confirm_dh_dt_limit_w
                     });
                     let p_tol_w = 0.05_f64.max(0.05 * capped_target);
@@ -802,29 +903,62 @@ impl CvtlEngine {
                             self.confirm_p_meas_sum_w += pm;
                             self.confirm_p_meas_count = self.confirm_p_meas_count.saturating_add(1);
                         }
+                        if let Some(t1) = fresh_t1 {
+                            self.confirm_t1_sum_k += t1;
+                            self.confirm_t1_count = self.confirm_t1_count.saturating_add(1);
+                        }
                         if frame.now_s - since >= self.cfg.confirm_dwell_s {
                             if let (Some(t2), true) = (frame.t2_k, self.confirm_p_meas_count > 0) {
                                 let p_shelf = self.confirm_p_meas_sum_w
                                     / f64::from(self.confirm_p_meas_count);
                                 let q_dyn = self.dynamic_qc_at_t2(t2);
                                 let delta_mw = q_dyn.map(|qd| (qd - p_shelf) * 1000.0);
+                                let t1_dyn_k = self.dynamic_t1_at_t2(t2);
+                                let t1_shelf_k = if self.confirm_t1_count > 0 {
+                                    Some(self.confirm_t1_sum_k / f64::from(self.confirm_t1_count))
+                                } else {
+                                    fresh_t1
+                                };
+                                let t1_mismatch_k = match (t1_dyn_k, t1_shelf_k) {
+                                    (Some(td), Some(ts)) => Some(td - ts),
+                                    _ => None,
+                                };
                                 self.calibration_points.push(CalibrationPoint {
                                     t2_k: t2,
                                     p_shelf_w: p_shelf,
                                     q_dyn_w: q_dyn,
                                     delta_resp_mw: delta_mw,
+                                    t1_dyn_k,
+                                    t1_shelf_k,
+                                    t1_mismatch_k,
                                 });
+                                if let (Some(td), Some(ts), Some(diff)) =
+                                    (t1_dyn_k, t1_shelf_k, t1_mismatch_k)
+                                {
+                                    if diff.abs() > T1_MISMATCH_WARN_K {
+                                        self.last_reason =
+                                            Self::format_t1_mismatch_warning(td, ts, diff);
+                                    }
+                                }
                             }
                             self.confirm_idx += 1;
                             self.confirm_zero_stop_sent = false;
                             self.confirm_stable_since_s = None;
                             self.confirm_p_meas_sum_w = 0.0;
                             self.confirm_p_meas_count = 0;
+                            self.confirm_t1_sum_k = 0.0;
+                            self.confirm_t1_count = 0;
                             if self.confirm_idx >= self.cfg.cold_confirm_points_w.len() {
                                 self.state = CvtlState::Done;
                                 self.p_cmd_w = 0.0;
-                                self.last_reason =
-                                    "проход КВТН и калибровка отклика завершены".into();
+                                self.last_reason = match self.worst_t1_mismatch_warning() {
+                                    Some(warn) => {
+                                        format!(
+                                            "проход КВТН и калибровка отклика завершены · {warn}"
+                                        )
+                                    }
+                                    None => "проход КВТН и калибровка отклика завершены".into(),
+                                };
                                 action = CvtlAction::Stop {
                                     reason: self.last_reason.clone(),
                                 };
@@ -834,12 +968,19 @@ impl CvtlEngine {
                         self.confirm_stable_since_s = None;
                         self.confirm_p_meas_sum_w = 0.0;
                         self.confirm_p_meas_count = 0;
+                        self.confirm_t1_sum_k = 0.0;
+                        self.confirm_t1_count = 0;
                     }
                 } else {
                     self.state = CvtlState::Done;
                     self.p_cmd_w = 0.0;
+                    if let Some(warn) = self.worst_t1_mismatch_warning() {
+                        self.last_reason = format!("холодная калибровка завершена · {warn}");
+                    } else {
+                        self.last_reason = "холодная калибровка завершена".into();
+                    }
                     action = CvtlAction::Stop {
-                        reason: "холодная калибровка завершена".into(),
+                        reason: self.last_reason.clone(),
                     };
                 }
             }
@@ -854,6 +995,10 @@ impl CvtlEngine {
             .calibration_points
             .last()
             .and_then(|pt| pt.delta_resp_mw);
+        let cal_t1_mismatch_k = self
+            .calibration_points
+            .last()
+            .and_then(|pt| pt.t1_mismatch_k);
 
         let telemetry = CvtlTelemetry {
             state: self.state,
@@ -863,13 +1008,14 @@ impl CvtlEngine {
             p_cmd_a_w,
             p_cmd_b_w,
             p_meas_w: p_meas,
-            dh_dt_60s_w: bal60.map(|(dh, _, _)| dh),
-            qc_minus_b_60s_w: bal60.map(|(_, qc, _)| qc),
-            qc_minus_b_90s_w: bal90.map(|(_, qc, _)| qc),
-            t2_win_mean_60s_k: bal60.map(|(_, _, t2_mean)| t2_mean),
+            dh_dt_60s_w: bal60.map(|(dh, _, _, _)| dh),
+            qc_minus_b_60s_w: bal60.map(|(_, qc, _, _)| qc),
+            qc_minus_b_90s_w: bal90.map(|(_, qc, _, _)| qc),
+            t2_win_mean_60s_k: bal60.map(|(_, _, t2_mean, _)| t2_mean),
             t2_slope_k_per_min: t2_slope,
             tf_check_asym_mk,
             cal_delta_mw,
+            cal_t1_mismatch_k,
             status_reason: self.last_reason.clone(),
         };
         (action, telemetry)
@@ -1562,6 +1708,441 @@ mod tests {
         };
         assert!(eng.arm(bad_kv, Some(20.0)).is_err());
         assert_eq!(eng.state(), CvtlState::Idle);
+    }
+
+    #[test]
+    fn arm_validates_and_applies_min_heat_capacity_floor() {
+        let mut eng = CvtlEngine::new(CvtlRunConfig::default());
+        let bad_neg = CvtlRunConfig {
+            min_heat_capacity_j_per_k: -10.0,
+            ..Default::default()
+        };
+        assert!(eng.arm(bad_neg, Some(25.0)).is_err());
+
+        let bad_nan = CvtlRunConfig {
+            min_heat_capacity_j_per_k: f64::NAN,
+            ..Default::default()
+        };
+        assert!(eng.arm(bad_nan, Some(25.0)).is_err());
+
+        let base_cfg = CvtlRunConfig {
+            body_mass_kg: 1.5,
+            min_heat_capacity_j_per_k: 0.0,
+            bridge: BridgeModel::Constant {
+                conductance_w_per_k: 2.0,
+            },
+            t_engage_k: 35.0,
+            ..Default::default()
+        };
+        let floor_cfg = CvtlRunConfig {
+            min_heat_capacity_j_per_k: 250.0,
+            ..base_cfg.clone()
+        };
+
+        let mut e_pure = CvtlEngine::new(base_cfg.clone());
+        let mut e_floor = CvtlEngine::new(floor_cfg.clone());
+        e_pure.arm(base_cfg, Some(25.0)).unwrap();
+        e_floor.arm(floor_cfg, Some(25.0)).unwrap();
+
+        let mut q_pure = 0.0;
+        let mut q_floor = 0.0;
+        for step in 0..320 {
+            let t_s = step as f64;
+            let t2 = (25.0 - 0.1 * t_s).max(6.0);
+            let frame = SensorFrame {
+                now_s: t_s,
+                t2_k: Some(t2),
+                tf_mid_k: Some(t2),
+                grant_valid: true,
+                ..Default::default()
+            };
+            let (_, tp) = e_pure.tick(&frame);
+            let (_, tf) = e_floor.tick(&frame);
+            q_pure = tp.q_bridge_w;
+            q_floor = tf.q_bridge_w;
+        }
+        assert!(
+            q_floor > q_pure + 2.0,
+            "floored VirtualBody should sustain higher cold-end load: q_floor={q_floor} vs q_pure={q_pure}"
+        );
+    }
+
+    #[test]
+    fn cold_confirm_tracks_t1_mismatch_and_warns_above_2k() {
+        let cfg = CvtlRunConfig {
+            body_mass_kg: 0.5,
+            bridge: BridgeModel::Constant {
+                conductance_w_per_k: 2.0,
+            },
+            t_engage_k: 35.0,
+            cold_entry_k: 12.0,
+            cold_q_finish_w: 5.0,
+            cold_confirm_points_w: vec![0.0],
+            confirm_dwell_s: 15.0,
+            confirm_slope_limit_k_per_min: 0.02,
+            ..Default::default()
+        };
+        let mut eng = CvtlEngine::new(cfg.clone());
+        eng.arm(cfg, Some(22.0)).unwrap();
+
+        let mut t = 0.0;
+        // Dynamic descent with Stage-1 T1 = 36.1 K until ColdConfirm begins
+        for step in 0..220 {
+            t += 1.0;
+            let temp = (22.0 - 0.14 * (step as f64)).max(8.0);
+            let p_sim = if temp > 8.05 { 1.05 } else { 0.0 };
+            eng.tick(&SensorFrame {
+                now_s: t,
+                t2_k: Some(temp),
+                t1_k: Some(36.1),
+                tf_hot_k: Some(temp),
+                tf_mid_k: Some(temp),
+                tf_tail_k: Some(temp),
+                p_meas_a_w: Some(p_sim * 0.6667),
+                p_meas_b_w: Some(p_sim * 0.3333),
+                grant_valid: true,
+                ..Default::default()
+            });
+            if eng.state() == CvtlState::ColdConfirm {
+                break;
+            }
+        }
+        assert_eq!(eng.state(), CvtlState::ColdConfirm);
+        // Cold-end shelf at T2 = 8.0 K with Stage-1 T1 cooled down to 30.0 K (ΔT1 = +6.1 K > 2.0 K)
+        let mut last_reason = String::new();
+        let mut last_cal_t1_mismatch = None;
+        for _ in 0..100 {
+            t += 1.0;
+            let (_, tel) = eng.tick(&SensorFrame {
+                now_s: t,
+                t2_k: Some(8.0),
+                t1_k: Some(30.0),
+                tf_hot_k: Some(8.0),
+                tf_mid_k: Some(8.0),
+                tf_tail_k: Some(8.0),
+                p_meas_a_w: Some(0.0),
+                p_meas_b_w: Some(0.0),
+                grant_valid: true,
+                ..Default::default()
+            });
+            last_reason = tel.status_reason;
+            last_cal_t1_mismatch = tel.cal_t1_mismatch_k;
+            if eng.state() == CvtlState::Done {
+                break;
+            }
+        }
+        assert_eq!(eng.state(), CvtlState::Done);
+        assert_eq!(eng.calibration_points().len(), 1);
+        let cp = eng.calibration_points()[0];
+        assert!(
+            (cp.t1_dyn_k.expect("t1_dyn_k recorded") - 36.1).abs() < 1e-6,
+            "cp={cp:?}"
+        );
+        assert!(
+            (cp.t1_shelf_k.expect("t1_shelf_k recorded") - 30.0).abs() < 1e-6,
+            "cp={cp:?}"
+        );
+        assert!(
+            (cp.t1_mismatch_k.expect("t1_mismatch_k recorded") - 6.1).abs() < 1e-6,
+            "cp={cp:?}"
+        );
+        assert!(
+            (last_cal_t1_mismatch.expect("telemetry exposes cal_t1_mismatch_k") - 6.1).abs() < 1e-6
+        );
+        assert_eq!(eng.status_reason(), last_reason);
+        assert!(
+            last_reason.contains("расхождение T1")
+                && last_reason.contains("36.1")
+                && last_reason.contains("30.0"),
+            "expected T1 mismatch warning in status_reason, got: {last_reason}"
+        );
+    }
+
+    #[test]
+    fn cold_confirm_consistent_t1_within_2k_does_not_warn() {
+        let cfg = CvtlRunConfig {
+            body_mass_kg: 0.5,
+            bridge: BridgeModel::Constant {
+                conductance_w_per_k: 2.0,
+            },
+            t_engage_k: 35.0,
+            cold_entry_k: 12.0,
+            cold_q_finish_w: 5.0,
+            cold_confirm_points_w: vec![0.0],
+            confirm_dwell_s: 15.0,
+            confirm_slope_limit_k_per_min: 0.02,
+            ..Default::default()
+        };
+        let mut eng = CvtlEngine::new(cfg.clone());
+        eng.arm(cfg, Some(22.0)).unwrap();
+
+        let mut t = 0.0;
+        for step in 0..220 {
+            t += 1.0;
+            let temp = (22.0 - 0.14 * (step as f64)).max(8.0);
+            let p_sim = if temp > 8.05 { 1.05 } else { 0.0 };
+            eng.tick(&SensorFrame {
+                now_s: t,
+                t2_k: Some(temp),
+                t1_k: Some(31.2),
+                tf_hot_k: Some(temp),
+                tf_mid_k: Some(temp),
+                tf_tail_k: Some(temp),
+                p_meas_a_w: Some(p_sim * 0.6667),
+                p_meas_b_w: Some(p_sim * 0.3333),
+                grant_valid: true,
+                ..Default::default()
+            });
+            if eng.state() == CvtlState::ColdConfirm {
+                break;
+            }
+        }
+        assert_eq!(eng.state(), CvtlState::ColdConfirm);
+        let mut last_reason = String::new();
+        for _ in 0..100 {
+            t += 1.0;
+            let (_, tel) = eng.tick(&SensorFrame {
+                now_s: t,
+                t2_k: Some(8.0),
+                t1_k: Some(30.0),
+                tf_hot_k: Some(8.0),
+                tf_mid_k: Some(8.0),
+                tf_tail_k: Some(8.0),
+                p_meas_a_w: Some(0.0),
+                p_meas_b_w: Some(0.0),
+                grant_valid: true,
+                ..Default::default()
+            });
+            last_reason = tel.status_reason;
+            if eng.state() == CvtlState::Done {
+                break;
+            }
+        }
+        assert_eq!(eng.state(), CvtlState::Done);
+        let cp = eng.calibration_points()[0];
+        assert!((cp.t1_mismatch_k.unwrap() - 1.2).abs() < 1e-6);
+        assert!(
+            !last_reason.contains("расхождение T1"),
+            "unexpected T1 warning when |ΔT1| <= 2.0 K: {last_reason}"
+        );
+    }
+
+    #[test]
+    fn cold_confirm_excludes_stale_t1_from_dynamic_and_shelf_averages() {
+        let cfg = CvtlRunConfig {
+            body_mass_kg: 0.5,
+            bridge: BridgeModel::Constant {
+                conductance_w_per_k: 2.0,
+            },
+            t_engage_k: 35.0,
+            cold_entry_k: 12.0,
+            cold_q_finish_w: 5.0,
+            cold_confirm_points_w: vec![0.0],
+            confirm_dwell_s: 15.0,
+            confirm_slope_limit_k_per_min: 0.02,
+            ..Default::default()
+        };
+
+        // Case 1: Fresh T1 during dynamic descent (36.1 K), frozen/stale T1 during shelf (age 30 s > 15 s)
+        let mut eng1 = CvtlEngine::new(cfg.clone());
+        eng1.arm(cfg.clone(), Some(22.0)).unwrap();
+        let mut t = 0.0;
+        for step in 0..220 {
+            t += 1.0;
+            let temp = (22.0 - 0.14 * (step as f64)).max(8.0);
+            let p_sim = if temp > 8.05 { 1.05 } else { 0.0 };
+            eng1.tick(&SensorFrame {
+                now_s: t,
+                t2_k: Some(temp),
+                t1_k: Some(36.1),
+                t1_age_s: 0.2,
+                tf_hot_k: Some(temp),
+                tf_mid_k: Some(temp),
+                tf_tail_k: Some(temp),
+                p_meas_a_w: Some(p_sim * 0.6667),
+                p_meas_b_w: Some(p_sim * 0.3333),
+                grant_valid: true,
+                ..Default::default()
+            });
+            if eng1.state() == CvtlState::ColdConfirm {
+                break;
+            }
+        }
+        assert_eq!(eng1.state(), CvtlState::ColdConfirm);
+        let mut last_reason_1 = String::new();
+        for _ in 0..100 {
+            t += 1.0;
+            let (_, tel) = eng1.tick(&SensorFrame {
+                now_s: t,
+                t2_k: Some(8.0),
+                t1_k: Some(30.0),
+                t1_age_s: 30.0, // stale (> max_sensor_age_s = 15 s) -> MUST be excluded!
+                tf_hot_k: Some(8.0),
+                tf_mid_k: Some(8.0),
+                tf_tail_k: Some(8.0),
+                p_meas_a_w: Some(0.0),
+                p_meas_b_w: Some(0.0),
+                grant_valid: true,
+                ..Default::default()
+            });
+            last_reason_1 = tel.status_reason;
+            if eng1.state() == CvtlState::Done {
+                break;
+            }
+        }
+        assert_eq!(eng1.state(), CvtlState::Done);
+        let cp1 = eng1.calibration_points()[0];
+        assert!((cp1.t1_dyn_k.expect("fresh dynamic T1 recorded") - 36.1).abs() < 1e-6);
+        assert!(
+            cp1.t1_shelf_k.is_none(),
+            "stale shelf T1 must be excluded: {cp1:?}"
+        );
+        assert!(
+            cp1.t1_mismatch_k.is_none(),
+            "mismatch must be None without fresh shelf T1: {cp1:?}"
+        );
+        assert!(!last_reason_1.contains("расхождение T1"));
+
+        // Case 2: Stale T1 during dynamic descent (age 30 s), fresh T1 during shelf (30.0 K)
+        let mut eng2 = CvtlEngine::new(cfg.clone());
+        eng2.arm(cfg, Some(22.0)).unwrap();
+        let mut t2_s = 0.0;
+        for step in 0..220 {
+            t2_s += 1.0;
+            let temp = (22.0 - 0.14 * (step as f64)).max(8.0);
+            let p_sim = if temp > 8.05 { 1.05 } else { 0.0 };
+            eng2.tick(&SensorFrame {
+                now_s: t2_s,
+                t2_k: Some(temp),
+                t1_k: Some(36.1),
+                t1_age_s: 30.0, // stale during dynamic pass -> MUST be excluded!
+                tf_hot_k: Some(temp),
+                tf_mid_k: Some(temp),
+                tf_tail_k: Some(temp),
+                p_meas_a_w: Some(p_sim * 0.6667),
+                p_meas_b_w: Some(p_sim * 0.3333),
+                grant_valid: true,
+                ..Default::default()
+            });
+            if eng2.state() == CvtlState::ColdConfirm {
+                break;
+            }
+        }
+        assert_eq!(eng2.state(), CvtlState::ColdConfirm);
+        let mut last_reason_2 = String::new();
+        for _ in 0..100 {
+            t2_s += 1.0;
+            let (_, tel) = eng2.tick(&SensorFrame {
+                now_s: t2_s,
+                t2_k: Some(8.0),
+                t1_k: Some(30.0),
+                t1_age_s: 0.2,
+                tf_hot_k: Some(8.0),
+                tf_mid_k: Some(8.0),
+                tf_tail_k: Some(8.0),
+                p_meas_a_w: Some(0.0),
+                p_meas_b_w: Some(0.0),
+                grant_valid: true,
+                ..Default::default()
+            });
+            last_reason_2 = tel.status_reason;
+            if eng2.state() == CvtlState::Done {
+                break;
+            }
+        }
+        assert_eq!(eng2.state(), CvtlState::Done);
+        let cp2 = eng2.calibration_points()[0];
+        assert!(
+            cp2.t1_dyn_k.is_none(),
+            "stale dynamic T1 must be excluded: {cp2:?}"
+        );
+        assert!((cp2.t1_shelf_k.expect("fresh shelf T1 recorded") - 30.0).abs() < 1e-6);
+        assert!(
+            cp2.t1_mismatch_k.is_none(),
+            "mismatch must be None without fresh dynamic T1: {cp2:?}"
+        );
+        assert!(!last_reason_2.contains("расхождение T1"));
+    }
+
+    #[test]
+    fn dynamic_t1_binning_uses_window_mean_and_rejects_window_gaps() {
+        let cfg = CvtlRunConfig {
+            body_mass_kg: 1.5,
+            min_heat_capacity_j_per_k: 250.0,
+            bridge: BridgeModel::Constant {
+                conductance_w_per_k: 2.0,
+            },
+            t_engage_k: 35.0,
+            trigger_drop_k: 1.0,
+            trigger_slope_k_per_min: 0.1,
+            cold_entry_k: 5.0, // stay in Running throughout 25 -> 11.5 K
+            ..Default::default()
+        };
+
+        // 1. Clean descent: T2(t) = 25 - 0.1*t, T1(t) = 42 - 0.1*t (-6 K/min).
+        // Lookup at 16.0 K averages 0.5 K bins [15.0, 17.5) whose center is T2 = 16.25 K,
+        // where exact window-mean T1 is 33.25 K whereas instantaneous endpoint T1 is 30.25 K (3.0 K lower!).
+        let mut eng = CvtlEngine::new(cfg.clone());
+        eng.arm(cfg.clone(), Some(25.0)).unwrap();
+        for step in 0..=135 {
+            let t = step as f64;
+            let t2 = 25.0 - 0.1 * t;
+            let t1 = 42.0 - 0.1 * t;
+            eng.tick(&SensorFrame {
+                now_s: t,
+                t2_k: Some(t2),
+                t1_k: Some(t1),
+                t1_age_s: 0.2,
+                tf_hot_k: Some(t2),
+                tf_mid_k: Some(t2),
+                tf_tail_k: Some(t2),
+                p_meas_a_w: Some(2.0),
+                p_meas_b_w: Some(1.0),
+                grant_valid: true,
+                ..Default::default()
+            });
+        }
+        assert_eq!(eng.state(), CvtlState::Running);
+        let t1_at_16 = eng
+            .dynamic_t1_at_t2(16.0)
+            .expect("window-mean T1 must be binned around T2=16 K");
+        assert!(
+            (t1_at_16 - 33.25).abs() < 0.1,
+            "expected window-mean T1 (~33.25 K, NOT 3 K lower endpoint ~30.25 K), got {t1_at_16:.3} K"
+        );
+
+        // 2. Single stale T1 sample at t = 90 s (inside every 60 s window spanning t in [90, 150))
+        // must invalidate t1_win_mean around T2 = 16 K while keeping primary heat balance qc60 intact!
+        let mut eng_gap = CvtlEngine::new(cfg.clone());
+        eng_gap.arm(cfg, Some(25.0)).unwrap();
+        for step in 0..=135 {
+            let t = step as f64;
+            let t2 = 25.0 - 0.1 * t;
+            let t1 = 42.0 - 0.1 * t;
+            let t1_age = if step == 90 { 30.0 } else { 0.2 };
+            eng_gap.tick(&SensorFrame {
+                now_s: t,
+                t2_k: Some(t2),
+                t1_k: Some(t1),
+                t1_age_s: t1_age,
+                tf_hot_k: Some(t2),
+                tf_mid_k: Some(t2),
+                tf_tail_k: Some(t2),
+                p_meas_a_w: Some(2.0),
+                p_meas_b_w: Some(1.0),
+                grant_valid: true,
+                ..Default::default()
+            });
+        }
+        assert!(
+            eng_gap.dynamic_qc_at_t2(16.0).is_some(),
+            "T1 gap must NOT invalidate primary heat balance q_c - B_obj"
+        );
+        assert!(
+            eng_gap.dynamic_t1_at_t2(16.0).is_none(),
+            "window-mean T1 must be None when T1 had a stale/missing gap inside the 60 s window, got {:?}",
+            eng_gap.dynamic_t1_at_t2(16.0)
+        );
     }
 
     fn tel_dummy_a(p: f64) -> f64 {
