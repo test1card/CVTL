@@ -202,6 +202,9 @@ def _transition(windows, journal, passport, accepted, cooldown_end_s, plot_windo
 def _outcomes(path, summary):
     lims = summary.get("limitations") or []
     lim_text = f" Ограничения: {', '.join(lims)}." if lims else ""
+    plateau_text = f"Полки: {summary['accepted_plateaus']}"
+    if summary.get("rejected_plateaus", 0):
+        plateau_text += f" (кандидатов: {summary['plateau_candidates']}, отклонено: {summary['rejected_plateaus']})"
     anom = summary.get("clock_anomalies")
     anom_text = ""
     if anom:
@@ -223,7 +226,7 @@ def _outcomes(path, summary):
         f"| 2 · Оконная определимость | Абсолютный поток: {summary['absolute_windows']}/{summary['windows']}; "
         f"комбинация (contact_flow): {summary['combination_windows']}/{summary['windows']}; "
         f"диагностика датчиков: {summary['diagnostic_sensor_windows']}. "
-        f"Фон: `{summary['background_flag']}`. Полки: {summary['accepted_plateaus']}.{lim_text} "
+        f"Фон: `{summary['background_flag']}`. {plateau_text}.{lim_text} "
         "Ограничения и диапазон — в `c1-summary.json` и `contact_flow/windows.json`. |\n"
         "| 3 · Независимо подтверждённая точность | Не подтверждена: для этой оценки не предъявлена "
         "независимая квалифицированная опора на общей границе и окнах. Полки, справочные точки и замыкание расчёта "
@@ -307,7 +310,7 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
                    "range_limit_k": range_limit_k, "t1_slope_limit_k_min": t1_slope_limit_k_min,
                    "t2_range_limit_k": t2_range_limit_k,
                    "allow_unvalidated_aperture": allow_unvalidated_aperture, "plateaus": intervals}
-        rows = detect_stationary_plateaus(journal, passport, **options)
+        rows = detect_stationary_plateaus(journal, passport, **options, include_rejected=True)
         if instrument_t2_u_k is not None or instrument_p_rel is not None or instrument_p_abs_w is not None:
             for row in rows:
                 if instrument_t2_u_k is not None and row["T2_sd_K"] is not None:
@@ -319,6 +322,7 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
                     )
                     row["P_heater_u_combined_W"] = math.hypot(row["P_heater_sd_W"] or 0.0, u_inst)
         accepted = sorted((r for r in rows if r["status"] == "accepted"), key=lambda r: r["start_s"])
+        rejected = sorted((r for r in rows if r["status"] != "accepted"), key=lambda r: r["start_s"])
         transition, length, band, sensor_lims = _transition(
             windows, journal, passport, accepted, cooldown_end_s, plot_window_s,
             allow_unvalidated_aperture=allow_unvalidated_aperture)
@@ -328,13 +332,48 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
         unknown = passport["background"]["status"] == "unknown"
         origin = journal["origin"]["kind"]
         conditions = conditions or "Условия рубашки, вакуума и экранов задаются в протоколе прохода"
-        limitations = sorted({*(note for r in rows for note in r.get("aperture_limitations", ())), *sensor_lims})
+        aperture_lims = sorted({*(note for r in rows for note in r.get("aperture_limitations", ())), *sensor_lims})
+        if allow_unvalidated_aperture:
+            cal = journal["snapshot"].get("calibration", {})
+            ap = cal.get("aperture")
+            has_assumption = bool(
+                cal.get("aperture_assumption")
+                or (isinstance(ap, dict) and ap.get("aperture_assumption"))
+            )
+            has_unvalidated_eff = any(
+                meta.get("aperture_model") == "effective_midpoint"
+                and (not has_assumption or origin != "test_only")
+                for meta in journal["channels"].values()
+            )
+            if aperture_lims or has_unvalidated_eff:
+                aperture_lims = ["unvalidated_aperture", *aperture_lims]
+        limitations = list(aperture_lims)
         if passport["field_correction"]["status"] in {"unknown", "unvalidated"}:
             limitations.append("field_correction_unknown")
         if unknown:
             limitations.append("background_unknown")
         ts = [r["T2_mean_K"] for r in transition if r["T2_mean_K"] is not None and r["value_W"] is not None]
         vac_max_vals = [r["P_vac_max_Pa"] for r in accepted if r.get("P_vac_max_Pa") is not None]
+        plateau_diagnostics = [
+            {
+                "plateau_id": r["plateau_id"],
+                "source": r["source"],
+                "status": r["status"],
+                "direction": r["direction"],
+                "start_s": r["start_s"],
+                "end_s": r["end_s"],
+                "duration_s": r["duration_s"],
+                "mean_power_w": r.get("mean_power_w"),
+                "mean_t2_k": r.get("mean_t2_k"),
+                "t2_slope_k_min": r.get("t2_slope_k_min"),
+                "t1_slope_k_min": r.get("t1_slope_k_min"),
+                "t2_range_k": r.get("t2_range_k"),
+                "t2_max_local_slope_k_min": r.get("T2_max_local_slope_K_min"),
+                "t1_max_local_slope_k_min": r.get("T1_max_local_slope_K_min"),
+                "rejection_reasons": list(r.get("rejection_reasons", ())),
+            }
+            for r in rows
+        ]
         summary = {"schema_version": 1, "origin": origin, "run_id": journal["run_id"],
                    "conditions": conditions, "record_count": len(journal["records"]),
                    "non_good_records": sum(x["quality"] != "good" for x in journal["records"]),
@@ -349,7 +388,12 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
                    "transition_T2_support_K": [min(ts), max(ts)] if ts else None,
                    "transition_window_s": length, "transition_interval_windows": sum(r["lower_W"] is not None for r in transition),
                    "historical_reference_points": len(history), "plateau_candidates": len(rows),
-                   "accepted_plateaus": len(accepted), "accepted_plateau_temperatures_ascending_K":
+                   "accepted_plateaus": len(accepted), "rejected_plateaus": len(rejected),
+                   "plateau_rejection_reasons": dict(Counter(
+                       reason for r in rejected for reason in r.get("rejection_reasons", ())
+                   )),
+                   "plateau_diagnostics": plateau_diagnostics,
+                   "accepted_plateau_temperatures_ascending_K":
                    sorted(r["T2_mean_K"] for r in accepted),
                    "plateau_p_vac_max_Pa": max(vac_max_vals) if vac_max_vals else None,
                    "off_a": "Unknown", "off_b": "Unknown",
@@ -359,7 +403,9 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
              "T2_mean_K", "T2_sd_K", "T1_mean_K", "Tf_hot_mean_K", "Tf_mid_mean_K", "Tf_tail_mean_K",
              "delta_T_cu_K", "P_heater_mean_W", "P_heater_sd_W", "P_vac_mean_Pa", "P_vac_max_Pa",
              "dH_residual_mW", "dH_status",
-             "qc_window_mean_W", "screens_mean_K", "status", "aperture_limitations"])
+             "qc_window_mean_W", "screens_mean_K", "status", "rejection_reasons",
+             "t2_slope_k_min", "t1_slope_k_min", "t2_range_k", "mean_power_w", "mean_t2_k",
+             "aperture_limitations"])
         _csv(stage / "fixture_diagnostics.csv", gradients, ["t_s", "hot_minus_tail_K", "check_minus_mid_K"])
         _csv(stage / "transition.csv", transition, ["window_id", "a_s", "b_s", "T2_mean_K", "status",
              "value_W", "lower_W", "upper_W", "sensor_combination_W"])

@@ -145,9 +145,15 @@ def plot_stationary_capacity(path, plateaus, historical, *, origin, conditions, 
         if p_vac_vals:
             max_mbar = max(p_vac_vals) / 100.0
             notes.append(f"p_vac ≤ {max_mbar:.1e} мбар")
-        n_ap = sum(x.startswith("finite_aperture_") for x in limitations)
-        if n_ap:
-            notes.append(f"невалидированная апертура ({n_ap} кан.)")
+        ap_channels = {
+            x.split(":", 1)[1]
+            for x in limitations
+            if x.startswith(("finite_aperture_", "unqualified_effective_aperture:")) and ":" in x
+        }
+        if ap_channels:
+            notes.append(f"невалидированная апертура ({len(ap_channels)} кан.)")
+        elif "unvalidated_aperture" in limitations:
+            notes.append("невалидированная апертура")
         if "background_unknown" in limitations:
             notes.append("фон не вычтен")
         subtitle = conditions + (f" · {', '.join(notes)}" if notes else "")
