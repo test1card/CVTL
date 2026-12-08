@@ -178,6 +178,8 @@ def from_journal_and_passport(
     channel_corr: float | None = None,
     eta_min: float = 0.95,
     adjoint: str = "direct",
+    solver: str = "kvaerno5",
+    step_mode: str = "fixed",
     allow_default_material_models: bool = False,
     allow_boundary_fallback: bool = False,
 ) -> tuple[BayesV2Model, np.ndarray, np.ndarray, dict]:
@@ -559,6 +561,8 @@ def from_journal_and_passport(
         channel_corr=resolved_corr,
         eta_min=eta_min,
         obs_times_s=obs_times_s,
+        solver=solver,
+        step_mode=step_mode,
     )
     has_watt_excitation = bool(np.max(power_g) >= 0.01)
     n_usable_obs = int(np.sum(mask))
@@ -586,5 +590,7 @@ def from_journal_and_passport(
         "interval_s": [a_s, b_s],
         "n_windows": len(windows_arr),
         "exact_energy_total_J": float(e_at_grid[-1] - e_at_grid[0]),
+        "solver": model.solver,
+        "step_mode": model.step_mode,
     }
     return model, y_obs, mask, meta

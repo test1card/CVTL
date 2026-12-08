@@ -20,6 +20,10 @@ _GL8_X_RAW, _GL8_W_RAW = np.polynomial.legendre.leggauss(8)
 _GL8_X = (_GL8_X_RAW + 1.0) * 0.5
 _GL8_W = _GL8_W_RAW * 0.5
 
+_GL5_X_RAW, _GL5_W_RAW = np.polynomial.legendre.leggauss(5)
+_GL5_X = (_GL5_X_RAW + 1.0) * 0.5
+_GL5_W = _GL5_W_RAW * 0.5
+
 _PANEL4_FRACS = np.linspace(0.0, 1.0, 5)
 
 _T_EXT_MIN = 2.0
@@ -201,6 +205,8 @@ def _enthalpy_ops(knots: tuple[float, ...]):
     t_grid_j = jnp.asarray(t_grid_np)
     gl_x = jnp.asarray(_GL8_X)
     gl_w = jnp.asarray(_GL8_W)
+    gl5_x = jnp.asarray(_GL5_X)
+    gl5_w = jnp.asarray(_GL5_W)
     a_np, b_np = t_grid_np[:-1], t_grid_np[1:]
     quad_pts = jnp.asarray(a_np[:, None] + (b_np - a_np)[:, None] * _GL8_X)  # (N, 8)
     quad_w = jnp.asarray((b_np - a_np)[:, None] * _GL8_W)
@@ -260,8 +266,9 @@ def _enthalpy_ops(knots: tuple[float, ...]):
         frac = (hc - prefix[idx]) / (prefix[idx + 1] - prefix[idx])
         temp = lo * jnp.power(hi / lo, jnp.clip(frac, 0.0, 1.0))
         target = hc - prefix[idx]
-        for _ in range(6):
-            err = partial(alpha, lo, temp) - target
+        for _ in range(4):
+            pts = lo[..., None] + (temp - lo)[..., None] * gl5_x
+            err = (temp - lo) * jnp.sum(_cp_nist_smooth(pts) * jnp.exp(spline(alpha, pts)) * gl5_w, axis=-1) - target
             cp_eff = _cp_nist_smooth(temp) * jnp.exp(spline(alpha, temp))
             temp = jnp.clip(temp - err / cp_eff, lo, hi)
         return temp
@@ -289,8 +296,10 @@ def _enthalpy_ops(knots: tuple[float, ...]):
         frac = (hc - pref_tot[idx]) / (pref_tot[idx + 1] - pref_tot[idx])
         temp = lo * jnp.power(hi / lo, jnp.clip(frac, 0.0, 1.0))
         target = hc - pref_tot[idx]
-        for _ in range(6):
-            err = m_cu * partial(alpha, lo, temp) + m_ss * partial_ss(lo, temp) - target
+        for _ in range(4):
+            pts = lo[..., None] + (temp - lo)[..., None] * gl5_x
+            c_pts = m_cu * _cp_nist_smooth(pts) * jnp.exp(spline(alpha, pts)) + m_ss * _cp_ss304_smooth(pts)
+            err = (temp - lo) * jnp.sum(c_pts * gl5_w, axis=-1) - target
             c_eff = m_cu * _cp_nist_smooth(temp) * jnp.exp(spline(alpha, temp)) + m_ss * _cp_ss304_smooth(temp)
             temp = jnp.clip(temp - err / c_eff, lo, hi)
         return temp
@@ -371,6 +380,8 @@ def _heater_enthalpy_ops(t_k: np.ndarray, c_j_k: np.ndarray):
     t_grid_j = jnp.asarray(t_grid_np)
     gl_x = jnp.asarray(_GL8_X)
     gl_w = jnp.asarray(_GL8_W)
+    gl5_x = jnp.asarray(_GL5_X)
+    gl5_w = jnp.asarray(_GL5_W)
 
     def c_heater(t):
         lt = jnp.log(jnp.clip(t, _T_EXT_MIN, _T_EXT_MAX))
@@ -401,8 +412,9 @@ def _heater_enthalpy_ops(t_k: np.ndarray, c_j_k: np.ndarray):
         frac = (hc - prefix_h[idx]) / (prefix_h[idx + 1] - prefix_h[idx])
         temp = lo * jnp.power(hi / lo, jnp.clip(frac, 0.0, 1.0))
         target = hc - prefix_h[idx]
-        for _ in range(6):
-            err = partial_h(lo, temp) - target
+        for _ in range(4):
+            pts = lo[..., None] + (temp - lo)[..., None] * gl5_x
+            err = (temp - lo) * jnp.sum(c_heater(pts) * gl5_w, axis=-1) - target
             temp = jnp.clip(temp - err / c_heater(temp), lo, hi)
         return temp
 
