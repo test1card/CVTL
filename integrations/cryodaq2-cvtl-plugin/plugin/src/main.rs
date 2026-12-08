@@ -599,6 +599,7 @@ fn main() -> ExitCode {
                                     } else {
                                         // Flush any queued Stop on the previous target before replacing
                                         // config so a changed `target_source` never drops its Stop.
+                                        let mut flush_faulted = false;
                                         if let Some(stop) = stop_dispatch.take() {
                                             if let Err(err) = dispatch_stop(
                                                 &http,
@@ -611,12 +612,22 @@ fn main() -> ExitCode {
                                                     "cvtl-virtual-load: queued Stop RPC to {} before re-arm failed ({err}); verify Keithley OFF directly",
                                                     stop.target_source
                                                 );
+                                                if stop.was_heating {
+                                                    let msg = format!(
+                                                        "ошибка команды Stop на {} перед повторным Arm ({err}); проверьте OFF на приборе",
+                                                        stop.target_source
+                                                    );
+                                                    engine.latch_fault(msg);
+                                                    flush_faulted = true;
+                                                }
                                             }
                                         }
-                                        let (t2, _, _) =
-                                            read_channel(&latest, &new_cfg.t2_channel, now_us);
-                                        if let Err(err) = engine.arm(new_cfg, t2) {
-                                            eprintln!("cvtl-virtual-load: arm rejected: {err}");
+                                        if !flush_faulted {
+                                            let (t2, _, _) =
+                                                read_channel(&latest, &new_cfg.t2_channel, now_us);
+                                            if let Err(err) = engine.arm(new_cfg, t2) {
+                                                eprintln!("cvtl-virtual-load: arm rejected: {err}");
+                                            }
                                         }
                                     }
                                 }

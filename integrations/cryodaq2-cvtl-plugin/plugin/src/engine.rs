@@ -779,10 +779,11 @@ impl CvtlEngine {
                         self.cfg.k_i,
                     );
                     if pa <= MIN_BRANCH_DRIVE_W || pb <= MIN_BRANCH_DRIVE_W {
-                        // Joint branch cutoff collapses actual actuator delivery to 0 W:
-                        // do NOT commit the candidate step (step with q_bridge = 0 so no
-                        // undelivered energy is removed from the virtual body).
-                        q_bridge_w = body.step_bounded(tp, dt_s, 0.0, 0.0);
+                        // Joint branch cutoff collapses actual heater delivery to 0 W:
+                        // recompute the step at p_heater = 0 W while preserving any negative
+                        // fixture_offset_w (e.g. parasitic background) up to q_bridge_max.
+                        let q_zero_max = (-fixture_offset_w).clamp(0.0, q_bridge_max);
+                        q_bridge_w = body.step_bounded(tp, dt_s, 0.0, q_zero_max);
                         if self.p_cmd_w > 0.0 {
                             action = CvtlAction::Stop {
                                 reason: "нулевая мощность VirtualBody -> явный Stop".into(),
