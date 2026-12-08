@@ -127,14 +127,46 @@ fn queue_shutdown(
 ) {
     match pending {
         Some(existing) => {
-            existing.reason = reason;
-            if !stop_dispatched {
-                existing.stop_dispatched = false;
+            // Preserve an already-acknowledged shutdown when the same reason repeats
+            // (e.g. during a zero-watt shelf); only re-arm dispatch on a genuinely new reason.
+            if existing.reason != reason {
+                existing.reason = reason;
+                if !stop_dispatched {
+                    existing.stop_dispatched = false;
+                }
             }
         }
         None => {
             *pending = Some(PendingShutdown::new(reason, now_us, now_s, stop_dispatched));
         }
+    }
+}
+
+fn needs_exit_shutdown(state: CvtlState, pending: &Option<PendingShutdown>) -> bool {
+    matches!(state, CvtlState::Running | CvtlState::ColdConfirm) || pending.is_some()
+}
+
+fn attempt_shutdown_on_exit(
+    http: &CoreClient,
+    engine: &CvtlEngine,
+    pending_shutdown: &Option<PendingShutdown>,
+    rid_seq: &mut u64,
+    exit_reason: &str,
+) {
+    if !needs_exit_shutdown(engine.state(), pending_shutdown) {
+        return;
+    }
+    let cfg = engine.config();
+    if let Err(err) = dispatch_stop(
+        http,
+        &cfg.target_source,
+        cfg.grant_id.as_deref(),
+        rid_seq,
+        exit_reason,
+    ) {
+        eprintln!(
+            "cvtl-virtual-load: fail-closed Stop before exit failed ({err}); independent OFF required"
+        );
     }
 }
 
@@ -810,6 +842,13 @@ fn main() -> ExitCode {
             &mut seq,
             &tel,
         ) {
+            attempt_shutdown_on_exit(
+                &http,
+                &engine,
+                &pending_shutdown,
+                &mut rid_seq,
+                "обрыв ingress при отправке телеметрии КВТН",
+            );
             if e.is_disconnected() {
                 return ExitCode::SUCCESS;
             }
@@ -821,8 +860,24 @@ fn main() -> ExitCode {
             handle_core_command(&mut engine, &mut pending_stop_reason, cmd)
         }) {
             Ok(()) => {}
-            Err(e) if e.is_disconnected() => return ExitCode::SUCCESS,
+            Err(e) if e.is_disconnected() => {
+                attempt_shutdown_on_exit(
+                    &http,
+                    &engine,
+                    &pending_shutdown,
+                    &mut rid_seq,
+                    "разрыв ingress в цикле ожидания КВТН",
+                );
+                return ExitCode::SUCCESS;
+            }
             Err(e) => {
+                attempt_shutdown_on_exit(
+                    &http,
+                    &engine,
+                    &pending_shutdown,
+                    &mut rid_seq,
+                    "ошибка ingress в цикле ожидания КВТН",
+                );
                 eprintln!("cvtl-virtual-load: wait loop error: {e}");
                 return ExitCode::FAILURE;
             }
@@ -903,5 +958,31 @@ mod tests {
             ),
             15.0,
         ));
+
+        // Repeated identical zero-shelf Stop reason MUST preserve stop_dispatched == true
+        let mut pending = Some(ps_acked.clone());
+        queue_shutdown(
+            &mut pending,
+            "safety fault".into(),
+            initiated_utc_us + 100,
+            11.0,
+            false,
+        );
+        assert!(pending.as_ref().unwrap().stop_dispatched);
+        // A genuinely new stop reason resets stop_dispatched so it re-dispatches
+        queue_shutdown(
+            &mut pending,
+            "operator stop".into(),
+            initiated_utc_us + 200,
+            12.0,
+            false,
+        );
+        assert!(!pending.as_ref().unwrap().stop_dispatched);
+
+        // Exit shutdown guard triggers for Running, ColdConfirm, or any pending shutdown
+        assert!(needs_exit_shutdown(CvtlState::Running, &None));
+        assert!(needs_exit_shutdown(CvtlState::ColdConfirm, &None));
+        assert!(needs_exit_shutdown(CvtlState::Fault, &pending));
+        assert!(!needs_exit_shutdown(CvtlState::Idle, &None));
     }
 }

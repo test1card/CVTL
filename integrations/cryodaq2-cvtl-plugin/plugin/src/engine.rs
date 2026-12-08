@@ -265,6 +265,7 @@ pub struct CvtlEngine {
     t2_ring: VecDeque<(f64, f64)>,
     dyn_bins: Box<[TempBin; TEMP_BIN_COUNT]>,
     confirm_idx: usize,
+    confirm_zero_stop_sent: bool,
     confirm_stable_since_s: Option<f64>,
     confirm_p_meas_sum_w: f64,
     confirm_p_meas_count: u32,
@@ -291,6 +292,7 @@ impl CvtlEngine {
             t2_ring: VecDeque::with_capacity(MAX_SLOPE_RING),
             dyn_bins: Box::new([TempBin::default(); TEMP_BIN_COUNT]),
             confirm_idx: 0,
+            confirm_zero_stop_sent: false,
             confirm_stable_since_s: None,
             confirm_p_meas_sum_w: 0.0,
             confirm_p_meas_count: 0,
@@ -337,6 +339,7 @@ impl CvtlEngine {
         self.p_cmd_w = 0.0;
         self.monotone_p_ceiling_w = self.cfg.p_max_w;
         self.confirm_idx = 0;
+        self.confirm_zero_stop_sent = false;
         self.confirm_stable_since_s = None;
         self.confirm_p_meas_sum_w = 0.0;
         self.confirm_p_meas_count = 0;
@@ -646,10 +649,12 @@ impl CvtlEngine {
                     let p_req = (q_bridge_w.max(0.0) + fixture_offset_w).max(0.0);
                     let p_slewed = p_req.clamp(min_dn.min(p_total_max), p_total_max);
                     if p_slewed <= 1e-6 {
+                        if self.p_cmd_w > 1e-6 {
+                            action = CvtlAction::Stop {
+                                reason: "нулевая мощность VirtualBody -> явный Stop".into(),
+                            };
+                        }
                         self.p_cmd_w = 0.0;
-                        action = CvtlAction::Stop {
-                            reason: "нулевая мощность VirtualBody -> явный Stop".into(),
-                        };
                     } else {
                         let (pa, pb) = allocate_ab_equal_current(
                             p_slewed,
@@ -685,6 +690,7 @@ impl CvtlEngine {
                             self.monotone_p_ceiling_w = self.p_cmd_w;
                             self.state = CvtlState::ColdConfirm;
                             self.confirm_idx = start_idx;
+                            self.confirm_zero_stop_sent = false;
                             self.confirm_stable_since_s = None;
                             self.confirm_p_meas_sum_w = 0.0;
                             self.confirm_p_meas_count = 0;
@@ -714,6 +720,7 @@ impl CvtlEngine {
                         break;
                     }
                     self.confirm_idx += 1;
+                    self.confirm_zero_stop_sent = false;
                 }
                 if let Some(&target_p) = self.cfg.cold_confirm_points_w.get(self.confirm_idx) {
                     let capped_target = target_p
@@ -725,10 +732,13 @@ impl CvtlEngine {
                     let p_slewed = capped_target.clamp(min_dn, self.p_cmd_w);
                     self.monotone_p_ceiling_w = self.monotone_p_ceiling_w.min(p_slewed);
                     if p_slewed <= 1e-6 {
+                        if self.p_cmd_w > 1e-6 || !self.confirm_zero_stop_sent {
+                            action = CvtlAction::Stop {
+                                reason: "нулевая холодная полка -> явный Stop".into(),
+                            };
+                            self.confirm_zero_stop_sent = true;
+                        }
                         self.p_cmd_w = 0.0;
-                        action = CvtlAction::Stop {
-                            reason: "нулевая холодная полка -> явный Stop".into(),
-                        };
                     } else {
                         let (pa, pb) = allocate_ab_equal_current(
                             p_slewed,
@@ -744,19 +754,23 @@ impl CvtlEngine {
                         };
                     }
 
-                    // Require BOTH flat T2 AND valid near-zero fixture enthalpy derivative |dH_C1/dt|
-                    // across both 60 s and short 15 s windows (preventing sign-reversal zero-crossings!)
-                    // plus fresh measured power before counting a shelf as stationary.
+                    // Require target power reached, measured power settled on target, flat T2, AND
+                    // valid near-zero fixture enthalpy derivative |dH_C1/dt| across 60 s and 15 s windows.
                     let bal15 = self.window_balance(15.0);
                     let fixture_steady = bal60.is_some_and(|(dh_dt, _, _)| {
                         dh_dt.is_finite() && dh_dt.abs() <= self.cfg.confirm_dh_dt_limit_w
                     }) && bal15.is_some_and(|(dh_dt, _, _)| {
                         dh_dt.is_finite() && dh_dt.abs() <= self.cfg.confirm_dh_dt_limit_w
                     });
-                    let stable = t2_slope
-                        .is_some_and(|s| s.abs() <= self.cfg.confirm_slope_limit_k_per_min)
-                        && fixture_steady
-                        && p_meas_both.is_some();
+                    let p_tol_w = 0.05_f64.max(0.05 * capped_target);
+                    let cmd_settled = (self.p_cmd_w - capped_target).abs() <= 0.05;
+                    let meas_settled =
+                        p_meas_both.is_some_and(|pm| (pm - capped_target).abs() <= p_tol_w);
+                    let stable = cmd_settled
+                        && meas_settled
+                        && t2_slope
+                            .is_some_and(|s| s.abs() <= self.cfg.confirm_slope_limit_k_per_min)
+                        && fixture_steady;
                     if stable {
                         let since = *self.confirm_stable_since_s.get_or_insert(frame.now_s);
                         // Accept shelf ONLY from actual measured power on BOTH branches (never substitute p_cmd!).
@@ -778,6 +792,7 @@ impl CvtlEngine {
                                 });
                             }
                             self.confirm_idx += 1;
+                            self.confirm_zero_stop_sent = false;
                             self.confirm_stable_since_s = None;
                             self.confirm_p_meas_sum_w = 0.0;
                             self.confirm_p_meas_count = 0;
@@ -1309,7 +1324,7 @@ mod tests {
             }
         }
         assert_eq!(eng.state(), CvtlState::ColdConfirm);
-        // Hold T2 flat at 10.0 K while fixture temperatures drift upward at +0.05 K/s (dH/dt > 0.04 W)
+        // Hold T2 flat at 10.0 K with 0 W settled power while fixture temperatures drift upward at +0.05 K/s
         let mut tf_drift = 10.0;
         for _ in 0..90 {
             t += 1.0;
@@ -1320,8 +1335,8 @@ mod tests {
                 tf_hot_k: Some(tf_drift),
                 tf_mid_k: Some(tf_drift),
                 tf_tail_k: Some(tf_drift),
-                p_meas_a_w: Some(2.0),
-                p_meas_b_w: Some(1.0),
+                p_meas_a_w: Some(0.0),
+                p_meas_b_w: Some(0.0),
                 grant_valid: true,
                 ..Default::default()
             });
@@ -1343,8 +1358,8 @@ mod tests {
                 tf_hot_k: Some(tf_drift),
                 tf_mid_k: Some(tf_drift),
                 tf_tail_k: Some(tf_drift),
-                p_meas_a_w: Some(2.0),
-                p_meas_b_w: Some(1.0),
+                p_meas_a_w: Some(0.0),
+                p_meas_b_w: Some(0.0),
                 grant_valid: true,
                 ..Default::default()
             });
@@ -1354,6 +1369,105 @@ mod tests {
         }
         assert_eq!(eng.state(), CvtlState::Done);
         assert_eq!(eng.calibration_points().len(), 1);
+    }
+
+    #[test]
+    fn cold_confirm_waits_for_slew_down_and_zero_shelf_emits_stop_only_once() {
+        // 1. Slow slew-down toward 0.1 W shelf must NOT start dwell while still ramping down
+        let cfg = CvtlRunConfig {
+            body_mass_kg: 1.0,
+            bridge: BridgeModel::Constant {
+                conductance_w_per_k: 2.0,
+            },
+            slew_up_w_per_s: 5.0,
+            slew_down_w_per_s: 0.001, // extremely slow ramp-down (Codex R4 repro!)
+            t_engage_k: 35.0,
+            cold_entry_k: 12.0,
+            cold_q_finish_w: 10.0,
+            cold_confirm_points_w: vec![0.1],
+            confirm_dwell_s: 15.0,
+            confirm_slope_limit_k_per_min: 0.05,
+            ..Default::default()
+        };
+        let mut eng = CvtlEngine::new(cfg.clone());
+        eng.arm(cfg, Some(22.0)).unwrap();
+        let mut t = 0.0;
+        for step in 0..180 {
+            t += 1.0;
+            let temp = (22.0 - 0.15 * (step as f64)).max(10.0);
+            let p_now = eng.p_cmd_w;
+            eng.tick(&SensorFrame {
+                now_s: t,
+                t2_k: Some(temp),
+                tf_hot_k: Some(temp),
+                tf_mid_k: Some(temp),
+                tf_tail_k: Some(temp),
+                p_meas_a_w: Some(p_now * 0.6667),
+                p_meas_b_w: Some(p_now * 0.3333),
+                grant_valid: true,
+                ..Default::default()
+            });
+            if eng.state() == CvtlState::ColdConfirm {
+                break;
+            }
+        }
+        assert_eq!(eng.state(), CvtlState::ColdConfirm);
+        assert!(eng.p_cmd_w > 0.5);
+        // Even after 90 s of flat 10 K, p_cmd is still ramping down -> MUST NOT finish!
+        for _ in 0..90 {
+            t += 1.0;
+            let p_now = eng.p_cmd_w;
+            eng.tick(&SensorFrame {
+                now_s: t,
+                t2_k: Some(10.0),
+                tf_hot_k: Some(10.0),
+                tf_mid_k: Some(10.0),
+                tf_tail_k: Some(10.0),
+                p_meas_a_w: Some(p_now * 0.6667),
+                p_meas_b_w: Some(p_now * 0.3333),
+                grant_valid: true,
+                ..Default::default()
+            });
+            assert_eq!(eng.state(), CvtlState::ColdConfirm);
+        }
+        assert!(eng.calibration_points().is_empty());
+
+        // 2. Zero-watt ColdConfirm shelf emits Stop only ONCE (not every tick!)
+        let zcfg = CvtlRunConfig {
+            body_mass_kg: 0.05,
+            cold_entry_k: 12.0,
+            cold_q_finish_w: 5.0,
+            cold_confirm_points_w: vec![0.0],
+            confirm_dwell_s: 30.0,
+            confirm_slope_limit_k_per_min: 0.05,
+            ..Default::default()
+        };
+        let mut zeng = CvtlEngine::new(zcfg.clone());
+        zeng.arm(zcfg, Some(20.0)).unwrap();
+        let mut zt = 0.0;
+        let mut zero_stops = 0;
+        for step in 0..160 {
+            zt += 1.0;
+            let temp = (20.0 - 0.15 * (step as f64)).max(8.0);
+            let (act, _) = zeng.tick(&SensorFrame {
+                now_s: zt,
+                t2_k: Some(temp),
+                tf_hot_k: Some(temp),
+                tf_mid_k: Some(temp),
+                tf_tail_k: Some(temp),
+                p_meas_a_w: Some(0.0),
+                p_meas_b_w: Some(0.0),
+                grant_valid: true,
+                ..Default::default()
+            });
+            if zeng.state() == CvtlState::ColdConfirm && matches!(act, CvtlAction::Stop { .. }) {
+                zero_stops += 1;
+            }
+        }
+        assert_eq!(
+            zero_stops, 1,
+            "zero-watt shelf must emit Stop once, not spam every tick"
+        );
     }
 
     #[test]
