@@ -18,8 +18,15 @@ import numpy as np
 
 _EPS_S = 1e-10  # contact_flow measurement-gap tolerance
 _ZERO_POWER_NOISE_TOL_W = 5e-4  # 0.5 mW ADC zero-offset floor on OFF / 0 W Keithley 2604B ranges
-_HF_MAX_LAG_S = 10.0  # multi-lag linear-annihilating span for ~1 Hz GM ripple aliased at ~2 s
-_LOCAL_SLOPE_NOISE_Z = 4.0  # multiple-subwindow OLS slope SE factor for local sub-window gating
+_HF_MAX_LAG_S = 10.0  # maximum median/75th-pct cadence eligible for HF GM-ripple separation
+_HF_HALF_BIN_S = 20.0  # slow-drift block-averaging width for half-window checks
+_HF_SUB_BIN_S = 10.0  # short-subwindow block-averaging width (even sample count cancels alternating ripple)
+_LOCAL_SLOPE_HALF_Z = 3.0  # half-window block-mean OLS slope SE factor
+_LOCAL_SLOPE_SUB_Z = 3.5  # third/quarter-window block-mean OLS slope SE factor
+_LOCAL_SLOPE_HALF_CAP_MULT = 2.5  # strict ceiling on half-window slow-drift allowance (never masks 4x slow turns)
+_LOCAL_SLOPE_THIRD_CAP_MULT = 4.0  # ceiling on third-window allowance
+_LOCAL_SLOPE_QUARTER_CAP_MULT = 6.5  # ceiling on quarter-window allowance
+_SHORT_DWELL_MIN_FRAC = 0.5  # report observed constant-power dwells in [0.5*L_min, L_min) as rejected
 _GAUSS_X = np.array([0.5 - math.sqrt(0.15), 0.5, 0.5 + math.sqrt(0.15)])
 _GAUSS_W = np.array([5 / 18, 4 / 9, 5 / 18])
 
@@ -51,6 +58,8 @@ class _Trace:
     fault: str | None
     aperture_limitations: tuple[str, ...] = ()
     max_gap_s: float = math.inf
+    strict_gap_limit_s: float = math.inf
+    gap_policy_relaxed: bool = False
 
     @property
     def aperture_limitation(self) -> str | None:
@@ -94,6 +103,53 @@ class _Trace:
                          "reason": "measurement_gap"})
         return gaps
 
+    def relaxed_gap_spans(self, a, b):
+        """Return intervals inside [a, b] bridged only because gap policy was explicitly relaxed."""
+        if not self.gap_policy_relaxed or len(self.t) == 0:
+            return []
+        lo = max(0, int(np.searchsorted(self.t, a, side="right")) - 1)
+        hi = min(len(self.t) - 1, int(np.searchsorted(self.t, b, side="left")))
+        bridged: list[dict] = []
+        if self.previous and a >= self.t[0]:
+            dt_left = float(a - self.t[lo])
+            if self.strict_gap_limit_s < dt_left <= self.max_gap_s:
+                bridged.append({
+                    "rule": "respect_declared_max_gap",
+                    "channel": self.name,
+                    "a_s": float(self.t[lo]),
+                    "b_s": float(a),
+                    "gap_s": dt_left,
+                    "strict_limit_s": float(self.strict_gap_limit_s),
+                    "declared_max_gap_s": float(self.max_gap_s),
+                })
+        if hi > lo:
+            dts = np.diff(self.t[lo:hi + 1])
+            mask = (dts > self.strict_gap_limit_s) & (dts <= self.max_gap_s)
+            for idx in np.flatnonzero(mask) + lo:
+                dt_val = float(self.t[idx + 1] - self.t[idx])
+                bridged.append({
+                    "rule": "respect_declared_max_gap",
+                    "channel": self.name,
+                    "a_s": float(self.t[idx]),
+                    "b_s": float(self.t[idx + 1]),
+                    "gap_s": dt_val,
+                    "strict_limit_s": float(self.strict_gap_limit_s),
+                    "declared_max_gap_s": float(self.max_gap_s),
+                })
+        if self.previous and b > self.t[-1]:
+            dt_right = float(b - self.t[-1])
+            if self.strict_gap_limit_s < dt_right <= self.max_gap_s:
+                bridged.append({
+                    "rule": "respect_declared_max_gap",
+                    "channel": self.name,
+                    "a_s": float(max(a, self.t[-1])),
+                    "b_s": float(b),
+                    "gap_s": dt_right,
+                    "strict_limit_s": float(self.strict_gap_limit_s),
+                    "declared_max_gap_s": float(self.max_gap_s),
+                })
+        return bridged
+
 
 def channel_gap_limit_s(journal, name, times_s, *, respect_declared_max_gap=False):
     """Use recorded cadence only when strict cadence enforcement is requested."""
@@ -109,7 +165,7 @@ def channel_gap_limit_s(journal, name, times_s, *, respect_declared_max_gap=Fals
     return limit + _EPS_S
 
 
-def _trace(journal, name, unit, rows, *, allow_unvalidated_aperture=False):
+def _trace(journal, name, unit, rows, *, allow_unvalidated_aperture=False, respect_declared_max_gap=False):
     c = journal["channels"].get(name)
     fault = None
     aperture_notes: list[str] = []
@@ -144,10 +200,15 @@ def _trace(journal, name, unit, rows, *, allow_unvalidated_aperture=False):
     good = np.isfinite(y)
     if model == "point":
         good &= np.fromiter((r["aperture_start_s"] == r["t_s"] == r["aperture_end_s"] for r in rows), bool)
-    respect_max_gap = bool(allow_unvalidated_aperture and journal["origin"]["kind"] != "test_only")
-    max_gap = channel_gap_limit_s(journal, name, t, respect_declared_max_gap=respect_max_gap) if c else 0.
+    # Strictly decouple aperture validation policy from cadence/gap validation policy:
+    # allow_unvalidated_aperture must NEVER relax cadence/gap checks for point or effective_midpoint channels.
+    strict_gap = channel_gap_limit_s(journal, name, t, respect_declared_max_gap=False) if c else 0.0
+    max_gap = channel_gap_limit_s(
+        journal, name, t, respect_declared_max_gap=bool(respect_declared_max_gap)
+    ) if c else 0.0
+    gap_relaxed = bool(c and respect_declared_max_gap and max_gap > strict_gap + _EPS_S)
     return _Trace(name, t, y, bool(c and c["reconstruction"] == "previous"), good,
-                  np.diff(t) > max_gap, fault, tuple(aperture_notes), max_gap)
+                  np.diff(t) > max_gap, fault, tuple(aperture_notes), max_gap, strict_gap, gap_relaxed)
 
 
 def _forward_jumps(journal) -> list[dict]:
@@ -190,7 +251,8 @@ def _window_series(journal, trace, a, b):
     if spans:
         raise oracle.NotDetermined(f"{spans[0]['reason']}:{trace.name}")
     return _Trace(trace.name, t, y, previous == "previous", np.ones(len(t), dtype=bool),
-                  np.zeros(len(t) - 1, dtype=bool), None, trace.aperture_limitations, trace.max_gap_s)
+                  np.zeros(len(t) - 1, dtype=bool), None, trace.aperture_limitations,
+                  trace.max_gap_s, trace.strict_gap_limit_s, trace.gap_policy_relaxed)
 
 
 def _knots(traces, a, b):
@@ -257,13 +319,13 @@ class _Ranges:
         return hi - lo
 
 
-def _hf_noise_scale(trace: _Trace, a: float, b: float) -> tuple[float, float]:
-    """Estimate high-frequency noise/ripple scale (K) and median cadence (s) on [a, b].
+def _hf_noise_scale(trace: _Trace, a: float, b: float, *, target_bin_s: float = _HF_SUB_BIN_S) -> tuple[float, float]:
+    """Estimate residual slow-band noise scale (K) and block width (s) after HF ripple averaging.
 
-    Uses linear-annihilating interpolation residuals across short lags (<= 10 s),
-    so pure linear drift, triangular humps, and slow thermal transients yield ~0
-    while ~1 Hz GM cryohead ripple aliased by ~2 s LS218S sampling and white ADC
-    noise are measured accurately.
+    Averages the continuous-time trace into contiguous equal blocks spanning an even number of
+    median cadence steps (annihilating alternating +/- HF ripple and linear drift), then measures
+    robust linear-annihilating second-difference residuals across blocks. Rejects coarse or
+    sparse-pair sampling (> 10 s cadence or 75th-percentile step).
     """
     lo = int(np.searchsorted(trace.t, a - _EPS_S, side="left"))
     hi = int(np.searchsorted(trace.t, b + _EPS_S, side="right"))
@@ -271,52 +333,65 @@ def _hf_noise_scale(trace: _Trace, a: float, b: float) -> tuple[float, float]:
     y = trace.y[lo:hi]
     mask = trace.point_ok[lo:hi] & np.isfinite(y)
     t, y = t[mask], y[mask]
-    if len(y) < 4:
+    if len(y) < 8:
         return 0.0, 0.0
     dts = np.diff(t)
     dt_med = float(np.median(dts))
     if dt_med <= 0.0 or dt_med > _HF_MAX_LAG_S + _EPS_S:
         return 0.0, 0.0
-    max_lag = min(len(y) // 10, math.floor((_HF_MAX_LAG_S + _EPS_S) / dt_med))
-    if max_lag < 1:
+    if float(np.quantile(dts, 0.75)) > _HF_MAX_LAG_S + _EPS_S:
         return 0.0, 0.0
-    best = 0.0
-    for lag in range(1, max_lag + 1):
-        if len(y) < 2 * lag + 2:
-            break
-        t0, t1, t2 = t[:-2 * lag], t[lag:-lag], t[2 * lag:]
-        y0, y1, y2 = y[:-2 * lag], y[lag:-lag], y[2 * lag:]
-        left_dt = t1 - t0
-        right_dt = t2 - t1
-        span = t2 - t0
-        valid = (
-            (left_dt > 0.0)
-            & (right_dt > 0.0)
-            & (left_dt <= _HF_MAX_LAG_S + _EPS_S)
-            & (right_dt <= _HF_MAX_LAG_S + _EPS_S)
-        )
-        if int(np.count_nonzero(valid)) < 3:
-            continue
-        alpha = left_dt[valid] / span[valid]
-        resid = y1[valid] - ((1.0 - alpha) * y0[valid] + alpha * y2[valid])
-        scale = np.sqrt(1.0 + (1.0 - alpha) ** 2 + alpha ** 2)
-        z = resid / scale
-        mad = float(np.median(np.abs(z))) / 0.67448975
-        rms = float(np.sqrt(np.mean(z * z)))
-        best = max(best, min(rms, 1.5 * mad))
-    return (best, dt_med) if best > 0.0 else (0.0, 0.0)
+    k_samp = max(2, round(target_bin_s / dt_med))
+    if k_samp % 2 == 1:
+        k_samp += 1
+    block_dt = k_samp * dt_med
+    n_bins = int((b - a + _EPS_S) // block_dt)
+    if n_bins < 5:
+        return 0.0, 0.0
+    edges = np.linspace(a, a + n_bins * block_dt, n_bins + 1)
+    inner = t[(t > edges[0] + _EPS_S) & (t < edges[-1] - _EPS_S)]
+    k_all = np.unique(np.concatenate([edges, inner]))
+    if trace.previous:
+        idx_p = np.clip(np.searchsorted(t, k_all[:-1], side="right") - 1, 0, len(t) - 1)
+        seg_int = y[idx_p] * np.diff(k_all)
+    else:
+        vals = np.interp(k_all, t, y)
+        seg_int = 0.5 * (vals[:-1] + vals[1:]) * np.diff(k_all)
+    cum = np.concatenate(([0.0], np.cumsum(seg_int)))
+    edge_idx = np.searchsorted(k_all, edges)
+    means = np.diff(cum[edge_idx]) / np.diff(edges)
+    z = (means[1:-1] - 0.5 * (means[:-2] + means[2:])) / math.sqrt(1.5)
+    mad = float(np.median(np.abs(z))) / 0.67448975
+    rms = float(np.sqrt(np.mean(z * z)))
+    sig = min(rms, 1.5 * mad)
+    return (sig, block_dt) if sig > 0.0 else (0.0, 0.0)
 
 
-def _local_slope_tolerance(limit: float, sigma_hf: float, dt_med: float, sub_duration_s: float) -> float:
-    """Noise-adjusted local sub-window slope threshold (K/min).
+def _local_slope_tolerance(
+    limit: float,
+    sigma_hf: float,
+    block_dt: float,
+    sub_duration_s: float,
+    *,
+    parent_duration_s: float | None = None,
+) -> float:
+    """Bounded noise-adjusted local sub-window slope threshold (K/min).
 
-    Never relaxes the full-window OLS slope gate; accounts only for finite-sample
-    OLS slope variance when splitting a noisy/GM-rippled plateau into short sub-windows.
+    Never relaxes the full-window OLS slope gate and caps sub-window relaxation strictly
+    so genuine slow drift reversals (e.g., +/-0.020 K/min vs 0.005 K/min limit) are
+    always rejected even in the presence of large +/-75 mK GM cryohead ripple.
     """
-    if sigma_hf <= 0.0 or dt_med <= 0.0 or sub_duration_s <= _EPS_S:
+    if sigma_hf <= 0.0 or block_dt <= 0.0 or sub_duration_s <= _EPS_S or limit <= 0.0:
         return limit
-    se_k_min = 60.0 * sigma_hf * math.sqrt(12.0 * dt_med) / (sub_duration_s ** 1.5)
-    return limit + _LOCAL_SLOPE_NOISE_Z * se_k_min
+    frac = 0.5 if parent_duration_s is None or parent_duration_s <= _EPS_S else (sub_duration_s / parent_duration_s)
+    if frac >= 0.45:
+        z_mult, cap_mult = _LOCAL_SLOPE_HALF_Z, _LOCAL_SLOPE_HALF_CAP_MULT
+    elif frac >= 0.30:
+        z_mult, cap_mult = _LOCAL_SLOPE_SUB_Z, _LOCAL_SLOPE_THIRD_CAP_MULT
+    else:
+        z_mult, cap_mult = _LOCAL_SLOPE_SUB_Z, _LOCAL_SLOPE_QUARTER_CAP_MULT
+    se_k_min = 60.0 * sigma_hf * math.sqrt(12.0 * block_dt) / (sub_duration_s ** 1.5)
+    return min(limit + z_mult * se_k_min, cap_mult * limit)
 
 
 def _auto_windows(traces, temp, branches, start, end, duration, slope_limits, range_limits, *, forward_jumps=()):
@@ -359,13 +434,15 @@ def _auto_windows(traces, temp, branches, start, end, duration, slope_limits, ra
                       + (y[:, :, 1] - y[:, :, 0]) * dt[:, None] ** 2 / 12)
         moments = np.cumsum(np.vstack([np.zeros((1, 2 * len(temp) + 1)),
             np.column_stack([temp_integral, temp_first, (power[lo:hi] @ _GAUSS_W) * dt])]), axis=0)
-        hf_cache: dict[tuple[int, int, int], tuple[float, float]] = {}
+        hf_cache: dict[tuple[int, int, int, float], tuple[float, float]] = {}
 
-        def _get_hf(ch_idx: int, pa: int, pb: int, lo=lo, k=k, hf_cache=hf_cache):
-            key = (ch_idx, pa, pb)
+        def _get_hf(ch_idx: int, pa: int, pb: int, target_bin_s: float, lo=lo, k=k, hf_cache=hf_cache):
+            key = (ch_idx, pa, pb, target_bin_s)
             val = hf_cache.get(key)
             if val is None:
-                val = _hf_noise_scale(traces[temp[ch_idx]], float(k[lo + pa]), float(k[lo + pb]))
+                val = _hf_noise_scale(
+                    traces[temp[ch_idx]], float(k[lo + pa]), float(k[lo + pb]), target_bin_s=target_bin_s
+                )
                 hf_cache[key] = val
             return val
 
@@ -384,11 +461,15 @@ def _auto_windows(traces, temp, branches, start, end, duration, slope_limits, ra
                 if not np.all(row_ok):
                     for rel_i in np.flatnonzero(~row_ok):
                         pa, pb = int(parent_a[pos_idx[rel_i]]), int(parent_b[pos_idx[rel_i]])
+                        parent_w = float(t[pb] - t[pa])
                         sub_w = float(dt_sub[pos_idx[rel_i]])
+                        bin_s = _HF_HALF_BIN_S if sub_w >= 0.45 * parent_w else _HF_SUB_BIN_S
                         passed = True
                         for ch_i in np.flatnonzero(~strict[rel_i]):
-                            sig, dt_m = _get_hf(int(ch_i), pa, pb)
-                            tol = _local_slope_tolerance(float(slope_limits[ch_i]), sig, dt_m, sub_w)
+                            sig, blk_dt = _get_hf(int(ch_i), pa, pb, bin_s)
+                            tol = _local_slope_tolerance(
+                                float(slope_limits[ch_i]), sig, blk_dt, sub_w, parent_duration_s=parent_w
+                            )
                             if abs(float(sl_sub[rel_i, ch_i])) > tol + 1e-10:
                                 passed = False
                                 break
@@ -528,8 +609,11 @@ def _local_sub_bounds(a: float, b: float, *, include_quarters: bool = False) -> 
 
 def _local_slope_exceeds(trace: _Trace, a: float, b: float, limit: float,
                          *, sigma_hf: float = 0.0, dt_med: float = 0.0,
+                         sigma_half: float | None = None, dt_half: float | None = None,
+                         parent_duration_s: float | None = None,
                          include_self: bool = False, include_quarters: bool = False) -> bool:
-    """Return True if any sub-window slope exceeds the noise-adjusted local slope tolerance."""
+    """Return True if any sub-window slope exceeds the bounded noise-adjusted local slope tolerance."""
+    parent_dur = (b - a) if parent_duration_s is None else parent_duration_s
     bounds = _local_sub_bounds(a, b, include_quarters=include_quarters)
     if include_self:
         bounds = [(a, b), *bounds]
@@ -538,7 +622,10 @@ def _local_slope_exceeds(trace: _Trace, a: float, b: float, limit: float,
         if sub_dur <= _EPS_S:
             continue
         sub_s = abs(_temp_stats(trace, sa, sb, include_local_slope=False)["slope_K_min"])
-        tol = _local_slope_tolerance(limit, sigma_hf, dt_med, sub_dur)
+        use_half = sub_dur >= 0.45 * parent_dur and sigma_half is not None and dt_half is not None
+        sig = sigma_half if use_half else sigma_hf
+        blk = dt_half if use_half else dt_med
+        tol = _local_slope_tolerance(limit, sig, blk, sub_dur, parent_duration_s=parent_dur)
         if sub_s > tol + 1e-10:
             return True
     return False
@@ -549,12 +636,19 @@ def _local_slope_satisfied_s(trace, a, b, limit, *, raw_trace=None):
     duration = b - a
     n_seg = 4 if duration >= 240.0 - _EPS_S else 2
     seg_len = duration / n_seg
-    sigma_hf, dt_med = _hf_noise_scale(raw_trace if raw_trace is not None else trace, a, b)
+    src = raw_trace if raw_trace is not None else trace
+    sigma_sub, dt_sub = _hf_noise_scale(src, a, b, target_bin_s=_HF_SUB_BIN_S)
+    sigma_half, dt_half = _hf_noise_scale(src, a, b, target_bin_s=_HF_HALF_BIN_S)
     best = cur = 0.0
     for idx in range(n_seg):
         sa = a + idx * seg_len
         sb = b if idx == n_seg - 1 else a + (idx + 1) * seg_len
-        if not _local_slope_exceeds(trace, sa, sb, limit, sigma_hf=sigma_hf, dt_med=dt_med, include_self=True):
+        if not _local_slope_exceeds(
+            trace, sa, sb, limit,
+            sigma_hf=sigma_sub, dt_med=dt_sub,
+            sigma_half=sigma_half, dt_half=dt_half,
+            parent_duration_s=duration, include_self=True,
+        ):
             cur += sb - sa
             best = max(best, cur)
         else:
@@ -661,6 +755,26 @@ def _pick_rejected_shelf_window(t2_trace: _Trace | None, seg_a: float, seg_b: fl
     return best_bound
 
 
+def _is_zero_power_cooldown_sweep(t2_trace: _Trace | None, sa: float, sb: float,
+                                  seg_power_w: float, slope_limit_k_min: float, t2_span_cap: float) -> bool:
+    """Return True when a zero-power segment is a steep cooldown sweep rather than a shelf candidate."""
+    if seg_power_w > 0.01 or t2_trace is None or len(t2_trace.t) < 2:
+        return False
+    lo = int(np.searchsorted(t2_trace.t, sa - _EPS_S, side="left"))
+    hi = int(np.searchsorted(t2_trace.t, sb + _EPS_S, side="right"))
+    t = t2_trace.t[lo:hi]
+    y = t2_trace.y[lo:hi]
+    ok = t2_trace.point_ok[lo:hi] & np.isfinite(y)
+    t, y = t[ok], y[ok]
+    if len(t) < 2:
+        return False
+    span = float(y.max() - y.min())
+    tc = t - float(t.mean())
+    denom = float(tc @ tc)
+    slope = abs(float((tc @ (y - float(y.mean()))) / denom) * 60.0) if denom > 0.0 else 0.0
+    return span > max(5.0, 10.0 * t2_span_cap) and slope > max(0.5, 10.0 * slope_limit_k_min)
+
+
 def _summarize(journal, passport, traces, sources, required, objects, branches, a, b,
                duration, slope_limit, range_limit, source, *, t1_slope_limit=None, t2_range_limit=None,
                vacuum_trace=None, forward_jumps=()):
@@ -668,7 +782,7 @@ def _summarize(journal, passport, traces, sources, required, objects, branches, 
     length = b - a
     reasons, issues, data, temperature = [], {}, {}, {}
     if length + _EPS_S < duration:
-        reasons.append("shorter_than_minimum_duration")
+        reasons.append("shorter_than_minimum_duration" if source == "manual" else "duration_below_min")
     if a < passport["start_s"] or b > passport["end_s"]:
         reasons.append("outside_passport_bounds")
     hit_jumps = _overlapping_forward_jumps(list(forward_jumps), a, b)
@@ -696,9 +810,13 @@ def _summarize(journal, passport, traces, sources, required, objects, branches, 
             if span_bad:
                 reasons.append(f"temperature_span_exceeds_limit:{n}")
             if not global_slope_bad and not span_bad:
-                sigma_hf, dt_med = _hf_noise_scale(traces[n], a, b)
+                sigma_sub, dt_sub = _hf_noise_scale(traces[n], a, b, target_bin_s=_HF_SUB_BIN_S)
+                sigma_half, dt_half = _hf_noise_scale(traces[n], a, b, target_bin_s=_HF_HALF_BIN_S)
                 if _local_slope_exceeds(
-                    data[n], a, b, slope_limit, sigma_hf=sigma_hf, dt_med=dt_med, include_quarters=True
+                    data[n], a, b, slope_limit,
+                    sigma_hf=sigma_sub, dt_med=dt_sub,
+                    sigma_half=sigma_half, dt_half=dt_half,
+                    parent_duration_s=length, include_quarters=True,
                 ):
                     reasons.append(f"temperature_local_slope_exceeds_limit:{n}")
     t1_satisfied_s = None
@@ -709,7 +827,8 @@ def _summarize(journal, passport, traces, sources, required, objects, branches, 
             if not any(r.endswith(f":{t1_name}") for r in reasons):
                 reasons.append(f"missing_t1_for_gate:{t1_name}")
         else:
-            t1_sigma_hf, t1_dt_med = _hf_noise_scale(traces[t1_name], a, b)
+            t1_sigma_sub, t1_dt_sub = _hf_noise_scale(traces[t1_name], a, b, target_bin_s=_HF_SUB_BIN_S)
+            t1_sigma_half, t1_dt_half = _hf_noise_scale(traces[t1_name], a, b, target_bin_s=_HF_HALF_BIN_S)
             t1_satisfied_s = _local_slope_satisfied_s(
                 data[t1_name], a, b, t1_slope_limit, raw_trace=traces[t1_name]
             )
@@ -718,7 +837,9 @@ def _summarize(journal, passport, traces, sources, required, objects, branches, 
             elif (
                 _local_slope_exceeds(
                     data[t1_name], a, b, t1_slope_limit,
-                    sigma_hf=t1_sigma_hf, dt_med=t1_dt_med, include_quarters=True,
+                    sigma_hf=t1_sigma_sub, dt_med=t1_dt_sub,
+                    sigma_half=t1_sigma_half, dt_half=t1_dt_half,
+                    parent_duration_s=length, include_quarters=True,
                 )
                 or t1_satisfied_s + _EPS_S < length
             ):
@@ -744,6 +865,30 @@ def _summarize(journal, passport, traces, sources, required, objects, branches, 
     screens = {n: (temperature[n] or {}).get("mean_K") for n in tmap["screens"]}
     measured_residual = budget["dH_dt_W"] if budget["dH_status"] == "complete" else budget["dH_known_parts_dt_W"]
     aperture_notes = sorted({note for tr in data.values() for note in tr.aperture_limitations})
+    policy_relaxations: list[dict] = []
+    for ch_name in sorted(data):
+        tr_data = data[ch_name]
+        for note in tr_data.aperture_limitations:
+            policy_relaxations.append({
+                "rule": "allow_unvalidated_aperture",
+                "channel": ch_name,
+                "limitation": note,
+            })
+        tr_raw = traces.get(ch_name)
+        if tr_raw is not None and tr_raw.gap_policy_relaxed:
+            bridged = tr_raw.relaxed_gap_spans(a, b)
+            if bridged:
+                policy_relaxations.extend(bridged)
+            else:
+                policy_relaxations.append({
+                    "rule": "respect_declared_max_gap",
+                    "channel": ch_name,
+                    "a_s": None,
+                    "b_s": None,
+                    "gap_s": None,
+                    "strict_limit_s": float(tr_raw.strict_gap_limit_s),
+                    "declared_max_gap_s": float(tr_raw.max_gap_s),
+                })
     p_vac_mean = p_vac_max = None
     if vacuum_trace is not None:
         vt, vy = vacuum_trace
@@ -771,6 +916,7 @@ def _summarize(journal, passport, traces, sources, required, objects, branches, 
            "mean_power_w": mean,
            "mean_t2_k": (t2 or {}).get("mean_K"),
            "aperture_limitations": aperture_notes,
+           "policy_relaxations": policy_relaxations,
            "run_id": journal["run_id"], "a_s": a, "b_s": b, "L_s": length,
            "is_stationary_candidate": not reasons, "reasons": reasons, "origin_kind": journal["origin"]["kind"],
            "P_heater_ptp_W": span, "power_mean_W": mean, "power_std_W": std, "power_ptp_W": span,
@@ -863,7 +1009,7 @@ def _background_terms(passport):
 def detect_stationary_plateaus(journal, passport, *, min_duration_s=300., slope_limit_k_min=.005,
                                range_limit_k=.05, plateaus=None, t1_slope_limit_k_min=None,
                                t2_range_limit_k=None, allow_unvalidated_aperture=False,
-                               include_rejected=False):
+                               respect_declared_max_gap=False, include_rejected=False):
     """Return ascending plateau rows from public journal/passport v1 inputs.
 
     Automatic rows are nonoverlapping observational candidates. Supplying a
@@ -917,7 +1063,9 @@ def detect_stationary_plateaus(journal, passport, *, min_duration_s=300., slope_
     for row in journal["records"]:
         if row["channel"] in grouped:
             grouped[row["channel"]].append(row)
-    traces = {n: _trace(journal, n, unit, grouped[n], allow_unvalidated_aperture=allow_unvalidated_aperture)
+    traces = {n: _trace(journal, n, unit, grouped[n],
+                        allow_unvalidated_aperture=allow_unvalidated_aperture,
+                        respect_declared_max_gap=respect_declared_max_gap)
               for n, unit in units.items()}
     indexed = {**journal, "_series_index": {n: (grouped[n], trace.t) for n, trace in traces.items()}}
     forward_jumps = [
@@ -959,19 +1107,27 @@ def detect_stationary_plateaus(journal, passport, *, min_duration_s=300., slope_
         else:
             t2_span_cap = range_limit_k if t2_range_limit_k is None else t2_range_limit_k
             t2_trace = traces.get(tmap["T2"])
+            short_min_s = _SHORT_DWELL_MIN_FRAC * min_duration_s
             dwells = _power_dwell_segments(
-                traces, branches, passport["start_s"], passport["end_s"], min_duration_s
+                traces, branches, passport["start_s"], passport["end_s"], short_min_s
             )
             extra_rows = []
             for seg_a, seg_b, seg_power_w in dwells:
                 if any(min(seg_b, r["end_s"]) - max(seg_a, r["start_s"]) > _EPS_S for r in rows):
                     continue
-                cand = _pick_rejected_shelf_window(
-                    t2_trace, seg_a, seg_b, min_duration_s, seg_power_w, slope_limit_k_min, t2_span_cap
-                )
-                if cand is None:
-                    continue
-                ca, cb = cand
+                if seg_b - seg_a + _EPS_S >= min_duration_s:
+                    cand = _pick_rejected_shelf_window(
+                        t2_trace, seg_a, seg_b, min_duration_s, seg_power_w, slope_limit_k_min, t2_span_cap
+                    )
+                    if cand is None:
+                        continue
+                    ca, cb = cand
+                else:
+                    if _is_zero_power_cooldown_sweep(
+                        t2_trace, seg_a, seg_b, seg_power_w, slope_limit_k_min, t2_span_cap
+                    ):
+                        continue
+                    ca, cb = seg_a, seg_b
                 extra_rows.append(_summarize(
                     indexed, passport, traces, sources, required, objects, branches, ca, cb,
                     min_duration_s, slope_limit_k_min, range_limit_k, source,
@@ -995,7 +1151,8 @@ def detect_stationary_plateaus(journal, passport, *, min_duration_s=300., slope_
     return rows
 
 
-def sensor_window_balance(journal, passport, windows, *, allow_unvalidated_aperture=False):
+def sensor_window_balance(journal, passport, windows, *, allow_unvalidated_aperture=False,
+                          respect_declared_max_gap=False):
     """Diagnostic sensor-only (E_h - dH_parts)/L on windows when field_correction/aperture blocks oracle.
 
     Never claims validated q_c or replaces tools/contact_flow/analyze.py. Returns
@@ -1015,10 +1172,15 @@ def sensor_window_balance(journal, passport, windows, *, allow_unvalidated_apert
     for row in journal["records"]:
         if row["channel"] in grouped:
             grouped[row["channel"]].append(row)
-    traces = {n: _trace(journal, n, unit, grouped[n], allow_unvalidated_aperture=allow_unvalidated_aperture)
+    traces = {n: _trace(journal, n, unit, grouped[n],
+                        allow_unvalidated_aperture=allow_unvalidated_aperture,
+                        respect_declared_max_gap=respect_declared_max_gap)
               for n, unit in units.items()}
     indexed = {**journal, "_series_index": {n: (grouped[n], trace.t) for n, trace in traces.items()}}
-    limitations = sorted({note for tr in traces.values() for note in tr.aperture_limitations})
+    limitations = sorted({
+        *(note for tr in traces.values() for note in tr.aperture_limitations),
+        *(f"cadence_gap_policy_relaxed:{tr.name}" for tr in traces.values() if tr.gap_policy_relaxed),
+    })
     forward_jumps = [
         j for j in _forward_jumps(journal)
         if j.get("channel") in units and j.get("channel") != "Tf_check"

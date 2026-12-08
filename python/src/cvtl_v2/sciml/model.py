@@ -325,8 +325,11 @@ class BayesV2Model:
             *(("ln_eta",) if self.fit_eta else ()),
         )
         self._pchip = _pchip_coeffs(self.times_s, self.forcing[:, :3])
-        self._simulate = self._build(self.adjoint, max_steps)
-        self._simulate_jvp = self._build("forward", max_steps)
+        self._max_steps = max_steps
+        self.effective_max_dt_s: float | None = None
+        self.effective_n_sub_jump: int | None = None
+        self._simulate, self._simulate_with_diag = self._build(self.adjoint, max_steps)
+        self._simulate_jvp, _ = self._build("forward", max_steps)
 
     def theta(self, z):
         return jnp.asarray(self.theta0) + jnp.asarray(self.prior_cholesky) @ z
@@ -391,18 +394,20 @@ class BayesV2Model:
             grid_dt = float(np.median(np.diff(times)))
             rtol_ratio = max(self.rtol, 1e-12) / 1e-8
             order = 3.0 if self.solver == "kvaerno3" else 5.0
-            base_dt = min(15.0, 0.2 * grid_dt)
+            base_dt = min(5.0, 0.2 * grid_dt)
             eff_max_dt = (
                 float(self.max_dt_s)
                 if self.max_dt_s is not None
                 else float(np.clip(base_dt * (rtol_ratio ** (1.0 / order)), 0.5, 40.0))
             )
-            base_sub = 14 if grid_dt <= 20.0 else 6
+            base_sub = 6
             eff_n_sub = (
                 int(self.n_sub_jump)
                 if self.n_sub_jump is not None
                 else int(np.clip(round(base_sub - 2.0 * math.log10(rtol_ratio)), 4, 18))
             )
+            self.effective_max_dt_s = eff_max_dt
+            self.effective_n_sub_jump = eff_n_sub
             step_grid = _build_graded_step_grid(times, jump, max_dt_s=eff_max_dt, n_sub_jump=eff_n_sub)
             controller = dfx.StepTo(ts=jnp.asarray(step_grid, dtype=jnp.float64))
             dt0_arg: float | None = None
@@ -434,7 +439,10 @@ class BayesV2Model:
             enthalpy_h, decode_h, hi_heater = None, None, None
 
         def decode(h, alpha, prefix, lo, hi):
-            safe = jnp.clip(jnp.where(jnp.isfinite(h), h, lo), lo, hi)
+            # Do not hard-clamp h to [lo, hi] inside implicit RK stages: decode_cu/decode_h
+            # apply exact C1 linear tangent continuation outside [lo, hi] so Newton never stalls
+            # on a zero-slope wall; final saved states still enforce (h >= lo) & (h <= hi).
+            safe = jnp.where(jnp.isfinite(h), h, lo)
             if decode_h is not None:
                 t_heater = decode_h(safe[..., :1])
             else:
@@ -446,7 +454,7 @@ class BayesV2Model:
                     out_axes=-1,
                 )(safe[..., 1:], assembly_j[:3], ss_mass_j, alpha, prefix)
             else:
-                spec = jnp.clip(safe[..., 1:] / assembly_j[:3], prefix[0], prefix[-1])
+                spec = safe[..., 1:] / assembly_j[:3]
                 t_cu = decode_cu(spec, alpha, prefix)
             return jnp.concatenate((t_heater, t_cu), axis=-1)
 
@@ -484,7 +492,8 @@ class BayesV2Model:
             ht = ghf * (th - top)
             tm, mb = k_scale * assembly_j[4:] * _k_diff(temp[1:3], temp[2:4], rrr)
             # Exact composite 8-point Gauss-Legendre integral int_{T2}^{T_contact} G_c(T) dT
-            # split at every spline knot in self.knots_k so each panel is C-infinity (<1e-11 W error).
+            # split at every spline knot in self.knots_k so each panel is C-infinity (<1e-11 W error),
+            # with C1 linear tangent tails outside [2, 330] K so implicit RK Newton stays monotone.
             t_contact = mid if is_t_branch else bot
             lo_t = jnp.minimum(t2, t_contact)
             hi_t = jnp.maximum(t2, t_contact)
@@ -493,10 +502,17 @@ class BayesV2Model:
             b_p = jnp.clip(qc_edges[1:], lo_t, hi_t)
             w_p = b_p - a_p
             qc_pts = a_p[:, None] + w_p[:, None] * gl8_x[None, :]
-            qc = sgn_t * jnp.sum(w_p * jnp.sum(jnp.exp(spline(beta, qc_pts)) * gl8_w[None, :], axis=-1))
-            # Distributed radiation across copper zones (top, mid, bot)
-            rad_nodes = rad_f_j * eps_a * SIGMA * (screen - temp[1:]) * (screen + temp[1:]) * (
-                screen**2 + temp[1:] ** 2
+            qc_int = sgn_t * jnp.sum(w_p * jnp.sum(jnp.exp(spline(beta, qc_pts)) * gl8_w[None, :], axis=-1))
+            g_lo = jnp.exp(spline(beta, jnp.asarray(_T_EXT_MIN)))
+            g_hi = jnp.exp(spline(beta, jnp.asarray(_T_EXT_MAX)))
+            qc_lo_tail = g_lo * (jnp.minimum(t_contact, _T_EXT_MIN) - jnp.minimum(t2, _T_EXT_MIN))
+            qc_hi_tail = g_hi * (jnp.maximum(t_contact, _T_EXT_MAX) - jnp.maximum(t2, _T_EXT_MAX))
+            qc = qc_int + qc_lo_tail + qc_hi_tail
+            # Distributed radiation across copper zones (top, mid, bot); clip T^4 to [2, 330] K so
+            # transient negative-T guesses never flip the sign of d(rad)/dT.
+            t_rad = jnp.clip(temp[1:], _T_EXT_MIN, _T_EXT_MAX)
+            rad_nodes = rad_f_j * eps_a * SIGMA * (screen - t_rad) * (screen + t_rad) * (
+                screen**2 + t_rad**2
             )
             rad_tot = jnp.sum(rad_nodes)
             wire = gwire * (intercept - th)
@@ -525,7 +541,7 @@ class BayesV2Model:
                 )
             )
 
-        def simulate(theta):
+        def _simulate_core(theta):
             finite = jnp.all(jnp.isfinite(theta))
             valid = finite & jnp.all(jnp.abs(theta[: 2 * k + 4]) <= 30.0)
             safe = jnp.where(valid, theta, jnp.asarray(self.theta0))
@@ -574,23 +590,26 @@ class BayesV2Model:
             )
             state = result.ys
             h = state[:, :4]
-            ok = (
-                valid
-                & (result.result == dfx.RESULTS.successful)
-                & jnp.all(jnp.isfinite(state))
-                & jnp.all((h >= lo) & (h <= hi))
-            )
+            all_finite = jnp.all(jnp.isfinite(state))
+            in_bounds = jnp.all((h >= lo) & (h <= hi))
+            dfx_ok = result.result == dfx.RESULTS.successful
+            ok = valid & dfx_ok & all_finite & in_bounds
             temp = decode(h, alpha, prefix, lo, hi).at[0].set(init_phys)
             state_rel = jnp.where(jnp.isfinite(state), state, 0.0).at[:, :4].add(-lo)
-            return oed.ThermalRun(
+            run = oed.ThermalRun(
                 temp,
                 state_rel,
                 ok,
                 result.stats["num_accepted_steps"],
                 result.stats["num_rejected_steps"],
             )
+            diag = (valid, dfx_ok, all_finite, in_bounds, result.result._value)
+            return run, diag
 
-        return simulate
+        def simulate(theta):
+            return _simulate_core(theta)[0]
+
+        return simulate, _simulate_core
 
     def forward(self, z):
         run = self._simulate(self.theta(z))
@@ -598,6 +617,45 @@ class BayesV2Model:
             temperatures_k=jnp.where(run.ok, run.temperatures_k, jnp.nan),
             states_j=jnp.where(run.ok, run.states_j, jnp.nan),
         )
+
+    def diagnose_forward(self, z) -> dict:
+        """Run forward solve and report exact Diffrax/bounds failure reason if ``ok`` is False."""
+        run, diag = self._simulate_with_diag(self.theta(jnp.asarray(z, dtype=jnp.float64)))
+        valid_b, dfx_ok_b, finite_b, bounds_b, res_code = (
+            bool(diag[0]),
+            bool(diag[1]),
+            bool(diag[2]),
+            bool(diag[3]),
+            int(diag[4]),
+        )
+        ok_b = bool(run.ok)
+        reason: str | None = None
+        if not ok_b:
+            if not valid_b:
+                reason = "invalid_or_out_of_range_theta"
+            elif not dfx_ok_b:
+                reason = f"diffrax_error:{dfx.RESULTS[res_code]}"
+            elif not finite_b:
+                reason = "nonfinite_ode_state"
+            elif not bounds_b:
+                reason = "enthalpy_out_of_physical_bounds"
+            else:
+                reason = "unknown_solver_failure"
+        return {
+            "ok": ok_b,
+            "failure_reason": reason,
+            "dfx_result_code": res_code,
+            "valid_theta": valid_b,
+            "dfx_ok": dfx_ok_b,
+            "all_finite": finite_b,
+            "in_bounds": bounds_b,
+            "accepted_steps": int(run.accepted),
+            "rejected_steps": int(run.rejected),
+            "solver": self.solver,
+            "step_mode": self.step_mode,
+            "max_dt_s": self.effective_max_dt_s,
+            "n_sub_jump": self.effective_n_sub_jump,
+        }
 
     def _predict(self, run, theta):
         base = 2 * len(self.knots_k) + 9

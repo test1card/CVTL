@@ -279,12 +279,17 @@ def test_audit_regressions_physics_energy_topology_and_correlated_noise():
     assert float(_cp_ss304_smooth(jnp.asarray(4.2))) / float(_cp_nist_smooth(jnp.asarray(4.2))) > 15.0
     assert float(_cp_nist_smooth(jnp.asarray(330.0))) >= float(_cp_nist_smooth(jnp.asarray(300.0)))
 
-    # 2. Zero custom_jvp outside clip bounds in _heater_enthalpy_ops and _enthalpy_ops
+    # 2. Exact C1 linear tangent continuation custom_jvp outside [0, hi_h] in _heater_enthalpy_ops
+    # (prevents zero-slope Newton wall inside implicit RK trial stages; final states still enforce in_bounds)
     h_t = np.array([3.0, 5.0, 10.0, 20.0, 60.0, 150.0, 300.0])
     h_c = 0.025 * np.array([0.15, 0.45, 3.5, 28.0, 330.0, 740.0, 900.0])
     _, dec_h, hi_h = _heater_enthalpy_ops(h_t, h_c)
-    assert float(jax.grad(dec_h)(jnp.asarray(-1.0))) == 0.0
-    assert float(jax.grad(dec_h)(jnp.asarray(hi_h + 1.0))) == 0.0
+    g_lo = float(jax.grad(dec_h)(jnp.asarray(-1.0)))
+    g_lo_fd = float((dec_h(jnp.asarray(-1.0 + 1e-3)) - dec_h(jnp.asarray(-1.0 - 1e-3))) / 2e-3)
+    g_hi = float(jax.grad(dec_h)(jnp.asarray(hi_h + 1.0)))
+    g_hi_fd = float((dec_h(jnp.asarray(hi_h + 1.0 + 1e-3)) - dec_h(jnp.asarray(hi_h + 1.0 - 1e-3))) / 2e-3)
+    assert g_lo > 0.0 and g_lo == pytest.approx(g_lo_fd, rel=1e-8)
+    assert g_hi > 0.0 and g_hi == pytest.approx(g_hi_fd, rel=1e-8)
 
     # 3. 4-panel composite _k_diff accuracy < 1e-7 across [4, 300] K with NIST Monograph 177 W_i0
     exact_30, _ = quad(lambda t: float(_k_cu_matthiessen(jnp.asarray(t), 30.0)), 4.0, 300.0, epsrel=1e-12, limit=200)
