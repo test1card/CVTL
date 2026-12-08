@@ -39,6 +39,7 @@ export const KDE420SA_REFERENCE: readonly { t2K: number; pW: number }[] = [
 export interface CvtlArmDraft {
   bodyMaterial: CvtlMaterial;
   bodyMassKg: string;
+  minHeatCapacityJK: string;
   bridgeKind: CvtlBridgeKind;
   bridgeG: string;
   pMaxW: string;
@@ -52,6 +53,7 @@ export interface CvtlArmDraft {
 export const DEFAULT_CVTL_DRAFT: CvtlArmDraft = {
   bodyMaterial: 'copper_ofhc',
   bodyMassKg: '1.5',
+  minHeatCapacityJK: '0',
   bridgeKind: 'constant',
   bridgeG: '2.0',
   pMaxW: '22.0',
@@ -61,6 +63,8 @@ export const DEFAULT_CVTL_DRAFT: CvtlArmDraft = {
   coldConfirmCsv: '5.2, 1.5, 0',
   enableFixtureComp: false,
 };
+
+export const CVTL_T1_MISMATCH_WARN_K = 2.0;
 
 export interface CvtlLiveSnapshot {
   state: CvtlStateMeta;
@@ -76,8 +80,18 @@ export interface CvtlLiveSnapshot {
   t2SlopeKMin: number | null;
   tfCheckAsymMk: number | null;
   calDeltaMw: number | null;
+  calT1MismatchK: number | null;
+  calT1MismatchWarning: boolean;
   t2K: number | null;
   pMeasTotalW: number | null;
+}
+
+export function isT1MismatchWarning(mismatchK: number | null): boolean {
+  return (
+    mismatchK !== null &&
+    Number.isFinite(mismatchK) &&
+    Math.abs(mismatchK) > CVTL_T1_MISMATCH_WARN_K
+  );
 }
 
 export interface DynamicCurvePoint {
@@ -107,6 +121,11 @@ export function readCvtlSnapshot(latest: Record<string, Measurement>): CvtlLiveS
   const pB = readNum(latest, 'smub_P', 'KEITHLEY_1/smub_P');
   const pMeasTotalW =
     pA !== null && pB !== null ? pA + pB : pA !== null ? pA : pB !== null ? pB : null;
+  const calT1MismatchK = readNum(
+    latest,
+    'cvtl_cal_t1_mismatch_k',
+    'CVTL_1/cvtl_cal_t1_mismatch_k',
+  );
 
   return {
     state: stateMetaForCode(stateCode),
@@ -122,6 +141,8 @@ export function readCvtlSnapshot(latest: Record<string, Measurement>): CvtlLiveS
     t2SlopeKMin: readNum(latest, 'cvtl_t2_slope_k_min', 'CVTL_1/cvtl_t2_slope_k_min'),
     tfCheckAsymMk: readNum(latest, 'cvtl_tf_check_asym_mk', 'CVTL_1/cvtl_tf_check_asym_mk'),
     calDeltaMw: readNum(latest, 'cvtl_cal_delta_mw', 'CVTL_1/cvtl_cal_delta_mw'),
+    calT1MismatchK,
+    calT1MismatchWarning: isT1MismatchWarning(calT1MismatchK),
     t2K: readNum(latest, 'T2', 'LS218_1/T2', 'SIM_1/T2'),
     pMeasTotalW,
   };
@@ -180,12 +201,20 @@ export function validateAndBuildArmConfig(
   grantId: string,
 ): { ok: true; payload: Record<string, unknown>; pMaxW: number } | { ok: false; error: string } {
   const mass = Number(draft.bodyMassKg);
+  const rawMinC = draft.minHeatCapacityJK.trim().replace(',', '.');
+  const minHeatCapacityJK = rawMinC === '' ? 0 : Number(rawMinC);
   const gVal = Number(draft.bridgeG);
   const pMax = Number(draft.pMaxW);
   const drop = Number(draft.triggerDropK);
   const slope = Number(draft.triggerSlopeKMin);
   if (!Number.isFinite(mass) || mass <= 0 || mass > 500) {
     return { ok: false, error: 'масса виртуального тела должна быть в (0; 500] кг' };
+  }
+  if (!Number.isFinite(minHeatCapacityJK) || minHeatCapacityJK < 0 || minHeatCapacityJK > 50_000) {
+    return {
+      ok: false,
+      error: 'мин. C_vb на холодном крае должна быть в [0; 50000] Дж/К (0 = чистый NIST)',
+    };
   }
   if (!Number.isFinite(gVal) || gVal <= 0 || gVal > 500) {
     return { ok: false, error: 'проводимость моста G должна быть в (0; 500] Вт/К' };
@@ -222,6 +251,7 @@ export function validateAndBuildArmConfig(
       target_source: 'keithley-1',
       body_material: draft.bodyMaterial,
       body_mass_kg: mass,
+      min_heat_capacity_j_per_k: minHeatCapacityJK,
       bridge,
       p_max_w: pMax,
       t_engage_k: 35.0,

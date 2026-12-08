@@ -264,6 +264,11 @@ fn register_plugin(
             "mW",
             "dynamic minus cold-shelf response calibration residual",
         ),
+        (
+            "cvtl_cal_t1_mismatch_k",
+            "K",
+            "dynamic vs shelf Stage-1 T1 mismatch",
+        ),
     ];
     let channels = descriptors
         .into_iter()
@@ -312,6 +317,7 @@ fn handle_core_command(
             CommandOutcome::Applied,
             json!({
                 "cvtl_state": engine.state(),
+                "status_reason": engine.status_reason(),
                 "calibration_points": engine.calibration_points(),
             }),
         ),
@@ -360,7 +366,7 @@ fn emit_telemetry(
     tel: &CvtlTelemetry,
 ) -> Result<(), IngressError> {
     let ts_utc_us = Utc::now().timestamp_micros();
-    let pairs: [(&str, &str, Option<f64>); 13] = [
+    let pairs: [(&str, &str, Option<f64>); 14] = [
         ("cvtl_state", "code", Some(tel.state.as_code())),
         ("cvtl_t_body_k", "K", tel.t_body_k),
         ("cvtl_q_bridge_w", "W", Some(tel.q_bridge_w)),
@@ -374,6 +380,7 @@ fn emit_telemetry(
         ("cvtl_t2_slope_k_min", "K/min", tel.t2_slope_k_per_min),
         ("cvtl_tf_check_asym_mk", "mK", tel.tf_check_asym_mk),
         ("cvtl_cal_delta_mw", "mW", tel.cal_delta_mw),
+        ("cvtl_cal_t1_mismatch_k", "K", tel.cal_t1_mismatch_k),
     ];
 
     for (channel, unit, maybe_val) in pairs {
@@ -694,7 +701,7 @@ fn main() -> ExitCode {
 
         let cfg_snap = engine.config().clone();
         let (t2_k, t2_age_s, t2_utc_us) = read_channel(&latest, &cfg_snap.t2_channel, now_us);
-        let (t1_k, _, _) = read_channel(&latest, &cfg_snap.t1_channel, now_us);
+        let (t1_k, t1_age_s, _) = read_channel(&latest, &cfg_snap.t1_channel, now_us);
         let (tf_hot_k, tf_hot_age_s, _) = read_channel(&latest, &cfg_snap.tf_hot_channel, now_us);
         let (tf_mid_k, tf_mid_age_s, _) = read_channel(&latest, &cfg_snap.tf_mid_channel, now_us);
         let (tf_tail_k, tf_tail_age_s, _) =
@@ -745,6 +752,7 @@ fn main() -> ExitCode {
             t2_age_s,
             t2_utc_us,
             t1_k,
+            t1_age_s,
             tf_hot_k,
             tf_hot_age_s,
             tf_mid_k,

@@ -1,9 +1,15 @@
-import { describe, expect, it } from 'vitest';
+// @vitest-environment jsdom
+import { createComponent } from 'solid-js';
+import { render } from 'solid-js/web';
+import { afterEach, describe, expect, it } from 'vitest';
 import type { Measurement } from '../src/contract/types';
 import { ChannelRings } from '../src/state/ring';
+import { setLatest } from '../src/state/store';
+import { CvtlCockpitTile } from '../src/tiles/cvtl/CvtlCockpitTile';
 import {
   DEFAULT_CVTL_DRAFT,
   buildDynamicCurveFromRings,
+  isT1MismatchWarning,
   parseColdConfirmPoints,
   readCvtlSnapshot,
   validateAndBuildArmConfig,
@@ -28,6 +34,11 @@ function mkMeas(channel: string, value: number, utcUs = 10_000_000): Measurement
 }
 
 describe('cvtl cockpit model', () => {
+  afterEach(() => {
+    setLatest({});
+    document.body.innerHTML = '';
+  });
+
   it('sorts cold confirmation points strictly descending (no upward reversal) and filters bounds', () => {
     expect(parseColdConfirmPoints(false, '5.2, 1.5, 0', 22)).toEqual([]);
     expect(parseColdConfirmPoints(true, '0, 5.2, 1.5, 5.2, 99, -1', 22)).toEqual([5.2, 1.5, 0]);
@@ -42,10 +53,51 @@ describe('cvtl cockpit model', () => {
       expect(ok.payload.command).toBe('arm');
       expect(ok.payload.grant_id).toBe('grant-42');
       expect(ok.payload.cold_confirm_points_w).toEqual([]);
+      expect(ok.payload.min_heat_capacity_j_per_k).toBe(0);
     }
 
     const bad = validateAndBuildArmConfig({ ...DEFAULT_CVTL_DRAFT, pMaxW: '80' }, 'grant-42');
     expect(bad.ok).toBe(false);
+  });
+
+  it('serializes and validates optional cold-end min_heat_capacity_j_per_k floor', () => {
+    const withFloor = validateAndBuildArmConfig(
+      { ...DEFAULT_CVTL_DRAFT, minHeatCapacityJK: '250' },
+      'grant-42',
+    );
+    expect(withFloor.ok).toBe(true);
+    if (withFloor.ok) {
+      expect(withFloor.payload.min_heat_capacity_j_per_k).toBe(250);
+    }
+
+    const withComma = validateAndBuildArmConfig(
+      { ...DEFAULT_CVTL_DRAFT, minHeatCapacityJK: '250,5' },
+      'grant-42',
+    );
+    expect(withComma.ok).toBe(true);
+    if (withComma.ok) {
+      expect(withComma.payload.min_heat_capacity_j_per_k).toBeCloseTo(250.5, 6);
+    }
+
+    const withBlankFloor = validateAndBuildArmConfig(
+      { ...DEFAULT_CVTL_DRAFT, minHeatCapacityJK: '   ' },
+      'grant-42',
+    );
+    expect(withBlankFloor.ok).toBe(true);
+    if (withBlankFloor.ok) {
+      expect(withBlankFloor.payload.min_heat_capacity_j_per_k).toBe(0);
+    }
+
+    expect(
+      validateAndBuildArmConfig({ ...DEFAULT_CVTL_DRAFT, minHeatCapacityJK: '-5' }, 'grant-42').ok,
+    ).toBe(false);
+    expect(
+      validateAndBuildArmConfig({ ...DEFAULT_CVTL_DRAFT, minHeatCapacityJK: '100000' }, 'grant-42')
+        .ok,
+    ).toBe(false);
+    expect(
+      validateAndBuildArmConfig({ ...DEFAULT_CVTL_DRAFT, minHeatCapacityJK: 'abc' }, 'grant-42').ok,
+    ).toBe(false);
   });
 
   it('reads live CVTL telemetry and pairs T2 with q_c - B_obj from rings', () => {
@@ -112,5 +164,59 @@ describe('cvtl cockpit model', () => {
     rings.push('cvtl_t2_win_mean_60s_k', 10_000_000, 14.5);
     rings.push('cvtl_qc_minus_b_60s_w', 10_000_000, 9.6);
     expect(buildDynamicCurveFromRings(rings)).toEqual([{ t2K: 14.5, qcW: 9.6 }]);
+  });
+
+  it('displays T1 mismatch warning badge in CvtlCockpitTile iff |cvtl_cal_t1_mismatch_k| > 2.0 K', () => {
+    expect(isT1MismatchWarning(null)).toBe(false);
+    expect(isT1MismatchWarning(2.0)).toBe(false);
+    expect(isT1MismatchWarning(-1.5)).toBe(false);
+    expect(isT1MismatchWarning(2.1)).toBe(true);
+    expect(isT1MismatchWarning(-6.1)).toBe(true);
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const dispose = render(
+      () =>
+        createComponent(CvtlCockpitTile, {
+          instance: { k: 'cvtl', x: 0, y: 0, w: 12, h: 12 },
+          config: {},
+        }),
+      host,
+    );
+    try {
+      // |ΔT1| <= 2.0 K -> numeric readout shown, warning badge absent
+      setLatest({
+        cvtl_cal_delta_mw: mkMeas('cvtl_cal_delta_mw', -12.0),
+        cvtl_cal_t1_mismatch_k: mkMeas('cvtl_cal_t1_mismatch_k', 1.8),
+      });
+      expect(host.querySelector('[data-testid="cvtl-t1-mismatch-value"]')?.textContent).toContain(
+        'ΔT1 (дин − полка):',
+      );
+      expect(host.querySelector('[data-testid="cvtl-t1-mismatch-warning"]')).toBeNull();
+
+      // Exact boundary 2.0 K -> warning still absent
+      setLatest({
+        cvtl_cal_delta_mw: mkMeas('cvtl_cal_delta_mw', -12.0),
+        cvtl_cal_t1_mismatch_k: mkMeas('cvtl_cal_t1_mismatch_k', 2.0),
+      });
+      expect(host.querySelector('[data-testid="cvtl-t1-mismatch-warning"]')).toBeNull();
+
+      // |ΔT1| > 2.0 K (positive or negative) -> amber warning badge rendered!
+      setLatest({
+        cvtl_cal_delta_mw: mkMeas('cvtl_cal_delta_mw', -45.0),
+        cvtl_cal_t1_mismatch_k: mkMeas('cvtl_cal_t1_mismatch_k', 6.1),
+      });
+      const badge = host.querySelector('[data-testid="cvtl-t1-mismatch-warning"]');
+      expect(badge).not.toBeNull();
+      expect(badge?.textContent).toContain('⚠ ΔT1 > 2 K — возможен сдвиг фона B_obj');
+
+      setLatest({
+        cvtl_cal_delta_mw: mkMeas('cvtl_cal_delta_mw', -45.0),
+        'CVTL_1/cvtl_cal_t1_mismatch_k': mkMeas('cvtl_cal_t1_mismatch_k', -3.4),
+      });
+      expect(host.querySelector('[data-testid="cvtl-t1-mismatch-warning"]')).not.toBeNull();
+    } finally {
+      dispose();
+    }
   });
 });

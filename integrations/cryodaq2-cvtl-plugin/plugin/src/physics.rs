@@ -78,15 +78,25 @@ const GL8_W: [f64; 8] = [
     0.050_614_268_145_188_13,
 ];
 
+/// Piecewise log-spaced temperature knots (K) for 8-point Gauss-Legendre enthalpy quadrature.
+const ENTHALPY_SEGMENTS: [f64; 8] = [2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 140.0, 320.0];
+
+fn sanitize_min_heat_capacity(min_heat_capacity_j_per_k: f64) -> f64 {
+    if min_heat_capacity_j_per_k.is_finite() && min_heat_capacity_j_per_k > 0.0 {
+        min_heat_capacity_j_per_k
+    } else {
+        0.0
+    }
+}
+
 /// Specific enthalpy H(T) - H(2 K) in J/kg using piecewise log-spaced 8-point Gauss-Legendre quadrature.
 pub fn specific_enthalpy_j_kg(material: MaterialKind, temp_k: f64) -> f64 {
     let t_hi = temp_k.clamp(2.0, 320.0);
     if t_hi <= 2.0 {
         return 0.0;
     }
-    const SEGMENTS: [f64; 8] = [2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 140.0, 320.0];
     let mut total = 0.0;
-    for pair in SEGMENTS.windows(2) {
+    for pair in ENTHALPY_SEGMENTS.windows(2) {
         let a = pair[0];
         let b = pair[1].min(t_hi);
         if b <= a {
@@ -98,6 +108,93 @@ pub fn specific_enthalpy_j_kg(material: MaterialKind, temp_k: f64) -> f64 {
             seg += w * specific_heat_j_kg_k(material, a + span * x);
         }
         total += span * seg;
+    }
+    total
+}
+
+/// Effective heat capacity `C_eff(T) = max(m * c_p(T), min_heat_capacity_j_per_k)` in J/K.
+/// When `min_heat_capacity_j_per_k <= 0.0`, reduces identically to pure NIST `m * c_p(T)`.
+pub fn effective_heat_capacity_j_per_k(
+    material: MaterialKind,
+    mass_kg: f64,
+    min_heat_capacity_j_per_k: f64,
+    temp_k: f64,
+) -> f64 {
+    let c_phys = mass_kg.max(0.0) * specific_heat_j_kg_k(material, temp_k);
+    let c_min = sanitize_min_heat_capacity(min_heat_capacity_j_per_k);
+    c_phys.max(c_min)
+}
+
+fn gl8_integrate_effective_c(
+    material: MaterialKind,
+    mass_kg: f64,
+    min_c: f64,
+    a: f64,
+    b: f64,
+) -> f64 {
+    if b <= a {
+        return 0.0;
+    }
+    let span = b - a;
+    let mut seg = 0.0;
+    for (&x, &w) in GL8_X.iter().zip(GL8_W.iter()) {
+        let c_eff = (mass_kg * specific_heat_j_kg_k(material, a + span * x)).max(min_c);
+        seg += w * c_eff;
+    }
+    span * seg
+}
+
+/// Exact strictly-monotone effective enthalpy `H_eff(T) = integral_{2 K}^{T} max(m * c_p(tau), C_min) dtau` in J.
+/// Splits any segment where `m * c_p(T)` crosses `C_min` at the exact crossover knot so `H_eff(T)`
+/// remains C^1-smooth, strictly increasing, and free of kink quadrature error.
+pub fn effective_enthalpy_j(
+    material: MaterialKind,
+    mass_kg: f64,
+    min_heat_capacity_j_per_k: f64,
+    temp_k: f64,
+) -> f64 {
+    let mass = mass_kg.max(0.0);
+    let c_min = sanitize_min_heat_capacity(min_heat_capacity_j_per_k);
+    if c_min <= 0.0 {
+        return mass * specific_enthalpy_j_kg(material, temp_k);
+    }
+    let t_hi = temp_k.clamp(2.0, 320.0);
+    if t_hi <= 2.0 {
+        return 0.0;
+    }
+    let mut total = 0.0;
+    for pair in ENTHALPY_SEGMENTS.windows(2) {
+        let a = pair[0];
+        let seg_end = pair[1];
+        let b = seg_end.min(t_hi);
+        if b <= a {
+            break;
+        }
+        let ca = mass * specific_heat_j_kg_k(material, a);
+        let cb = mass * specific_heat_j_kg_k(material, seg_end);
+        if (ca < c_min && cb > c_min) || (ca > c_min && cb < c_min) {
+            let rising = cb > ca;
+            let mut lo = a;
+            let mut hi = seg_end;
+            for _ in 0..32 {
+                let mid = 0.5 * (lo + hi);
+                let cm = mass * specific_heat_j_kg_k(material, mid);
+                if (rising && cm < c_min) || (!rising && cm > c_min) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let knot = 0.5 * (lo + hi);
+            if b <= knot {
+                total += gl8_integrate_effective_c(material, mass, c_min, a, b);
+            } else {
+                total += gl8_integrate_effective_c(material, mass, c_min, a, knot);
+                total += gl8_integrate_effective_c(material, mass, c_min, knot, b);
+            }
+        } else {
+            total += gl8_integrate_effective_c(material, mass, c_min, a, b);
+        }
     }
     total
 }
@@ -177,6 +274,8 @@ pub struct VirtualBody {
     pub mass_kg: f64,
     pub body_heat_w: f64,
     pub bridge: BridgeModel,
+    /// Optional cold-end effective heat capacity floor (J/K). `0.0` = pure physical NIST material.
+    pub min_heat_capacity_j_per_k: f64,
     enthalpy_j: f64,
     temp_k: f64,
 }
@@ -189,14 +288,27 @@ impl VirtualBody {
         bridge: BridgeModel,
         initial_temp_k: f64,
     ) -> Self {
+        Self::with_min_heat_capacity(material, mass_kg, body_heat_w, bridge, initial_temp_k, 0.0)
+    }
+
+    pub fn with_min_heat_capacity(
+        material: MaterialKind,
+        mass_kg: f64,
+        body_heat_w: f64,
+        bridge: BridgeModel,
+        initial_temp_k: f64,
+        min_heat_capacity_j_per_k: f64,
+    ) -> Self {
         let t0 = initial_temp_k.clamp(2.0, 320.0);
         let mass = mass_kg.max(1e-6);
-        let enthalpy_j = mass * specific_enthalpy_j_kg(material, t0);
+        let min_c = sanitize_min_heat_capacity(min_heat_capacity_j_per_k);
+        let enthalpy_j = effective_enthalpy_j(material, mass, min_c, t0);
         Self {
             material,
             mass_kg: mass,
             body_heat_w,
             bridge,
+            min_heat_capacity_j_per_k: min_c,
             enthalpy_j,
             temp_k: t0,
         }
@@ -208,6 +320,15 @@ impl VirtualBody {
 
     pub fn enthalpy_j(&self) -> f64 {
         self.enthalpy_j
+    }
+
+    pub fn heat_capacity_j_per_k(&self) -> f64 {
+        effective_heat_capacity_j_per_k(
+            self.material,
+            self.mass_kg,
+            self.min_heat_capacity_j_per_k,
+            self.temp_k,
+        )
     }
 
     /// Advance the virtual body across `dt_s` using an unconditionally stable implicit
@@ -228,13 +349,14 @@ impl VirtualBody {
         if !dt_s.is_finite() || dt_s <= 0.0 || !t_port_k.is_finite() {
             return q_now;
         }
-        let h_max = self.mass_kg * specific_enthalpy_j_kg(self.material, 320.0);
+        let min_c = sanitize_min_heat_capacity(self.min_heat_capacity_j_per_k);
+        let h_max = effective_enthalpy_j(self.material, self.mass_kg, min_c, 320.0);
         let h_old = self.enthalpy_j;
         let q_eval = |t: f64| -> f64 { self.bridge.flow_w(t, t_port).min(p_cap) };
-        // Residual f(T) = H(T) - H_old - dt * (body_heat - q(T)) is strictly increasing in T
-        // because H(T) is strictly increasing and q(T, T_port) is non-decreasing in T.
+        // Residual f(T) = H_eff(T) - H_old - dt * (body_heat - q(T)) is strictly increasing in T
+        // because H_eff(T) is strictly increasing and q(T, T_port) is non-decreasing in T.
         let resid = |t: f64| -> f64 {
-            let h_t = self.mass_kg * specific_enthalpy_j_kg(self.material, t);
+            let h_t = effective_enthalpy_j(self.material, self.mass_kg, min_c, t);
             h_t - h_old - dt_s * (self.body_heat_w - q_eval(t))
         };
         let t_new = if resid(2.0) >= 0.0 {
@@ -254,7 +376,8 @@ impl VirtualBody {
             }
             0.5 * (lo + hi)
         };
-        let h_new = (self.mass_kg * specific_enthalpy_j_kg(self.material, t_new)).clamp(0.0, h_max);
+        let h_new =
+            effective_enthalpy_j(self.material, self.mass_kg, min_c, t_new).clamp(0.0, h_max);
         let q_avg = self.body_heat_w - (h_new - h_old) / dt_s;
         self.enthalpy_j = h_new;
         self.temp_k = t_new;
@@ -453,6 +576,149 @@ mod tests {
         assert_eq!(
             allocate_ab_equal_current(100.0, 44.0, 22.0, 0.9, f64::NAN),
             (0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn effective_enthalpy_floor_matches_derivative_and_is_strictly_monotone() {
+        let mass = 1.5;
+        let c_min = 250.0;
+        // Zero floor reproduces exact pure NIST enthalpy
+        for &t in &[4.0, 15.0, 50.0, 200.0] {
+            let h_zero = effective_enthalpy_j(MaterialKind::CopperOfhc, mass, 0.0, t);
+            let h_pure = mass * specific_enthalpy_j_kg(MaterialKind::CopperOfhc, t);
+            assert!((h_zero - h_pure).abs() < 1e-12);
+        }
+        // Strict monotonicity and exact C_eff(T) derivative below, near, and above crossover (~66 K)
+        let eps = 1e-4;
+        for &mat in &[
+            MaterialKind::CopperOfhc,
+            MaterialKind::Ss304,
+            MaterialKind::Aluminum6061,
+        ] {
+            let mut prev = effective_enthalpy_j(mat, mass, c_min, 2.0);
+            assert_eq!(prev, 0.0);
+            for step in 1..=318 {
+                let t = 2.0 + f64::from(step);
+                let cur = effective_enthalpy_j(mat, mass, c_min, t);
+                assert!(
+                    cur > prev,
+                    "{mat:?} H_eff not monotone at T={t}: {cur} <= {prev}"
+                );
+                prev = cur;
+            }
+        }
+        for &t in &[5.0, 15.0, 30.0, 66.0, 120.0, 260.0] {
+            let dh_dt = (effective_enthalpy_j(MaterialKind::CopperOfhc, mass, c_min, t + eps)
+                - effective_enthalpy_j(MaterialKind::CopperOfhc, mass, c_min, t - eps))
+                / (2.0 * eps);
+            let c_eff = effective_heat_capacity_j_per_k(MaterialKind::CopperOfhc, mass, c_min, t);
+            assert!(
+                (dh_dt - c_eff).abs() < 1e-2,
+                "at T={t}: dH_eff/dT={dh_dt} vs C_eff={c_eff}"
+            );
+        }
+        // Pure linear region below crossover (5..30 K): H_eff(30) - H_eff(5) == 250 * 25 J
+        let h_span = effective_enthalpy_j(MaterialKind::CopperOfhc, mass, c_min, 30.0)
+            - effective_enthalpy_j(MaterialKind::CopperOfhc, mass, c_min, 5.0);
+        assert!((h_span - 250.0 * 25.0).abs() < 1e-6, "h_span={h_span}");
+    }
+
+    #[test]
+    fn virtual_body_with_cold_floor_conserves_energy_and_is_stable_at_5k() {
+        let mut vb = VirtualBody::with_min_heat_capacity(
+            MaterialKind::CopperOfhc,
+            1.5,
+            0.0,
+            BridgeModel::Constant {
+                conductance_w_per_k: 2.0,
+            },
+            80.0, // starts ABOVE the ~66 K crossover and cools through it toward 5 K
+            250.0,
+        );
+        let h0 = vb.enthalpy_j();
+        let mut e_out = 0.0;
+        for _ in 0..400 {
+            let q = vb.step_capped(5.0, 1.0, 22.0);
+            assert!((-1e-9..=22.0 + 1e-9).contains(&q), "q={q}");
+            e_out += q * 1.0;
+        }
+        let dh = h0 - vb.enthalpy_j();
+        assert!((dh - e_out).abs() < 1e-6, "dh={dh} e_out={e_out}");
+        assert!(vb.temperature_k() > 5.0 && vb.temperature_k() < 80.0);
+
+        // Stiff 5 K stability check with cold floor enabled
+        let mut vb5 = VirtualBody::with_min_heat_capacity(
+            MaterialKind::CopperOfhc,
+            1.5,
+            0.0,
+            BridgeModel::Constant {
+                conductance_w_per_k: 2.0,
+            },
+            5.1,
+            250.0,
+        );
+        assert!((vb5.heat_capacity_j_per_k() - 250.0).abs() < 1e-9);
+        let h5_0 = vb5.enthalpy_j();
+        let mut e5_out = 0.0;
+        for _ in 0..200 {
+            let q = vb5.step_capped(5.0, 5.0, 22.0);
+            assert!(q >= -1e-9, "flow must remain non-negative, got {q}");
+            assert!(
+                vb5.temperature_k() >= 5.0 - 1e-6 && vb5.temperature_k() <= 5.1 + 1e-6,
+                "5 K floored step must stay bounded in [5.0, 5.1], got {}",
+                vb5.temperature_k()
+            );
+            e5_out += q * 5.0;
+        }
+        assert!(((h5_0 - vb5.enthalpy_j()) - e5_out).abs() < 1e-6);
+        assert!(
+            (vb5.temperature_k() - 5.0).abs() < 1e-2,
+            "expected smooth convergence to 5.0 K, got {}",
+            vb5.temperature_k()
+        );
+    }
+
+    #[test]
+    fn virtual_body_cold_floor_extends_discharge_vs_pure_debye_copper() {
+        let mut pure_cu = VirtualBody::new(
+            MaterialKind::CopperOfhc,
+            1.5,
+            0.0,
+            BridgeModel::Constant {
+                conductance_w_per_k: 2.0,
+            },
+            25.0,
+        );
+        let mut floored_cu = VirtualBody::with_min_heat_capacity(
+            MaterialKind::CopperOfhc,
+            1.5,
+            0.0,
+            BridgeModel::Constant {
+                conductance_w_per_k: 2.0,
+            },
+            25.0,
+            250.0,
+        );
+        let mut q_pure = 0.0;
+        let mut q_floor = 0.0;
+        for _ in 0..300 {
+            q_pure = pure_cu.step_capped(5.0, 1.0, 22.0);
+            q_floor = floored_cu.step_capped(5.0, 1.0, 22.0);
+        }
+        // Pure Debye 1.5 kg Cu is already exhausted within 300 s (T ~ 5 K, q ~ 0 W)
+        assert!(
+            pure_cu.temperature_k() < 5.5 && q_pure < 1.0,
+            "expected pure Cu to exhaust within 300 s: T={} q={}",
+            pure_cu.temperature_k(),
+            q_pure
+        );
+        // Floored 250 J/K VirtualBody sustains active smooth discharge well past 300 s
+        assert!(
+            floored_cu.temperature_k() > 6.5 && q_floor > 3.0,
+            "expected floored Cu to sustain slow cold scan past 300 s: T={} q={}",
+            floored_cu.temperature_k(),
+            q_floor
         );
     }
 }
