@@ -6,6 +6,7 @@
 
 use crate::physics::{
     allocate_ab_equal_current, BridgeModel, C1FixtureMasses, MaterialKind, VirtualBody,
+    MIN_BRANCH_DRIVE_W,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -58,8 +59,6 @@ pub struct CvtlRunConfig {
     pub tf_check_channel: String,
     pub power_a_channel: String,
     pub power_b_channel: String,
-    pub output_a_channel: String,
-    pub output_b_channel: String,
     pub body_material: MaterialKind,
     pub body_mass_kg: f64,
     pub body_heat_w: f64,
@@ -112,8 +111,6 @@ impl Default for CvtlRunConfig {
             tf_check_channel: "T6".into(),
             power_a_channel: "smua_P".into(),
             power_b_channel: "smub_P".into(),
-            output_a_channel: "smua_output".into(),
-            output_b_channel: "smub_output".into(),
             body_material: MaterialKind::CopperOfhc,
             body_mass_kg: 1.5,
             body_heat_w: 0.0,
@@ -379,9 +376,7 @@ impl CvtlEngine {
     /// keeps heater OFF, and waits for cryocooler cooldown trigger.
     pub fn arm(&mut self, mut cfg: CvtlRunConfig, port_temp_k: Option<f64>) -> Result<(), String> {
         if matches!(self.state, CvtlState::Running | CvtlState::ColdConfirm) {
-            return Err(
-                "cannot re-arm while actively heating; stop and confirm OFF A/B first".into(),
-            );
+            return Err("cannot re-arm while actively heating; stop first".into());
         }
         if !cfg.body_mass_kg.is_finite() || cfg.body_mass_kg <= 0.0 {
             return Err("body_mass_kg must be positive finite".into());
@@ -757,8 +752,9 @@ impl CvtlEngine {
                     let dt_slew = dt_s.max(0.1);
                     let max_up = self.p_cmd_w + self.cfg.slew_up_w_per_s * dt_slew;
                     let min_dn = (self.p_cmd_w - self.cfg.slew_down_w_per_s * dt_slew).max(0.0);
-                    // Apply p_max_w, slew-up limit, and physical A/B envelope BEFORE stepping VirtualBody
-                    // so the virtual body never loses energy that the actuator cannot deliver on this tick.
+                    // Apply p_max_w, slew-up/slew-down limits, and physical A/B envelope BEFORE stepping
+                    // VirtualBody so the virtual body's enthalpy matches actual delivered power on both
+                    // ramp-up and ramp-down (unipolar heater: q_bridge >= 0).
                     let (max_ab_a, max_ab_b) = allocate_ab_equal_current(
                         self.cfg.p_max_w.min(max_up),
                         self.cfg.r_branch_a_ohm,
@@ -767,25 +763,36 @@ impl CvtlEngine {
                         self.cfg.k_i,
                     );
                     let p_total_max = max_ab_a + max_ab_b;
-                    let q_bridge_cap = (p_total_max - fixture_offset_w).max(0.0);
-                    q_bridge_w = body.step_capped(tp, dt_s, q_bridge_cap);
-                    let p_req = (q_bridge_w.max(0.0) + fixture_offset_w).max(0.0);
-                    let p_slewed = p_req.clamp(min_dn.min(p_total_max), p_total_max);
-                    if p_slewed <= 1e-6 {
-                        if self.p_cmd_w > 1e-6 {
+                    let p_min_slew = min_dn.min(p_total_max);
+                    let q_bridge_max = (p_total_max - fixture_offset_w).max(0.0);
+                    let q_bridge_min = (p_min_slew - fixture_offset_w).clamp(0.0, q_bridge_max);
+                    let mut candidate_body = body.clone();
+                    let q_bridge_candidate =
+                        candidate_body.step_bounded(tp, dt_s, q_bridge_min, q_bridge_max);
+                    let p_req = (q_bridge_candidate.max(0.0) + fixture_offset_w).max(0.0);
+                    let p_slewed = p_req.clamp(p_min_slew, p_total_max);
+                    let (pa, pb) = allocate_ab_equal_current(
+                        p_slewed,
+                        self.cfg.r_branch_a_ohm,
+                        self.cfg.r_branch_b_ohm,
+                        self.cfg.k_v,
+                        self.cfg.k_i,
+                    );
+                    if pa <= MIN_BRANCH_DRIVE_W || pb <= MIN_BRANCH_DRIVE_W {
+                        // Joint branch cutoff collapses actual heater delivery to 0 W:
+                        // recompute the step at p_heater = 0 W while preserving any negative
+                        // fixture_offset_w (e.g. parasitic background) up to q_bridge_max.
+                        let q_zero_max = (-fixture_offset_w).clamp(0.0, q_bridge_max);
+                        q_bridge_w = body.step_bounded(tp, dt_s, 0.0, q_zero_max);
+                        if self.p_cmd_w > 0.0 {
                             action = CvtlAction::Stop {
                                 reason: "нулевая мощность VirtualBody -> явный Stop".into(),
                             };
                         }
                         self.p_cmd_w = 0.0;
                     } else {
-                        let (pa, pb) = allocate_ab_equal_current(
-                            p_slewed,
-                            self.cfg.r_branch_a_ohm,
-                            self.cfg.r_branch_b_ohm,
-                            self.cfg.k_v,
-                            self.cfg.k_i,
-                        );
+                        *body = candidate_body;
+                        q_bridge_w = q_bridge_candidate;
                         self.p_cmd_w = pa + pb;
                         action = CvtlAction::DriveAb {
                             p_a_w: pa,
@@ -856,8 +863,15 @@ impl CvtlEngine {
                     // ColdConfirm can ONLY hold or step DOWN, never ramp UP!
                     let p_slewed = capped_target.clamp(min_dn, self.p_cmd_w);
                     self.monotone_p_ceiling_w = self.monotone_p_ceiling_w.min(p_slewed);
-                    if p_slewed <= 1e-6 {
-                        if self.p_cmd_w > 1e-6 || !self.confirm_zero_stop_sent {
+                    let (pa, pb) = allocate_ab_equal_current(
+                        p_slewed,
+                        self.cfg.r_branch_a_ohm,
+                        self.cfg.r_branch_b_ohm,
+                        self.cfg.k_v,
+                        self.cfg.k_i,
+                    );
+                    if pa <= MIN_BRANCH_DRIVE_W || pb <= MIN_BRANCH_DRIVE_W {
+                        if self.p_cmd_w > 0.0 || !self.confirm_zero_stop_sent {
                             action = CvtlAction::Stop {
                                 reason: "нулевая холодная полка -> явный Stop".into(),
                             };
@@ -865,13 +879,6 @@ impl CvtlEngine {
                         }
                         self.p_cmd_w = 0.0;
                     } else {
-                        let (pa, pb) = allocate_ab_equal_current(
-                            p_slewed,
-                            self.cfg.r_branch_a_ohm,
-                            self.cfg.r_branch_b_ohm,
-                            self.cfg.k_v,
-                            self.cfg.k_i,
-                        );
                         self.p_cmd_w = pa + pb;
                         action = CvtlAction::DriveAb {
                             p_a_w: pa,
@@ -2142,6 +2149,165 @@ mod tests {
             eng_gap.dynamic_t1_at_t2(16.0).is_none(),
             "window-mean T1 must be None when T1 had a stale/missing gap inside the 60 s window, got {:?}",
             eng_gap.dynamic_t1_at_t2(16.0)
+        );
+    }
+
+    #[test]
+    fn audit_down_slew_mismatch_conserves_energy_and_handles_sign_change() {
+        // 1. Exact Round-2 review repro: Running, T_body = T_port = 20 K, prev_cmd = 10 W,
+        // dt = 1 s, slew_down = 0.1 W/s, fixture compensation OFF.
+        let cfg = CvtlRunConfig {
+            body_mass_kg: 1.5,
+            bridge: BridgeModel::Constant {
+                conductance_w_per_k: 2.0,
+            },
+            enable_fixture_compensation: false,
+            slew_down_w_per_s: 0.1,
+            slew_up_w_per_s: 0.5,
+            ..Default::default()
+        };
+        let mut eng = CvtlEngine::new(cfg.clone());
+        eng.state = CvtlState::Running;
+        eng.body = Some(eng.make_virtual_body(20.0));
+        eng.p_cmd_w = 10.0;
+        eng.last_tick_s = Some(100.0);
+
+        let h_before = eng.body.as_ref().unwrap().enthalpy_j();
+        let (act, tel) = eng.tick(&SensorFrame {
+            now_s: 101.0,
+            t2_k: Some(20.0),
+            grant_valid: true,
+            ..Default::default()
+        });
+        let h_after = eng.body.as_ref().unwrap().enthalpy_j();
+        let dh_removed = h_before - h_after;
+
+        assert!(matches!(act, CvtlAction::DriveAb { .. }));
+        assert!(
+            (tel.p_cmd_w - 9.9).abs() < 1e-6,
+            "expected down-slew command 9.9 W, got {}",
+            tel.p_cmd_w
+        );
+        assert!(
+            (tel.q_bridge_w - 9.9).abs() < 1e-6,
+            "bridge flux must match down-slew command (9.9 W), not 0 W: got {}",
+            tel.q_bridge_w
+        );
+        assert!(
+            (dh_removed - 9.9).abs() < 1e-4,
+            "virtual body enthalpy loss must match delivered 9.9 J, got {dh_removed} J"
+        );
+
+        // 2. Full ramp-down to 0 W + sign change of heat flow (T_port warms above T_body):
+        let cfg_dn = CvtlRunConfig {
+            body_mass_kg: 1.5,
+            bridge: BridgeModel::Constant {
+                conductance_w_per_k: 2.0,
+            },
+            enable_fixture_compensation: false,
+            slew_down_w_per_s: 2.0,
+            slew_up_w_per_s: 0.5,
+            ..Default::default()
+        };
+        let mut eng_dn = CvtlEngine::new(cfg_dn);
+        eng_dn.state = CvtlState::Running;
+        eng_dn.body = Some(eng_dn.make_virtual_body(20.0));
+        eng_dn.p_cmd_w = 10.0;
+        eng_dn.last_tick_s = Some(0.0);
+
+        let h_start = eng_dn.body.as_ref().unwrap().enthalpy_j();
+        let mut e_delivered_j = 0.0;
+        let expected_p = [8.0, 6.0, 4.0, 2.0, 0.0];
+        for (idx, &exp_p) in expected_p.iter().enumerate() {
+            let t_s = (idx + 1) as f64;
+            // After step 1, port warms to 25 K (> T_body) so natural bridge flow reverses sign!
+            let t_port = if idx >= 1 { 25.0 } else { 20.0 };
+            let (act, tel) = eng_dn.tick(&SensorFrame {
+                now_s: t_s,
+                t2_k: Some(t_port),
+                grant_valid: true,
+                ..Default::default()
+            });
+            assert!(
+                (tel.p_cmd_w - exp_p).abs() < 1e-6,
+                "step {idx}: expected p_cmd={exp_p}, got {}",
+                tel.p_cmd_w
+            );
+            assert!(
+                (tel.q_bridge_w - exp_p).abs() < 1e-6,
+                "step {idx}: expected q_bridge={exp_p}, got {}",
+                tel.q_bridge_w
+            );
+            if exp_p > 0.0 {
+                assert!(matches!(act, CvtlAction::DriveAb { .. }));
+            } else {
+                assert!(
+                    matches!(act, CvtlAction::Stop { .. }),
+                    "final 0 W step must issue explicit Stop, got {act:?}"
+                );
+            }
+            e_delivered_j += tel.p_cmd_w * 1.0;
+        }
+        let h_end = eng_dn.body.as_ref().unwrap().enthalpy_j();
+        assert!(
+            ((h_start - h_end) - e_delivered_j).abs() < 1e-4,
+            "total ramp-down enthalpy loss ({}) must match delivered energy ({e_delivered_j})",
+            h_start - h_end
+        );
+
+        // Next tick with reverse gradient (T_body < T_port = 25 K) at 0 W: stays at 0 W, no phantom energy!
+        let h_at_zero = eng_dn.body.as_ref().unwrap().enthalpy_j();
+        let (act_rev, tel_rev) = eng_dn.tick(&SensorFrame {
+            now_s: 6.0,
+            t2_k: Some(25.0),
+            grant_valid: true,
+            ..Default::default()
+        });
+        assert_eq!(act_rev, CvtlAction::None);
+        assert_eq!(tel_rev.p_cmd_w, 0.0);
+        assert_eq!(tel_rev.q_bridge_w, 0.0);
+        assert!((eng_dn.body.as_ref().unwrap().enthalpy_j() - h_at_zero).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tiny_power_transition_from_10w_to_2_4uw_issues_joint_stop() {
+        // P1-1a regression: 44/22 Ohm transitioning from 10 W down to ~2.4 uW
+        // (where A=1.6 uW > 1 uW, B=0.8 uW <= 1 uW) MUST emit Stop so branch B is not left at ~3.33 W!
+        let cfg = CvtlRunConfig {
+            body_mass_kg: 1.5,
+            bridge: BridgeModel::Constant {
+                conductance_w_per_k: 2.0,
+            },
+            r_branch_a_ohm: 44.0,
+            r_branch_b_ohm: 22.0,
+            slew_down_w_per_s: 100.0, // allow dropping from 10 W to 2.4 uW in one 1 s step
+            ..Default::default()
+        };
+        let mut eng = CvtlEngine::new(cfg);
+        eng.state = CvtlState::Running;
+        // ΔT = 1.2e-6 K * G = 2.0 W/K => q_bridge ≈ 2.4 uW
+        eng.body = Some(eng.make_virtual_body(20.0 + 1.2e-6));
+        let h_before = eng.body.as_ref().unwrap().enthalpy_j();
+        eng.p_cmd_w = 10.0;
+        eng.last_tick_s = Some(10.0);
+
+        let (act, tel) = eng.tick(&SensorFrame {
+            now_s: 11.0,
+            t2_k: Some(20.0),
+            grant_valid: true,
+            ..Default::default()
+        });
+        assert!(
+            matches!(act, CvtlAction::Stop { .. }),
+            "10 W -> 2.4 uW across 44/22 Ohm must issue Stop instead of omitting branch B, got {act:?}"
+        );
+        assert_eq!(tel.p_cmd_w, 0.0);
+        assert_eq!(tel.p_cmd_a_w, 0.0);
+        assert_eq!(tel.p_cmd_b_w, 0.0);
+        assert_eq!(tel.q_bridge_w, 0.0);
+        assert!(
+            (eng.body.as_ref().unwrap().enthalpy_j() - h_before).abs() < 1e-12,
+            "joint branch cutoff to 0 W must not remove undelivered energy from VirtualBody"
         );
     }
 

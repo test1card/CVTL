@@ -339,22 +339,43 @@ impl VirtualBody {
     }
 
     pub fn step_capped(&mut self, t_port_k: f64, dt_s: f64, p_max_w: f64) -> f64 {
-        let t_port = t_port_k.clamp(2.0, 320.0);
         let p_cap = if p_max_w.is_finite() && p_max_w >= 0.0 {
             p_max_w
         } else {
             f64::INFINITY
         };
-        let q_now = self.bridge.flow_w(self.temp_k, t_port).min(p_cap);
-        if !dt_s.is_finite() || dt_s <= 0.0 || !t_port_k.is_finite() {
+        self.step_bounded(t_port_k, dt_s, f64::NEG_INFINITY, p_cap)
+    }
+
+    /// Advance the virtual body across `dt_s` with BOTH lower (`q_min_w`) and upper (`q_max_w`)
+    /// actuator bounds applied inside the implicit backward-Euler step so the virtual body's
+    /// enthalpy stays strictly consistent with both up-slew/envelope caps and down-slew floors.
+    pub fn step_bounded(&mut self, t_port_k: f64, dt_s: f64, q_min_w: f64, q_max_w: f64) -> f64 {
+        let t_port = t_port_k.clamp(2.0, 320.0);
+        let q_hi = if q_max_w.is_nan() {
+            f64::INFINITY
+        } else {
+            q_max_w
+        };
+        let q_lo = if q_min_w.is_nan() {
+            f64::NEG_INFINITY
+        } else {
+            q_min_w.min(q_hi)
+        };
+        let q_eval = |t: f64| -> f64 { self.bridge.flow_w(t, t_port).clamp(q_lo, q_hi) };
+        let q_now = q_eval(self.temp_k);
+        if !dt_s.is_finite()
+            || dt_s <= 0.0
+            || !t_port_k.is_finite()
+            || (q_lo == 0.0 && q_hi == 0.0 && self.body_heat_w == 0.0)
+        {
             return q_now;
         }
         let min_c = sanitize_min_heat_capacity(self.min_heat_capacity_j_per_k);
         let h_max = effective_enthalpy_j(self.material, self.mass_kg, min_c, 320.0);
         let h_old = self.enthalpy_j;
-        let q_eval = |t: f64| -> f64 { self.bridge.flow_w(t, t_port).min(p_cap) };
         // Residual f(T) = H_eff(T) - H_old - dt * (body_heat - q(T)) is strictly increasing in T
-        // because H_eff(T) is strictly increasing and q(T, T_port) is non-decreasing in T.
+        // because H_eff(T) is strictly increasing and clamped q(T, T_port) is non-decreasing in T.
         let resid = |t: f64| -> f64 {
             let h_t = effective_enthalpy_j(self.material, self.mass_kg, min_c, t);
             h_t - h_old - dt_s * (self.body_heat_w - q_eval(t))
@@ -446,8 +467,14 @@ pub fn max_2604b_branch_power_w(resistance_ohm: f64, k_v: f64, k_i: f64) -> f64 
     p1.max(p2)
 }
 
+/// Minimum per-branch power (W) required to actively drive BOTH Keithley A/B branches.
+/// If either branch would fall at or below this threshold, both branches map jointly to `(0.0, 0.0)`
+/// (explicit `Stop`) so one branch is never silently skipped while still holding a prior setpoint.
+pub const MIN_BRANCH_DRIVE_W: f64 = 1e-6;
+
 /// Split total requested heater power across Branch A (e.g. 2x22=44 Ohm) and Branch B (1x22=22 Ohm)
 /// at equal cartridge current `I_A = I_B`, clamped strictly inside Keithley 2604B DC envelope.
+/// Enforces joint A/B semantics: returns `(0.0, 0.0)` whenever either branch is `<= MIN_BRANCH_DRIVE_W`.
 pub fn allocate_ab_equal_current(
     p_total_req_w: f64,
     r_a_ohm: f64,
@@ -471,7 +498,12 @@ pub fn allocate_ab_equal_current(
     // Equal-current max total power limited by whichever branch hits its DC envelope first
     let p_max_eq = (p_a_max / frac_a).min(p_b_max / frac_b);
     let p_clamped = p_total_req_w.min(p_max_eq).max(0.0);
-    (p_clamped * frac_a, p_clamped * frac_b)
+    let p_a = p_clamped * frac_a;
+    let p_b = p_clamped * frac_b;
+    if p_a <= MIN_BRANCH_DRIVE_W || p_b <= MIN_BRANCH_DRIVE_W {
+        return (0.0, 0.0);
+    }
+    (p_a, p_b)
 }
 
 #[cfg(test)]
@@ -720,5 +752,52 @@ mod tests {
             floored_cu.temperature_k(),
             q_floor
         );
+    }
+
+    #[test]
+    fn allocate_ab_enforces_joint_minimum_branch_threshold_for_tiny_power() {
+        // P1-1a regression: 2.4 uW across 44/22 Ohm yields A=1.6 uW (> 1 uW), B=0.8 uW (<= 1 uW).
+        // Must collapse jointly to (0.0, 0.0) so branch B is NEVER silently omitted.
+        assert_eq!(
+            allocate_ab_equal_current(2.4e-6, 44.0, 22.0, 0.9, 0.9),
+            (0.0, 0.0)
+        );
+        // Exact boundary where branch B == 1.0 uW also collapses jointly to (0.0, 0.0)
+        assert_eq!(
+            allocate_ab_equal_current(3.0e-6, 44.0, 22.0, 0.9, 0.9),
+            (0.0, 0.0)
+        );
+        // Slightly above threshold (3.3 uW -> A=2.2 uW, B=1.1 uW): both branches driven at equal current
+        let (pa, pb) = allocate_ab_equal_current(3.3e-6, 44.0, 22.0, 0.9, 0.9);
+        assert!(pa > MIN_BRANCH_DRIVE_W && pb > MIN_BRANCH_DRIVE_W);
+        assert!((pa + pb - 3.3e-6).abs() < 1e-12);
+        assert!((pa / 44.0 - pb / 22.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn virtual_body_step_bounded_enforces_lower_slew_bound_and_conserves_energy() {
+        let mut vb = VirtualBody::new(
+            MaterialKind::CopperOfhc,
+            1.5,
+            0.0,
+            BridgeModel::Constant {
+                conductance_w_per_k: 2.0,
+            },
+            20.0,
+        );
+        let h0 = vb.enthalpy_j();
+        // Forced lower bound 9.9 W at T_body == T_port == 20 K removes exactly 9.9 J over 1 s
+        let q = vb.step_bounded(20.0, 1.0, 9.9, 10.5);
+        let dh = h0 - vb.enthalpy_j();
+        assert!((q - 9.9).abs() < 1e-9, "q={q}");
+        assert!((dh - 9.9).abs() < 1e-6, "dh={dh}");
+        assert!(vb.temperature_k() < 20.0);
+
+        // Reverse thermal gradient (T_body < T_port) with unipolar heater lower bound 0.0 W:
+        // body does not gain phantom energy that a heater cannot absorb from the port.
+        let h1 = vb.enthalpy_j();
+        let q_rev = vb.step_bounded(25.0, 1.0, 0.0, 22.0);
+        assert!(q_rev.abs() < 1e-9, "q_rev={q_rev}");
+        assert!((vb.enthalpy_j() - h1).abs() < 1e-9);
     }
 }

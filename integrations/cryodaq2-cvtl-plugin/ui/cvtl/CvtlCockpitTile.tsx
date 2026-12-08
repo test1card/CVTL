@@ -170,16 +170,17 @@ export function CvtlCockpitTile(_props: TileProps) {
         'keithley-1',
         'оператор: прямой аппаратный стоп Keithley из КВТН',
       );
-      await send(
+      const cfgRes = await send(
         { op: 'configure', key: 'run', value: { command: 'stop' } },
         'cvtl',
         'оператор: фиксация останова КВТН',
       );
-      const anyFailed = outcomeIsFailure(takeRes) || outcomeIsFailure(stopRes);
-      // AGENTS.md: transport/command success is NOT physical OFF — reserve OFF confirmation for
-      // fresh A/B readback on the Keithley source card.
+      const anyFailed =
+        outcomeIsFailure(takeRes) || outcomeIsFailure(stopRes) || outcomeIsFailure(cfgRes);
+      // CVTL plugin only dispatches Stop and does NOT confirm physical OFF:
+      // verifying physical Keithley OFF is the operator's responsibility (front panel / Keithley tile).
       setStatusMsg(
-        `команда стоп: ${outcomeText(stopRes)} · перехват: ${outcomeText(takeRes)} (OFF проверяйте по телеметрии A/B)`,
+        `стоп отправлен: ${outcomeText(stopRes)} · перехват: ${outcomeText(takeRes)} · конфиг: ${outcomeText(cfgRes)} · физический OFF на Keithley проверяет оператор (передняя панель / плитка Keithley)`,
       );
       setStatusFault(anyFailed);
       await refreshSnapshot();
