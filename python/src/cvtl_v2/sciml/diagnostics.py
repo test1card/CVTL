@@ -448,7 +448,9 @@ def assess_inference_suitability(
     ident_reasons: list[str] = []
     metro_reasons: list[str] = []
 
-    if map_res is not None:
+    if map_res is None:
+        comp_reasons.append("missing_map_result")
+    else:
         if not bool(getattr(map_res, "converged", False)):
             comp_reasons.append("map_not_converged")
         min_eig = float(getattr(map_res, "min_hessian_eig", float("nan")))
@@ -466,7 +468,6 @@ def assess_inference_suitability(
         max_rhat = float(nuts_res.get("max_rhat", float("nan")))
         min_ess_b = float(nuts_res.get("min_ess_bulk", float("nan")))
         min_ess_t = float(nuts_res.get("min_ess_tail", float("nan")))
-        n_div = int(nuts_res.get("n_divergences", 0))
         bad_coords = list(nuts_res.get("diagnostic_invalid_coords", ()))
         if bad_coords:
             comp_reasons.append(f"nuts_invalid_diagnostic_coords:{bad_coords}")
@@ -476,13 +477,19 @@ def assess_inference_suitability(
             comp_reasons.append(f"nuts_ess_bulk_below_limit:{min_ess_b:.1f}")
         if not math.isfinite(min_ess_t) or min_ess_t < ess_min_limit:
             comp_reasons.append(f"nuts_ess_tail_below_limit:{min_ess_t:.1f}")
-        if n_div > 0:
-            comp_reasons.append(f"nuts_divergences:{n_div}")
+        if "divergences" not in nuts_res:
+            comp_reasons.append("nuts_missing_divergences_field")
+        else:
+            n_div = int(nuts_res["divergences"])
+            if n_div > 0:
+                comp_reasons.append(f"nuts_divergences:{n_div}")
 
     if is_res is None and nuts_res is None:
         comp_reasons.append("no_posterior_sampler_result")
 
-    if adapter_meta is not None:
+    if adapter_meta is None:
+        ident_reasons.append("missing_adapter_metadata")
+    else:
         if not bool(adapter_meta.get("scale_identifiable", False)):
             ident_reasons.append("scale_not_identifiable")
         if int(adapter_meta.get("n_usable_obs", 0)) <= 0:
@@ -494,7 +501,9 @@ def assess_inference_suitability(
         if bool(adapter_meta.get("t1_fallback_to_t2", False)):
             metro_reasons.append("t1_temperature_fallback_to_t2")
 
-    if ppc_res is not None:
+    if ppc_res is None:
+        metro_reasons.append("missing_ppc_diagnostics")
+    else:
         ppc_p = float(ppc_res.get("ppc_rmse_p_value", float("nan")))
         if not math.isfinite(ppc_p):
             metro_reasons.append("ppc_rmse_p_value_nonfinite")
