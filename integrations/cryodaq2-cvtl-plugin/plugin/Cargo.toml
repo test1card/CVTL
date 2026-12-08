@@ -1,0 +1,21 @@
+[package]
+name = "cryodaq-cvtl-virtual-load"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cryodaq-cvtl-virtual-load"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+cryodaq-contract.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+yaml_serde.workspace = true
+
+[dev-dependencies]
+cryodaq-conformance = { path = "../../crates/cryodaq-conformance" }
+cryodaq-core = { path = "../../crates/cryodaq-core" }

@@ -1,0 +1,39 @@
+# Isolated simulation patch for testing the CVTL Virtual Thermal Load (КВТН) plugin
+# and `/cvtl` cockpit tab without physical Keithley 2604B or LakeShore 218 hardware.
+#
+# Required matching cryodaq-core command (Unix):
+#   cryodaq-core --data-dir ./data-sim --socket ./cryodaq-sim.sock --http 127.0.0.1:7430
+#
+# Supervisor command:
+#   cryodaq-supervisor profiles/millimetron-stand.yaml --patch profiles/patch-cvtl-sim.yaml
+
+socket_path: "./cryodaq-sim.sock"
+http_addr: "127.0.0.1:7430"
+data_dir: "./data-sim"
+log_dir: "./logs-sim"
+
+plugins:
+  - id: "ls218-1"
+    disabled: true
+  - id: "ls218-2"
+    disabled: true
+  - id: "thyracont-1"
+    disabled: true
+  - id: "safety-monitor"
+    args: ["--http-url", "http://127.0.0.1:7430", "--interval-ms", "1000"]
+  - insert:
+      - id: "sim-bench-1"
+        command: "./target/debug/driver-sim"
+        args: ["--interval-ms", "500"]
+        enabled: true
+        restart_backoff_ms: 500
+      - id: "cvtl-1"
+        command: "./target/debug/cryodaq-cvtl-virtual-load"
+        args:
+          - "--http-url"
+          - "http://127.0.0.1:7430"
+          - "--interval-ms"
+          - "500"
+        enabled: true
+        restart_backoff_ms: 1000
+        requires: ["sim-bench-1"]

@@ -1,0 +1,215 @@
+/* CVTL Virtual Thermal Load (КВТН) cockpit tile (DESIGN_SYSTEM.md v5.0.0). */
+
+.cvtl-body {
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  height: 100%;
+  overflow: auto;
+}
+
+.cvtl-action-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-sunken);
+}
+
+.cvtl-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  border: 1px solid var(--border);
+  color: var(--fg-muted);
+}
+
+.cvtl-pill.tone-ok {
+  color: var(--status-ok);
+  border-color: var(--status-ok);
+}
+
+.cvtl-pill.tone-caution {
+  color: var(--status-caution);
+  border-color: var(--status-caution);
+}
+
+.cvtl-pill.tone-fault {
+  color: var(--status-fault);
+  border-color: var(--status-fault);
+}
+
+.cvtl-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cvtl-btn {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cvtl-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.cvtl-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.cvtl-btn.danger {
+  border-color: var(--status-fault);
+  color: var(--status-fault);
+}
+
+.cvtl-outcome {
+  font: 500 11px/16px 'Fira Code', monospace;
+  color: var(--fg-muted);
+}
+
+.cvtl-outcome.is-fault {
+  color: var(--status-fault);
+}
+
+.cvtl-chart-wrap {
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--surface-sunken);
+  padding: 8px 10px;
+}
+
+.cvtl-chart-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.cvtl-chart-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.cvtl-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 10px;
+  color: var(--fg-muted);
+}
+
+.cvtl-svg {
+  width: 100%;
+  height: 180px;
+  display: block;
+}
+
+.cvtl-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--surface-sunken);
+}
+
+.cvtl-m {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.cvtl-m .k {
+  font-size: 10px;
+  color: var(--fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cvtl-m .v {
+  font: 500 13px/19px 'Fira Code', monospace;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg);
+}
+
+.cvtl-m.is-caution .v {
+  color: var(--status-caution);
+}
+
+.cvtl-m.is-fault .v {
+  color: var(--status-fault);
+}
+
+.cvtl-config {
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding: 6px 10px;
+  background: var(--surface-sunken);
+}
+
+.cvtl-config summary {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg);
+  cursor: pointer;
+}
+
+.cvtl-form {
+  margin-top: 8px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.cvtl-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 10px;
+  color: var(--fg-muted);
+}
+
+.cvtl-field input,
+.cvtl-field select {
+  height: 25px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--fg);
+  font: 500 11px 'Fira Code', monospace;
+}
+
+.cvtl-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--fg);
+  grid-column: span 3;
+}
