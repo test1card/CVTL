@@ -1,0 +1,417 @@
+/**
+ * CVTL Virtual Thermal Load (КВТН) one-button cockpit tile.
+ *
+ * Strictly non-stationary VirtualBody cooldown control (auto-triggers when
+ * cryocooler cools T2/Tf) with optional cold-end confirmation shelves (no
+ * upward reversal) for dynamic-vs-stationary response calibration.
+ */
+
+import { For, Show, createMemo, createSignal } from 'solid-js';
+import { outcomeIsFailure, outcomeText, send } from '../../api/control';
+import { formatNumeric, MISSING, unitLabel } from '../../format/numeric';
+import { latest, refreshSnapshot, rings } from '../../state/store';
+import { replay } from '../../state/ui';
+import type { TileProps } from '../types';
+import {
+  DEFAULT_CVTL_DRAFT,
+  KDE420SA_REFERENCE,
+  buildDynamicCurveFromRings,
+  readCvtlSnapshot,
+  validateAndBuildArmConfig,
+  type CvtlArmDraft,
+  type CvtlBridgeKind,
+  type CvtlMaterial,
+} from './model';
+import './cvtl.css';
+
+const CHART_W = 520;
+const CHART_H = 180;
+const PAD_L = 38;
+const PAD_R = 14;
+const PAD_T = 12;
+const PAD_B = 24;
+const X_MIN = 4;
+const X_MAX = 26;
+const Y_MIN = 0;
+const Y_MAX = 24;
+
+function sx(tK: number): number {
+  const frac = (Math.max(X_MIN, Math.min(X_MAX, tK)) - X_MIN) / (X_MAX - X_MIN);
+  return PAD_L + frac * (CHART_W - PAD_L - PAD_R);
+}
+
+function sy(pW: number): number {
+  const frac = (Math.max(Y_MIN, Math.min(Y_MAX, pW)) - Y_MIN) / (Y_MAX - Y_MIN);
+  return CHART_H - PAD_B - frac * (CHART_H - PAD_T - PAD_B);
+}
+
+function fmt(val: number | null, unit: string): string {
+  if (val === null || !Number.isFinite(val)) return MISSING;
+  return `${formatNumeric(val, unit)} ${unitLabel(unit)}`;
+}
+
+export function CvtlCockpitTile(_props: TileProps) {
+  const [draft, setDraft] = createSignal<CvtlArmDraft>(DEFAULT_CVTL_DRAFT);
+  const [busy, setBusy] = createSignal(false);
+  const [statusMsg, setStatusMsg] = createSignal('');
+  const [statusFault, setStatusFault] = createSignal(false);
+
+  const snap = createMemo(() => readCvtlSnapshot(latest()));
+  const dynCurve = createMemo(() => {
+    latest(); // subscribe to live measurement ticks
+    return buildDynamicCurveFromRings(rings);
+  });
+
+  const refPath = createMemo(() =>
+    KDE420SA_REFERENCE.map((p, i) => `${i === 0 ? 'M' : 'L'}${sx(p.t2K).toFixed(1)},${sy(p.pW).toFixed(1)}`).join(' '),
+  );
+
+  const dynPath = createMemo(() => {
+    const pts = dynCurve();
+    if (pts.length < 2) return '';
+    return pts
+      .map((p, i) => `${i === 0 ? 'M' : 'L'}${sx(p.t2K).toFixed(1)},${sy(p.qcW).toFixed(1)}`)
+      .join(' ');
+  });
+
+  const tfCheckWarning = createMemo(() => {
+    const a = snap().tfCheckAsymMk;
+    return a !== null && Math.abs(a) > 250;
+  });
+
+  const isArmedOrActive = createMemo(() => snap().state.code >= 1 && snap().state.code <= 3);
+
+  function updateField<K extends keyof CvtlArmDraft>(key: K, value: CvtlArmDraft[K]): void {
+    setDraft((prev) => ({ ...prev, [key]: value }));
+  }
+
+  async function onArm(): Promise<void> {
+    if (replay()) return;
+    const precheck = validateAndBuildArmConfig(draft(), 'pending');
+    if (!precheck.ok) {
+      setStatusMsg(precheck.error);
+      setStatusFault(true);
+      return;
+    }
+
+    setBusy(true);
+    setStatusMsg('выдача гранта…');
+    setStatusFault(false);
+    try {
+      const grantRes = await send(
+        {
+          op: 'grant',
+          delegate_id: 'cvtl-virtual-load',
+          allowed_ops: ['set_setpoint', 'stop'],
+          min_value: 0,
+          max_value: precheck.pMaxW,
+          ttl_ms: 4 * 24 * 3600 * 1000,
+        },
+        'keithley-1',
+        'оператор: однокнопочное взведение КВТН',
+      );
+      if (outcomeIsFailure(grantRes)) {
+        setStatusMsg(`grant: ${outcomeText(grantRes)}`);
+        setStatusFault(true);
+        return;
+      }
+      const payloadObj =
+        grantRes.payload && typeof grantRes.payload === 'object'
+          ? (grantRes.payload as Record<string, unknown>)
+          : undefined;
+      const nestedGrant =
+        payloadObj?.grant && typeof payloadObj.grant === 'object'
+          ? (payloadObj.grant as Record<string, unknown>)
+          : undefined;
+      const grantId =
+        typeof nestedGrant?.grant_id === 'string'
+          ? nestedGrant.grant_id
+          : typeof payloadObj?.grant_id === 'string'
+            ? payloadObj.grant_id
+            : grantRes.rid;
+
+      const built = validateAndBuildArmConfig(draft(), grantId);
+      if (!built.ok) {
+        setStatusMsg(built.error);
+        setStatusFault(true);
+        return;
+      }
+
+      const cfgRes = await send(
+        { op: 'configure', key: 'run', value: built.payload },
+        'cvtl',
+        'оператор: взведение КВТН (ожидание пуска криокулера)',
+      );
+      setStatusMsg(outcomeText(cfgRes));
+      setStatusFault(outcomeIsFailure(cfgRes));
+      await refreshSnapshot();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onStop(): Promise<void> {
+    if (replay()) return;
+    setBusy(true);
+    setStatusMsg('перехват и останов…');
+    setStatusFault(false);
+    try {
+      await send(
+        { op: 'configure', key: 'run', value: { command: 'stop' } },
+        'cvtl',
+        'оператор: останов КВТН',
+      );
+      const takeRes = await send(
+        { op: 'takeover' },
+        'authority',
+        'оператор: перехват и сброс гранта КВТН',
+      );
+      setStatusMsg(`стоп · ${outcomeText(takeRes)}`);
+      setStatusFault(outcomeIsFailure(takeRes));
+      await refreshSnapshot();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section class="card tile" aria-label="КВТН — виртуальная тепловая нагрузка">
+      <header class="card-h">
+        <h2>КВТН · Нестационарный проход и калибровка отклика</h2>
+        <span class="cap">VirtualBody · 4-wire SENSE_REMOTE · без реверса</span>
+      </header>
+      <div class="cvtl-body">
+        <div class="cvtl-action-bar">
+          <span class={`cvtl-pill tone-${snap().state.tone}`} data-testid="cvtl-state-pill">
+            {snap().state.label}
+          </span>
+          <Show when={statusMsg().length > 0}>
+            <span class={`cvtl-outcome ${statusFault() ? 'is-fault' : ''}`}>{statusMsg()}</span>
+          </Show>
+          <div class="cvtl-actions">
+            <button
+              type="button"
+              class="cvtl-btn primary"
+              data-testid="cvtl-arm-btn"
+              disabled={busy() || replay() || isArmedOrActive()}
+              onClick={() => void onArm()}
+            >
+              Взвести КВТН
+            </button>
+            <button
+              type="button"
+              class="cvtl-btn danger"
+              data-testid="cvtl-stop-btn"
+              disabled={busy() || replay()}
+              onClick={() => void onStop()}
+            >
+              Стоп / Перехват
+            </button>
+          </div>
+        </div>
+
+        <div class="cvtl-chart-wrap">
+          <div class="cvtl-chart-head">
+            <span class="cvtl-chart-title">
+              Холодопроизводительность q_c − B_об (Вт) vs T₂ (К)
+            </span>
+            <div class="cvtl-chart-legend">
+              <span>--- KDE420SA Этап I</span>
+              <span>— Нестационар КВТН</span>
+              <Show when={snap().calDeltaMw !== null}>
+                <span>Δq_отклика: {fmt(snap().calDeltaMw, 'мВт')}</span>
+              </Show>
+            </div>
+          </div>
+          <svg
+            class="cvtl-svg"
+            viewBox={`0 0 ${CHART_W} ${CHART_H}`}
+            role="img"
+            aria-label="Кривая q_c - B_об от T2"
+          >
+            <For each={[0, 6, 12, 18, 24]}>
+              {(yVal) => (
+                <g>
+                  <line
+                    x1={PAD_L}
+                    x2={CHART_W - PAD_R}
+                    y1={sy(yVal)}
+                    y2={sy(yVal)}
+                    stroke="var(--border-subtle)"
+                    stroke-width="1"
+                  />
+                  <text
+                    x={PAD_L - 6}
+                    y={sy(yVal) + 3}
+                    text-anchor="end"
+                    fill="var(--fg-muted)"
+                    font-size="9"
+                  >
+                    {yVal}
+                  </text>
+                </g>
+              )}
+            </For>
+            <For each={[5, 10, 15, 20, 25]}>
+              {(xVal) => (
+                <g>
+                  <line
+                    x1={sx(xVal)}
+                    x2={sx(xVal)}
+                    y1={PAD_T}
+                    y2={CHART_H - PAD_B}
+                    stroke="var(--border-subtle)"
+                    stroke-width="1"
+                  />
+                  <text
+                    x={sx(xVal)}
+                    y={CHART_H - 8}
+                    text-anchor="middle"
+                    fill="var(--fg-muted)"
+                    font-size="9"
+                  >
+                    {xVal} K
+                  </text>
+                </g>
+              )}
+            </For>
+
+            <path
+              d={refPath()}
+              fill="none"
+              stroke="var(--fg-muted)"
+              stroke-width="1.4"
+              stroke-dasharray="4 3"
+            />
+            <Show when={dynPath().length > 0}>
+              <path d={dynPath()} fill="none" stroke="var(--accent)" stroke-width="2" />
+            </Show>
+            <Show when={snap().t2K !== null && snap().qcMinusB60sW !== null}>
+              <circle
+                cx={sx(snap().t2K!)}
+                cy={sy(snap().qcMinusB60sW!)}
+                r="4"
+                fill="var(--status-ok)"
+                stroke="var(--surface)"
+                stroke-width="1.5"
+              />
+            </Show>
+          </svg>
+        </div>
+
+        <div class="cvtl-grid">
+          <div class="cvtl-m">
+            <span class="k">T₂ (фланец 2-й ст.)</span>
+            <span class="v">{fmt(snap().t2K, 'K')}</span>
+          </div>
+          <div class="cvtl-m">
+            <span class="k">T_body (вирт. тело)</span>
+            <span class="v">{fmt(snap().tBodyK, 'K')}</span>
+          </div>
+          <div class="cvtl-m">
+            <span class="k">dT₂/dt (60 с OLS)</span>
+            <span class="v">{fmt(snap().t2SlopeKMin, 'К/мин')}</span>
+          </div>
+          <div class="cvtl-m">
+            <span class="k">P_изм (A + B)</span>
+            <span class="v">{fmt(snap().pMeasTotalW, 'W')}</span>
+          </div>
+          <div class="cvtl-m">
+            <span class="k">q_c − B_об (60 с)</span>
+            <span class="v">{fmt(snap().qcMinusB60sW, 'W')}</span>
+          </div>
+          <div class="cvtl-m">
+            <span class="k">q_c − B_об (90 с)</span>
+            <span class="v">{fmt(snap().qcMinusB90sW, 'W')}</span>
+          </div>
+          <div class="cvtl-m">
+            <span class="k">dH_C1/dt (3 зоны)</span>
+            <span class="v">{fmt(snap().dhDt60sW, 'W')}</span>
+          </div>
+          <div class={`cvtl-m ${tfCheckWarning() ? 'is-fault' : ''}`}>
+            <span class="k">Tf_check − Tf_mid (отлож.)</span>
+            <span class="v">{fmt(snap().tfCheckAsymMk, 'мК')}</span>
+          </div>
+        </div>
+
+        <details class="cvtl-config" open>
+          <summary>Параметры виртуального тела и холодной калибровки отклика</summary>
+          <div class="cvtl-form">
+            <label class="cvtl-field">
+              Материал вирт. тела
+              <select
+                value={draft().bodyMaterial}
+                onChange={(e) => updateField('bodyMaterial', e.currentTarget.value as CvtlMaterial)}
+              >
+                <option value="copper_ofhc">Медь OFHC (NIST)</option>
+                <option value="ss304">Сталь SS304 (NIST)</option>
+                <option value="aluminum6061">Алюминий 6061</option>
+              </select>
+            </label>
+            <label class="cvtl-field">
+              Масса вирт. тела, кг
+              <input
+                type="text"
+                value={draft().bodyMassKg}
+                onInput={(e) => updateField('bodyMassKg', e.currentTarget.value)}
+              />
+            </label>
+            <label class="cvtl-field">
+              Проводимость моста G, Вт/К
+              <input
+                type="text"
+                value={draft().bridgeG}
+                onInput={(e) => updateField('bridgeG', e.currentTarget.value)}
+              />
+            </label>
+            <label class="cvtl-field">
+              Модель моста
+              <select
+                value={draft().bridgeKind}
+                onChange={(e) => updateField('bridgeKind', e.currentTarget.value as CvtlBridgeKind)}
+              >
+                <option value="constant">Постоянная G</option>
+                <option value="cryogenic_contact">Контакт G₂₀·(T/20)^1.8</option>
+              </select>
+            </label>
+            <label class="cvtl-field">
+              Предел P_max (2604B), Вт
+              <input
+                type="text"
+                value={draft().pMaxW}
+                onInput={(e) => updateField('pMaxW', e.currentTarget.value)}
+              />
+            </label>
+            <label class="cvtl-field">
+              Триггер старта: ΔT / dT/dt
+              <input
+                type="text"
+                value={draft().triggerDropK}
+                title="Минимальное падение T₂ от старта (К)"
+                onInput={(e) => updateField('triggerDropK', e.currentTarget.value)}
+              />
+            </label>
+            <label class="cvtl-check">
+              <input
+                type="checkbox"
+                checked={draft().enableColdConfirm}
+                onChange={(e) => updateField('enableColdConfirm', e.currentTarget.checked)}
+              />
+              Опциональная холодная калибровка отклика в конце (убывающие полки без реверса, Вт):
+            </label>
+            <Show when={draft().enableColdConfirm}>
+              <label class="cvtl-field" style={{ 'grid-column': 'span 3' }}>
+                Точки подтверждения (Вт, по убыванию, без реверса вверх)
+                <input
+                  type="text"
+                  value={draft().coldConfirmCsv}
+                  onInput={(e) => updateField('coldConfirmCsv', e.currentTarget.value)}
+                />
+              </label>
+            </Show>
+          </div>
+        </details>
+      </div>
+    </section>
+  );
+}

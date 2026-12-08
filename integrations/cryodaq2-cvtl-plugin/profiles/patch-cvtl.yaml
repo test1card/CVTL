@@ -1,0 +1,32 @@
+# Opt-in patch enabling CVTL Virtual Thermal Load (КВТН) one-button non-stationary run
+# with 4-wire SENSE_REMOTE on Keithley 2604B (smua + smub) and live 3-zone enthalpy balance.
+#
+# Apply on bench (dummy resistive load first during Phase B acceptance):
+#   cryodaq-supervisor profiles/millimetron-stand.yaml --patch profiles/patch-cvtl.yaml
+
+plugins:
+  - insert:
+      - id: "keithley-1"
+        command: "driver-keithley2604b"
+        args:
+          - "--tcp"
+          - "127.0.0.1:17004"
+          - "--instrument"
+          - "KEITHLEY_1"
+          - "--sense"
+          - "remote"
+          - "--interval-ms"
+          - "500"
+        enabled: true
+        restart_backoff_ms: 1000
+
+      - id: "cvtl-1"
+        command: "cryodaq-cvtl-virtual-load"
+        args:
+          - "--http-url"
+          - "http://127.0.0.1:7420"
+          - "--interval-ms"
+          - "500"
+        enabled: true
+        restart_backoff_ms: 1000
+        requires: ["keithley-1"]

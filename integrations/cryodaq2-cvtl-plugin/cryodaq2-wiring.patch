@@ -1,0 +1,339 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 6d9bcb5..0f1606e 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -20,6 +20,7 @@ members = [
+     "plugins/driver-sumitomo-f100",
+     "plugins/safety-monitor",
+     "plugins/experiment-runner",
++    "plugins/cvtl-virtual-load",
+     "plugins/_template-rust",
+ ]
+ 
+diff --git a/docs/OPERATOR_GUIDE.md b/docs/OPERATOR_GUIDE.md
+index 5144758..a0b0c11 100644
+--- a/docs/OPERATOR_GUIDE.md
++++ b/docs/OPERATOR_GUIDE.md
+@@ -36,6 +36,7 @@ cryodaq doctor --profile profiles/millimetron-stand.yaml --live
+ | **Opt-in thermal conductivity** | `cryodaq-supervisor profiles/millimetron-stand.yaml --patch profiles/patch-thermal-conductivity.yaml` | Adds `keithley-1` (`KEITHLEY_1`) and `experiment-runner` (`requires: ["keithley-1"]`). |
+ | **Opt-in optical deformation** | `cryodaq-supervisor profiles/millimetron-stand.yaml --patch profiles/patch-deformation.yaml` | Adds `etalon-multiline` (`ETALON_1`) and `asc-reference` (`ASC_1`, strictly loopback `127.0.0.1`). |
+ | **Opt-in Sumitomo F-100 compressor** | `cryodaq-supervisor profiles/millimetron-stand.yaml --patch profiles/patch-sumitomo-f100.yaml` | Adds strictly read-only `driver-sumitomo-f100` (`SUMITOMO_F100`, `He_high`/`He_low`/`He_dP`, temperatures, `H2O`, `runtime_h`, `mains_hz`, `interlock`). |
++| **Opt-in CVTL virtual thermal load (КВТН)** | `cryodaq-supervisor profiles/millimetron-stand.yaml --patch profiles/patch-cvtl.yaml` | Adds `keithley-1` in 4-wire remote-sense mode (`--sense remote`, `500 ms`) and `cryodaq-cvtl-virtual-load` (`requires: ["keithley-1"]`) for one-button non-stationary `VirtualBody` cooldown runs and optional descending cold-end response calibration. Hardware-free rehearsal: `--patch profiles/patch-cvtl-sim.yaml`. |
+ | **Combined experiment** | `cryodaq-supervisor profiles/millimetron-stand.yaml --patch profiles/patch-thermal-conductivity.yaml --patch profiles/patch-deformation.yaml` | Base monitoring + Keithley/sweep + Etalon/ASC. |
+ | **Isolated simulation** | `cryodaq-supervisor profiles/millimetron-stand.yaml --patch profiles/patch-sim.yaml` | Disables real drivers, inserts `driver-sim`, isolates endpoints to `./cryodaq-sim.sock`, `127.0.0.1:7430`, `./data-sim`, `./logs-sim`. |
+ 
+@@ -75,7 +76,7 @@ The top bar (`TopWatchBar`), left rail (`ToolRail`), and bottom status bar (`Bot
+ - **Top bar (`TopWatchBar`):** shows `Ядро` connection state (`в работе` / `подключение` / `нет связи`), active `experiment_id` and phase plus `LIVE`/`REPLAY` badge, pinned vital channels `Давление (P1)`, `Т 2-й ступени (Т12)`, `Т плиты N₂ (Т11)`, channel summary, active alarms count, and the **Перехват** (`Takeover`) button. If the current tab layout hides the `source` tile while Keithley is active, faulted, or holding an agent grant, a dedicated `Источник` status pill appears in the top bar and navigates to `/source` on click.
+ - **Bottom bar (`BottomStatusBar`):** displays core `RSS`, `WAL` disk size, open `FD` count, uptime, driver link dots, `Cordis`/`Telegram` bridge status, `LAN` token status, the layout selector (`Раскладка` + `по фазе` auto-switch on Overview + **Править** `Ctrl+Shift+L` for editing the 24x18 tile grid), and the theme switch (**Legacy Dark** / **Xcode Light**).
+ 
+-### 2.2 Six tabs (`Alt+1` through `Alt+6`)
++### 2.2 Seven tabs (`Alt+1` through `Alt+7`)
+ 
+ | Shortcut | Tab | Route | Purpose |
+ |---|---|---|---|
+@@ -85,6 +86,7 @@ The top bar (`TopWatchBar`), left rail (`ToolRail`), and bottom status bar (`Bot
+ | `Alt+4` | **Источник и защита** | `/source` | `Keithley 2604B` `smua`/`smub` channel cards, 3 limit layers, active `Grant` management, fault recovery, `Теплопроводность` (`conductivity` tile), and `Аудит источника и грантов`. |
+ | `Alt+5` | **Система** | `/instruments` | `Здоровье датчиков` (`/analytics` worst-first table), supervisor process table (`status`, `link`, `requires:` dependencies), `Sumitomo F-100`, `Откачной пост`, and `GapEvidence` table (`Boundary x Attestation x Integrity`). |
+ | `Alt+6` | **Архив и экспорт** | `/archive` | Daily WAL file summaries (`Архив WAL`), one-click opening of a day in Replay, window/channel CSV export (`Экспорт CSV` / per-day `CSV`), and `Экспорт CVTL journal v1`. |
++| `Alt+7` | **КВТН** | `/cvtl` | One-button CVTL Virtual Thermal Load cockpit (`cvtl_cockpit`): **Взвести КВТН** (issues bounded `Grant` + arms cryocooler cooldown auto-trigger on `ΔT` and `dT₂/dt`), strictly non-stationary `VirtualBody` drive, live `q_c − B_об(T₂)` curve over `KDE420SA` reference, held-out `Tf_check − Tf_mid` symmetry indicator, optional descending cold-end response calibration `Δq_отклика` (no upward reversal), `Keithley 2604B` controls, and `CVTL journal v1` export. |
+ 
+ ### 2.3 Replay mode (`Ctrl+Shift+R`)
+ 
+diff --git a/docs/OPERATOR_GUIDE.ru.md b/docs/OPERATOR_GUIDE.ru.md
+index a601572..7731664 100644
+--- a/docs/OPERATOR_GUIDE.ru.md
++++ b/docs/OPERATOR_GUIDE.ru.md
+@@ -36,6 +36,7 @@ cryodaq doctor --profile profiles/millimetron-stand.yaml --live
+ | **Теплопроводность (opt-in)** | `cryodaq-supervisor profiles/millimetron-stand.yaml --patch profiles/patch-thermal-conductivity.yaml` | Добавляет `keithley-1` (`KEITHLEY_1`) и `experiment-runner` (`requires: ["keithley-1"]`). |
+ | **Оптические деформации (opt-in)** | `cryodaq-supervisor profiles/millimetron-stand.yaml --patch profiles/patch-deformation.yaml` | Добавляет `etalon-multiline` (`ETALON_1`) и `asc-reference` (`ASC_1`, строго loopback `127.0.0.1`). |
+ | **Компрессор Sumitomo F-100 (opt-in)** | `cryodaq-supervisor profiles/millimetron-stand.yaml --patch profiles/patch-sumitomo-f100.yaml` | Добавляет строго read-only `driver-sumitomo-f100` (`SUMITOMO_F100`, `He_high`/`He_low`/`He_dP`, температуры, `H2O`, `runtime_h`, `mains_hz`, `interlock`). |
++| **КВТН — виртуальная тепловая нагрузка (opt-in)** | `cryodaq-supervisor profiles/millimetron-stand.yaml --patch profiles/patch-cvtl.yaml` | Подключает `keithley-1` в 4-проводном режиме (`--sense remote`, `500 мс`) и плагин `cryodaq-cvtl-virtual-load` (`requires: ["keithley-1"]`) для однокнопочного нестационарного прохода `VirtualBody` и опциональной холодной калибровки отклика. Для прогона без железа: `--patch profiles/patch-cvtl-sim.yaml`. |
+ | **Совмещённый запуск** | `cryodaq-supervisor profiles/millimetron-stand.yaml --patch profiles/patch-thermal-conductivity.yaml --patch profiles/patch-deformation.yaml` | Базовый мониторинг + Keithley/свип + Etalon/ASC. |
+ | **Изолированная симуляция** | `cryodaq-supervisor profiles/millimetron-stand.yaml --patch profiles/patch-sim.yaml` | Отключает реальные драйверы, поднимает `driver-sim`, переводит сокет и данные в `./cryodaq-sim.sock`, `127.0.0.1:7430`, `./data-sim`, `./logs-sim`. |
+ 
+@@ -75,7 +76,7 @@ cryodaq-supervisor profiles/millimetron-stand.yaml --patch profiles/patch-sim.ya
+ - **Верхняя панель (`TopWatchBar`):** статус `Ядро` (`в работе` / `подключение` / `нет связи`), активный `experiment_id` и текущая фаза со значком `LIVE` или `REPLAY`, ключевые датчики `Давление (P1)`, `Т 2-й ступени (Т12)`, `Т плиты N₂ (Т11)`, сводка по каналам, счётчик тревог и кнопка **Перехват** (`Takeover`). Если в текущей раскладке нет плитки `source`, а Keithley включён, в аварии или под грантом агента, в шапке появляется индикатор `Источник`, по клику открывающий вкладку `/source`.
+ - **Нижняя строка (`BottomStatusBar`):** `RSS`, размер `WAL`, число открытых `FD` и аптайм ядра; индикаторы драйверов; состояние `Cordis` и `Telegram`; режим `LAN` (`токен` / `выкл`); выбор раскладки (`Раскладка`, галочка `по фазе` на Обзоре и кнопка **Править** `Ctrl+Shift+L` для сетки 24×18); переключатель тем (**Legacy Dark** / **Xcode Light**).
+ 
+-### 2.2 Шесть вкладок (`Alt+1` .. `Alt+6`)
++### 2.2 Семь вкладок (`Alt+1` .. `Alt+7`)
+ 
+ | Клавиша | Вкладка | Маршрут | Что внутри |
+ |---|---|---|---|
+@@ -85,6 +86,7 @@ cryodaq-supervisor profiles/millimetron-stand.yaml --patch profiles/patch-sim.ya
+ | `Alt+4` | **Источник и защита** | `/source` | Карточки `Keithley 2604B` (`smua`/`smub`), три слоя ограничений, гранты, сброс защёлки, плитка `Теплопроводность` и `Аудит источника и грантов`. |
+ | `Alt+5` | **Система** | `/instruments` | Таблица `Здоровье датчиков` (`/analytics`, худшие сверху), процессы супервизора (`status`, `link`, `requires`), `Sumitomo F-100`, `Откачной пост` и таблица разрывов `GapEvidence` (`Boundary × Attestation × Integrity`). |
+ | `Alt+6` | **Архив и экспорт** | `/archive` | Дневные файлы WAL (`Архив WAL`), открытие дня в `Replay`, выгрузка выбранного окна/канала в CSV (`Экспорт CSV` / кнопка `CSV` по дню) и выгрузка `CVTL journal v1`. |
++| `Alt+7` | **КВТН** | `/cvtl` | Однокнопочный пульт виртуальной тепловой нагрузки (`cvtl_cockpit`): **Взвести КВТН** (выдача гранта + ожидание пуска криокулера по `ΔT` и `dT₂/dt`), строго нестационарный проход `VirtualBody`, онлайн-кривая `q_c − B_об(T₂)` поверх эталона `KDE420SA`, контрольный индикатор `Tf_check − Tf_mid`, опциональная нисходящая холодная калибровка отклика `Δq_отклика` (без реверса вверх), `Keithley 2604B` и выгрузка `CVTL journal v1`. |
+ 
+ ### 2.3 Режим Replay (`Ctrl+Shift+R`)
+ 
+diff --git a/ui/src/dev/mock-core.ts b/ui/src/dev/mock-core.ts
+index 159170d..826f486 100644
+--- a/ui/src/dev/mock-core.ts
++++ b/ui/src/dev/mock-core.ts
+@@ -21,7 +21,7 @@ import type {
+ } from '../contract/types';
+ 
+ type Scenario = 'norm' | 'lost' | 'fault' | 'cells';
+-type ChannelKind = 'temp' | 'pressure' | 'length' | 'vacuum' | 'compressor' | 'source';
++type ChannelKind = 'temp' | 'pressure' | 'length' | 'vacuum' | 'compressor' | 'source' | 'cvtl';
+ 
+ interface MockChannel {
+   key: string;
+@@ -76,6 +76,19 @@ const CHANNELS: MockChannel[] = [
+   { key: 'smua_V', alias: 'smua V', unit: 'V', kind: 'source', instrument: 'keithley2604b', producer: 'driver-keithley2604b', base: 3.536, amp: 0, period: 400, hidden: true, group: 'source' },
+   { key: 'smua_I', alias: 'smua I', unit: 'A', kind: 'source', instrument: 'keithley2604b', producer: 'driver-keithley2604b', base: 0.0353, amp: 0, period: 400, hidden: true, group: 'source' },
+   { key: 'smua_P', alias: 'smua P', unit: 'W', kind: 'source', instrument: 'keithley2604b', producer: 'driver-keithley2604b', base: 0.125, amp: 0, period: 400, hidden: true, group: 'source' },
++  { key: 'smub_P', alias: 'smub P', unit: 'W', kind: 'source', instrument: 'keithley2604b', producer: 'driver-keithley2604b', base: 0.062, amp: 0, period: 400, hidden: true, group: 'source' },
++  { key: 'cvtl_state', alias: 'КВТН · состояние', unit: 'code', kind: 'cvtl', instrument: 'CVTL_1', producer: 'cryodaq-cvtl-virtual-load', base: 0, amp: 0, period: 100, hidden: true, group: 'cvtl' },
++  { key: 'cvtl_t_body_k', alias: 'КВТН · T тела', unit: 'K', kind: 'cvtl', instrument: 'CVTL_1', producer: 'cryodaq-cvtl-virtual-load', base: 14.2, amp: 0.4, period: 200, hidden: true, group: 'cvtl' },
++  { key: 'cvtl_q_bridge_w', alias: 'КВТН · Q моста', unit: 'W', kind: 'cvtl', instrument: 'CVTL_1', producer: 'cryodaq-cvtl-virtual-load', base: 8.6, amp: 0.3, period: 200, hidden: true, group: 'cvtl' },
++  { key: 'cvtl_p_cmd_w', alias: 'КВТН · P уставка', unit: 'W', kind: 'cvtl', instrument: 'CVTL_1', producer: 'cryodaq-cvtl-virtual-load', base: 8.6, amp: 0.3, period: 200, hidden: true, group: 'cvtl' },
++  { key: 'cvtl_p_cmd_a_w', alias: 'КВТН · P_A', unit: 'W', kind: 'cvtl', instrument: 'CVTL_1', producer: 'cryodaq-cvtl-virtual-load', base: 5.73, amp: 0.2, period: 200, hidden: true, group: 'cvtl' },
++  { key: 'cvtl_p_cmd_b_w', alias: 'КВТН · P_B', unit: 'W', kind: 'cvtl', instrument: 'CVTL_1', producer: 'cryodaq-cvtl-virtual-load', base: 2.87, amp: 0.1, period: 200, hidden: true, group: 'cvtl' },
++  { key: 'cvtl_dh_dt_60s_w', alias: 'КВТН · dH/dt', unit: 'W', kind: 'cvtl', instrument: 'CVTL_1', producer: 'cryodaq-cvtl-virtual-load', base: -0.42, amp: 0.05, period: 200, hidden: true, group: 'cvtl' },
++  { key: 'cvtl_qc_minus_b_60s_w', alias: 'КВТН · q_c - B (60с)', unit: 'W', kind: 'cvtl', instrument: 'CVTL_1', producer: 'cryodaq-cvtl-virtual-load', base: 9.02, amp: 0.35, period: 200, hidden: true, group: 'cvtl' },
++  { key: 'cvtl_qc_minus_b_90s_w', alias: 'КВТН · q_c - B (90с)', unit: 'W', kind: 'cvtl', instrument: 'CVTL_1', producer: 'cryodaq-cvtl-virtual-load', base: 8.98, amp: 0.3, period: 200, hidden: true, group: 'cvtl' },
++  { key: 'cvtl_t2_slope_k_min', alias: 'КВТН · dT2/dt', unit: 'K/min', kind: 'cvtl', instrument: 'CVTL_1', producer: 'cryodaq-cvtl-virtual-load', base: -0.18, amp: 0.02, period: 200, hidden: true, group: 'cvtl' },
++  { key: 'cvtl_tf_check_asym_mk', alias: 'КВТН · Tf_check асимм.', unit: 'mK', kind: 'cvtl', instrument: 'CVTL_1', producer: 'cryodaq-cvtl-virtual-load', base: 42.0, amp: 5.0, period: 200, hidden: true, group: 'cvtl' },
++  { key: 'cvtl_cal_delta_mw', alias: 'КВТН · Δq отклика', unit: 'mW', kind: 'cvtl', instrument: 'CVTL_1', producer: 'cryodaq-cvtl-virtual-load', base: -18.5, amp: 2.0, period: 200, hidden: true, group: 'cvtl' },
+ ];
+ 
+ const scenarioFromUrl = (): Scenario => {
+@@ -87,6 +100,7 @@ let scenario: Scenario = scenarioFromUrl();
+ let generation = 42;
+ let auditSeq = 9000;
+ let smuaOutput = 1;
++let cvtlMockState = 0;
+ const startedAt = Date.now();
+ const phaseStartedUtcUs = (startedAt - (6 * 3600_000 + 4 * 60_000)) * 1000;
+ 
+@@ -206,6 +220,15 @@ function channelValue(channel: MockChannel, seconds: number): number {
+     if (smuaOutput === 0) return 0;
+     return channel.base * (1 + wave * channel.amp);
+   }
++  if (channel.kind === 'cvtl') {
++    if (channel.key === 'cvtl_state') return cvtlMockState;
++    if (cvtlMockState === 0) {
++      if (channel.key === 'cvtl_p_cmd_w' || channel.key === 'cvtl_p_cmd_a_w' || channel.key === 'cvtl_p_cmd_b_w' || channel.key === 'cvtl_q_bridge_w') {
++        return 0;
++      }
++    }
++    return channel.base + wave * channel.amp;
++  }
+   return channel.base + wave * channel.amp;
+ }
+ 
+@@ -274,6 +297,7 @@ function pluginStatuses(): PluginStatus[] {
+     ['driver-etalon', 'driver'],
+     ['driver-vacuum-post', 'driver'],
+     ['driver-sumitomo-f100', 'driver'],
++    ['cryodaq-cvtl-virtual-load', 'automation'],
+     ['bridge-cordis', 'bridge'],
+   ].map(([producerId, kind]) => ({
+     producer_id: producerId ?? '',
+@@ -390,6 +414,11 @@ type MockRequest = {
+   reason?: string;
+   limits?: TargetLimits;
+   grant_id?: string;
++  delegate_id?: string;
++  allowed_ops?: string[];
++  min_value?: number;
++  max_value?: number;
++  ttl_ms?: number;
+   alarm_id?: string;
+   snooze_ms?: number;
+   override_unverified?: boolean;
+@@ -421,12 +450,37 @@ function handleControl(request: MockRequest): Record<string, unknown> {
+             [request.key]: { ...(config.channels?.[request.key] ?? {}), alias },
+           };
+         }
++      } else if (request.target === 'cvtl' && request.key === 'run' && typeof value === 'object' && value !== null) {
++        const cmd = (value as { command?: unknown }).command;
++        if (cmd === 'arm') cvtlMockState = 1;
++        else if (cmd === 'stop') cvtlMockState = 0;
+       }
+       generation += 1;
+       return controlResult(request);
+     }
++    case 'grant': {
++      const gid = request.rid ?? `g-${Date.now().toString(36)}`;
++      const now = Date.now() * 1000;
++      const record: GrantRecord = {
++        grant_id: gid,
++        delegate_id: request.delegate_id ?? 'agent',
++        target: request.target ?? 'keithley-1',
++        allowed_ops: request.allowed_ops ?? ['set_setpoint', 'stop'],
++        min_value: request.min_value ?? 0,
++        max_value: request.max_value ?? 22,
++        generation: generation + 1,
++        issued_utc_us: now,
++        expires_utc_us: now + (request.ttl_ms ?? 3600_000) * 1000,
++        revoked: false,
++        reason: request.reason ?? 'mock grant',
++      };
++      generation += 1;
++      grants = [...grants, record];
++      return { ...controlResult(request, 'grant_issued'), payload: { grant: record } };
++    }
+     case 'takeover': {
+       grants = [];
++      cvtlMockState = 0;
+       generation += 1;
+       return controlResult(request);
+     }
+diff --git a/ui/src/shell/Shell.tsx b/ui/src/shell/Shell.tsx
+index 52272ab..f279fa7 100644
+--- a/ui/src/shell/Shell.tsx
++++ b/ui/src/shell/Shell.tsx
+@@ -17,7 +17,7 @@ export function Shell(props: { children?: JSX.Element }) {
+     start();
+     const onKeyDown = (event: KeyboardEvent) => {
+       // Use physical digit codes: on macOS Option+1 yields «¡», not «1».
+-      if (event.altKey && /^Digit[1-6]$/.test(event.code)) {
++      if (event.altKey && /^Digit[1-7]$/.test(event.code)) {
+         event.preventDefault();
+         const tab = TAB_IDS[Number(event.code.slice(5)) - 1];
+         if (tab) navigate(`/${tab}`);
+diff --git a/ui/src/shell/ToolRail.tsx b/ui/src/shell/ToolRail.tsx
+index e1e4707..d3843a2 100644
+--- a/ui/src/shell/ToolRail.tsx
++++ b/ui/src/shell/ToolRail.tsx
+@@ -60,6 +60,16 @@ const TAB_META: Record<TabId, { title: string; icon: () => import('solid-js').JS
+       </svg>
+     ),
+   },
++  cvtl: {
++    title: 'КВТН · виртуальная нагрузка',
++    icon: () => (
++      <svg viewBox="0 0 24 24" aria-hidden="true">
++        <path d="M12 3v18M4 12h16" />
++        <circle cx="12" cy="12" r="7" />
++        <path d="M8 15l3-4 2 2 3-5" />
++      </svg>
++    ),
++  },
+ };
+ 
+ export function ToolRail() {
+diff --git a/ui/src/state/ui.ts b/ui/src/state/ui.ts
+index 40efda4..b6f1d24 100644
+--- a/ui/src/state/ui.ts
++++ b/ui/src/state/ui.ts
+@@ -3,7 +3,14 @@
+ import { createSignal } from 'solid-js';
+ 
+ export type GridMode = 'cards' | 'rows';
+-export type TabId = 'overview' | 'charts' | 'experiment' | 'source' | 'instruments' | 'archive';
++export type TabId =
++  | 'overview'
++  | 'charts'
++  | 'experiment'
++  | 'source'
++  | 'instruments'
++  | 'archive'
++  | 'cvtl';
+ 
+ export const TAB_IDS: readonly TabId[] = [
+   'overview',
+@@ -12,6 +19,7 @@ export const TAB_IDS: readonly TabId[] = [
+   'source',
+   'instruments',
+   'archive',
++  'cvtl',
+ ];
+ 
+ function initialGridMode(): GridMode {
+diff --git a/ui/src/tiles/layouts.ts b/ui/src/tiles/layouts.ts
+index 4ae2d00..b8f35b4 100644
+--- a/ui/src/tiles/layouts.ts
++++ b/ui/src/tiles/layouts.ts
+@@ -143,6 +143,11 @@ export const FACTORY_LAYOUTS: Readonly<Record<string, readonly TileInstance[]>>
+     tile('gaps_table', 12, 9, 12, 9),
+   ],
+   Архив: [tile('archive_days', 0, 0, 12, 18), tile('cvtl_export', 12, 0, 12, 18)],
++  КВТН: [
++    tile('cvtl_cockpit', 0, 0, 15, 18),
++    tile('source', 15, 0, 9, 10),
++    tile('cvtl_export', 15, 10, 9, 8),
++  ],
+ };
+ 
+ export const TAB_LAYOUTS: Readonly<Record<TabId, string>> = {
+@@ -152,6 +157,7 @@ export const TAB_LAYOUTS: Readonly<Record<TabId, string>> = {
+   source: 'Источник',
+   instruments: 'Приборы',
+   archive: 'Архив',
++  cvtl: 'КВТН',
+ };
+ 
+ export function factoryLayoutNames(): string[] {
+diff --git a/ui/src/tiles/registry.tsx b/ui/src/tiles/registry.tsx
+index f3b9476..dbfce4a 100644
+--- a/ui/src/tiles/registry.tsx
++++ b/ui/src/tiles/registry.tsx
+@@ -21,6 +21,7 @@ import { SourceTile } from '../panels/source/SourceTile';
+ import { ChannelsTile } from './cells/ChannelsTile';
+ import { CompressorTile } from './compressor/CompressorTile';
+ import { ConductivityTile } from './conductivity/ConductivityTile';
++import { CvtlCockpitTile } from './cvtl/CvtlCockpitTile';
+ import { SensorHealthTile } from './health/SensorHealthTile';
+ import { MultiFieldSettings, MultiFieldTile } from './multifield/MultiFieldTile';
+ import { MultiLineTile } from './multiline/MultiLineTile';
+@@ -250,6 +251,16 @@ const DEFINITIONS: TileDefinition[] = [
+     single: true,
+     Component: CvtlExportTile,
+   },
++  {
++    kind: 'cvtl_cockpit',
++    title: 'КВТН · Виртуальная нагрузка',
++    desc: 'Однокнопочное взведение VirtualBody, живой 3-зонный баланс q_c − B_об и калибровка отклика.',
++    min: [10, 10],
++    def: [15, 18],
++    single: true,
++    plugin: 'cvtl-virtual-load',
++    Component: CvtlCockpitTile,
++  },
+ ];
+ 
+ const registry = new Map<string, TileDefinition>();
+diff --git a/ui/tests/layouts.test.ts b/ui/tests/layouts.test.ts
+index 562eba3..24ed5cf 100644
+--- a/ui/tests/layouts.test.ts
++++ b/ui/tests/layouts.test.ts
+@@ -52,28 +52,32 @@ describe('24×18 factory layouts', () => {
+     expect(layoutForTab('overview', 'unknown')).toBe('Измерения · теплопроводность');
+     expect(layoutForTab('charts', 'measurement')).toBe('Графики');
+     expect(layoutForTab('archive', 'measurement')).toBe('Архив');
++    expect(layoutForTab('cvtl', 'measurement')).toBe('КВТН');
+   });
+ 
+-  it('contains phase, cells, conductivity, stand_summary, and sensor_health with the documented sizes', () => {
++  it('contains phase, cells, conductivity, stand_summary, sensor_health, and cvtl_cockpit with the documented sizes', () => {
+     const phase = getTileDefinition('phase');
+     const cells = getTileDefinition('cells');
+     const conductivity = getTileDefinition('conductivity');
+     const agentInsights = getTileDefinition('agent_insights');
+     const standSummary = getTileDefinition('stand_summary');
+     const sensorHealth = getTileDefinition('sensor_health');
++    const cvtlCockpit = getTileDefinition('cvtl_cockpit');
+     expect(phase).toMatchObject({ min: [12, 1], def: [17, 1], single: true });
+     expect(cells).toMatchObject({ min: [6, 4], def: [17, 7], single: true });
+     expect(conductivity).toMatchObject({ min: [5, 5], def: [7, 8], single: true });
+     expect(agentInsights).toMatchObject({ min: [6, 5], def: [14, 7], single: true });
+     expect(standSummary).toMatchObject({ min: [6, 5], def: [7, 7], single: true });
+     expect(sensorHealth).toMatchObject({ min: [6, 5], def: [12, 10], single: true });
++    expect(cvtlCockpit).toMatchObject({ min: [10, 10], def: [15, 18], single: true });
+     expect(phase?.Component).toBeTypeOf('function');
+     expect(cells?.Component).toBeTypeOf('function');
+     expect(conductivity?.Component).toBeTypeOf('function');
+     expect(agentInsights?.Component).toBeTypeOf('function');
+     expect(standSummary?.Component).toBeTypeOf('function');
+     expect(sensorHealth?.Component).toBeTypeOf('function');
+-    expect(listTileDefinitions().length).toBe(23);
++    expect(cvtlCockpit?.Component).toBeTypeOf('function');
++    expect(listTileDefinitions().length).toBe(24);
+   });
+ 
+   it('clamps broken tiles instead of letting them escape the screen', () => {

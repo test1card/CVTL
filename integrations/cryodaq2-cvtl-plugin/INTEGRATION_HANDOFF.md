@@ -1,0 +1,48 @@
+# Интеграционный пакет: плагин КВТН (`cryodaq-cvtl-virtual-load`) и вкладка `/cvtl` для CryoDAQ v2
+
+Этот каталог в репозитории `CVTL` хранит самодостаточный, уже проверенный в сборке и live-E2E комплект плагина виртуальной тепловой нагрузки (КВТН) для бесшовной интеграции в репозиторий **`cryodaq2`** (без каких-либо изменений в `cryodaq-core`, `cryodaq-supervisor` или драйверах).
+
+## 1. Назначение и физика работы
+
+- **Однокнопочный нестационарный режим:** оператор нажимает **«Взвести КВТН»** (выдаётся ограниченный `Grant` на `keithley-1` + `Configure(cvtl, run)` → состояние `Armed`, мощность `0 Вт`). Как только запускается криокулер и `T2` падает на `≥ ΔT` при МНК-скорости `dT2/dt ≤ -порог`, плагин сам подхватывает проход и ведёт **строго нестационарный** `VirtualBody` (без реверса вверх, чтобы не нагружать криоголову).
+- **Опциональная калибровка отклика на холодном краю:** по умолчанию `cold_confirm_points_w = []` (чистый нестационарный проход). При включении оператор задаёт нисходящие точки мощности на холодном краю (сортируются строго по убыванию, реверс вверх запрещён), а плагин вычисляет калибровочную невязку:
+  $$\Delta q_{\text{отклика}}(T_2) = q_{c,\text{дин}}(T_2) - P_{h,\text{полка}}$$
+  в которой паразитный фон $B_{\text{об}}$ в первом порядке сокращается, выделяя динамическую систематику отклика (теплоёмкость, градиент, контактное запаздывание).
+- **Изоляция контрольного датчика:** `Tf_check` (`T6` по умолчанию) никогда не участвует в расчёте 3-зонной энтальпии $H_{\text{C1}}$ и $q_c - B_{\text{об}}$ — публикуется только его асимметрия `cvtl_tf_check_asym_mk = (Tf_check - Tf_mid) · 1000`.
+- **Fail-closed защита:** при устаревшем датчике, перегреве, потере/отзыве `Grant` или защёлке `source_faults` плагин немедленно шлёт `Stop` на `keithley-1` и переходит в `Fault`.
+- **Строгая совместимость с `CVTL journal v1`:** все физические каналы плагина (`cvtl_t_body_k`, `cvtl_q_bridge_w`, `cvtl_p_cmd_w`, `cvtl_p_cmd_a_w`, `cvtl_p_cmd_b_w`, `cvtl_dh_dt_60s_w`, `cvtl_qc_minus_b_60s_w`, `cvtl_qc_minus_b_90s_w`) используют строгие SI-единицы (`K`, `W`), а диагностические (`cvtl_state` → `code`, `cvtl_t2_slope_k_min` → `K/min`, `cvtl_tf_check_asym_mk` → `mK`, `cvtl_cal_delta_mw` → `mW`) не входят в `ALLOWED_UNITS` экспортёра `cryodaq-core`, поэтому live-телеметрия пишет все 12 каналов в WAL/`/latest`/`/events`, а `GET /export/journal-v1` без правок проходит `cvtl_v2.contracts.validate_journal()`.
+
+## 2. Состав пакета
+
+| Путь в `CVTL/integrations/cryodaq2-cvtl-plugin/` | Куда скопировать в `cryodaq2/` | Назначение |
+|---|---|---|
+| `plugin/Cargo.toml`, `plugin/README.md`, `plugin/src/*.rs` | `plugins/cvtl-virtual-load/` | Rust-плагин `cryodaq-cvtl-virtual-load` (`O(1)` память, NIST `c_p(T)`, Гаусс–Лежандр `H(T)`, RK2 `VirtualBody`, Keithley 2604B A/B равный ток, 5 unit-тестов) |
+| `profiles/patch-cvtl.yaml` | `profiles/patch-cvtl.yaml` | Opt-in рабочий патч (`keithley-1 --sense remote --interval-ms 500` + `cvtl-1`) |
+| `profiles/patch-cvtl-sim.yaml` | `profiles/patch-cvtl-sim.yaml` | Безопасный изолированный sim-патч (`driver-sim` + `cvtl-1` на `./cryodaq-sim.sock`, `127.0.0.1:7430`) |
+| `ui/cvtl/*` | `ui/src/tiles/cvtl/` | Вкладка/плитка `CvtlCockpitTile.tsx`, чистая модель `model.ts`, стили `cvtl.css` (токены Titanium Graphite v5.0.0) |
+| `ui/tests/cvtl-cockpit.test.ts` | `ui/tests/cvtl-cockpit.test.ts` | Unit-тесты модели (4 теста, включая bare-ключи `/latest` и сортировку без реверса) |
+| `cryodaq2-wiring.patch` | применить в корне `cryodaq2` | Минимальная врезка в `Cargo.toml`, `Shell.tsx`, `ToolRail.tsx`, `state/ui.ts`, `tiles/{registry.tsx,layouts.ts}`, `dev/mock-core.ts`, `tests/layouts.test.ts`, `docs/OPERATOR_GUIDE*.md` |
+
+## 3. Контракт каналов и управления (`cryodaq-core`)
+
+- **Входы из `/latest` (bare-имена с fallback на `INSTRUMENT/channel`):** `T2`, `T1`, `T3` (`Tf_hot`), `T4` (`Tf_mid`), `T5` (`Tf_tail`), `T6` (`Tf_check`, только диагностика), `smua_P`, `smub_P`.
+- **Выходные команды в `POST /control`:**
+  - от оператора (из UI): `op: "grant"` на `target: "keithley-1"` (`delegate_id: "cvtl-virtual-load"`, `allowed_ops: ["set_setpoint", "stop"]`) → берётся `payload.grant.grant_id`; затем `op: "configure"`, `target: "cvtl"`, `key: "run"`, `value: { command: "arm", grant_id, ... }`.
+  - от плагина: `Actor::Agent { id: "cvtl-virtual-load", grant_id }` → `SetSetpoint { channel: "smua" | "smub", value, unit: "W" }` и `Stop { reason }` на `target: "keithley-1"`.
+- **Выходная телеметрия (ingress `CVTL_1`, `sequence >= 1`):** 12 каналов `cvtl_state`, `cvtl_t_body_k`, `cvtl_q_bridge_w`, `cvtl_p_cmd_w`, `cvtl_p_cmd_a_w`, `cvtl_p_cmd_b_w`, `cvtl_dh_dt_60s_w`, `cvtl_qc_minus_b_60s_w`, `cvtl_qc_minus_b_90s_w`, `cvtl_t2_slope_k_min`, `cvtl_tf_check_asym_mk`, `cvtl_cal_delta_mw`.
+
+## 4. Чеклист интеграции для агента `cryodaq2`
+
+1. Скопировать каталоги по таблице выше (`plugins/cvtl-virtual-load/`, `profiles/patch-cvtl*.yaml`, `ui/src/tiles/cvtl/`, `ui/tests/cvtl-cockpit.test.ts`).
+2. Проверить и применить `cryodaq2-wiring.patch` (`git apply --check cryodaq2-wiring.patch`, при конфликтах на свежем `main` — перенести эквивалентные правки вручную в те же 10 файлов).
+3. Прогнать все гейты `cryodaq2`:
+   ```bash
+   cd ui && npm run typecheck && npm run lint && npm test && npm run build && cd ..
+   cargo fmt --all -- --check
+   cargo clippy --workspace --all-targets -- -D warnings
+   cargo test -p cryodaq-cvtl-virtual-load
+   cargo test --workspace -- --skip endurance_20k
+   cryodaq-supervisor profiles/millimetron-stand.yaml --patch profiles/patch-cvtl.yaml --dump-config >/dev/null
+   cryodaq-supervisor profiles/millimetron-stand.yaml --patch profiles/patch-cvtl-sim.yaml --dump-config >/dev/null
+   ```
+4. При желании повторить live-E2E: поднять `cryodaq-core` + `driver-sim` + `cryodaq-cvtl-virtual-load`, выполнить `grant` + `configure(cvtl, run, arm)` → проверить `cvtl_state == 1.0`, затем `stop` → `0.0`, выгрузить `GET /export/journal-v1` и прогнать `cvtl_v2.contracts.validate_journal()` из `CVTL/python`.

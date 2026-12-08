@@ -1,0 +1,97 @@
+import { describe, expect, it } from 'vitest';
+import type { Measurement } from '../src/contract/types';
+import { ChannelRings } from '../src/state/ring';
+import {
+  DEFAULT_CVTL_DRAFT,
+  buildDynamicCurveFromRings,
+  parseColdConfirmPoints,
+  readCvtlSnapshot,
+  validateAndBuildArmConfig,
+} from '../src/tiles/cvtl/model';
+
+function mkMeas(channel: string, value: number, utcUs = 10_000_000): Measurement {
+  return {
+    producer_id: 'cvtl-1',
+    epoch: 'e1',
+    sequence: 1,
+    monotonic_ns: utcUs * 1000,
+    utc_us: utcUs,
+    aperture_start_ns: utcUs * 1000,
+    aperture_end_ns: utcUs * 1000 + 1,
+    instrument_id: 'CVTL_1',
+    channel,
+    value,
+    unit: 'W',
+    quality: 'good',
+    clock_mode: 'real_utc',
+  };
+}
+
+describe('cvtl cockpit model', () => {
+  it('sorts cold confirmation points strictly descending (no upward reversal) and filters bounds', () => {
+    expect(parseColdConfirmPoints(false, '5.2, 1.5, 0', 22)).toEqual([]);
+    expect(parseColdConfirmPoints(true, '0, 5.2, 1.5, 5.2, 99, -1', 22)).toEqual([5.2, 1.5, 0]);
+  });
+
+  it('validates arm payload and rejects invalid power or mass', () => {
+    const ok = validateAndBuildArmConfig(DEFAULT_CVTL_DRAFT, 'grant-42');
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect(ok.payload.command).toBe('arm');
+      expect(ok.payload.grant_id).toBe('grant-42');
+      expect(ok.payload.cold_confirm_points_w).toEqual([]);
+    }
+
+    const bad = validateAndBuildArmConfig({ ...DEFAULT_CVTL_DRAFT, pMaxW: '80' }, 'grant-42');
+    expect(bad.ok).toBe(false);
+  });
+
+  it('reads live CVTL telemetry and pairs T2 with q_c - B_obj from rings', () => {
+    const latest: Record<string, Measurement> = {
+      'CVTL_1/cvtl_state': mkMeas('cvtl_state', 2),
+      'CVTL_1/cvtl_t_body_k': mkMeas('cvtl_t_body_k', 18.5),
+      'CVTL_1/cvtl_qc_minus_b_60s_w': mkMeas('cvtl_qc_minus_b_60s_w', 7.42),
+      'CVTL_1/cvtl_tf_check_asym_mk': mkMeas('cvtl_tf_check_asym_mk', 12.3),
+      'CVTL_1/cvtl_cal_delta_mw': mkMeas('cvtl_cal_delta_mw', -18.5),
+      'LS218_1/T2': mkMeas('T2', 11.2),
+      'KEITHLEY_1/smua_P': mkMeas('smua_P', 4.0),
+      'KEITHLEY_1/smub_P': mkMeas('smub_P', 2.0),
+    };
+    const snap = readCvtlSnapshot(latest);
+    expect(snap.state.code).toBe(2);
+    expect(snap.pMeasTotalW).toBeCloseTo(6.0, 6);
+    expect(snap.calDeltaMw).toBeCloseTo(-18.5, 6);
+
+    const rings = new ChannelRings();
+    rings.push('LS218_1/T2', 10_000_000, 20.0);
+    rings.push('LS218_1/T2', 20_000_000, 11.2);
+    rings.push('CVTL_1/cvtl_qc_minus_b_60s_w', 10_500_000, 16.0);
+    rings.push('CVTL_1/cvtl_qc_minus_b_60s_w', 20_500_000, 5.2);
+    const curve = buildDynamicCurveFromRings(rings);
+    expect(curve).toEqual([
+      { t2K: 20.0, qcW: 16.0 },
+      { t2K: 11.2, qcW: 5.2 },
+    ]);
+  });
+
+  it('reads bare cryodaq-core channel keys directly', () => {
+    const latest: Record<string, Measurement> = {
+      cvtl_state: mkMeas('cvtl_state', 1),
+      cvtl_t_body_k: mkMeas('cvtl_t_body_k', 294.5),
+      cvtl_qc_minus_b_60s_w: mkMeas('cvtl_qc_minus_b_60s_w', 3.21),
+      T2: mkMeas('T2', 9.4),
+      smua_P: mkMeas('smua_P', 2.0),
+      smub_P: mkMeas('smub_P', 1.0),
+    };
+    const snap = readCvtlSnapshot(latest);
+    expect(snap.state.code).toBe(1);
+    expect(snap.tBodyK).toBeCloseTo(294.5, 6);
+    expect(snap.t2K).toBeCloseTo(9.4, 6);
+    expect(snap.pMeasTotalW).toBeCloseTo(3.0, 6);
+
+    const rings = new ChannelRings();
+    rings.push('T2', 10_000_000, 14.0);
+    rings.push('cvtl_qc_minus_b_60s_w', 10_100_000, 9.1);
+    expect(buildDynamicCurveFromRings(rings)).toEqual([{ t2K: 14.0, qcW: 9.1 }]);
+  });
+});
