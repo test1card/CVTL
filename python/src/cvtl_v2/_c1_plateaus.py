@@ -275,27 +275,36 @@ def _hf_noise_scale(trace: _Trace, a: float, b: float) -> tuple[float, float]:
         return 0.0, 0.0
     dts = np.diff(t)
     dt_med = float(np.median(dts))
-    if dt_med <= 0.0:
+    if dt_med <= 0.0 or dt_med > _HF_MAX_LAG_S + _EPS_S:
         return 0.0, 0.0
-    max_lag = max(1, min(len(y) // 10, round(_HF_MAX_LAG_S / dt_med)))
+    max_lag = min(len(y) // 10, math.floor((_HF_MAX_LAG_S + _EPS_S) / dt_med))
+    if max_lag < 1:
+        return 0.0, 0.0
     best = 0.0
     for lag in range(1, max_lag + 1):
         if len(y) < 2 * lag + 2:
             break
         t0, t1, t2 = t[:-2 * lag], t[lag:-lag], t[2 * lag:]
         y0, y1, y2 = y[:-2 * lag], y[lag:-lag], y[2 * lag:]
+        left_dt = t1 - t0
+        right_dt = t2 - t1
         span = t2 - t0
-        valid = span > 0.0
-        if not np.any(valid):
+        valid = (
+            (left_dt > 0.0)
+            & (right_dt > 0.0)
+            & (left_dt <= _HF_MAX_LAG_S + _EPS_S)
+            & (right_dt <= _HF_MAX_LAG_S + _EPS_S)
+        )
+        if int(np.count_nonzero(valid)) < 3:
             continue
-        alpha = (t1[valid] - t0[valid]) / span[valid]
+        alpha = left_dt[valid] / span[valid]
         resid = y1[valid] - ((1.0 - alpha) * y0[valid] + alpha * y2[valid])
         scale = np.sqrt(1.0 + (1.0 - alpha) ** 2 + alpha ** 2)
         z = resid / scale
         mad = float(np.median(np.abs(z))) / 0.67448975
         rms = float(np.sqrt(np.mean(z * z)))
         best = max(best, min(rms, 1.5 * mad))
-    return best, dt_med
+    return (best, dt_med) if best > 0.0 else (0.0, 0.0)
 
 
 def _local_slope_tolerance(limit: float, sigma_hf: float, dt_med: float, sub_duration_s: float) -> float:

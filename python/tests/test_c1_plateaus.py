@@ -8,6 +8,8 @@ import numpy as np
 import pytest
 
 from cvtl_v2._c1_plateaus import (
+    _hf_noise_scale,
+    _Trace,
     channel_trace,
     detect_stationary_plateaus,
     sensor_window_balance,
@@ -523,3 +525,34 @@ def test_gm_75mk_ripple_steady_shelf_accepted_and_drifting_shelf_rejected(mode):
     assert rejected[0]["status"] == "rejected"
     assert "temperature_slope_exceeds_limit:T2" in rejected[0]["rejection_reasons"]
     assert rejected[0]["t2_slope_k_min"] == pytest.approx(0.020, abs=0.005)
+
+
+def test_slow_cadence_does_not_inflate_hf_noise_allowance_and_rejects_150s_t1_oscillation():
+    """Codex PR #10 regression: 30 s cadence (>10 s HF limit) must yield sigma_hf=0 and reject 150 s T1 cosine."""
+    j, p = _fixture(600, step=30)
+    times = np.arange(0.0, 601.0, 30.0)
+    t1_cos = 30.0 + 0.1 * np.cos(2.0 * np.pi * times / 150.0)
+    _replace(j, "T1", times, t1_cos)
+
+    tr = _Trace("T1", times, t1_cos, False, np.ones(len(times), dtype=bool), np.zeros(len(times) - 1, dtype=bool), None)
+    assert _hf_noise_scale(tr, 0.0, 600.0) == (0.0, 0.0)
+
+    # Also verify timestamp-level triplet filtering: dt_med == 2 s and len >= 14 (max_lag == 1),
+    # yet every triplet spans 28 s (> 10 s) on one side so all triplets must be excluded.
+    sparse_t = np.array([
+        0.0, 2.0, 30.0, 32.0, 60.0, 62.0, 90.0, 92.0, 120.0, 122.0, 150.0, 152.0, 180.0, 182.0,
+    ])
+    sparse_y = 30.0 + 0.1 * np.cos(2.0 * np.pi * sparse_t / 150.0)
+    sparse_tr = _Trace(
+        "T1", sparse_t, sparse_y, False,
+        np.ones(len(sparse_t), dtype=bool), np.zeros(len(sparse_t) - 1, dtype=bool), None,
+    )
+    assert _hf_noise_scale(sparse_tr, 0.0, 182.0) == (0.0, 0.0)
+
+    manual, = detect_stationary_plateaus(
+        j, p, plateaus=[(0.0, 600.0)], min_duration_s=600.0, t1_slope_limit_k_min=0.02,
+    )
+    assert manual["status"] == "rejected"
+    assert "temperature_local_slope_exceeds_limit:T1" in manual["rejection_reasons"]
+    assert manual["T1_local_slope_satisfied_s"] == pytest.approx(0.0, abs=1e-6)
+    assert detect_stationary_plateaus(j, p, min_duration_s=600.0, t1_slope_limit_k_min=0.02) == []
