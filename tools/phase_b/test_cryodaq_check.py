@@ -65,6 +65,8 @@ class CryoDaqPhaseBTests(unittest.TestCase):
             self.assertAlmostEqual(report["keithley_2604b_headroom"]["combined_2604b_nominal_max_w"], 40.0)
             self.assertAlmostEqual(report["keithley_2604b_headroom"]["combined_2604b_max_w"], 32.4)
             self.assertTrue(report["keithley_2604b_headroom"]["reaches_target_peak_w"])
+            self.assertFalse(report["keithley_2604b_headroom"]["loop_resistance_measured"])
+            self.assertEqual(len(report["warnings"]), 2)
 
     def test_10_ohm_fails_real_2604b_dc_envelope_no_false_pass(self):
         """Regression: 10 Ohm per branch must FAIL 22 W target on real 6V/3A & 40V/1A DC envelope."""
@@ -283,6 +285,31 @@ class CryoDaqPhaseBTests(unittest.TestCase):
             self.assertTrue(any("только на одном проводе" in f for f in rep4["failures"]))
             self.assertTrue(any("> 3.0 В" in f for f in rep4["failures"]))
             self.assertGreater(rep4["keithley_2604b_headroom"]["branch_a_loop_ohm"], 0.0)
+            self.assertFalse(rep4["keithley_2604b_headroom"]["loop_resistance_measured"])
+
+    def test_cli_assumed_loop_resistance_is_not_reported_as_measured(self):
+        """Regression (Codex PR #5): positive --loop-resistance-ohm without Force-Sense is assumed, not measured."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _write_csv(Path(tmp) / "pb.csv", _nominal_rows())
+            rep = evaluate_cryodaq_phase_b(p, loop_resistance_ohm=0.1)
+            self.assertTrue(rep["passed"], rep["failures"])
+            self.assertEqual(rep["keithley_2604b_headroom"]["branch_a_loop_ohm_source"], "cli_assumed")
+            self.assertEqual(rep["keithley_2604b_headroom"]["branch_b_loop_ohm_source"], "cli_assumed")
+            self.assertFalse(rep["keithley_2604b_headroom"]["loop_resistance_measured"])
+            self.assertEqual(len(rep["warnings"]), 2)
+            self.assertTrue(all("предположенное сопротивление проводов" in w for w in rep["warnings"]))
+
+        # True Force-Sense measurement on both branches clears warnings and sets loop_resistance_measured=True
+        rows_meas = _nominal_rows()
+        for r in rows_meas:
+            r["a_force_voltage_v"] = str(float(r["a_voltage_v"]) + 0.5 * float(r["a_current_a"]))
+            r["b_force_voltage_v"] = str(float(r["b_voltage_v"]) + 0.5 * float(r["b_current_a"]))
+        cols = (*REQUIRED_COLUMNS, "a_force_voltage_v", "b_force_voltage_v")
+        with tempfile.TemporaryDirectory() as tmp:
+            rep_m = evaluate_cryodaq_phase_b(_write_csv(Path(tmp) / "meas.csv", rows_meas, fieldnames=cols))
+            self.assertTrue(rep_m["passed"], rep_m["failures"])
+            self.assertTrue(rep_m["keithley_2604b_headroom"]["loop_resistance_measured"])
+            self.assertEqual(rep_m["warnings"], [])
 
 
 if __name__ == "__main__":

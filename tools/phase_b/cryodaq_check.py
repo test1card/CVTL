@@ -542,6 +542,38 @@ def evaluate_cryodaq_phase_b(
                 f"номинал {combined_nom:.2f} Вт) ниже целевой пиковой мощности ({target_peak_power_w:.2f} Вт)"
             )
 
+    measured_loop_sources = {"measured_per_lead", "measured_force_sense"}
+    warnings_out: list[str] = []
+    for branch_label, src_set, r_samples in (
+        ("A", loop_sources_a, r_a_samples),
+        ("B", loop_sources_b, r_b_samples),
+    ):
+        if not r_samples:
+            continue
+        if "unmeasured_assumed_zero" in src_set:
+            warnings_out.append(
+                f"Ветвь {branch_label}: сопротивление проводов Force–Sense не измерено (принято 0 Ом); "
+                f"для подтверждения запаса 2604B заполните {branch_label.lower()}_force_voltage_v "
+                f"или {branch_label.lower()}_force_pos/neg_drop_v."
+            )
+        if "cli_assumed" in src_set:
+            warnings_out.append(
+                f"Ветвь {branch_label}: использовано предположенное сопротивление проводов "
+                f"(--loop-resistance-ohm={loop_resistance_ohm:.4g} Ом) вместо измеренного Force–Sense."
+            )
+        if "measured_partial_lead" in src_set:
+            warnings_out.append(
+                f"Ветвь {branch_label}: измерение падения на проводах Force–Sense неполное (только один провод)."
+            )
+    headroom["loop_resistance_measured"] = bool(
+        r_a_samples
+        and r_b_samples
+        and loop_sources_a
+        and loop_sources_b
+        and loop_sources_a <= measured_loop_sources
+        and loop_sources_b <= measured_loop_sources
+    )
+
     return {
         "schema_version": 1,
         "kind": "trimmed_phase_b_cryodaq",
@@ -556,6 +588,7 @@ def evaluate_cryodaq_phase_b(
         "keithley_2604b_headroom": headroom,
         "passed": not failures,
         "failures": failures,
+        "warnings": warnings_out,
         "rows": rows_out,
     }
 
