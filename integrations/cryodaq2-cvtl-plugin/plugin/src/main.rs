@@ -25,6 +25,92 @@ use std::time::{Duration, Instant};
 const PRODUCER_DEFAULT: &str = "cvtl-1";
 const INSTRUMENT_ID: &str = "CVTL_1";
 const DELEGATE_ID: &str = "cvtl-virtual-load";
+const OFF_POWER_THRESHOLD_W: f64 = 0.05;
+
+#[derive(Debug, Clone, Copy)]
+struct BranchRead {
+    power_w: Option<f64>,
+    age_s: f64,
+    utc_us: Option<i64>,
+}
+
+impl BranchRead {
+    fn from_tuple((power_w, age_s, utc_us): (Option<f64>, f64, Option<i64>)) -> Self {
+        Self {
+            power_w,
+            age_s,
+            utc_us,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingShutdown {
+    reason: String,
+    /// UTC timestamp when shutdown was initiated; fresh OFF evidence must be >= this timestamp.
+    initiated_utc_us: i64,
+    /// Monotonic time when shutdown was initiated (used to escalate missing OFF confirmation).
+    initiated_s: f64,
+    /// True once ControlOp::Stop was acknowledged (Applied/Observed) by cryodaq-core.
+    stop_dispatched: bool,
+    last_error: Option<String>,
+}
+
+impl PendingShutdown {
+    fn new(reason: String, initiated_utc_us: i64, initiated_s: f64, stop_dispatched: bool) -> Self {
+        Self {
+            reason,
+            initiated_utc_us,
+            initiated_s,
+            stop_dispatched,
+            last_error: None,
+        }
+    }
+
+    fn has_fresh_off_ab(&self, a: BranchRead, b: BranchRead, max_age_s: f64) -> bool {
+        let is_off = |r: BranchRead| {
+            r.power_w
+                .is_some_and(|p| p.is_finite() && p.abs() <= OFF_POWER_THRESHOLD_W)
+                && r.age_s <= max_age_s
+                && r.utc_us.is_some_and(|ts| ts >= self.initiated_utc_us)
+        };
+        is_off(a) && is_off(b)
+    }
+
+    fn has_post_stop_nonzero_power(&self, a: BranchRead, b: BranchRead, max_age_s: f64) -> bool {
+        let is_on = |r: BranchRead| {
+            r.power_w
+                .is_some_and(|p| p.is_finite() && p.abs() > OFF_POWER_THRESHOLD_W)
+                && r.age_s <= max_age_s
+                && r.utc_us.is_some_and(|ts| ts >= self.initiated_utc_us)
+        };
+        is_on(a) || is_on(b)
+    }
+
+    fn should_dispatch_stop(&self, now_s: f64, max_age_s: f64, post_stop_nonzero: bool) -> bool {
+        !self.stop_dispatched || post_stop_nonzero || (now_s - self.initiated_s >= max_age_s)
+    }
+}
+
+fn queue_shutdown(
+    pending: &mut Option<PendingShutdown>,
+    reason: String,
+    now_us: i64,
+    now_s: f64,
+    stop_dispatched: bool,
+) {
+    match pending {
+        Some(existing) => {
+            existing.reason = reason;
+            if !stop_dispatched {
+                existing.stop_dispatched = false;
+            }
+        }
+        None => {
+            *pending = Some(PendingShutdown::new(reason, now_us, now_s, stop_dispatched));
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct LatestResp {
@@ -263,100 +349,126 @@ fn read_channel(
     }
 }
 
-/// Dispatch control action fail-closed: checks outcome of both A and B commands.
-/// On partial or indeterminate failure, immediately issues Stop to the entire source target
-/// and returns Err(reason) so the engine latches Fault and ceases further setpoints.
-fn dispatch_action(
+fn send_control_op(
     http: &CoreClient,
     target: &str,
     grant_id: Option<&str>,
     rid_seq: &mut u64,
-    action: &CvtlAction,
+    op: ControlOp,
+    tag: &str,
 ) -> Result<(), String> {
     let Some(gid) = grant_id else {
         return Err("missing grant_id".into());
     };
-    let send_op = |op: ControlOp, tag: &str, seq: &mut u64| -> Result<(), String> {
-        *seq += 1;
-        let req = ControlRequest {
-            schema_version: SCHEMA_VERSION,
-            rid: format!("cvtl-{}-{tag}-{}", now_utc_us().abs(), *seq),
-            actor: Actor::Agent {
-                id: DELEGATE_ID.into(),
-                grant_id: gid.to_string(),
-            },
-            target: target.to_string(),
-            op,
-        };
-        match http.control(&req) {
-            Ok(res) => match res.outcome {
-                ControlOutcome::Applied | ControlOutcome::Observed => Ok(()),
-                other => Err(format!("{tag} outcome={other:?} ({})", res.code)),
-            },
-            Err(e) => Err(format!("{tag} transport error: {e}")),
-        }
+    *rid_seq += 1;
+    let req = ControlRequest {
+        schema_version: SCHEMA_VERSION,
+        rid: format!("cvtl-{}-{tag}-{}", now_utc_us().abs(), *rid_seq),
+        actor: Actor::Agent {
+            id: DELEGATE_ID.into(),
+            grant_id: gid.to_string(),
+        },
+        target: target.to_string(),
+        op,
     };
-
-    match action {
-        CvtlAction::None => Ok(()),
-        CvtlAction::DriveAb { p_a_w, p_b_w } => {
-            // Driver rejects SetSetpoint(<= 0 W): zero request always maps to explicit Stop.
-            if *p_a_w <= 1e-6 && *p_b_w <= 1e-6 {
-                return send_op(
-                    ControlOp::Stop {
-                        reason: "нулевая уставка КВТН -> явный Stop".into(),
-                    },
-                    "stop0",
-                    rid_seq,
-                );
-            }
-            let res_a = if *p_a_w > 1e-6 {
-                send_op(
-                    ControlOp::SetSetpoint {
-                        channel: "smua".into(),
-                        value: *p_a_w,
-                        unit: "W".into(),
-                    },
-                    "pa",
-                    rid_seq,
-                )
-            } else {
-                Ok(())
-            };
-            let res_b = if res_a.is_ok() && *p_b_w > 1e-6 {
-                send_op(
-                    ControlOp::SetSetpoint {
-                        channel: "smub".into(),
-                        value: *p_b_w,
-                        unit: "W".into(),
-                    },
-                    "pb",
-                    rid_seq,
-                )
-            } else {
-                Ok(())
-            };
-            if let Err(err) = res_a.and(res_b) {
-                // Fail-closed: stop BOTH branches on any partial or indeterminate A/B failure
-                let _ = send_op(
-                    ControlOp::Stop {
-                        reason: format!("частичный отказ A/B: {err}"),
-                    },
-                    "stop_fail",
-                    rid_seq,
-                );
-                return Err(err);
-            }
-            Ok(())
-        }
-        CvtlAction::Stop { reason } => send_op(
-            ControlOp::Stop {
-                reason: reason.clone(),
-            },
-            "stop",
-            rid_seq,
-        ),
+    match http.control(&req) {
+        Ok(res) => match res.outcome {
+            ControlOutcome::Applied | ControlOutcome::Observed => Ok(()),
+            other => Err(format!("{tag} outcome={other:?} ({})", res.code)),
+        },
+        Err(e) => Err(format!("{tag} transport error: {e}")),
     }
+}
+
+fn dispatch_stop(
+    http: &CoreClient,
+    target: &str,
+    grant_id: Option<&str>,
+    rid_seq: &mut u64,
+    reason: &str,
+) -> Result<(), String> {
+    send_control_op(
+        http,
+        target,
+        grant_id,
+        rid_seq,
+        ControlOp::Stop {
+            reason: reason.to_string(),
+        },
+        "stop",
+    )
+}
+
+/// Dispatch DriveAb fail-closed: checks outcome of both A and B commands.
+/// On partial or indeterminate failure, immediately attempts Stop to the entire source target
+/// and returns Err((reason, stop_fail_ok)) so the caller retains a PendingShutdown until
+/// Stop succeeds and fresh post-stop A/B OFF evidence arrives.
+fn dispatch_drive_ab(
+    http: &CoreClient,
+    target: &str,
+    grant_id: Option<&str>,
+    rid_seq: &mut u64,
+    p_a_w: f64,
+    p_b_w: f64,
+) -> Result<(), (String, bool)> {
+    // Driver rejects SetSetpoint(<= 0 W): zero request always maps to explicit Stop.
+    if p_a_w <= 1e-6 && p_b_w <= 1e-6 {
+        return match dispatch_stop(
+            http,
+            target,
+            grant_id,
+            rid_seq,
+            "нулевая уставка КВТН -> явный Stop",
+        ) {
+            Ok(()) => Ok(()),
+            Err(err) => Err((err, false)),
+        };
+    }
+    let res_a = if p_a_w > 1e-6 {
+        send_control_op(
+            http,
+            target,
+            grant_id,
+            rid_seq,
+            ControlOp::SetSetpoint {
+                channel: "smua".into(),
+                value: p_a_w,
+                unit: "W".into(),
+            },
+            "pa",
+        )
+    } else {
+        Ok(())
+    };
+    let res_b = if res_a.is_ok() && p_b_w > 1e-6 {
+        send_control_op(
+            http,
+            target,
+            grant_id,
+            rid_seq,
+            ControlOp::SetSetpoint {
+                channel: "smub".into(),
+                value: p_b_w,
+                unit: "W".into(),
+            },
+            "pb",
+        )
+    } else {
+        Ok(())
+    };
+    if let Err(err) = res_a.and(res_b) {
+        // Fail-closed: immediately attempt Stop on BOTH branches and report whether Stop succeeded.
+        let stop_fail_ok = dispatch_stop(
+            http,
+            target,
+            grant_id,
+            rid_seq,
+            &format!("частичный отказ A/B: {err}"),
+        )
+        .is_ok();
+        return Err((err, stop_fail_ok));
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -411,6 +523,7 @@ fn main() -> ExitCode {
     let mut seq: u64 = 1;
     let mut rid_seq: u64 = 0;
     let mut pending_stop_reason: Option<String> = None;
+    let mut pending_shutdown: Option<PendingShutdown> = None;
     // Track startup `/config` sync explicitly: NEVER accept an `arm` command until at least one
     // `/config` read has succeeded and its pre-existing value has been consumed (Codex P1 fix).
     let mut startup_config_synced = false;
@@ -432,14 +545,7 @@ fn main() -> ExitCode {
         let now_s = boot.elapsed().as_secs_f64();
 
         if let Some(reason) = pending_stop_reason.take() {
-            let cfg_snap = engine.config().clone();
-            let _ = dispatch_action(
-                &http,
-                &cfg_snap.target_source,
-                cfg_snap.grant_id.as_deref(),
-                &mut rid_seq,
-                &CvtlAction::Stop { reason },
-            );
+            queue_shutdown(&mut pending_shutdown, reason, now_us, now_s, false);
         }
 
         let latest = http
@@ -472,18 +578,24 @@ fn main() -> ExitCode {
                         {
                             match new_cfg.command.as_str() {
                                 "arm" => {
-                                    let (t2, _, _) =
-                                        read_channel(&latest, &new_cfg.t2_channel, now_us);
-                                    let _ = engine.arm(new_cfg, t2);
+                                    if pending_shutdown.is_some() {
+                                        engine.latch_fault(
+                                            "взведение заблокировано: предыдущий останов A/B не подтверждён",
+                                        );
+                                    } else {
+                                        let (t2, _, _) =
+                                            read_channel(&latest, &new_cfg.t2_channel, now_us);
+                                        let _ = engine.arm(new_cfg, t2);
+                                    }
                                 }
                                 "stop" => {
-                                    let act = engine.request_stop("команда оператора из UI");
-                                    let _ = dispatch_action(
-                                        &http,
-                                        &engine.config().target_source.clone(),
-                                        engine.config().grant_id.as_deref(),
-                                        &mut rid_seq,
-                                        &act,
+                                    let _ = engine.request_stop("команда оператора из UI");
+                                    queue_shutdown(
+                                        &mut pending_shutdown,
+                                        "команда оператора из UI".into(),
+                                        now_us,
+                                        now_s,
+                                        false,
                                     );
                                 }
                                 _ => {}
@@ -502,9 +614,9 @@ fn main() -> ExitCode {
         let (tf_tail_k, tf_tail_age_s, _) =
             read_channel(&latest, &cfg_snap.tf_tail_channel, now_us);
         let (tf_check_k, _, _) = read_channel(&latest, &cfg_snap.tf_check_channel, now_us);
-        let (p_meas_a_w, p_meas_a_age_s, _) =
+        let (p_meas_a_w, p_meas_a_age_s, p_meas_a_utc_us) =
             read_channel(&latest, &cfg_snap.power_a_channel, now_us);
-        let (p_meas_b_w, p_meas_b_age_s, _) =
+        let (p_meas_b_w, p_meas_b_age_s, p_meas_b_utc_us) =
             read_channel(&latest, &cfg_snap.power_b_channel, now_us);
 
         // Fail-closed: transport/parse failure reading `/alarms` counts as latched fault!
@@ -560,22 +672,94 @@ fn main() -> ExitCode {
             grant_valid,
         };
         let (action, mut tel) = engine.tick(&frame);
-        if matches!(engine.state(), CvtlState::Running | CvtlState::ColdConfirm)
-            || matches!(action, CvtlAction::Stop { .. })
-        {
-            if let Err(err) = dispatch_action(
-                &http,
-                &cfg_snap.target_source,
-                cfg_snap.grant_id.as_deref(),
-                &mut rid_seq,
-                &action,
-            ) {
-                if !matches!(action, CvtlAction::Stop { .. }) {
-                    engine.latch_fault(format!("отказ доставки уставки A/B: {err}"));
+        if let CvtlAction::Stop { ref reason } = action {
+            queue_shutdown(&mut pending_shutdown, reason.clone(), now_us, now_s, false);
+        }
+
+        if let Some(mut ps) = pending_shutdown.take() {
+            let branch_a = BranchRead::from_tuple((p_meas_a_w, p_meas_a_age_s, p_meas_a_utc_us));
+            let branch_b = BranchRead::from_tuple((p_meas_b_w, p_meas_b_age_s, p_meas_b_utc_us));
+            let fresh_off_ab = ps.has_fresh_off_ab(branch_a, branch_b, cfg_snap.max_sensor_age_s);
+            let post_stop_nonzero =
+                ps.has_post_stop_nonzero_power(branch_a, branch_b, cfg_snap.max_sensor_age_s);
+            if fresh_off_ab && (ps.stop_dispatched || !grant_valid) {
+                // Shutdown confirmed by fresh post-stop A/B OFF evidence!
+            } else {
+                if post_stop_nonzero {
+                    ps.stop_dispatched = false;
+                }
+                if ps.should_dispatch_stop(now_s, cfg_snap.max_sensor_age_s, post_stop_nonzero) {
+                    match dispatch_stop(
+                        &http,
+                        &cfg_snap.target_source,
+                        cfg_snap.grant_id.as_deref(),
+                        &mut rid_seq,
+                        &ps.reason,
+                    ) {
+                        Ok(()) => {
+                            ps.stop_dispatched = true;
+                            ps.last_error = None;
+                        }
+                        Err(err) => {
+                            ps.stop_dispatched = false;
+                            ps.last_error = Some(err);
+                        }
+                    }
+                }
+                let timed_out = now_s - ps.initiated_s >= cfg_snap.max_sensor_age_s;
+                if let Some(ref err) = ps.last_error {
+                    let msg = format!(
+                        "отказ останова Keithley ({err}); повтор на следующем такте, требуется независимое отключение"
+                    );
+                    engine.latch_fault(msg.clone());
                     tel.state = CvtlState::Fault;
                     tel.p_cmd_w = 0.0;
                     tel.p_cmd_a_w = 0.0;
                     tel.p_cmd_b_w = 0.0;
+                    tel.status_reason = msg;
+                } else if post_stop_nonzero || timed_out {
+                    let msg = if post_stop_nonzero {
+                        "мощность A/B > 0.05 Вт после Stop — повторный останов, требуется независимое отключение"
+                            .to_string()
+                    } else {
+                        format!(
+                            "нет свежего подтверждения OFF A/B за {:.0} с после Stop — требуется независимое отключение",
+                            cfg_snap.max_sensor_age_s
+                        )
+                    };
+                    ps.stop_dispatched = false;
+                    engine.latch_fault(msg.clone());
+                    tel.state = CvtlState::Fault;
+                    tel.p_cmd_w = 0.0;
+                    tel.p_cmd_a_w = 0.0;
+                    tel.p_cmd_b_w = 0.0;
+                    tel.status_reason = msg;
+                }
+                pending_shutdown = Some(ps);
+            }
+        } else if matches!(engine.state(), CvtlState::Running | CvtlState::ColdConfirm) {
+            if let CvtlAction::DriveAb { p_a_w, p_b_w } = action {
+                if let Err((err, stop_fail_ok)) = dispatch_drive_ab(
+                    &http,
+                    &cfg_snap.target_source,
+                    cfg_snap.grant_id.as_deref(),
+                    &mut rid_seq,
+                    p_a_w,
+                    p_b_w,
+                ) {
+                    let msg = format!("отказ доставки уставки A/B: {err}");
+                    engine.latch_fault(msg.clone());
+                    pending_shutdown = Some(PendingShutdown::new(
+                        format!("частичный отказ A/B: {err}"),
+                        now_us,
+                        now_s,
+                        stop_fail_ok,
+                    ));
+                    tel.state = CvtlState::Fault;
+                    tel.p_cmd_w = 0.0;
+                    tel.p_cmd_a_w = 0.0;
+                    tel.p_cmd_b_w = 0.0;
+                    tel.status_reason = msg;
                 }
             }
         }
@@ -606,5 +790,54 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_shutdown_requires_fresh_post_stop_ab_off_and_retries_failed_stop() {
+        let initiated_utc_us = 1_000_000;
+        let ps = PendingShutdown::new("safety fault".into(), initiated_utc_us, 10.0, false);
+
+        // Failed stop must retry immediately
+        assert!(ps.should_dispatch_stop(10.5, 15.0, false));
+
+        // Pre-stop 0 W samples (utc_us < initiated_utc_us) MUST NOT confirm shutdown
+        assert!(!ps.has_fresh_off_ab(
+            BranchRead::from_tuple((Some(0.0), 0.5, Some(initiated_utc_us - 1))),
+            BranchRead::from_tuple((Some(0.0), 0.5, Some(initiated_utc_us - 1))),
+            15.0,
+        ));
+
+        // Missing branch B MUST NOT confirm shutdown
+        assert!(!ps.has_fresh_off_ab(
+            BranchRead::from_tuple((Some(0.0), 0.5, Some(initiated_utc_us + 500_000))),
+            BranchRead::from_tuple((None, f64::INFINITY, None)),
+            15.0,
+        ));
+
+        // Post-stop non-zero branch triggers re-dispatch
+        let post_on = ps.has_post_stop_nonzero_power(
+            BranchRead::from_tuple((Some(0.0), 0.5, Some(initiated_utc_us + 500_000))),
+            BranchRead::from_tuple((Some(2.5), 0.5, Some(initiated_utc_us + 500_000))),
+            15.0,
+        );
+        assert!(post_on);
+        let ps_acked = PendingShutdown::new("safety fault".into(), initiated_utc_us, 10.0, true);
+        assert!(ps_acked.should_dispatch_stop(11.0, 15.0, post_on));
+
+        // Timeout without OFF confirmation also triggers re-dispatch
+        assert!(ps_acked.should_dispatch_stop(26.0, 15.0, false));
+        assert!(!ps_acked.should_dispatch_stop(12.0, 15.0, false));
+
+        // Fresh post-stop A & B <= 0.05 W resolves shutdown
+        assert!(ps_acked.has_fresh_off_ab(
+            BranchRead::from_tuple((Some(0.01), 0.5, Some(initiated_utc_us + 1_000_000))),
+            BranchRead::from_tuple((Some(0.02), 0.5, Some(initiated_utc_us + 1_000_000))),
+            15.0,
+        ));
     }
 }

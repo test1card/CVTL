@@ -86,6 +86,9 @@ pub struct CvtlRunConfig {
     pub cold_confirm_points_w: Vec<f64>,
     pub confirm_dwell_s: f64,
     pub confirm_slope_limit_k_per_min: f64,
+    /// Maximum |dH_C1/dt| (W) allowed during stationary ColdConfirm dwell so fixture enthalpy drift
+    /// never biases stationary heater power vs dynamic q_c - B_obj.
+    pub confirm_dh_dt_limit_w: f64,
 }
 
 impl Default for CvtlRunConfig {
@@ -129,6 +132,7 @@ impl Default for CvtlRunConfig {
             cold_confirm_points_w: Vec::new(),
             confirm_dwell_s: 300.0,
             confirm_slope_limit_k_per_min: 0.008,
+            confirm_dh_dt_limit_w: 0.02,
         }
     }
 }
@@ -610,19 +614,28 @@ impl CvtlEngine {
             }
             CvtlState::Running => {
                 if let (Some(tp), Some(body)) = (port_t, self.body.as_mut()) {
-                    q_bridge_w = body.step_capped(tp, dt_s, self.cfg.p_max_w);
-                    let mut p_req = q_bridge_w.max(0.0);
-                    if self.cfg.enable_fixture_compensation {
-                        if let Some((dh_dt, _, _)) = bal60 {
-                            p_req = (p_req + dh_dt - self.cfg.fixture_parasitic_w).max(0.0);
-                        }
-                    }
-                    let p_cap = p_req.min(self.cfg.p_max_w);
-                    // Apply slew-rate limits
-                    let max_up = self.p_cmd_w + self.cfg.slew_up_w_per_s * dt_s.max(0.1);
-                    let min_dn =
-                        (self.p_cmd_w - self.cfg.slew_down_w_per_s * dt_s.max(0.1)).max(0.0);
-                    let p_slewed = p_cap.clamp(min_dn, max_up);
+                    let fixture_offset_w = if self.cfg.enable_fixture_compensation {
+                        bal60.map_or(0.0, |(dh_dt, _, _)| dh_dt - self.cfg.fixture_parasitic_w)
+                    } else {
+                        0.0
+                    };
+                    let dt_slew = dt_s.max(0.1);
+                    let max_up = self.p_cmd_w + self.cfg.slew_up_w_per_s * dt_slew;
+                    let min_dn = (self.p_cmd_w - self.cfg.slew_down_w_per_s * dt_slew).max(0.0);
+                    // Apply p_max_w, slew-up limit, and physical A/B envelope BEFORE stepping VirtualBody
+                    // so the virtual body never loses energy that the actuator cannot deliver on this tick.
+                    let (max_ab_a, max_ab_b) = allocate_ab_equal_current(
+                        self.cfg.p_max_w.min(max_up),
+                        self.cfg.r_branch_a_ohm,
+                        self.cfg.r_branch_b_ohm,
+                        self.cfg.k_v,
+                        self.cfg.k_i,
+                    );
+                    let p_total_max = max_ab_a + max_ab_b;
+                    let q_bridge_cap = (p_total_max - fixture_offset_w).max(0.0);
+                    q_bridge_w = body.step_capped(tp, dt_s, q_bridge_cap);
+                    let p_req = (q_bridge_w.max(0.0) + fixture_offset_w).max(0.0);
+                    let p_slewed = p_req.clamp(min_dn.min(p_total_max), p_total_max);
                     if p_slewed <= 1e-6 {
                         self.p_cmd_w = 0.0;
                         action = CvtlAction::Stop {
@@ -722,8 +735,19 @@ impl CvtlEngine {
                         };
                     }
 
-                    let stable =
-                        t2_slope.is_some_and(|s| s.abs() <= self.cfg.confirm_slope_limit_k_per_min);
+                    // Require BOTH flat T2 AND valid near-zero fixture enthalpy derivative |dH_C1/dt|
+                    // across both 60 s and short 15 s windows (preventing sign-reversal zero-crossings!)
+                    // plus fresh measured power before counting a shelf as stationary.
+                    let bal15 = self.window_balance(15.0);
+                    let fixture_steady = bal60.is_some_and(|(dh_dt, _, _)| {
+                        dh_dt.is_finite() && dh_dt.abs() <= self.cfg.confirm_dh_dt_limit_w
+                    }) && bal15.is_some_and(|(dh_dt, _, _)| {
+                        dh_dt.is_finite() && dh_dt.abs() <= self.cfg.confirm_dh_dt_limit_w
+                    });
+                    let stable = t2_slope
+                        .is_some_and(|s| s.abs() <= self.cfg.confirm_slope_limit_k_per_min)
+                        && fixture_steady
+                        && p_meas_both.is_some();
                     if stable {
                         let since = *self.confirm_stable_since_s.get_or_insert(frame.now_s);
                         // Accept shelf ONLY from actual measured power on BOTH branches (never substitute p_cmd!).
@@ -1177,6 +1201,150 @@ mod tests {
             ..Default::default()
         });
         assert!(tel_rearm.qc_minus_b_60s_w.is_none());
+    }
+
+    #[test]
+    fn virtual_body_respects_slew_and_ab_envelope_energy_conservation() {
+        let cfg = CvtlRunConfig {
+            body_mass_kg: 1.0,
+            bridge: BridgeModel::Constant {
+                conductance_w_per_k: 5.0,
+            },
+            slew_up_w_per_s: 0.5,
+            t_engage_k: 35.0,
+            trigger_drop_k: 1.0,
+            trigger_slope_k_per_min: 0.1,
+            ..Default::default()
+        };
+        let mut eng = CvtlEngine::new(cfg.clone());
+        eng.arm(cfg, Some(30.0)).unwrap();
+        // Drive Armed -> Running around T2 = 25 K
+        let mut t_s = 0.0;
+        for step in 0..60 {
+            t_s += 1.0;
+            let t2 = 30.0 - 0.1 * (step as f64);
+            eng.tick(&SensorFrame {
+                now_s: t_s,
+                t2_k: Some(t2),
+                grant_valid: true,
+                ..Default::default()
+            });
+            if eng.state() == CvtlState::Running {
+                break;
+            }
+        }
+        assert_eq!(eng.state(), CvtlState::Running);
+        let h_before = eng.body.as_ref().unwrap().enthalpy_j();
+        // Jump T2 down by 5 K so unclamped bridge flow is ~25 W, while 1 s slew allows only 0.5 W
+        let (_, tel) = eng.tick(&SensorFrame {
+            now_s: t_s + 1.0,
+            t2_k: Some(18.0),
+            grant_valid: true,
+            ..Default::default()
+        });
+        let h_after = eng.body.as_ref().unwrap().enthalpy_j();
+        let dh_removed_j = h_before - h_after;
+        assert!(
+            (tel.p_cmd_w - 0.5).abs() < 1e-6,
+            "expected slew-limited 0.5 W, got {}",
+            tel.p_cmd_w
+        );
+        assert!(
+            (dh_removed_j - 0.5).abs() < 1e-4,
+            "virtual body must lose only delivered energy (0.5 J), not unclamped flow: lost {dh_removed_j} J"
+        );
+    }
+
+    #[test]
+    fn cold_confirm_rejects_shelf_while_fixture_enthalpy_is_drifting() {
+        let mut cfg = CvtlRunConfig {
+            body_mass_kg: 0.05,
+            bridge: BridgeModel::Constant {
+                conductance_w_per_k: 2.0,
+            },
+            t_engage_k: 35.0,
+            cold_entry_k: 12.0,
+            cold_q_finish_w: 5.0,
+            cold_confirm_points_w: vec![0.0],
+            confirm_dwell_s: 15.0,
+            confirm_slope_limit_k_per_min: 0.02,
+            confirm_dh_dt_limit_w: 0.02,
+            ..Default::default()
+        };
+        cfg.fixture_masses = C1FixtureMasses {
+            cu_hot_kg: 0.1,
+            cu_mid_kg: 0.7,
+            cu_tail_kg: 0.15,
+            ss304_fasteners_kg: 0.0,
+        };
+        let mut eng = CvtlEngine::new(cfg.clone());
+        eng.arm(cfg, Some(22.0)).unwrap();
+        let mut t = 0.0;
+        // Cool down to 10.0 K and enter ColdConfirm
+        for step in 0..160 {
+            t += 1.0;
+            let temp = (22.0 - 0.15 * (step as f64)).max(10.0);
+            eng.tick(&SensorFrame {
+                now_s: t,
+                t2_k: Some(temp),
+                tf_hot_k: Some(temp),
+                tf_mid_k: Some(temp),
+                tf_tail_k: Some(temp),
+                p_meas_a_w: Some(2.0),
+                p_meas_b_w: Some(1.0),
+                grant_valid: true,
+                ..Default::default()
+            });
+            if eng.state() == CvtlState::ColdConfirm {
+                break;
+            }
+        }
+        assert_eq!(eng.state(), CvtlState::ColdConfirm);
+        // Hold T2 flat at 10.0 K while fixture temperatures drift upward at +0.05 K/s (dH/dt > 0.04 W)
+        let mut tf_drift = 10.0;
+        for _ in 0..90 {
+            t += 1.0;
+            tf_drift += 0.05;
+            let (_, tel) = eng.tick(&SensorFrame {
+                now_s: t,
+                t2_k: Some(10.0),
+                tf_hot_k: Some(tf_drift),
+                tf_mid_k: Some(tf_drift),
+                tf_tail_k: Some(tf_drift),
+                p_meas_a_w: Some(2.0),
+                p_meas_b_w: Some(1.0),
+                grant_valid: true,
+                ..Default::default()
+            });
+            assert_eq!(
+                tel.state,
+                CvtlState::ColdConfirm,
+                "shelf must NOT complete while fixture enthalpy is drifting (dH/dt={:?})",
+                tel.dh_dt_60s_w
+            );
+        }
+        assert!(eng.calibration_points().is_empty());
+
+        // Now stabilize fixture temperatures -> once 60 s balance settles (|dH/dt| <= 0.02 W) + 15 s dwell, shelf completes!
+        for _ in 0..100 {
+            t += 1.0;
+            eng.tick(&SensorFrame {
+                now_s: t,
+                t2_k: Some(10.0),
+                tf_hot_k: Some(tf_drift),
+                tf_mid_k: Some(tf_drift),
+                tf_tail_k: Some(tf_drift),
+                p_meas_a_w: Some(2.0),
+                p_meas_b_w: Some(1.0),
+                grant_valid: true,
+                ..Default::default()
+            });
+            if eng.state() == CvtlState::Done {
+                break;
+            }
+        }
+        assert_eq!(eng.state(), CvtlState::Done);
+        assert_eq!(eng.calibration_points().len(), 1);
     }
 
     fn tel_dummy_a(p: f64) -> f64 {
