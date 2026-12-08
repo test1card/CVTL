@@ -300,9 +300,9 @@ export function CvtlCockpitTile(_props: TileProps) {
             <Show when={dynPath().length > 0}>
               <path d={dynPath()} fill="none" stroke="var(--accent)" stroke-width="2" />
             </Show>
-            <Show when={snap().t2K !== null && snap().qcMinusB60sW !== null}>
+            <Show when={(snap().t2WinMean60sK ?? snap().t2K) !== null && snap().qcMinusB60sW !== null}>
               <circle
-                cx={sx(snap().t2K!)}
+                cx={sx((snap().t2WinMean60sK ?? snap().t2K)!)}
                 cy={sy(snap().qcMinusB60sW!)}
                 r="4"
                 fill="var(--status-ok)"

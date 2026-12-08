@@ -56,8 +56,10 @@ impl BranchRead {
 #[derive(Debug, Clone)]
 struct PendingShutdown {
     reason: String,
-    /// UTC timestamp when shutdown was initiated; fresh OFF evidence must be >= this timestamp.
+    /// UTC timestamp when shutdown was initiated.
     initiated_utc_us: i64,
+    /// UTC timestamp when ControlOp::Stop was actually acknowledged (None until dispatched).
+    dispatched_utc_us: Option<i64>,
     /// Monotonic time when shutdown was initiated (used to escalate missing OFF confirmation).
     initiated_s: f64,
     /// True once ControlOp::Stop was acknowledged (Applied/Observed) by cryodaq-core.
@@ -70,44 +72,55 @@ impl PendingShutdown {
         Self {
             reason,
             initiated_utc_us,
+            dispatched_utc_us: stop_dispatched.then_some(initiated_utc_us),
             initiated_s,
             stop_dispatched,
             last_error: None,
         }
     }
 
+    fn reference_utc_us(&self) -> i64 {
+        self.dispatched_utc_us.unwrap_or(self.initiated_utc_us)
+    }
+
     /// Physical A/B OFF requires BOTH fresh post-stop output-state == 0 (disabled)
     /// AND fresh post-stop measured power <= 0.05 W on BOTH branches.
     fn has_fresh_off_ab(&self, a: BranchRead, b: BranchRead, max_age_s: f64) -> bool {
+        let ref_utc_us = self.reference_utc_us();
         let is_off = |r: BranchRead| {
             let output_off = r
                 .output_state
                 .is_some_and(|v| v.is_finite() && v.abs() < 0.5)
                 && r.output_age_s <= max_age_s
-                && r.output_utc_us
-                    .is_some_and(|ts| ts >= self.initiated_utc_us);
+                && r.output_utc_us.is_some_and(|ts| ts >= ref_utc_us);
             let power_zero = r
                 .power_w
                 .is_some_and(|p| p.is_finite() && p.abs() <= OFF_POWER_THRESHOLD_W)
                 && r.power_age_s <= max_age_s
-                && r.power_utc_us.is_some_and(|ts| ts >= self.initiated_utc_us);
+                && r.power_utc_us.is_some_and(|ts| ts >= ref_utc_us);
             output_off && power_zero
         };
         is_off(a) && is_off(b)
     }
 
-    /// Detects either branch still enabled (output >= 0.5) OR delivering > 0.05 W after Stop.
+    /// Detects either branch still enabled (output >= 0.5) OR delivering > 0.05 W
+    /// strictly AFTER ControlOp::Stop was actually dispatched (ignores pre-dispatch samples).
     fn has_post_stop_active_output(&self, a: BranchRead, b: BranchRead, max_age_s: f64) -> bool {
+        let Some(dispatched_utc_us) = self.dispatched_utc_us else {
+            return false;
+        };
+        if !self.stop_dispatched {
+            return false;
+        }
         let is_on = |r: BranchRead| {
             let output_on = r.output_state.is_some_and(|v| v.is_finite() && v >= 0.5)
                 && r.output_age_s <= max_age_s
-                && r.output_utc_us
-                    .is_some_and(|ts| ts >= self.initiated_utc_us);
+                && r.output_utc_us.is_some_and(|ts| ts > dispatched_utc_us);
             let power_on = r
                 .power_w
                 .is_some_and(|p| p.is_finite() && p.abs() > OFF_POWER_THRESHOLD_W)
                 && r.power_age_s <= max_age_s
-                && r.power_utc_us.is_some_and(|ts| ts >= self.initiated_utc_us);
+                && r.power_utc_us.is_some_and(|ts| ts > dispatched_utc_us);
             output_on || power_on
         };
         is_on(a) || is_on(b)
@@ -232,6 +245,11 @@ fn register_plugin(
             "non-stationary contact flow q_c - B_obj (90 s)",
         ),
         (
+            "cvtl_t2_win_mean_60s_k",
+            "K",
+            "window-mean T2 paired with 60 s balance",
+        ),
+        (
             "cvtl_t2_slope_k_min",
             "K/min",
             "rolling 60 s OLS slope of T2",
@@ -342,7 +360,7 @@ fn emit_telemetry(
     tel: &CvtlTelemetry,
 ) -> Result<(), IngressError> {
     let ts_utc_us = Utc::now().timestamp_micros();
-    let pairs: [(&str, &str, Option<f64>); 12] = [
+    let pairs: [(&str, &str, Option<f64>); 13] = [
         ("cvtl_state", "code", Some(tel.state.as_code())),
         ("cvtl_t_body_k", "K", tel.t_body_k),
         ("cvtl_q_bridge_w", "W", Some(tel.q_bridge_w)),
@@ -352,6 +370,7 @@ fn emit_telemetry(
         ("cvtl_dh_dt_60s_w", "W", tel.dh_dt_60s_w),
         ("cvtl_qc_minus_b_60s_w", "W", tel.qc_minus_b_60s_w),
         ("cvtl_qc_minus_b_90s_w", "W", tel.qc_minus_b_90s_w),
+        ("cvtl_t2_win_mean_60s_k", "K", tel.t2_win_mean_60s_k),
         ("cvtl_t2_slope_k_min", "K/min", tel.t2_slope_k_per_min),
         ("cvtl_tf_check_asym_mk", "mK", tel.tf_check_asym_mk),
         ("cvtl_cal_delta_mw", "mW", tel.cal_delta_mw),
@@ -767,6 +786,7 @@ fn main() -> ExitCode {
                     ) {
                         Ok(()) => {
                             ps.stop_dispatched = true;
+                            ps.dispatched_utc_us = Some(now_utc_us());
                             ps.last_error = None;
                         }
                         Err(err) => {
@@ -910,7 +930,7 @@ mod tests {
             15.0,
         ));
 
-        // Near-zero power with output STILL ENABLED (open-circuit load!) MUST NOT confirm shutdown!
+        // Pre-dispatch active output (before Stop is sent) MUST NOT trigger post-stop fault!
         let open_load_a = BranchRead::new(
             (Some(1.0), 0.5, Some(initiated_utc_us + 500_000)),
             (Some(0.0), 0.5, Some(initiated_utc_us + 500_000)),
@@ -920,17 +940,26 @@ mod tests {
             (Some(0.0), 0.5, Some(initiated_utc_us + 500_000)),
         );
         assert!(!ps.has_fresh_off_ab(open_load_a, off_b, 15.0));
-        assert!(ps.has_post_stop_active_output(open_load_a, off_b, 15.0));
+        assert!(
+            !ps.has_post_stop_active_output(open_load_a, off_b, 15.0),
+            "pre-dispatch samples must not falsely fault before Stop is actually dispatched"
+        );
+
+        // Once Stop IS dispatched, near-zero power with output STILL ENABLED (open-circuit load!)
+        // strictly after dispatched_utc_us MUST NOT confirm OFF and MUST trigger re-dispatch!
+        let ps_acked = PendingShutdown::new("safety fault".into(), initiated_utc_us, 10.0, true);
+        assert!(!ps_acked.has_fresh_off_ab(open_load_a, off_b, 15.0));
+        assert!(ps_acked.has_post_stop_active_output(open_load_a, off_b, 15.0));
 
         // Missing output-state telemetry MUST NOT confirm shutdown even if power is 0 W
         let missing_out_a = BranchRead::new(
             (None, f64::INFINITY, None),
             (Some(0.0), 0.5, Some(initiated_utc_us + 500_000)),
         );
-        assert!(!ps.has_fresh_off_ab(missing_out_a, off_b, 15.0));
+        assert!(!ps_acked.has_fresh_off_ab(missing_out_a, off_b, 15.0));
 
         // Post-stop non-zero branch triggers re-dispatch
-        let post_on = ps.has_post_stop_active_output(
+        let post_on = ps_acked.has_post_stop_active_output(
             off_b,
             BranchRead::new(
                 (Some(0.0), 0.5, Some(initiated_utc_us + 500_000)),
@@ -939,7 +968,6 @@ mod tests {
             15.0,
         );
         assert!(post_on);
-        let ps_acked = PendingShutdown::new("safety fault".into(), initiated_utc_us, 10.0, true);
         assert!(ps_acked.should_dispatch_stop(11.0, 15.0, post_on));
 
         // Timeout without OFF confirmation also triggers re-dispatch

@@ -94,4 +94,21 @@ describe('cvtl cockpit model', () => {
     rings.push('cvtl_qc_minus_b_60s_w', 10_100_000, 9.1);
     expect(buildDynamicCurveFromRings(rings)).toEqual([{ t2K: 14.0, qcW: 9.1 }]);
   });
+
+  it('prefers window-mean T2 (cvtl_t2_win_mean_60s_k) over instantaneous T2 when plotting', () => {
+    const latest: Record<string, Measurement> = {
+      T2: mkMeas('T2', 14.0),
+      cvtl_t2_win_mean_60s_k: mkMeas('cvtl_t2_win_mean_60s_k', 14.5),
+      cvtl_qc_minus_b_60s_w: mkMeas('cvtl_qc_minus_b_60s_w', 9.6),
+    };
+    const snap = readCvtlSnapshot(latest);
+    expect(snap.t2K).toBeCloseTo(14.0, 6);
+    expect(snap.t2WinMean60sK).toBeCloseTo(14.5, 6);
+
+    const rings = new ChannelRings();
+    rings.push('T2', 10_000_000, 14.0);
+    rings.push('cvtl_t2_win_mean_60s_k', 10_000_000, 14.5);
+    rings.push('cvtl_qc_minus_b_60s_w', 10_000_000, 9.6);
+    expect(buildDynamicCurveFromRings(rings)).toEqual([{ t2K: 14.5, qcW: 9.6 }]);
+  });
 });

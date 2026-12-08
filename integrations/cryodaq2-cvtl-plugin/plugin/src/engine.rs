@@ -193,6 +193,8 @@ pub struct CvtlTelemetry {
     pub dh_dt_60s_w: Option<f64>,
     pub qc_minus_b_60s_w: Option<f64>,
     pub qc_minus_b_90s_w: Option<f64>,
+    /// Window-mean T2 paired with `qc_minus_b_60s_w` so UI plotting has zero cooldown phase lag.
+    pub t2_win_mean_60s_k: Option<f64>,
     pub t2_slope_k_per_min: Option<f64>,
     pub tf_check_asym_mk: Option<f64>,
     pub cal_delta_mw: Option<f64>,
@@ -326,6 +328,15 @@ impl CvtlEngine {
         }
         if !cfg.p_max_w.is_finite() || cfg.p_max_w <= 0.0 {
             return Err("p_max_w must be positive finite".into());
+        }
+        if !cfg.slew_up_w_per_s.is_finite() || cfg.slew_up_w_per_s < 0.0 {
+            return Err("slew_up_w_per_s must be nonnegative finite".into());
+        }
+        if !cfg.slew_down_w_per_s.is_finite() || cfg.slew_down_w_per_s < 0.0 {
+            return Err("slew_down_w_per_s must be nonnegative finite".into());
+        }
+        if !cfg.max_sensor_age_s.is_finite() || cfg.max_sensor_age_s <= 0.0 {
+            return Err("max_sensor_age_s must be positive finite".into());
         }
         // Enforce strictly descending cold confirmation points (NO upward reversal!)
         cfg.cold_confirm_points_w
@@ -842,6 +853,7 @@ impl CvtlEngine {
             dh_dt_60s_w: bal60.map(|(dh, _, _)| dh),
             qc_minus_b_60s_w: bal60.map(|(_, qc, _)| qc),
             qc_minus_b_90s_w: bal90.map(|(_, qc, _)| qc),
+            t2_win_mean_60s_k: bal60.map(|(_, _, t2_mean)| t2_mean),
             t2_slope_k_per_min: t2_slope,
             tf_check_asym_mk,
             cal_delta_mw,
@@ -1511,6 +1523,22 @@ mod tests {
         assert_eq!(eng.state(), CvtlState::Running);
         assert_eq!(eng.config().target_source, "keithley-1");
         assert!((eng.p_cmd_w - active_p).abs() < 1e-9);
+    }
+
+    #[test]
+    fn arm_rejects_negative_slew_rates() {
+        let mut eng = CvtlEngine::new(CvtlRunConfig::default());
+        let bad_dn = CvtlRunConfig {
+            slew_down_w_per_s: -1.0,
+            ..Default::default()
+        };
+        assert!(eng.arm(bad_dn, Some(20.0)).is_err());
+        let bad_up = CvtlRunConfig {
+            slew_up_w_per_s: -0.5,
+            ..Default::default()
+        };
+        assert!(eng.arm(bad_up, Some(20.0)).is_err());
+        assert_eq!(eng.state(), CvtlState::Idle);
     }
 
     fn tel_dummy_a(p: f64) -> f64 {

@@ -72,6 +72,7 @@ export interface CvtlLiveSnapshot {
   dhDt60sW: number | null;
   qcMinusB60sW: number | null;
   qcMinusB90sW: number | null;
+  t2WinMean60sK: number | null;
   t2SlopeKMin: number | null;
   tfCheckAsymMk: number | null;
   calDeltaMw: number | null;
@@ -117,6 +118,7 @@ export function readCvtlSnapshot(latest: Record<string, Measurement>): CvtlLiveS
     dhDt60sW: readNum(latest, 'cvtl_dh_dt_60s_w', 'CVTL_1/cvtl_dh_dt_60s_w'),
     qcMinusB60sW: readNum(latest, 'cvtl_qc_minus_b_60s_w', 'CVTL_1/cvtl_qc_minus_b_60s_w'),
     qcMinusB90sW: readNum(latest, 'cvtl_qc_minus_b_90s_w', 'CVTL_1/cvtl_qc_minus_b_90s_w'),
+    t2WinMean60sK: readNum(latest, 'cvtl_t2_win_mean_60s_k', 'CVTL_1/cvtl_t2_win_mean_60s_k'),
     t2SlopeKMin: readNum(latest, 'cvtl_t2_slope_k_min', 'CVTL_1/cvtl_t2_slope_k_min'),
     tfCheckAsymMk: readNum(latest, 'cvtl_tf_check_asym_mk', 'CVTL_1/cvtl_tf_check_asym_mk'),
     calDeltaMw: readNum(latest, 'cvtl_cal_delta_mw', 'CVTL_1/cvtl_cal_delta_mw'),
@@ -125,9 +127,17 @@ export function readCvtlSnapshot(latest: Record<string, Measurement>): CvtlLiveS
   };
 }
 
-/** Pair live T2 and CVTL q_c - B_obj ring buffers into a bounded non-stationary curve. */
+/**
+ * Pair CVTL 60 s q_c - B_obj ring buffer with its matching window-mean T2
+ * (falling back to instantaneous T2 only when the window-mean channel is absent).
+ */
 export function buildDynamicCurveFromRings(rings: ChannelRings): DynamicCurvePoint[] {
-  const t2Buf = rings.get('T2') ?? rings.get('LS218_1/T2') ?? rings.get('SIM_1/T2');
+  const t2Buf =
+    rings.get('cvtl_t2_win_mean_60s_k') ??
+    rings.get('CVTL_1/cvtl_t2_win_mean_60s_k') ??
+    rings.get('T2') ??
+    rings.get('LS218_1/T2') ??
+    rings.get('SIM_1/T2');
   const qcBuf = rings.get('cvtl_qc_minus_b_60s_w') ?? rings.get('CVTL_1/cvtl_qc_minus_b_60s_w');
   if (!t2Buf || !qcBuf || t2Buf.length === 0 || qcBuf.length === 0) return [];
 
