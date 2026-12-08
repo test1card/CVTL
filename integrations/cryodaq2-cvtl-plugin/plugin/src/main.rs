@@ -29,17 +29,26 @@ const OFF_POWER_THRESHOLD_W: f64 = 0.05;
 
 #[derive(Debug, Clone, Copy)]
 struct BranchRead {
+    output_state: Option<f64>,
+    output_age_s: f64,
+    output_utc_us: Option<i64>,
     power_w: Option<f64>,
-    age_s: f64,
-    utc_us: Option<i64>,
+    power_age_s: f64,
+    power_utc_us: Option<i64>,
 }
 
 impl BranchRead {
-    fn from_tuple((power_w, age_s, utc_us): (Option<f64>, f64, Option<i64>)) -> Self {
+    fn new(
+        output: (Option<f64>, f64, Option<i64>),
+        power: (Option<f64>, f64, Option<i64>),
+    ) -> Self {
         Self {
-            power_w,
-            age_s,
-            utc_us,
+            output_state: output.0,
+            output_age_s: output.1,
+            output_utc_us: output.2,
+            power_w: power.0,
+            power_age_s: power.1,
+            power_utc_us: power.2,
         }
     }
 }
@@ -67,22 +76,39 @@ impl PendingShutdown {
         }
     }
 
+    /// Physical A/B OFF requires BOTH fresh post-stop output-state == 0 (disabled)
+    /// AND fresh post-stop measured power <= 0.05 W on BOTH branches.
     fn has_fresh_off_ab(&self, a: BranchRead, b: BranchRead, max_age_s: f64) -> bool {
         let is_off = |r: BranchRead| {
-            r.power_w
+            let output_off = r
+                .output_state
+                .is_some_and(|v| v.is_finite() && v.abs() < 0.5)
+                && r.output_age_s <= max_age_s
+                && r.output_utc_us
+                    .is_some_and(|ts| ts >= self.initiated_utc_us);
+            let power_zero = r
+                .power_w
                 .is_some_and(|p| p.is_finite() && p.abs() <= OFF_POWER_THRESHOLD_W)
-                && r.age_s <= max_age_s
-                && r.utc_us.is_some_and(|ts| ts >= self.initiated_utc_us)
+                && r.power_age_s <= max_age_s
+                && r.power_utc_us.is_some_and(|ts| ts >= self.initiated_utc_us);
+            output_off && power_zero
         };
         is_off(a) && is_off(b)
     }
 
-    fn has_post_stop_nonzero_power(&self, a: BranchRead, b: BranchRead, max_age_s: f64) -> bool {
+    /// Detects either branch still enabled (output >= 0.5) OR delivering > 0.05 W after Stop.
+    fn has_post_stop_active_output(&self, a: BranchRead, b: BranchRead, max_age_s: f64) -> bool {
         let is_on = |r: BranchRead| {
-            r.power_w
+            let output_on = r.output_state.is_some_and(|v| v.is_finite() && v >= 0.5)
+                && r.output_age_s <= max_age_s
+                && r.output_utc_us
+                    .is_some_and(|ts| ts >= self.initiated_utc_us);
+            let power_on = r
+                .power_w
                 .is_some_and(|p| p.is_finite() && p.abs() > OFF_POWER_THRESHOLD_W)
-                && r.age_s <= max_age_s
-                && r.utc_us.is_some_and(|ts| ts >= self.initiated_utc_us)
+                && r.power_age_s <= max_age_s
+                && r.power_utc_us.is_some_and(|ts| ts >= self.initiated_utc_us);
+            output_on || power_on
         };
         is_on(a) || is_on(b)
     }
@@ -582,10 +608,19 @@ fn main() -> ExitCode {
                                         engine.latch_fault(
                                             "взведение заблокировано: предыдущий останов A/B не подтверждён",
                                         );
+                                    } else if matches!(
+                                        engine.state(),
+                                        CvtlState::Running | CvtlState::ColdConfirm
+                                    ) {
+                                        eprintln!(
+                                            "cvtl-virtual-load: rejecting re-arm while actively heating; stop first"
+                                        );
                                     } else {
                                         let (t2, _, _) =
                                             read_channel(&latest, &new_cfg.t2_channel, now_us);
-                                        let _ = engine.arm(new_cfg, t2);
+                                        if let Err(err) = engine.arm(new_cfg, t2) {
+                                            eprintln!("cvtl-virtual-load: arm rejected: {err}");
+                                        }
                                     }
                                 }
                                 "stop" => {
@@ -618,6 +653,8 @@ fn main() -> ExitCode {
             read_channel(&latest, &cfg_snap.power_a_channel, now_us);
         let (p_meas_b_w, p_meas_b_age_s, p_meas_b_utc_us) =
             read_channel(&latest, &cfg_snap.power_b_channel, now_us);
+        let out_a = read_channel(&latest, &cfg_snap.output_a_channel, now_us);
+        let out_b = read_channel(&latest, &cfg_snap.output_b_channel, now_us);
 
         // Fail-closed: transport/parse failure reading `/alarms` counts as latched fault!
         let source_fault_latched = match http.get_json("/alarms") {
@@ -677,18 +714,18 @@ fn main() -> ExitCode {
         }
 
         if let Some(mut ps) = pending_shutdown.take() {
-            let branch_a = BranchRead::from_tuple((p_meas_a_w, p_meas_a_age_s, p_meas_a_utc_us));
-            let branch_b = BranchRead::from_tuple((p_meas_b_w, p_meas_b_age_s, p_meas_b_utc_us));
+            let branch_a = BranchRead::new(out_a, (p_meas_a_w, p_meas_a_age_s, p_meas_a_utc_us));
+            let branch_b = BranchRead::new(out_b, (p_meas_b_w, p_meas_b_age_s, p_meas_b_utc_us));
             let fresh_off_ab = ps.has_fresh_off_ab(branch_a, branch_b, cfg_snap.max_sensor_age_s);
-            let post_stop_nonzero =
-                ps.has_post_stop_nonzero_power(branch_a, branch_b, cfg_snap.max_sensor_age_s);
+            let post_stop_active =
+                ps.has_post_stop_active_output(branch_a, branch_b, cfg_snap.max_sensor_age_s);
             if fresh_off_ab && (ps.stop_dispatched || !grant_valid) {
-                // Shutdown confirmed by fresh post-stop A/B OFF evidence!
+                // Shutdown confirmed by fresh post-stop output-state==0 AND power<=0.05 W on A/B!
             } else {
-                if post_stop_nonzero {
+                if post_stop_active {
                     ps.stop_dispatched = false;
                 }
-                if ps.should_dispatch_stop(now_s, cfg_snap.max_sensor_age_s, post_stop_nonzero) {
+                if ps.should_dispatch_stop(now_s, cfg_snap.max_sensor_age_s, post_stop_active) {
                     match dispatch_stop(
                         &http,
                         &cfg_snap.target_source,
@@ -717,13 +754,13 @@ fn main() -> ExitCode {
                     tel.p_cmd_a_w = 0.0;
                     tel.p_cmd_b_w = 0.0;
                     tel.status_reason = msg;
-                } else if post_stop_nonzero || timed_out {
-                    let msg = if post_stop_nonzero {
-                        "мощность A/B > 0.05 Вт после Stop — повторный останов, требуется независимое отключение"
+                } else if post_stop_active || timed_out {
+                    let msg = if post_stop_active {
+                        "выход Keithley A/B остаётся включённым или P > 0.05 Вт после Stop — повторный останов, требуется независимое отключение"
                             .to_string()
                     } else {
                         format!(
-                            "нет свежего подтверждения OFF A/B за {:.0} с после Stop — требуется независимое отключение",
+                            "нет свежего подтверждения output=0 и OFF A/B за {:.0} с после Stop — требуется независимое отключение",
                             cfg_snap.max_sensor_age_s
                         )
                     };
@@ -805,24 +842,45 @@ mod tests {
         // Failed stop must retry immediately
         assert!(ps.should_dispatch_stop(10.5, 15.0, false));
 
-        // Pre-stop 0 W samples (utc_us < initiated_utc_us) MUST NOT confirm shutdown
+        // Pre-stop 0 W + output=0 samples (utc_us < initiated_utc_us) MUST NOT confirm shutdown
         assert!(!ps.has_fresh_off_ab(
-            BranchRead::from_tuple((Some(0.0), 0.5, Some(initiated_utc_us - 1))),
-            BranchRead::from_tuple((Some(0.0), 0.5, Some(initiated_utc_us - 1))),
+            BranchRead::new(
+                (Some(0.0), 0.5, Some(initiated_utc_us - 1)),
+                (Some(0.0), 0.5, Some(initiated_utc_us - 1)),
+            ),
+            BranchRead::new(
+                (Some(0.0), 0.5, Some(initiated_utc_us - 1)),
+                (Some(0.0), 0.5, Some(initiated_utc_us - 1)),
+            ),
             15.0,
         ));
 
-        // Missing branch B MUST NOT confirm shutdown
-        assert!(!ps.has_fresh_off_ab(
-            BranchRead::from_tuple((Some(0.0), 0.5, Some(initiated_utc_us + 500_000))),
-            BranchRead::from_tuple((None, f64::INFINITY, None)),
-            15.0,
-        ));
+        // Near-zero power with output STILL ENABLED (open-circuit load!) MUST NOT confirm shutdown!
+        let open_load_a = BranchRead::new(
+            (Some(1.0), 0.5, Some(initiated_utc_us + 500_000)),
+            (Some(0.0), 0.5, Some(initiated_utc_us + 500_000)),
+        );
+        let off_b = BranchRead::new(
+            (Some(0.0), 0.5, Some(initiated_utc_us + 500_000)),
+            (Some(0.0), 0.5, Some(initiated_utc_us + 500_000)),
+        );
+        assert!(!ps.has_fresh_off_ab(open_load_a, off_b, 15.0));
+        assert!(ps.has_post_stop_active_output(open_load_a, off_b, 15.0));
+
+        // Missing output-state telemetry MUST NOT confirm shutdown even if power is 0 W
+        let missing_out_a = BranchRead::new(
+            (None, f64::INFINITY, None),
+            (Some(0.0), 0.5, Some(initiated_utc_us + 500_000)),
+        );
+        assert!(!ps.has_fresh_off_ab(missing_out_a, off_b, 15.0));
 
         // Post-stop non-zero branch triggers re-dispatch
-        let post_on = ps.has_post_stop_nonzero_power(
-            BranchRead::from_tuple((Some(0.0), 0.5, Some(initiated_utc_us + 500_000))),
-            BranchRead::from_tuple((Some(2.5), 0.5, Some(initiated_utc_us + 500_000))),
+        let post_on = ps.has_post_stop_active_output(
+            off_b,
+            BranchRead::new(
+                (Some(0.0), 0.5, Some(initiated_utc_us + 500_000)),
+                (Some(2.5), 0.5, Some(initiated_utc_us + 500_000)),
+            ),
             15.0,
         );
         assert!(post_on);
@@ -833,10 +891,16 @@ mod tests {
         assert!(ps_acked.should_dispatch_stop(26.0, 15.0, false));
         assert!(!ps_acked.should_dispatch_stop(12.0, 15.0, false));
 
-        // Fresh post-stop A & B <= 0.05 W resolves shutdown
+        // Fresh post-stop output==0 AND |P|<=0.05 W on BOTH branches resolves shutdown
         assert!(ps_acked.has_fresh_off_ab(
-            BranchRead::from_tuple((Some(0.01), 0.5, Some(initiated_utc_us + 1_000_000))),
-            BranchRead::from_tuple((Some(0.02), 0.5, Some(initiated_utc_us + 1_000_000))),
+            BranchRead::new(
+                (Some(0.0), 0.5, Some(initiated_utc_us + 1_000_000)),
+                (Some(0.01), 0.5, Some(initiated_utc_us + 1_000_000)),
+            ),
+            BranchRead::new(
+                (Some(0.0), 0.5, Some(initiated_utc_us + 1_000_000)),
+                (Some(0.02), 0.5, Some(initiated_utc_us + 1_000_000)),
+            ),
             15.0,
         ));
     }

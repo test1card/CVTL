@@ -57,6 +57,8 @@ pub struct CvtlRunConfig {
     pub tf_check_channel: String,
     pub power_a_channel: String,
     pub power_b_channel: String,
+    pub output_a_channel: String,
+    pub output_b_channel: String,
     pub body_material: MaterialKind,
     pub body_mass_kg: f64,
     pub body_heat_w: f64,
@@ -106,6 +108,8 @@ impl Default for CvtlRunConfig {
             tf_check_channel: "T6".into(),
             power_a_channel: "smua_P".into(),
             power_b_channel: "smub_P".into(),
+            output_a_channel: "smua_output".into(),
+            output_b_channel: "smub_output".into(),
             body_material: MaterialKind::CopperOfhc,
             body_mass_kg: 1.5,
             body_heat_w: 0.0,
@@ -310,6 +314,11 @@ impl CvtlEngine {
     /// Arm the one-button CVTL state machine: validates config, resets VirtualBody to live port temp,
     /// keeps heater OFF, and waits for cryocooler cooldown trigger.
     pub fn arm(&mut self, mut cfg: CvtlRunConfig, port_temp_k: Option<f64>) -> Result<(), String> {
+        if matches!(self.state, CvtlState::Running | CvtlState::ColdConfirm) {
+            return Err(
+                "cannot re-arm while actively heating; stop and confirm OFF A/B first".into(),
+            );
+        }
         if !cfg.body_mass_kg.is_finite() || cfg.body_mass_kg <= 0.0 {
             return Err("body_mass_kg must be positive finite".into());
         }
@@ -1345,6 +1354,49 @@ mod tests {
         }
         assert_eq!(eng.state(), CvtlState::Done);
         assert_eq!(eng.calibration_points().len(), 1);
+    }
+
+    #[test]
+    fn arm_rejected_while_running_preserves_active_state_and_power() {
+        let mut cfg = CvtlRunConfig {
+            body_mass_kg: 1.0,
+            bridge: BridgeModel::Constant {
+                conductance_w_per_k: 2.0,
+            },
+            slew_up_w_per_s: 5.0,
+            t_engage_k: 35.0,
+            trigger_drop_k: 1.0,
+            trigger_slope_k_per_min: 0.1,
+            ..Default::default()
+        };
+        let mut eng = CvtlEngine::new(cfg.clone());
+        eng.arm(cfg.clone(), Some(30.0)).unwrap();
+        let mut t_s = 0.0;
+        let mut active_p = 0.0;
+        for step in 0..80 {
+            t_s += 1.0;
+            let t2 = 30.0 - 0.15 * (step as f64);
+            let (_, tel) = eng.tick(&SensorFrame {
+                now_s: t_s,
+                t2_k: Some(t2),
+                grant_valid: true,
+                ..Default::default()
+            });
+            if eng.state() == CvtlState::Running && tel.p_cmd_w > 0.5 {
+                active_p = tel.p_cmd_w;
+                break;
+            }
+        }
+        assert_eq!(eng.state(), CvtlState::Running);
+        assert!(active_p > 0.5);
+
+        // Attempting to re-arm while Running MUST fail and leave state/config/power intact!
+        cfg.target_source = "keithley-2".into();
+        let err = eng.arm(cfg, Some(20.0)).unwrap_err();
+        assert!(err.contains("actively heating"));
+        assert_eq!(eng.state(), CvtlState::Running);
+        assert_eq!(eng.config().target_source, "keithley-1");
+        assert!((eng.p_cmd_w - active_p).abs() < 1e-9);
     }
 
     fn tel_dummy_a(p: f64) -> f64 {
