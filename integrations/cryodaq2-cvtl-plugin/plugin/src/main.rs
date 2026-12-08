@@ -32,6 +32,10 @@ struct StopDispatch {
     reason: String,
     /// True when CVTL was in an active heating state (`Running` or `ColdConfirm`) when stopped.
     was_heating: bool,
+    /// Original target source and grant captured at Stop time so a subsequent re-arm with
+    /// a different `target_source` never redirects a queued Stop away from the heated source.
+    target_source: String,
+    grant_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -44,16 +48,28 @@ fn is_heating_state(state: CvtlState) -> bool {
     matches!(state, CvtlState::Running | CvtlState::ColdConfirm)
 }
 
-fn merge_stop(slot: &mut Option<StopDispatch>, reason: String, was_heating: bool) {
+fn merge_stop(
+    slot: &mut Option<StopDispatch>,
+    reason: String,
+    was_heating: bool,
+    target_source: &str,
+    grant_id: Option<&str>,
+) {
     match slot {
         Some(existing) => {
             existing.reason = reason;
+            if was_heating && !existing.was_heating {
+                existing.target_source = target_source.to_string();
+                existing.grant_id = grant_id.map(str::to_string);
+            }
             existing.was_heating |= was_heating;
         }
         None => {
             *slot = Some(StopDispatch {
                 reason,
                 was_heating,
+                target_source: target_source.to_string(),
+                grant_id: grant_id.map(str::to_string),
             });
         }
     }
@@ -86,13 +102,11 @@ fn attempt_shutdown_on_exit(
         return;
     }
     let cfg = engine.config();
-    if let Err(err) = dispatch_stop(
-        http,
-        &cfg.target_source,
-        cfg.grant_id.as_deref(),
-        rid_seq,
-        exit_reason,
-    ) {
+    let (target, grant) = match pending_stop {
+        Some(stop) => (stop.target_source.as_str(), stop.grant_id.as_deref()),
+        None => (cfg.target_source.as_str(), cfg.grant_id.as_deref()),
+    };
+    if let Err(err) = dispatch_stop(http, target, grant, rid_seq, exit_reason) {
         eprintln!(
             "cvtl-virtual-load: best-effort Stop before exit failed ({err}); verify Keithley OFF directly"
         );
@@ -220,9 +234,17 @@ fn handle_core_command(
     match &cmd.op {
         ControlOp::Stop { reason } => {
             let was_heating = is_heating_state(engine.state());
+            let target_source = engine.config().target_source.clone();
+            let grant_id = engine.config().grant_id.clone();
             let stop_reason = format!("core stop: {reason}");
             let _ = engine.request_stop(stop_reason.clone());
-            merge_stop(pending_stop, stop_reason, was_heating);
+            merge_stop(
+                pending_stop,
+                stop_reason,
+                was_heating,
+                &target_source,
+                grant_id.as_deref(),
+            );
             CommandReceipt::new(
                 cmd.rid.clone(),
                 CommandOutcome::Applied,
@@ -575,6 +597,22 @@ fn main() -> ExitCode {
                                             "cvtl-virtual-load: rejecting re-arm while actively heating; stop first"
                                         );
                                     } else {
+                                        // Flush any queued Stop on the previous target before replacing
+                                        // config so a changed `target_source` never drops its Stop.
+                                        if let Some(stop) = stop_dispatch.take() {
+                                            if let Err(err) = dispatch_stop(
+                                                &http,
+                                                &stop.target_source,
+                                                stop.grant_id.as_deref(),
+                                                &mut rid_seq,
+                                                &stop.reason,
+                                            ) {
+                                                eprintln!(
+                                                    "cvtl-virtual-load: queued Stop RPC to {} before re-arm failed ({err}); verify Keithley OFF directly",
+                                                    stop.target_source
+                                                );
+                                            }
+                                        }
                                         let (t2, _, _) =
                                             read_channel(&latest, &new_cfg.t2_channel, now_us);
                                         if let Err(err) = engine.arm(new_cfg, t2) {
@@ -584,11 +622,15 @@ fn main() -> ExitCode {
                                 }
                                 "stop" => {
                                     let was_heating = is_heating_state(engine.state());
+                                    let target_source = engine.config().target_source.clone();
+                                    let grant_id = engine.config().grant_id.clone();
                                     let _ = engine.request_stop("команда оператора из UI");
                                     merge_stop(
                                         &mut stop_dispatch,
                                         "команда оператора из UI".into(),
                                         was_heating,
+                                        &target_source,
+                                        grant_id.as_deref(),
                                     );
                                 }
                                 _ => {}
@@ -672,6 +714,8 @@ fn main() -> ExitCode {
                 &mut stop_dispatch,
                 reason.clone(),
                 is_heating_state(state_before_tick),
+                &cfg_snap.target_source,
+                cfg_snap.grant_id.as_deref(),
             );
         }
 
@@ -680,19 +724,19 @@ fn main() -> ExitCode {
         if let Some(stop) = stop_dispatch {
             if let Err(err) = dispatch_stop(
                 &http,
-                &cfg_snap.target_source,
-                cfg_snap.grant_id.as_deref(),
+                &stop.target_source,
+                stop.grant_id.as_deref(),
                 &mut rid_seq,
                 &stop.reason,
             ) {
                 eprintln!(
                     "cvtl-virtual-load: Stop RPC to {} failed ({err}); verify Keithley OFF directly",
-                    cfg_snap.target_source
+                    stop.target_source
                 );
                 if stop.was_heating {
                     let msg = format!(
                         "ошибка команды Stop на {} ({err}); проверьте OFF на приборе",
-                        cfg_snap.target_source
+                        stop.target_source
                     );
                     engine.latch_fault(msg.clone());
                     tel.state = CvtlState::Fault;
@@ -833,9 +877,24 @@ mod tests {
         assert!(!needs_exit_shutdown(CvtlState::Armed, &None));
         assert!(!needs_exit_shutdown(CvtlState::Idle, &None));
         let mut heating_stop = None;
-        merge_stop(&mut heating_stop, "active stop".into(), true);
-        merge_stop(&mut heating_stop, "follow-up".into(), false);
-        assert!(heating_stop.as_ref().unwrap().was_heating);
+        merge_stop(
+            &mut heating_stop,
+            "active stop".into(),
+            true,
+            "keithley-old",
+            Some("grant-old"),
+        );
+        merge_stop(
+            &mut heating_stop,
+            "follow-up".into(),
+            false,
+            "keithley-new",
+            Some("grant-new"),
+        );
+        let hs = heating_stop.as_ref().unwrap();
+        assert!(hs.was_heating);
+        assert_eq!(hs.target_source, "keithley-old");
+        assert_eq!(hs.grant_id.as_deref(), Some("grant-old"));
         assert!(needs_exit_shutdown(CvtlState::Idle, &heating_stop));
     }
 }

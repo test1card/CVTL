@@ -364,7 +364,11 @@ impl VirtualBody {
         };
         let q_eval = |t: f64| -> f64 { self.bridge.flow_w(t, t_port).clamp(q_lo, q_hi) };
         let q_now = q_eval(self.temp_k);
-        if !dt_s.is_finite() || dt_s <= 0.0 || !t_port_k.is_finite() {
+        if !dt_s.is_finite()
+            || dt_s <= 0.0
+            || !t_port_k.is_finite()
+            || (q_lo == 0.0 && q_hi == 0.0 && self.body_heat_w == 0.0)
+        {
             return q_now;
         }
         let min_c = sanitize_min_heat_capacity(self.min_heat_capacity_j_per_k);

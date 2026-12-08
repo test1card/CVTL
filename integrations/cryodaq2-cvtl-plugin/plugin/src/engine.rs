@@ -766,8 +766,10 @@ impl CvtlEngine {
                     let p_min_slew = min_dn.min(p_total_max);
                     let q_bridge_max = (p_total_max - fixture_offset_w).max(0.0);
                     let q_bridge_min = (p_min_slew - fixture_offset_w).clamp(0.0, q_bridge_max);
-                    q_bridge_w = body.step_bounded(tp, dt_s, q_bridge_min, q_bridge_max);
-                    let p_req = (q_bridge_w.max(0.0) + fixture_offset_w).max(0.0);
+                    let mut candidate_body = body.clone();
+                    let q_bridge_candidate =
+                        candidate_body.step_bounded(tp, dt_s, q_bridge_min, q_bridge_max);
+                    let p_req = (q_bridge_candidate.max(0.0) + fixture_offset_w).max(0.0);
                     let p_slewed = p_req.clamp(p_min_slew, p_total_max);
                     let (pa, pb) = allocate_ab_equal_current(
                         p_slewed,
@@ -777,6 +779,10 @@ impl CvtlEngine {
                         self.cfg.k_i,
                     );
                     if pa <= MIN_BRANCH_DRIVE_W || pb <= MIN_BRANCH_DRIVE_W {
+                        // Joint branch cutoff collapses actual actuator delivery to 0 W:
+                        // do NOT commit the candidate step (step with q_bridge = 0 so no
+                        // undelivered energy is removed from the virtual body).
+                        q_bridge_w = body.step_bounded(tp, dt_s, 0.0, 0.0);
                         if self.p_cmd_w > 0.0 {
                             action = CvtlAction::Stop {
                                 reason: "нулевая мощность VirtualBody -> явный Stop".into(),
@@ -784,6 +790,8 @@ impl CvtlEngine {
                         }
                         self.p_cmd_w = 0.0;
                     } else {
+                        *body = candidate_body;
+                        q_bridge_w = q_bridge_candidate;
                         self.p_cmd_w = pa + pb;
                         action = CvtlAction::DriveAb {
                             p_a_w: pa,
@@ -2278,6 +2286,7 @@ mod tests {
         eng.state = CvtlState::Running;
         // ΔT = 1.2e-6 K * G = 2.0 W/K => q_bridge ≈ 2.4 uW
         eng.body = Some(eng.make_virtual_body(20.0 + 1.2e-6));
+        let h_before = eng.body.as_ref().unwrap().enthalpy_j();
         eng.p_cmd_w = 10.0;
         eng.last_tick_s = Some(10.0);
 
@@ -2294,6 +2303,11 @@ mod tests {
         assert_eq!(tel.p_cmd_w, 0.0);
         assert_eq!(tel.p_cmd_a_w, 0.0);
         assert_eq!(tel.p_cmd_b_w, 0.0);
+        assert_eq!(tel.q_bridge_w, 0.0);
+        assert!(
+            (eng.body.as_ref().unwrap().enthalpy_j() - h_before).abs() < 1e-12,
+            "joint branch cutoff to 0 W must not remove undelivered energy from VirtualBody"
+        );
     }
 
     fn tel_dummy_a(p: f64) -> f64 {
