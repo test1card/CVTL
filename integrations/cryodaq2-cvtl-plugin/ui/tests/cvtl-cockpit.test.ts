@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 import { createComponent } from 'solid-js';
 import { render } from 'solid-js/web';
-import { afterEach, describe, expect, it } from 'vitest';
-import type { Measurement } from '../src/contract/types';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as controlApi from '../src/api/control';
+import type { ControlResult, Measurement } from '../src/contract/types';
 import { ChannelRings } from '../src/state/ring';
+import * as store from '../src/state/store';
 import { setLatest } from '../src/state/store';
 import { CvtlCockpitTile } from '../src/tiles/cvtl/CvtlCockpitTile';
 import {
@@ -35,6 +37,7 @@ function mkMeas(channel: string, value: number, utcUs = 10_000_000): Measurement
 
 describe('cvtl cockpit model', () => {
   afterEach(() => {
+    vi.restoreAllMocks();
     setLatest({});
     document.body.innerHTML = '';
   });
@@ -215,6 +218,70 @@ describe('cvtl cockpit model', () => {
         'CVTL_1/cvtl_cal_t1_mismatch_k': mkMeas('cvtl_cal_t1_mismatch_k', -3.4),
       });
       expect(host.querySelector('[data-testid="cvtl-t1-mismatch-warning"]')).not.toBeNull();
+    } finally {
+      dispose();
+    }
+  });
+
+  it('checks all 3 Stop responses (including config save) and states operator OFF responsibility', async () => {
+    const mkResult = (outcome: ControlResult['outcome'], code: string): ControlResult => ({
+      schema_version: 1,
+      rid: `rid-${code}`,
+      outcome,
+      code,
+      generation: 1,
+      utc_us: 10_000_000,
+      evidence: {
+        audit_recorded: true,
+        dispatched: true,
+        readback_verified: outcome === 'applied',
+      },
+    });
+
+    vi.spyOn(store, 'refreshSnapshot').mockResolvedValue();
+    const sendSpy = vi
+      .spyOn(controlApi, 'send')
+      // First click: takeover ok, stop ok, 3rd response (config stop) FAILS -> must show fault!
+      .mockResolvedValueOnce(mkResult('applied', 'takeover_ok'))
+      .mockResolvedValueOnce(mkResult('applied', 'stop_ok'))
+      .mockResolvedValueOnce(mkResult('denied', 'config_save_denied'))
+      // Second click: all 3 succeed -> no fault, explicit operator OFF responsibility text!
+      .mockResolvedValueOnce(mkResult('applied', 'takeover_ok'))
+      .mockResolvedValueOnce(mkResult('applied', 'stop_ok'))
+      .mockResolvedValueOnce(mkResult('applied', 'config_ok'));
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const dispose = render(
+      () =>
+        createComponent(CvtlCockpitTile, {
+          instance: { k: 'cvtl', x: 0, y: 0, w: 12, h: 12 },
+          config: {},
+        }),
+      host,
+    );
+    try {
+      const stopBtn = host.querySelector('[data-testid="cvtl-stop-btn"]') as HTMLButtonElement;
+      expect(stopBtn).not.toBeNull();
+
+      // Case 1: 3rd response (configure stop) fails -> UI MUST mark outcome as fault
+      stopBtn.click();
+      await vi.waitFor(() => {
+        expect(host.querySelector('.cvtl-outcome')?.textContent).toContain('config_save_denied');
+      });
+      const outcome1 = host.querySelector('.cvtl-outcome');
+      expect(outcome1?.classList.contains('is-fault')).toBe(true);
+      expect(outcome1?.textContent).toContain('проверяет оператор');
+
+      // Case 2: All 3 responses succeed -> UI clears fault and states operator OFF responsibility
+      stopBtn.click();
+      await vi.waitFor(() => {
+        expect(host.querySelector('.cvtl-outcome')?.textContent).toContain('config_ok');
+      });
+      const outcome2 = host.querySelector('.cvtl-outcome');
+      expect(outcome2?.classList.contains('is-fault')).toBe(false);
+      expect(outcome2?.textContent).toContain('проверяет оператор');
+      expect(sendSpy).toHaveBeenCalledTimes(6);
     } finally {
       dispose();
     }
