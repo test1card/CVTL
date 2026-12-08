@@ -62,7 +62,7 @@ uv run --locked python -m cvtl_v2.sciml JOURNAL.json PASSPORT.json \
 ### Prototype GUI comparison (`ui/`, Node.js 22)
 
 ```sh
-cd ui && npm ci && npm run build
+(cd ui && npm ci && npm run build)
 python3 -m http.server 8000 --bind 127.0.0.1 --directory ui/dist/svelte-uplot
 ```
 
