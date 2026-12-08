@@ -8,6 +8,8 @@ import numpy as np
 import pytest
 
 from cvtl_v2._c1_plateaus import (
+    _hf_noise_scale,
+    _Trace,
     channel_trace,
     detect_stationary_plateaus,
     sensor_window_balance,
@@ -436,3 +438,121 @@ def test_t1_quarter_window_cosine_rejected_consistently_with_satisfied_duration(
     assert "temperature_local_slope_exceeds_limit:T1" in manual["reasons"]
     auto = detect_stationary_plateaus(j, p, min_duration_s=600., t1_slope_limit_k_min=0.02)
     assert auto == []
+
+
+def test_allow_unvalidated_aperture_unblocks_missing_aperture_assumption():
+    """Missing aperture_assumption blocks by default, but is honored when allow_unvalidated_aperture=True."""
+    j, p = _fixture(600, step=2)
+    j["origin"]["kind"], p["status"] = "external", "owner_accepted"
+    p["field_correction"].update(status="unknown", constant_W=None)
+    j["snapshot"]["calibration"] = {"aperture": "effective_midpoint"}  # deliberately no aperture_assumption
+    for ch in ("Tf", "Tf_hot", "T2", "T1"):
+        j["channels"][ch]["aperture_model"] = "effective_midpoint"
+    for r in j["records"]:
+        if r["channel"] in ("Tf", "Tf_hot", "T2", "T1"):
+            r["aperture_start_s"] -= 0.03125
+            r["aperture_end_s"] += 0.03125
+
+    # Default fail-closed: 0 accepted, and include_rejected surfaces the exact aperture rejection
+    assert detect_stationary_plateaus(j, p, min_duration_s=300.) == []
+    diag = detect_stationary_plateaus(j, p, min_duration_s=300., include_rejected=True)
+    assert len(diag) == 1
+    assert diag[0]["status"] == "rejected"
+    assert "unqualified_effective_aperture:T2" in diag[0]["rejection_reasons"]
+    vals_strict, _ = sensor_window_balance(j, p, [{"window_id": "w1", "a_s": 0.0, "b_s": 600.0}])
+    assert vals_strict == {}
+
+    # Opt-in allow_unvalidated_aperture=True unblocks before plateau detection and records limitations
+    accepted = detect_stationary_plateaus(j, p, min_duration_s=300., allow_unvalidated_aperture=True)
+    assert len(accepted) == 1
+    assert accepted[0]["status"] == "accepted"
+    assert accepted[0]["rejection_reasons"] == []
+    assert "unqualified_effective_aperture:T2" in accepted[0]["aperture_limitations"]
+    assert "finite_aperture_response_and_timing_not_validated:T2" in accepted[0]["aperture_limitations"]
+    vals_opt, lims_opt = sensor_window_balance(
+        j, p, [{"window_id": "w1", "a_s": 0.0, "b_s": 600.0}], allow_unvalidated_aperture=True
+    )
+    assert "w1" in vals_opt
+    assert "unqualified_effective_aperture:T2" in lims_opt
+
+
+@pytest.mark.parametrize("mode", ["jittered_1hz", "aliased_1p05hz"])
+def test_gm_75mk_ripple_steady_shelf_accepted_and_drifting_shelf_rejected(mode):
+    """Steady shelf with +-75 mK ~1 Hz GM ripple + LS218S noise at 2 s cadence passes; genuine drift fails."""
+    j, p = _fixture(600, step=2)
+    rng = np.random.default_rng(20261214)
+    t = np.arange(0.0, 601.0, 2.0)
+    if mode == "jittered_1hz":
+        jitter = rng.normal(0.0, 0.08, len(t))
+        ripple_t2 = 0.075 * np.sin(2.0 * np.pi * 1.0 * (t + jitter)) + rng.normal(0.0, 0.005, len(t))
+        ripple_t1 = 0.060 * np.sin(2.0 * np.pi * 1.0 * (t + jitter) + 0.7) + rng.normal(0.0, 0.006, len(t))
+        ripple_cu = 0.015 * np.sin(2.0 * np.pi * 1.0 * (t + jitter) + 0.3) + rng.normal(0.0, 0.003, len(t))
+    else:
+        ripple_t2 = 0.075 * np.sin(2.0 * np.pi * 1.05 * t + 0.3) + rng.normal(0.0, 0.004, len(t))
+        ripple_t1 = 0.055 * np.sin(2.0 * np.pi * 1.05 * t + 1.1) + rng.normal(0.0, 0.005, len(t))
+        ripple_cu = 0.012 * np.sin(2.0 * np.pi * 1.05 * t + 0.5) + rng.normal(0.0, 0.003, len(t))
+
+    _replace(j, "T2", t, 4.5 + ripple_t2)
+    _replace(j, "T1", t, 30.0 + ripple_t1)
+    _replace(j, "Tf", t, 5.0 + ripple_cu)
+    _replace(j, "Tf_hot", t, 5.2 + ripple_cu)
+
+    steady = detect_stationary_plateaus(
+        j, p, min_duration_s=300., slope_limit_k_min=0.005, range_limit_k=0.10,
+        t1_slope_limit_k_min=0.02, t2_range_limit_k=0.35,
+    )
+    assert len(steady) == 1
+    row = steady[0]
+    assert row["status"] == "accepted"
+    assert row["rejection_reasons"] == []
+    assert abs(row["t2_slope_k_min"]) <= 0.005
+    assert abs(row["t1_slope_k_min"]) <= 0.02
+    assert 0.14 <= row["t2_range_k"] <= 0.35
+    assert row["mean_t2_k"] == pytest.approx(4.5, abs=0.02)
+    assert row["mean_power_w"] == pytest.approx(0.5, abs=1e-9)
+
+    # Now superimpose a genuine 0.020 K/min T2 drift on top of the exact same +-75 mK GM ripple
+    _replace(j, "T2", t, 4.5 + 0.020 * (t / 60.0) + ripple_t2)
+    assert detect_stationary_plateaus(
+        j, p, min_duration_s=300., slope_limit_k_min=0.005, range_limit_k=0.10,
+        t1_slope_limit_k_min=0.02, t2_range_limit_k=0.50,
+    ) == []
+    rejected = detect_stationary_plateaus(
+        j, p, min_duration_s=300., slope_limit_k_min=0.005, range_limit_k=0.10,
+        t1_slope_limit_k_min=0.02, t2_range_limit_k=0.50, include_rejected=True,
+    )
+    assert len(rejected) == 1
+    assert rejected[0]["status"] == "rejected"
+    assert "temperature_slope_exceeds_limit:T2" in rejected[0]["rejection_reasons"]
+    assert rejected[0]["t2_slope_k_min"] == pytest.approx(0.020, abs=0.005)
+
+
+def test_slow_cadence_does_not_inflate_hf_noise_allowance_and_rejects_150s_t1_oscillation():
+    """Codex PR #10 regression: 30 s cadence (>10 s HF limit) must yield sigma_hf=0 and reject 150 s T1 cosine."""
+    j, p = _fixture(600, step=30)
+    times = np.arange(0.0, 601.0, 30.0)
+    t1_cos = 30.0 + 0.1 * np.cos(2.0 * np.pi * times / 150.0)
+    _replace(j, "T1", times, t1_cos)
+
+    tr = _Trace("T1", times, t1_cos, False, np.ones(len(times), dtype=bool), np.zeros(len(times) - 1, dtype=bool), None)
+    assert _hf_noise_scale(tr, 0.0, 600.0) == (0.0, 0.0)
+
+    # Also verify timestamp-level triplet filtering: dt_med == 2 s and len >= 14 (max_lag == 1),
+    # yet every triplet spans 28 s (> 10 s) on one side so all triplets must be excluded.
+    sparse_t = np.array([
+        0.0, 2.0, 30.0, 32.0, 60.0, 62.0, 90.0, 92.0, 120.0, 122.0, 150.0, 152.0, 180.0, 182.0,
+    ])
+    sparse_y = 30.0 + 0.1 * np.cos(2.0 * np.pi * sparse_t / 150.0)
+    sparse_tr = _Trace(
+        "T1", sparse_t, sparse_y, False,
+        np.ones(len(sparse_t), dtype=bool), np.zeros(len(sparse_t) - 1, dtype=bool), None,
+    )
+    assert _hf_noise_scale(sparse_tr, 0.0, 182.0) == (0.0, 0.0)
+
+    manual, = detect_stationary_plateaus(
+        j, p, plateaus=[(0.0, 600.0)], min_duration_s=600.0, t1_slope_limit_k_min=0.02,
+    )
+    assert manual["status"] == "rejected"
+    assert "temperature_local_slope_exceeds_limit:T1" in manual["rejection_reasons"]
+    assert manual["T1_local_slope_satisfied_s"] == pytest.approx(0.0, abs=1e-6)
+    assert detect_stationary_plateaus(j, p, min_duration_s=600.0, t1_slope_limit_k_min=0.02) == []
