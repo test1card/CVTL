@@ -411,25 +411,20 @@ fn main() -> ExitCode {
     let mut seq: u64 = 1;
     let mut rid_seq: u64 = 0;
     let mut pending_stop_reason: Option<String> = None;
-    // Snapshot any pre-existing `config.cvtl.run` on startup so a process restart NEVER
-    // silently re-arms from a stale persisted `arm` command (Blocker #3).
-    let mut last_applied_cfg: Option<Value> = http
-        .get_json("/config")
-        .ok()
-        .and_then(|(st, val)| {
-            if st == 200 {
-                serde_json::from_value::<ConfigResp>(val).ok()
-            } else {
-                None
-            }
-        })
-        .and_then(|parsed| {
-            parsed
+    // Track startup `/config` sync explicitly: NEVER accept an `arm` command until at least one
+    // `/config` read has succeeded and its pre-existing value has been consumed (Codex P1 fix).
+    let mut startup_config_synced = false;
+    let mut last_applied_cfg: Option<Value> = None;
+    if let Ok((200, val)) = http.get_json("/config") {
+        if let Ok(parsed) = serde_json::from_value::<ConfigResp>(val) {
+            startup_config_synced = true;
+            last_applied_cfg = parsed
                 .config
                 .get("cvtl")
                 .and_then(|m| m.get("run"))
-                .cloned()
-        });
+                .cloned();
+        }
+    }
     let boot = Instant::now();
 
     loop {
@@ -464,7 +459,12 @@ fn main() -> ExitCode {
         // Poll operator config updates (`config.cvtl.run`) for one-button Arm / Stop
         if let Ok((200, val)) = http.get_json("/config") {
             if let Ok(parsed) = serde_json::from_value::<ConfigResp>(val) {
-                if let Some(run_val) = parsed.config.get("cvtl").and_then(|m| m.get("run")) {
+                let run_val_opt = parsed.config.get("cvtl").and_then(|m| m.get("run"));
+                if !startup_config_synced {
+                    // Consume the first successful config snapshot without executing any stale `arm`.
+                    startup_config_synced = true;
+                    last_applied_cfg = run_val_opt.cloned();
+                } else if let Some(run_val) = run_val_opt {
                     if last_applied_cfg.as_ref() != Some(run_val) {
                         last_applied_cfg = Some(run_val.clone());
                         if let Ok(new_cfg) =
@@ -497,9 +497,10 @@ fn main() -> ExitCode {
         let cfg_snap = engine.config().clone();
         let (t2_k, t2_age_s, t2_utc_us) = read_channel(&latest, &cfg_snap.t2_channel, now_us);
         let (t1_k, _, _) = read_channel(&latest, &cfg_snap.t1_channel, now_us);
-        let (tf_hot_k, _, _) = read_channel(&latest, &cfg_snap.tf_hot_channel, now_us);
+        let (tf_hot_k, tf_hot_age_s, _) = read_channel(&latest, &cfg_snap.tf_hot_channel, now_us);
         let (tf_mid_k, tf_mid_age_s, _) = read_channel(&latest, &cfg_snap.tf_mid_channel, now_us);
-        let (tf_tail_k, _, _) = read_channel(&latest, &cfg_snap.tf_tail_channel, now_us);
+        let (tf_tail_k, tf_tail_age_s, _) =
+            read_channel(&latest, &cfg_snap.tf_tail_channel, now_us);
         let (tf_check_k, _, _) = read_channel(&latest, &cfg_snap.tf_check_channel, now_us);
         let (p_meas_a_w, p_meas_a_age_s, _) =
             read_channel(&latest, &cfg_snap.power_a_channel, now_us);
@@ -545,9 +546,11 @@ fn main() -> ExitCode {
             t2_utc_us,
             t1_k,
             tf_hot_k,
+            tf_hot_age_s,
             tf_mid_k,
             tf_mid_age_s,
             tf_tail_k,
+            tf_tail_age_s,
             tf_check_k,
             p_meas_a_w,
             p_meas_a_age_s,

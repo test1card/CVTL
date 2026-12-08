@@ -176,7 +176,11 @@ export function CvtlCockpitTile(_props: TileProps) {
         'оператор: фиксация останова КВТН',
       );
       const anyFailed = outcomeIsFailure(takeRes) || outcomeIsFailure(stopRes);
-      setStatusMsg(`Keithley OFF: ${outcomeText(stopRes)} · takeover: ${outcomeText(takeRes)}`);
+      // AGENTS.md: transport/command success is NOT physical OFF — reserve OFF confirmation for
+      // fresh A/B readback on the Keithley source card.
+      setStatusMsg(
+        `команда стоп: ${outcomeText(stopRes)} · перехват: ${outcomeText(takeRes)} (OFF проверяйте по телеметрии A/B)`,
+      );
       setStatusFault(anyFailed);
       await refreshSnapshot();
     } finally {
