@@ -145,7 +145,7 @@ def fit_map_laplace_v2(
     *,
     seed: int = 0,
     starts: int = 3,
-    lbfgs_maxiter: int = 80,
+    lbfgs_maxiter: int = 120,
     newton_steps: int = 10,
     tolerance: float = 1e-4,
     newton_dec_tol: float = 5e-3,
@@ -240,7 +240,7 @@ def fit_map_laplace_v2(
             summaries.append({"start": s_idx, "status": "infeasible_start"})
             continue
 
-        # Phase 1: L-BFGS-B in whitened prior space z (ftol=1e-12 prevents ODE-noise line-search aborts)
+        # Phase 1: L-BFGS-B in whitened prior space z (tight ftol=1e-14 + clean restart if line search stalls)
         best = [val, z0.copy(), grad.copy(), float(np.linalg.norm(grad))]
 
         def obj(point, best_ref=best):
@@ -260,8 +260,25 @@ def fit_map_laplace_v2(
             method="L-BFGS-B",
             jac=True,
             bounds=bounds,
-            options={"maxiter": lbfgs_maxiter, "gtol": tolerance * 1e-2, "ftol": 1e-12, "maxcor": 25, "maxls": 40},
+            options={"maxiter": lbfgs_maxiter, "gtol": tolerance * 1e-2, "ftol": 1e-14, "maxcor": 30, "maxls": 40},
         )
+        total_lbfgs_iter = int(res.nit)
+        # If L-BFGS-B terminated early (e.g. poisoned curvature after an infeasible trial) with gradient still
+        # above tolerance, restart once from the best feasible point with fresh inverse-Hessian memory.
+        rem_iter = lbfgs_maxiter - total_lbfgs_iter
+        if best[3] > tolerance and rem_iter >= 10:
+            prev_best_val = best[0]
+            res_re = minimize(
+                obj,
+                best[1].copy(),
+                method="L-BFGS-B",
+                jac=True,
+                bounds=bounds,
+                options={"maxiter": rem_iter, "gtol": tolerance * 1e-2, "ftol": 1e-14, "maxcor": 30, "maxls": 40},
+            )
+            total_lbfgs_iter += int(res_re.nit)
+            if best[0] <= prev_best_val:
+                res = res_re
         val, z, grad, gnorm = best
         n_newton = 0
         last_h = None
@@ -274,15 +291,18 @@ def fit_map_laplace_v2(
                 if gnorm <= tolerance:
                     break
                 h_cur = exact_hess(z, grad, central=False)
-                if not np.all(np.isfinite(h_cur)):
-                    break
+                h_is_exact = bool(np.all(np.isfinite(h_cur)))
+                if not h_is_exact:
+                    h_cur = np.asarray(gn_mat(jnp.asarray(z)), dtype=float)
+                    if not np.all(np.isfinite(h_cur)):
+                        break
                 h_sym = 0.5 * (h_cur + h_cur.T)
                 last_h = None
                 eigs, vecs = np.linalg.eigh(h_sym)
                 e_pos = np.maximum(eigs, eig_floor)
                 proj_g = vecs.T @ grad
                 nd_cur = float(math.sqrt(max(0.0, float(np.sum((proj_g**2) / e_pos)))))
-                if float(eigs.min()) > 0.0 and nd_cur <= newton_dec_tol:
+                if h_is_exact and float(eigs.min()) > 0.0 and nd_cur <= newton_dec_tol:
                     nd_converged_start = True
                     break
 
@@ -328,7 +348,7 @@ def fit_map_laplace_v2(
                 "start": s_idx,
                 "log_prob": -val,
                 "gradient_norm": gnorm,
-                "lbfgs_iter": int(res.nit),
+                "lbfgs_iter": total_lbfgs_iter,
                 "newton_steps": n_newton,
                 "status": "converged" if (gnorm <= tolerance or nd_converged_start) else str(res.message),
             }

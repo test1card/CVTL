@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 
 import diffrax as dfx
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -12,7 +14,7 @@ import optimistix as optx
 
 from .. import _oed_thermal as oed
 from ..materials import _segment
-from ..thermal import SIGMA, _JumpKvaerno5
+from ..thermal import SIGMA
 from .observation import (
     _build_obs_event_schedule,
     _innovations,
@@ -32,6 +34,87 @@ from .physics import (
     _pchip_coeffs,
     _softplus_floor,
 )
+
+
+def _clamp_jump_step(jumps_tuple: tuple[float, ...], t0, args, made_jump):
+    """Clamp right-held power interval to the active segment and invalidate FSAL at jump knots."""
+    if not jumps_tuple:
+        return args, made_jump
+    t0_val = jax.lax.stop_gradient(t0)
+    jumps = jnp.asarray((*jumps_tuple, np.inf), dtype=jnp.float64)
+    left_limits = jnp.asarray((*np.nextafter(jumps_tuple, -np.inf), np.inf))
+    i = jnp.searchsorted(jumps, t0_val, side="right")
+    at_jump = jnp.any(jnp.abs(jumps[:-1] - t0_val) <= 1e-12)
+    return (args[0], left_limits[i]), (made_jump | at_jump)
+
+
+class _JumpKvaerno3(dfx.Kvaerno3):
+    """L-stable 3rd-order ESDIRK solver clamping right-held power signals and FSAL at power-jump knots."""
+
+    jumps: tuple[float, ...] = eqx.field(static=True, default=())
+
+    def step(self, terms, t0, t1, y0, args, solver_state, made_jump):
+        args, made_jump = _clamp_jump_step(self.jumps, t0, args, made_jump)
+        return super().step(terms, t0, t1, y0, args, solver_state, made_jump)
+
+
+class _JumpKvaerno5Fixed(dfx.Kvaerno5):
+    """L-stable 5th-order ESDIRK solver clamping right-held power signals and FSAL at power-jump knots."""
+
+    jumps: tuple[float, ...] = eqx.field(static=True, default=())
+
+    def step(self, terms, t0, t1, y0, args, solver_state, made_jump):
+        args, made_jump = _clamp_jump_step(self.jumps, t0, args, made_jump)
+        return super().step(terms, t0, t1, y0, args, solver_state, made_jump)
+
+
+def _build_graded_step_grid(
+    times: np.ndarray,
+    jumps: np.ndarray,
+    *,
+    max_dt_s: float,
+    n_sub_jump: int,
+) -> np.ndarray:
+    """Build deterministic fixed step grid hitting all knots/jumps with geometric boundary layers.
+
+    Eliminates PIDController step-switching discontinuities under AD/FD/L-BFGS/NUTS while
+    resolving stiff millisecond heater transients after t0 and every power jump.
+    """
+    t_arr = np.asarray(times, dtype=float)
+    pts: list[np.ndarray] = [t_arr]
+    anchors = np.unique(np.r_[t_arr[0], np.asarray(jumps, dtype=float)])
+    for t_a in anchors:
+        idx = int(np.searchsorted(t_arr, t_a, side="right"))
+        if idx >= len(t_arr):
+            continue
+        seg_len = float(t_arr[idx] - t_a)
+        if seg_len > 1e-6 and n_sub_jump > 0:
+            dt_lo = min(2e-3, 0.02 * seg_len)
+            dt_hi = min(0.5 * seg_len, 5.0)
+            if dt_hi > dt_lo * 1.1:
+                pts.append(t_a + np.geomspace(dt_lo, dt_hi, n_sub_jump))
+    base = np.unique(np.concatenate(pts))
+    extra: list[np.ndarray] = []
+    for a, b in itertools.pairwise(base):
+        if b - a > max_dt_s:
+            n_seg = math.ceil((b - a) / max_dt_s)
+            extra.append(np.linspace(a, b, n_seg + 1)[1:-1])
+    if extra:
+        base = np.unique(np.concatenate([base, *extra]))
+    # Coalesce near-duplicate floating-point points (< 1e-12 s) while keeping exact endpoints
+    cleaned = [float(t_arr[0])]
+    t_end = float(t_arr[-1])
+    for tv in base[1:]:
+        tf = float(tv)
+        if tf >= t_end - 1e-12:
+            break
+        if tf - cleaned[-1] >= 1e-12:
+            cleaned.append(tf)
+    if t_end - cleaned[-1] < 1e-12 and len(cleaned) > 1:
+        cleaned[-1] = t_end
+    else:
+        cleaned.append(t_end)
+    return np.asarray(cleaned, dtype=float)
 
 
 def build_gp_prior_cholesky(
@@ -111,6 +194,10 @@ class BayesV2Model:
         channel_corr: float = 0.0,
         eta_min: float = 0.0,
         obs_times_s: np.ndarray | None = None,
+        solver: str = "kvaerno5",
+        step_mode: str = "fixed",
+        max_dt_s: float | None = None,
+        n_sub_jump: int | None = None,
     ):
         self.times_s = np.asarray(times_s, dtype=float)
         self.forcing = np.asarray(forcing, dtype=float)
@@ -156,6 +243,25 @@ class BayesV2Model:
         self.eta_min = float(eta_min)
         if self.eta_min < 0.0:
             raise ValueError("eta_min must be nonnegative")
+        if solver not in {"kvaerno3", "kvaerno5"}:
+            raise ValueError(f"unsupported solver: {solver!r} (expected 'kvaerno3' or 'kvaerno5')")
+        self.solver = str(solver)
+        if step_mode not in {"fixed", "adaptive"}:
+            raise ValueError(f"unsupported step_mode: {step_mode!r} (expected 'fixed' or 'adaptive')")
+        self.step_mode = str(step_mode)
+        if max_dt_s is not None:
+            max_dt_val = float(max_dt_s)
+            if not math.isfinite(max_dt_val) or max_dt_val <= 0.0:
+                raise ValueError("max_dt_s must be finite and strictly positive")
+            self.max_dt_s: float | None = max_dt_val
+        else:
+            self.max_dt_s = None
+        if n_sub_jump is not None:
+            if not isinstance(n_sub_jump, int) or n_sub_jump < 0:
+                raise ValueError("n_sub_jump must be a nonnegative integer")
+            self.n_sub_jump: int | None = int(n_sub_jump)
+        else:
+            self.n_sub_jump = None
         self.obs_times_s = None if obs_times_s is None else np.asarray(obs_times_s, dtype=float)
         if self.obs_times_s is not None:
             if self.obs_times_s.shape != (len(self.times_s), len(self.sensor_nodes)):
@@ -258,16 +364,14 @@ class BayesV2Model:
             dtype=jnp.float64,
         )
 
-        # Place every power-change interior knot in jump_ts so _JumpKvaerno5 holds t_eff inside the
-        # active interval even at Kvaerno5's c2=1.2303 stage; paired with exact right-held interval power
+        # Place every power-change interior knot in jump_ts so _JumpKvaerno* holds t_eff inside the
+        # active interval even at overshoot stages; paired with exact right-held interval power
         # f_j[j, 3], this conserves heater energy to ~1e-8 uW across steps, ramps, and noisy plateaus!
         p_int_arr = f_arr[:-1, 3]
         dp = np.abs(np.diff(p_int_arr))
         jump = times[1:-1][dp > 0.0] if len(times) > 2 else np.empty(0, dtype=float)
-        budget = max_steps or max(16384 if self.rtol <= 1e-8 else 8192, 40 * len(times))
 
-        # Physically scaled per-state atol matched to rtol (~10 nK * C_i(4 K) at rtol=1e-8) so
-        # adaptive step-switching noise stays far below FD perturbation levels (AD vs FD < 1e-5).
+        # Physically scaled per-state atol matched to rtol (~10 nK * C_i(4 K) at rtol=1e-8)
         cp_cu_4k = float(_cp_nist_smooth(jnp.asarray(4.0)))
         cp_ss_4k = float(_cp_ss304_smooth(jnp.asarray(4.0)))
         if self.heater_cp_table is not None:
@@ -283,16 +387,44 @@ class BayesV2Model:
         atol_energy = max(self.rtol * 1e-2, 1e-10)
         atol_vec = jnp.asarray([*atol_nodes, atol_energy, atol_energy, atol_energy], dtype=jnp.float64)
 
-        controller = dfx.ClipStepSizeController(
-            dfx.PIDController(rtol=self.rtol, atol=atol_vec, pcoeff=0.25, icoeff=0.8),
-            jump_ts=jump if jump.size else None,
-            step_ts=times,
-        )
-        rf_rtol = min(self.rtol * 1e-2, 1e-10)
-        rf_atol = min(float(np.min(atol_nodes)) * 0.1, 1e-12)
-        solver = _JumpKvaerno5(
+        if self.step_mode == "fixed":
+            grid_dt = float(np.median(np.diff(times)))
+            rtol_ratio = max(self.rtol, 1e-12) / 1e-8
+            order = 3.0 if self.solver == "kvaerno3" else 5.0
+            base_dt = min(15.0, 0.2 * grid_dt)
+            eff_max_dt = (
+                float(self.max_dt_s)
+                if self.max_dt_s is not None
+                else float(np.clip(base_dt * (rtol_ratio ** (1.0 / order)), 0.5, 40.0))
+            )
+            base_sub = 14 if grid_dt <= 20.0 else 6
+            eff_n_sub = (
+                int(self.n_sub_jump)
+                if self.n_sub_jump is not None
+                else int(np.clip(round(base_sub - 2.0 * math.log10(rtol_ratio)), 4, 18))
+            )
+            step_grid = _build_graded_step_grid(times, jump, max_dt_s=eff_max_dt, n_sub_jump=eff_n_sub)
+            controller = dfx.StepTo(ts=jnp.asarray(step_grid, dtype=jnp.float64))
+            dt0_arg: float | None = None
+            budget = max_steps or max(len(step_grid) + 16, 256)
+        else:
+            controller = dfx.ClipStepSizeController(
+                dfx.PIDController(rtol=self.rtol, atol=atol_vec, pcoeff=0.4, icoeff=0.3),
+                jump_ts=jump if jump.size else None,
+                step_ts=times,
+            )
+            dt0_arg = min(0.01, float(times[1] - times[0]))
+            budget = max_steps or max(16384 if self.rtol <= 1e-8 else 8192, 40 * len(times))
+
+        # Roundoff-safe Newton tolerance on implicit stage increments (avoids float64 cancellation
+        # rejections when total enthalpy H ~ 100-1000 J while stage increment k_i ~ 1e-3 J).
+        rf_rtol = max(min(self.rtol * 0.1, 1e-8), 1e-9)
+        rf_atol = max(min(float(np.min(atol_nodes)) * 0.1, 1e-10), 1e-11)
+        solver_cls = _JumpKvaerno3 if self.solver == "kvaerno3" else _JumpKvaerno5Fixed
+        solver = solver_cls(
             jumps=tuple(map(float, jump)),
             root_finder=optx.Newton(rtol=rf_rtol, atol=rf_atol),
+            root_find_max_steps=16,
         )
         spline, prefix_fn, enthalpy, decode_cu = _enthalpy_ops(self.knots_k)
         prefix_ss = enthalpy.prefix_ss  # type: ignore[attr-defined]
@@ -431,7 +563,7 @@ class BayesV2Model:
                 solver,
                 t0=times[0],
                 t1=times[-1],
-                dt0=min(0.01, times[1] - times[0]),
+                dt0=dt0_arg,
                 y0=jnp.r_[h0, 0.0, 0.0, 0.0],
                 args=((offsets_3, power_scale, alpha, beta, coef, b0, rrr, prefix, lo, hi), jnp.inf),
                 saveat=dfx.SaveAt(ts=grid_j),

@@ -51,9 +51,11 @@ def run_sciml_offline(
     end_s: float | None = None,
     grid_step_s: float = 10.0,
     starts: int = 3,
-    lbfgs_maxiter: int = 80,
+    lbfgs_maxiter: int = 120,
     newton_steps: int = 10,
     compute_exact_hessian: bool = True,
+    solver: str = "kvaerno5",
+    step_mode: str = "fixed",
     is_draws: int = 512,
     use_nuts: bool = False,
     nuts_chains: int = 4,
@@ -125,6 +127,8 @@ def run_sciml_offline(
         "lbfgs_maxiter": int(lbfgs_maxiter),
         "newton_steps": int(newton_steps),
         "compute_exact_hessian": bool(compute_exact_hessian),
+        "solver": str(solver),
+        "step_mode": str(step_mode),
         "is_draws": int(is_draws),
         "use_nuts": bool(use_nuts),
         "nuts_chains": int(nuts_chains) if use_nuts else None,
@@ -150,6 +154,8 @@ def run_sciml_offline(
         white_sd=white_sd,
         corr_sd=corr_sd,
         tau_s=tau_s,
+        solver=solver,
+        step_mode=step_mode,
     )
 
     map_res = fit_map_laplace_v2(
@@ -324,9 +330,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--end-s", type=float, default=None)
     parser.add_argument("--grid-step-s", type=float, default=10.0)
     parser.add_argument("--starts", type=int, default=3)
-    parser.add_argument("--lbfgs-maxiter", type=int, default=80)
+    parser.add_argument("--lbfgs-maxiter", type=int, default=120)
     parser.add_argument("--newton-steps", type=int, default=10)
     parser.add_argument("--no-exact-hessian", action="store_true")
+    parser.add_argument("--solver", type=str, choices=("kvaerno3", "kvaerno5"), default="kvaerno5")
+    parser.add_argument("--step-mode", type=str, choices=("fixed", "adaptive"), default="fixed")
     parser.add_argument("--is-draws", type=int, default=512)
     parser.add_argument("--nuts", action="store_true", help="Run preconditioned BlackJAX NUTS after MAP")
     parser.add_argument("--nuts-chains", type=int, default=4)
@@ -350,6 +358,8 @@ def main(argv: list[str] | None = None) -> int:
         lbfgs_maxiter=args.lbfgs_maxiter,
         newton_steps=args.newton_steps,
         compute_exact_hessian=not args.no_exact_hessian,
+        solver=args.solver,
+        step_mode=args.step_mode,
         is_draws=args.is_draws,
         use_nuts=args.nuts,
         nuts_chains=args.nuts_chains,
