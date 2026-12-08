@@ -195,17 +195,24 @@ export function validateAndBuildArmConfig(
 
   const coldPoints = parseColdConfirmPoints(draft.enableColdConfirm, draft.coldConfirmCsv, pMax);
 
+  const armNonce =
+    typeof globalThis.crypto?.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID()
+      : `arm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
   return {
     ok: true,
     pMaxW: pMax,
     payload: {
       command: 'arm',
+      arm_nonce: armNonce,
       grant_id: grantId,
       target_source: 'keithley-1',
       body_material: draft.bodyMaterial,
       body_mass_kg: mass,
       bridge,
       p_max_w: pMax,
+      t_engage_k: 35.0,
       trigger_drop_k: drop,
       trigger_slope_k_per_min: slope,
       enable_fixture_compensation: draft.enableFixtureComp,

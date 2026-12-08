@@ -31,7 +31,18 @@
   - от плагина: `Actor::Agent { id: "cvtl-virtual-load", grant_id }` → `SetSetpoint { channel: "smua" | "smub", value, unit: "W" }` и `Stop { reason }` на `target: "keithley-1"`.
 - **Выходная телеметрия (ingress `CVTL_1`, `sequence >= 1`):** 12 каналов `cvtl_state`, `cvtl_t_body_k`, `cvtl_q_bridge_w`, `cvtl_p_cmd_w`, `cvtl_p_cmd_a_w`, `cvtl_p_cmd_b_w`, `cvtl_dh_dt_60s_w`, `cvtl_qc_minus_b_60s_w`, `cvtl_qc_minus_b_90s_w`, `cvtl_t2_slope_k_min`, `cvtl_tf_check_asym_mk`, `cvtl_cal_delta_mw`.
 
-## 4. Чеклист интеграции для агента `cryodaq2`
+## 4. Обязательные требования к интеграции на стороне `cryodaq2` (закрывают внешнее ревью)
+
+Перед первым включением живого нагрева через плагин криодаковому агенту необходимо закрыть две вещи в самом `cryodaq2` (помимо копирования пакета и применения `cryodaq2-wiring.patch`):
+
+1. **Плавное обновление уставки мощности в `driver-keithley2604b` без `smua.reset()`:**
+   - Сейчас `driver-keithley2604b::execute_setpoint(..., "W")` на каждый новый RID вызывает `start_power → configure_dc_channel`, который шлёт `{tsp}.reset()` и обнуляет `levelv = 0` с перещёлкиванием autorange! При обновлении уставки КВТН каждые 0.5–1 с это неприемлемо.
+   - Нужно добавить путь обновления целевой мощности уже включённого канала без повторного `reset()` (или комбинированную атомарную команду A+B для равного тока).
+2. **Исключить расчётные каналы `CVTL_1` из `/export/journal-v1`:**
+   - По контракту `CVTL/tools/contact_flow/journal.schema.json` в сыром журнале должны быть **только приборные каналы** (без расчётных оценок `cvtl_qc_minus_b_*`, `cvtl_dh_dt_*`, `cvtl_t_body_k`).
+   - В `cryodaq-core/src/journal.rs` нужно фильтровать `journal v1` по приборным продюсерам / исключать `instrument_id == "CVTL_1"` (оставляя `cvtl_*` в WAL, `/latest` и `/events` для живого кокпита), а также поддерживать границы окна опыта (`from_utc_us` / `to_utc_us`).
+
+## 5. Чеклист интеграции для агента `cryodaq2`
 
 1. Скопировать каталоги по таблице выше (`plugins/cvtl-virtual-load/`, `profiles/patch-cvtl*.yaml`, `ui/src/tiles/cvtl/`, `ui/tests/cvtl-cockpit.test.ts`).
 2. Проверить и применить `cryodaq2-wiring.patch` (`git apply --check cryodaq2-wiring.patch`, при конфликтах на свежем `main` — перенести эквивалентные правки вручную в те же 10 файлов).

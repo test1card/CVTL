@@ -8,9 +8,9 @@ use chrono::Utc;
 use cryodaq_contract::{
     default_socket_endpoint, now_monotonic_ns, now_utc_us, parse_cli_flag, parse_u64_flag,
     validate_known_flags, Actor, ChannelDescriptor, ClockMode, CommandOutcome, CommandReceipt,
-    ControlOp, ControlRequest, CoreClient, CoreCommand, GrantRecord, IngressClient, IngressError,
-    IngressFrame, Measurement, PluginMessage, PluginRegistration, Quality, ReceiptOutcome,
-    SourceFaultLatch, SCHEMA_VERSION,
+    ControlOp, ControlOutcome, ControlRequest, CoreClient, CoreCommand, GrantRecord, IngressClient,
+    IngressError, IngressFrame, Measurement, PluginMessage, PluginRegistration, Quality,
+    ReceiptOutcome, SourceFaultLatch, SCHEMA_VERSION,
 };
 use cryodaq_cvtl_virtual_load::engine::{
     CvtlAction, CvtlEngine, CvtlRunConfig, CvtlState, CvtlTelemetry, SensorFrame,
@@ -129,10 +129,16 @@ fn register_plugin(
         .map_err(|e| e.to_string())
 }
 
-fn handle_core_command(engine: &mut CvtlEngine, cmd: &CoreCommand) -> CommandReceipt {
+fn handle_core_command(
+    engine: &mut CvtlEngine,
+    pending_stop_reason: &mut Option<String>,
+    cmd: &CoreCommand,
+) -> CommandReceipt {
     match &cmd.op {
         ControlOp::Stop { reason } => {
-            let _ = engine.request_stop(format!("core stop: {reason}"));
+            let stop_reason = format!("core stop: {reason}");
+            let _ = engine.request_stop(stop_reason.clone());
+            *pending_stop_reason = Some(stop_reason);
             CommandReceipt::new(
                 cmd.rid.clone(),
                 CommandOutcome::Applied,
@@ -158,6 +164,7 @@ fn handle_core_command(engine: &mut CvtlEngine, cmd: &CoreCommand) -> CommandRec
 fn send_with_commands(
     client: &mut IngressClient,
     engine: &mut CvtlEngine,
+    pending_stop_reason: &mut Option<String>,
     msg: &PluginMessage,
 ) -> Result<(), IngressError> {
     client.send_msg(msg)?;
@@ -173,7 +180,7 @@ fn send_with_commands(
                 }
             },
             IngressFrame::CoreCommand(cmd) => {
-                let receipt = handle_core_command(engine, &cmd);
+                let receipt = handle_core_command(engine, pending_stop_reason, &cmd);
                 client.send_command_receipt(&receipt)?;
             }
             IngressFrame::CommandReceipt(_) => {}
@@ -184,6 +191,7 @@ fn send_with_commands(
 fn emit_telemetry(
     client: &mut IngressClient,
     engine: &mut CvtlEngine,
+    pending_stop_reason: &mut Option<String>,
     producer_id: &str,
     epoch: &str,
     seq: &mut u64,
@@ -230,7 +238,7 @@ fn emit_telemetry(
             descriptor_hash: Some(format!("cvtl:{channel}:v1")),
             clock_mode: ClockMode::RealUtc,
         });
-        send_with_commands(client, engine, &msg)?;
+        send_with_commands(client, engine, pending_stop_reason, &msg)?;
     }
     Ok(())
 }
@@ -239,7 +247,7 @@ fn read_channel(
     latest: &BTreeMap<String, Measurement>,
     key: &str,
     now_us: i64,
-) -> (Option<f64>, f64) {
+) -> (Option<f64>, f64, Option<i64>) {
     let found = latest
         .get(key)
         .or_else(|| key.rsplit_once('/').and_then(|(_, bare)| latest.get(bare)));
@@ -247,25 +255,28 @@ fn read_channel(
         Some(m) if m.quality == Quality::Good => match m.value {
             Some(v) if v.is_finite() => {
                 let age_s = ((now_us - m.utc_us).max(0) as f64) / 1_000_000.0;
-                (Some(v), age_s)
+                (Some(v), age_s, Some(m.utc_us))
             }
-            _ => (None, f64::INFINITY),
+            _ => (None, f64::INFINITY, None),
         },
-        _ => (None, f64::INFINITY),
+        _ => (None, f64::INFINITY, None),
     }
 }
 
+/// Dispatch control action fail-closed: checks outcome of both A and B commands.
+/// On partial or indeterminate failure, immediately issues Stop to the entire source target
+/// and returns Err(reason) so the engine latches Fault and ceases further setpoints.
 fn dispatch_action(
     http: &CoreClient,
     target: &str,
     grant_id: Option<&str>,
     rid_seq: &mut u64,
     action: &CvtlAction,
-) {
+) -> Result<(), String> {
     let Some(gid) = grant_id else {
-        return;
+        return Err("missing grant_id".into());
     };
-    let send_op = |op: ControlOp, tag: &str, seq: &mut u64| {
+    let send_op = |op: ControlOp, tag: &str, seq: &mut u64| -> Result<(), String> {
         *seq += 1;
         let req = ControlRequest {
             schema_version: SCHEMA_VERSION,
@@ -277,40 +288,74 @@ fn dispatch_action(
             target: target.to_string(),
             op,
         };
-        let _ = http.control(&req);
+        match http.control(&req) {
+            Ok(res) => match res.outcome {
+                ControlOutcome::Applied | ControlOutcome::Observed => Ok(()),
+                other => Err(format!("{tag} outcome={other:?} ({})", res.code)),
+            },
+            Err(e) => Err(format!("{tag} transport error: {e}")),
+        }
     };
 
     match action {
-        CvtlAction::None => {}
+        CvtlAction::None => Ok(()),
         CvtlAction::DriveAb { p_a_w, p_b_w } => {
-            send_op(
-                ControlOp::SetSetpoint {
-                    channel: "smua".into(),
-                    value: *p_a_w,
-                    unit: "W".into(),
-                },
-                "pa",
-                rid_seq,
-            );
-            send_op(
-                ControlOp::SetSetpoint {
-                    channel: "smub".into(),
-                    value: *p_b_w,
-                    unit: "W".into(),
-                },
-                "pb",
-                rid_seq,
-            );
+            // Driver rejects SetSetpoint(<= 0 W): zero request always maps to explicit Stop.
+            if *p_a_w <= 1e-6 && *p_b_w <= 1e-6 {
+                return send_op(
+                    ControlOp::Stop {
+                        reason: "нулевая уставка КВТН -> явный Stop".into(),
+                    },
+                    "stop0",
+                    rid_seq,
+                );
+            }
+            let res_a = if *p_a_w > 1e-6 {
+                send_op(
+                    ControlOp::SetSetpoint {
+                        channel: "smua".into(),
+                        value: *p_a_w,
+                        unit: "W".into(),
+                    },
+                    "pa",
+                    rid_seq,
+                )
+            } else {
+                Ok(())
+            };
+            let res_b = if res_a.is_ok() && *p_b_w > 1e-6 {
+                send_op(
+                    ControlOp::SetSetpoint {
+                        channel: "smub".into(),
+                        value: *p_b_w,
+                        unit: "W".into(),
+                    },
+                    "pb",
+                    rid_seq,
+                )
+            } else {
+                Ok(())
+            };
+            if let Err(err) = res_a.and(res_b) {
+                // Fail-closed: stop BOTH branches on any partial or indeterminate A/B failure
+                let _ = send_op(
+                    ControlOp::Stop {
+                        reason: format!("частичный отказ A/B: {err}"),
+                    },
+                    "stop_fail",
+                    rid_seq,
+                );
+                return Err(err);
+            }
+            Ok(())
         }
-        CvtlAction::Stop { reason } => {
-            send_op(
-                ControlOp::Stop {
-                    reason: reason.clone(),
-                },
-                "stop",
-                rid_seq,
-            );
-        }
+        CvtlAction::Stop { reason } => send_op(
+            ControlOp::Stop {
+                reason: reason.clone(),
+            },
+            "stop",
+            rid_seq,
+        ),
     }
 }
 
@@ -365,12 +410,42 @@ fn main() -> ExitCode {
     let mut engine = CvtlEngine::new(CvtlRunConfig::default());
     let mut seq: u64 = 1;
     let mut rid_seq: u64 = 0;
-    let mut last_applied_cfg: Option<Value> = None;
+    let mut pending_stop_reason: Option<String> = None;
+    // Snapshot any pre-existing `config.cvtl.run` on startup so a process restart NEVER
+    // silently re-arms from a stale persisted `arm` command (Blocker #3).
+    let mut last_applied_cfg: Option<Value> = http
+        .get_json("/config")
+        .ok()
+        .and_then(|(st, val)| {
+            if st == 200 {
+                serde_json::from_value::<ConfigResp>(val).ok()
+            } else {
+                None
+            }
+        })
+        .and_then(|parsed| {
+            parsed
+                .config
+                .get("cvtl")
+                .and_then(|m| m.get("run"))
+                .cloned()
+        });
     let boot = Instant::now();
 
     loop {
         let now_us = now_utc_us();
         let now_s = boot.elapsed().as_secs_f64();
+
+        if let Some(reason) = pending_stop_reason.take() {
+            let cfg_snap = engine.config().clone();
+            let _ = dispatch_action(
+                &http,
+                &cfg_snap.target_source,
+                cfg_snap.grant_id.as_deref(),
+                &mut rid_seq,
+                &CvtlAction::Stop { reason },
+            );
+        }
 
         let latest = http
             .get_json("/latest")
@@ -397,15 +472,13 @@ fn main() -> ExitCode {
                         {
                             match new_cfg.command.as_str() {
                                 "arm" => {
-                                    let (t2, _) =
+                                    let (t2, _, _) =
                                         read_channel(&latest, &new_cfg.t2_channel, now_us);
-                                    let (tf, _) =
-                                        read_channel(&latest, &new_cfg.tf_mid_channel, now_us);
-                                    let _ = engine.arm(new_cfg, t2.or(tf));
+                                    let _ = engine.arm(new_cfg, t2);
                                 }
                                 "stop" => {
                                     let act = engine.request_stop("команда оператора из UI");
-                                    dispatch_action(
+                                    let _ = dispatch_action(
                                         &http,
                                         &engine.config().target_source.clone(),
                                         engine.config().grant_id.as_deref(),
@@ -422,26 +495,25 @@ fn main() -> ExitCode {
         }
 
         let cfg_snap = engine.config().clone();
-        let (t2_k, t2_age_s) = read_channel(&latest, &cfg_snap.t2_channel, now_us);
-        let (t1_k, _) = read_channel(&latest, &cfg_snap.t1_channel, now_us);
-        let (tf_hot_k, _) = read_channel(&latest, &cfg_snap.tf_hot_channel, now_us);
-        let (tf_mid_k, tf_mid_age_s) = read_channel(&latest, &cfg_snap.tf_mid_channel, now_us);
-        let (tf_tail_k, _) = read_channel(&latest, &cfg_snap.tf_tail_channel, now_us);
-        let (tf_check_k, _) = read_channel(&latest, &cfg_snap.tf_check_channel, now_us);
-        let (p_meas_a_w, _) = read_channel(&latest, &cfg_snap.power_a_channel, now_us);
-        let (p_meas_b_w, _) = read_channel(&latest, &cfg_snap.power_b_channel, now_us);
+        let (t2_k, t2_age_s, t2_utc_us) = read_channel(&latest, &cfg_snap.t2_channel, now_us);
+        let (t1_k, _, _) = read_channel(&latest, &cfg_snap.t1_channel, now_us);
+        let (tf_hot_k, _, _) = read_channel(&latest, &cfg_snap.tf_hot_channel, now_us);
+        let (tf_mid_k, tf_mid_age_s, _) = read_channel(&latest, &cfg_snap.tf_mid_channel, now_us);
+        let (tf_tail_k, _, _) = read_channel(&latest, &cfg_snap.tf_tail_channel, now_us);
+        let (tf_check_k, _, _) = read_channel(&latest, &cfg_snap.tf_check_channel, now_us);
+        let (p_meas_a_w, p_meas_a_age_s, _) =
+            read_channel(&latest, &cfg_snap.power_a_channel, now_us);
+        let (p_meas_b_w, p_meas_b_age_s, _) =
+            read_channel(&latest, &cfg_snap.power_b_channel, now_us);
 
-        let source_fault_latched = http
-            .get_json("/alarms")
-            .ok()
-            .and_then(|(st, val)| {
-                if st == 200 {
-                    serde_json::from_value::<AlarmsResp>(val).ok()
-                } else {
-                    None
-                }
-            })
-            .is_some_and(|r| r.source_faults.contains_key(&cfg_snap.target_source));
+        // Fail-closed: transport/parse failure reading `/alarms` counts as latched fault!
+        let source_fault_latched = match http.get_json("/alarms") {
+            Ok((200, val)) => match serde_json::from_value::<AlarmsResp>(val) {
+                Ok(r) => r.source_faults.contains_key(&cfg_snap.target_source),
+                Err(_) => true,
+            },
+            _ => true,
+        };
 
         let grant_valid = if let Some(gid) = cfg_snap.grant_id.as_deref() {
             http.get_json("/limits")
@@ -470,6 +542,7 @@ fn main() -> ExitCode {
             now_s,
             t2_k,
             t2_age_s,
+            t2_utc_us,
             t1_k,
             tf_hot_k,
             tf_mid_k,
@@ -477,26 +550,37 @@ fn main() -> ExitCode {
             tf_tail_k,
             tf_check_k,
             p_meas_a_w,
+            p_meas_a_age_s,
             p_meas_b_w,
+            p_meas_b_age_s,
             source_fault_latched,
             grant_valid,
         };
-        let (action, tel) = engine.tick(&frame);
+        let (action, mut tel) = engine.tick(&frame);
         if matches!(engine.state(), CvtlState::Running | CvtlState::ColdConfirm)
             || matches!(action, CvtlAction::Stop { .. })
         {
-            dispatch_action(
+            if let Err(err) = dispatch_action(
                 &http,
                 &cfg_snap.target_source,
                 cfg_snap.grant_id.as_deref(),
                 &mut rid_seq,
                 &action,
-            );
+            ) {
+                if !matches!(action, CvtlAction::Stop { .. }) {
+                    engine.latch_fault(format!("отказ доставки уставки A/B: {err}"));
+                    tel.state = CvtlState::Fault;
+                    tel.p_cmd_w = 0.0;
+                    tel.p_cmd_a_w = 0.0;
+                    tel.p_cmd_b_w = 0.0;
+                }
+            }
         }
 
         if let Err(e) = emit_telemetry(
             &mut ingress,
             &mut engine,
+            &mut pending_stop_reason,
             &producer_id,
             &epoch,
             &mut seq,
@@ -510,7 +594,7 @@ fn main() -> ExitCode {
         }
 
         match ingress.wait_interval_with_commands(Duration::from_millis(interval_ms), |cmd| {
-            handle_core_command(&mut engine, cmd)
+            handle_core_command(&mut engine, &mut pending_stop_reason, cmd)
         }) {
             Ok(()) => {}
             Err(e) if e.is_disconnected() => return ExitCode::SUCCESS,

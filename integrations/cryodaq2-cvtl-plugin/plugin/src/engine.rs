@@ -45,6 +45,8 @@ impl CvtlState {
 #[serde(default)]
 pub struct CvtlRunConfig {
     pub command: String, // "arm" | "stop" | "idle"
+    /// Unique per-arm nonce so restarting the plugin NEVER re-arms from a stale persisted config.
+    pub arm_nonce: Option<String>,
     pub grant_id: Option<String>,
     pub target_source: String,
     pub t2_channel: String,
@@ -70,11 +72,14 @@ pub struct CvtlRunConfig {
     pub slew_up_w_per_s: f64,
     pub slew_down_w_per_s: f64,
     pub t_max_k: f64,
+    /// Upper temperature bound for engaging active CVTL heating (K). If > 0, Armed waits until T2 <= t_engage_k
+    /// so heating never starts at room temperature (295 K). Set 0.0 to allow engaging from any T.
+    pub t_engage_k: f64,
     pub max_sensor_age_s: f64,
-    /// Cooldown auto-trigger: T_port dropped by >= trigger_drop_k AND slope <= -trigger_slope_k_per_min
+    /// Cooldown auto-trigger: T2 dropped by >= trigger_drop_k AND slope <= -trigger_slope_k_per_min
     pub trigger_drop_k: f64,
     pub trigger_slope_k_per_min: f64,
-    /// Cold-end entry threshold: once T_port <= cold_entry_k and q_bridge <= cold_q_finish_w, finish or enter optional cold confirmation.
+    /// Cold-end entry threshold: once T2 <= cold_entry_k and q_bridge <= cold_q_finish_w, finish or enter optional cold confirmation.
     pub cold_entry_k: f64,
     pub cold_q_finish_w: f64,
     /// Optional descending cold-end confirmation points in W (NO upward reversal!). Empty by default = pure non-stationary run.
@@ -87,6 +92,7 @@ impl Default for CvtlRunConfig {
     fn default() -> Self {
         Self {
             command: "idle".into(),
+            arm_nonce: None,
             grant_id: None,
             target_source: "keithley-1".into(),
             t2_channel: "T2".into(),
@@ -114,6 +120,7 @@ impl Default for CvtlRunConfig {
             slew_up_w_per_s: 0.5,
             slew_down_w_per_s: 2.0,
             t_max_k: 315.0,
+            t_engage_k: 35.0,
             max_sensor_age_s: 15.0,
             trigger_drop_k: 1.0,
             trigger_slope_k_per_min: 0.15,
@@ -131,6 +138,8 @@ pub struct SensorFrame {
     pub now_s: f64,
     pub t2_k: Option<f64>,
     pub t2_age_s: f64,
+    /// Optional source timestamp of T2 (UTC microseconds) used to deduplicate repeated `/latest` polls.
+    pub t2_utc_us: Option<i64>,
     pub t1_k: Option<f64>,
     pub tf_hot_k: Option<f64>,
     pub tf_mid_k: Option<f64>,
@@ -139,7 +148,9 @@ pub struct SensorFrame {
     /// Strictly held-out symmetry diagnostic sensor — NEVER enters H_C1 or q_c calculation!
     pub tf_check_k: Option<f64>,
     pub p_meas_a_w: Option<f64>,
+    pub p_meas_a_age_s: f64,
     pub p_meas_b_w: Option<f64>,
+    pub p_meas_b_age_s: f64,
     pub source_fault_latched: bool,
     pub grant_valid: bool,
 }
@@ -214,7 +225,7 @@ fn ols_slope_k_per_min(samples: &VecDeque<(f64, f64)>, window_s: f64) -> Option<
         sxx += x * x;
         sxy += x * y;
     }
-    if n < 3.0 || (t_last - t_first) < 5.0 {
+    if n < 5.0 || (t_last - t_first) < window_s * 0.75 {
         return None;
     }
     let denom = n * sxx - sx * sx;
@@ -231,32 +242,42 @@ pub struct CvtlEngine {
     body: Option<VirtualBody>,
     armed_baseline_t_k: Option<f64>,
     last_tick_s: Option<f64>,
+    last_t2_utc_us: Option<i64>,
     p_cmd_w: f64,
+    /// Hard monotone ceiling applied once cold-end confirmation starts (prevents ANY upward power reversal).
+    monotone_p_ceiling_w: f64,
     e_h_cum_j: f64,
     balance_ring: VecDeque<BalanceSample>,
     t2_ring: VecDeque<(f64, f64)>,
     dyn_bins: Box<[TempBin; TEMP_BIN_COUNT]>,
     confirm_idx: usize,
     confirm_stable_since_s: Option<f64>,
+    confirm_p_meas_sum_w: f64,
+    confirm_p_meas_count: u32,
     calibration_points: Vec<CalibrationPoint>,
     last_reason: String,
 }
 
 impl CvtlEngine {
     pub fn new(cfg: CvtlRunConfig) -> Self {
+        let p_max = cfg.p_max_w;
         Self {
             cfg,
             state: CvtlState::Idle,
             body: None,
             armed_baseline_t_k: None,
             last_tick_s: None,
+            last_t2_utc_us: None,
             p_cmd_w: 0.0,
+            monotone_p_ceiling_w: p_max,
             e_h_cum_j: 0.0,
             balance_ring: VecDeque::with_capacity(MAX_BALANCE_RING),
             t2_ring: VecDeque::with_capacity(MAX_SLOPE_RING),
             dyn_bins: Box::new([TempBin::default(); TEMP_BIN_COUNT]),
             confirm_idx: 0,
             confirm_stable_since_s: None,
+            confirm_p_meas_sum_w: 0.0,
+            confirm_p_meas_count: 0,
             calibration_points: Vec::new(),
             last_reason: "ожидание взведения".into(),
         }
@@ -370,6 +391,12 @@ impl CvtlEngine {
     }
 
     /// Advance the CVTL engine by one telemetry tick.
+    pub fn latch_fault(&mut self, reason: impl Into<String>) {
+        self.state = CvtlState::Fault;
+        self.p_cmd_w = 0.0;
+        self.last_reason = reason.into();
+    }
+
     pub fn tick(&mut self, frame: &SensorFrame) -> (CvtlAction, CvtlTelemetry) {
         let dt_s = self
             .last_tick_s
@@ -377,24 +404,42 @@ impl CvtlEngine {
             .unwrap_or(0.0);
         self.last_tick_s = Some(frame.now_s);
 
-        let p_meas = match (frame.p_meas_a_w, frame.p_meas_b_w) {
+        let fresh_pa = frame
+            .p_meas_a_w
+            .filter(|v| v.is_finite() && frame.p_meas_a_age_s <= self.cfg.max_sensor_age_s);
+        let fresh_pb = frame
+            .p_meas_b_w
+            .filter(|v| v.is_finite() && frame.p_meas_b_age_s <= self.cfg.max_sensor_age_s);
+        let p_meas_both = match (fresh_pa, fresh_pb) {
             (Some(a), Some(b)) => Some((a + b).max(0.0)),
+            _ => None,
+        };
+        let p_meas = p_meas_both.or_else(|| match (fresh_pa, fresh_pb) {
             (Some(a), None) => Some(a.max(0.0)),
             (None, Some(b)) => Some(b.max(0.0)),
-            (None, None) => None,
-        };
-        if let Some(pm) = p_meas {
+            _ => None,
+        });
+        if let Some(pm) = p_meas_both {
             if dt_s > 0.0 {
                 self.e_h_cum_j += pm * dt_s;
             }
         }
 
-        // Track T2 rolling ring for OLS slope (cryocooler trigger + cold confirmation stability)
+        // Track T2 rolling ring for OLS slope, deduplicating repeated /latest polls by source timestamp.
         if let Some(t2) = frame.t2_k.filter(|t| t.is_finite() && *t > 1.5) {
-            if self.t2_ring.len() >= MAX_SLOPE_RING {
-                self.t2_ring.pop_front();
+            let is_fresh_sample = match (frame.t2_utc_us, self.last_t2_utc_us) {
+                (Some(ts), Some(prev)) => ts > prev,
+                _ => true,
+            };
+            if is_fresh_sample {
+                if frame.t2_utc_us.is_some() {
+                    self.last_t2_utc_us = frame.t2_utc_us;
+                }
+                if self.t2_ring.len() >= MAX_SLOPE_RING {
+                    self.t2_ring.pop_front();
+                }
+                self.t2_ring.push_back((frame.now_s, t2));
             }
-            self.t2_ring.push_back((frame.now_s, t2));
         }
 
         // Strictly 3-zone enthalpy H_C1(Tf_hot, Tf_mid, Tf_tail): Tf_check is NEVER used here!
@@ -423,14 +468,11 @@ impl CvtlEngine {
             _ => None,
         };
 
-        // Port temperature uses T2 (cold flange) with fallback to Tf_mid
-        let (port_t, port_age) = match frame.t2_k {
-            Some(t) if t.is_finite() && t > 1.5 => (Some(t), frame.t2_age_s),
-            _ => (
-                frame.tf_mid_k.filter(|t| t.is_finite() && *t > 1.5),
-                frame.tf_mid_age_s,
-            ),
-        };
+        // Fail-closed: active CVTL control strictly requires fresh T2 (NO silent fallback to Tf_mid!).
+        let (port_t, port_age) = (
+            frame.t2_k.filter(|t| t.is_finite() && *t > 1.5),
+            frame.t2_age_s,
+        );
 
         let mut action = CvtlAction::None;
         let mut q_bridge_w = 0.0;
@@ -498,17 +540,26 @@ impl CvtlEngine {
                     }
                     let drop = self.armed_baseline_t_k.unwrap_or(tp) - tp;
                     let slope_ok = t2_slope.is_some_and(|s| s <= -self.cfg.trigger_slope_k_per_min);
-                    if drop >= self.cfg.trigger_drop_k && slope_ok {
+                    let in_engage_band = self.cfg.t_engage_k <= 0.0 || tp <= self.cfg.t_engage_k;
+                    if drop >= self.cfg.trigger_drop_k && slope_ok && in_engage_band {
+                        let start_body_t = if self.cfg.t_engage_k > 0.0 {
+                            self.armed_baseline_t_k
+                                .unwrap_or(tp)
+                                .min(self.cfg.t_engage_k + self.cfg.trigger_drop_k)
+                        } else {
+                            self.armed_baseline_t_k.unwrap_or(tp)
+                        };
                         self.body = Some(VirtualBody::new(
                             self.cfg.body_material,
                             self.cfg.body_mass_kg,
                             self.cfg.body_heat_w,
                             self.cfg.bridge,
-                            self.armed_baseline_t_k.unwrap_or(tp),
+                            start_body_t,
                         ));
+                        self.monotone_p_ceiling_w = self.cfg.p_max_w;
                         self.state = CvtlState::Running;
                         self.last_reason = format!(
-                            "захолаживание поймано (ΔT=-{drop:.2} К, dT/dt={:.2} К/мин) → КВТН активен",
+                            "захолаживание поймано (T2={tp:.2} К, ΔT=-{drop:.2} К, dT/dt={:.2} К/мин) → КВТН активен",
                             t2_slope.unwrap_or(0.0)
                         );
                     }
@@ -516,7 +567,7 @@ impl CvtlEngine {
             }
             CvtlState::Running => {
                 if let (Some(tp), Some(body)) = (port_t, self.body.as_mut()) {
-                    q_bridge_w = body.step(tp, dt_s);
+                    q_bridge_w = body.step_capped(tp, dt_s, self.cfg.p_max_w);
                     let mut p_req = q_bridge_w.max(0.0);
                     if self.cfg.enable_fixture_compensation {
                         if let Some((dh_dt, _)) = bal60 {
@@ -529,35 +580,56 @@ impl CvtlEngine {
                     let min_dn =
                         (self.p_cmd_w - self.cfg.slew_down_w_per_s * dt_s.max(0.1)).max(0.0);
                     let p_slewed = p_cap.clamp(min_dn, max_up);
-                    let (pa, pb) = allocate_ab_equal_current(
-                        p_slewed,
-                        self.cfg.r_branch_a_ohm,
-                        self.cfg.r_branch_b_ohm,
-                        self.cfg.k_v,
-                        self.cfg.k_i,
-                    );
-                    self.p_cmd_w = pa + pb;
-                    action = CvtlAction::DriveAb {
-                        p_a_w: pa,
-                        p_b_w: pb,
-                    };
+                    if p_slewed <= 1e-6 {
+                        self.p_cmd_w = 0.0;
+                        action = CvtlAction::Stop {
+                            reason: "нулевая мощность VirtualBody -> явный Stop".into(),
+                        };
+                    } else {
+                        let (pa, pb) = allocate_ab_equal_current(
+                            p_slewed,
+                            self.cfg.r_branch_a_ohm,
+                            self.cfg.r_branch_b_ohm,
+                            self.cfg.k_v,
+                            self.cfg.k_i,
+                        );
+                        self.p_cmd_w = pa + pb;
+                        action = CvtlAction::DriveAb {
+                            p_a_w: pa,
+                            p_b_w: pb,
+                        };
+                    }
 
                     // Record non-stationary dynamic curve bin q_c - B_obj(T2) for cold-end response calibration
                     if let (Some(t2), Some((_, qc60))) = (frame.t2_k, bal60) {
                         self.record_dynamic_bin(t2, qc60);
                     }
 
-                    // Transition at cold end (NO upward reversal!)
+                    // Transition at cold end with HARD monotone ceiling (ZERO upward reversal!)
+                    let first_reachable_idx = self
+                        .cfg
+                        .cold_confirm_points_w
+                        .iter()
+                        .position(|&pw| pw <= self.p_cmd_w + 1e-6);
                     if tp <= self.cfg.cold_entry_k
                         && q_bridge_w <= self.cfg.cold_q_finish_w
                         && t2_slope.is_some_and(|s| s.abs() <= 0.05)
                     {
-                        if !self.cfg.cold_confirm_points_w.is_empty() {
+                        if let Some(start_idx) = first_reachable_idx {
+                            self.monotone_p_ceiling_w = self.p_cmd_w;
                             self.state = CvtlState::ColdConfirm;
-                            self.confirm_idx = 0;
+                            self.confirm_idx = start_idx;
                             self.confirm_stable_since_s = None;
-                            self.last_reason =
-                                "холодная калибровка отклика (полки без реверса)".into();
+                            self.confirm_p_meas_sum_w = 0.0;
+                            self.confirm_p_meas_count = 0;
+                            self.last_reason = if start_idx > 0 {
+                                format!(
+                                    "холодная калибровка: пропущено {start_idx} недостижимых полок выше {:.2} Вт (запрет реверса)",
+                                    self.monotone_p_ceiling_w
+                                )
+                            } else {
+                                "холодная калибровка отклика (полки строго по убыванию)".into()
+                            };
                         } else {
                             self.state = CvtlState::Done;
                             self.p_cmd_w = 0.0;
@@ -570,31 +642,55 @@ impl CvtlEngine {
                 }
             }
             CvtlState::ColdConfirm => {
+                // Skip any shelf above monotone ceiling (hard no-reversal guarantee)
+                while let Some(&p) = self.cfg.cold_confirm_points_w.get(self.confirm_idx) {
+                    if p <= self.monotone_p_ceiling_w + 1e-6 {
+                        break;
+                    }
+                    self.confirm_idx += 1;
+                }
                 if let Some(&target_p) = self.cfg.cold_confirm_points_w.get(self.confirm_idx) {
-                    let max_up = self.p_cmd_w + self.cfg.slew_up_w_per_s * dt_s.max(0.1);
+                    let capped_target = target_p
+                        .min(self.monotone_p_ceiling_w)
+                        .min(self.cfg.p_max_w);
                     let min_dn =
                         (self.p_cmd_w - self.cfg.slew_down_w_per_s * dt_s.max(0.1)).max(0.0);
-                    let p_slewed = target_p.min(self.cfg.p_max_w).clamp(min_dn, max_up);
-                    let (pa, pb) = allocate_ab_equal_current(
-                        p_slewed,
-                        self.cfg.r_branch_a_ohm,
-                        self.cfg.r_branch_b_ohm,
-                        self.cfg.k_v,
-                        self.cfg.k_i,
-                    );
-                    self.p_cmd_w = pa + pb;
-                    action = CvtlAction::DriveAb {
-                        p_a_w: pa,
-                        p_b_w: pb,
-                    };
+                    // ColdConfirm can ONLY hold or step DOWN, never ramp UP!
+                    let p_slewed = capped_target.clamp(min_dn, self.p_cmd_w);
+                    self.monotone_p_ceiling_w = self.monotone_p_ceiling_w.min(p_slewed);
+                    if p_slewed <= 1e-6 {
+                        self.p_cmd_w = 0.0;
+                        action = CvtlAction::Stop {
+                            reason: "нулевая холодная полка -> явный Stop".into(),
+                        };
+                    } else {
+                        let (pa, pb) = allocate_ab_equal_current(
+                            p_slewed,
+                            self.cfg.r_branch_a_ohm,
+                            self.cfg.r_branch_b_ohm,
+                            self.cfg.k_v,
+                            self.cfg.k_i,
+                        );
+                        self.p_cmd_w = pa + pb;
+                        action = CvtlAction::DriveAb {
+                            p_a_w: pa,
+                            p_b_w: pb,
+                        };
+                    }
 
                     let stable =
                         t2_slope.is_some_and(|s| s.abs() <= self.cfg.confirm_slope_limit_k_per_min);
                     if stable {
                         let since = *self.confirm_stable_since_s.get_or_insert(frame.now_s);
+                        // Accept shelf ONLY from actual measured power on BOTH branches (never substitute p_cmd!).
+                        if let Some(pm) = p_meas_both {
+                            self.confirm_p_meas_sum_w += pm;
+                            self.confirm_p_meas_count = self.confirm_p_meas_count.saturating_add(1);
+                        }
                         if frame.now_s - since >= self.cfg.confirm_dwell_s {
-                            if let Some(t2) = frame.t2_k {
-                                let p_shelf = p_meas.unwrap_or(self.p_cmd_w);
+                            if let (Some(t2), true) = (frame.t2_k, self.confirm_p_meas_count > 0) {
+                                let p_shelf = self.confirm_p_meas_sum_w
+                                    / f64::from(self.confirm_p_meas_count);
                                 let q_dyn = self.dynamic_qc_at_t2(t2);
                                 let delta_mw = q_dyn.map(|qd| (qd - p_shelf) * 1000.0);
                                 self.calibration_points.push(CalibrationPoint {
@@ -606,6 +702,8 @@ impl CvtlEngine {
                             }
                             self.confirm_idx += 1;
                             self.confirm_stable_since_s = None;
+                            self.confirm_p_meas_sum_w = 0.0;
+                            self.confirm_p_meas_count = 0;
                             if self.confirm_idx >= self.cfg.cold_confirm_points_w.len() {
                                 self.state = CvtlState::Done;
                                 self.p_cmd_w = 0.0;
@@ -618,6 +716,8 @@ impl CvtlEngine {
                         }
                     } else {
                         self.confirm_stable_since_s = None;
+                        self.confirm_p_meas_sum_w = 0.0;
+                        self.confirm_p_meas_count = 0;
                     }
                 } else {
                     self.state = CvtlState::Done;
@@ -695,10 +795,30 @@ mod tests {
             assert_eq!(tel.p_cmd_w, 0.0);
         }
 
-        // 2. Cryocooler ON: temperature drops at -12 K/min (-0.2 K/s) -> auto-triggers RUNNING and drives!
-        let mut drove_active = false;
-        let mut t_cur: f64 = 300.0;
+        // 1b. Cooling at room temperature (299 -> 285 K, above default t_engage_k=35 K) must NOT fire!
         let mut t_s = 20.0;
+        for step in 0..60 {
+            t_s += 1.0;
+            let t_warm = 300.0 - 0.2 * (step as f64);
+            let (act, tel) = eng.tick(&SensorFrame {
+                now_s: t_s,
+                t2_k: Some(t_warm),
+                tf_mid_k: Some(t_warm),
+                grant_valid: true,
+                ..Default::default()
+            });
+            assert_eq!(
+                eng.state(),
+                CvtlState::Armed,
+                "must not engage active heating at room temperature {t_warm} K"
+            );
+            assert_eq!(act, CvtlAction::None);
+            assert_eq!(tel.p_cmd_w, 0.0);
+        }
+
+        // 2. Cryocooler enters engage band (<= 35 K) and cools -> auto-triggers RUNNING and drives!
+        let mut drove_active = false;
+        let mut t_cur: f64 = 35.0;
         for _ in 0..100 {
             t_s += 1.0;
             t_cur = (t_cur - 0.2).max(8.0);
@@ -722,18 +842,20 @@ mod tests {
         }
         assert!(
             drove_active,
-            "should auto-trigger RUNNING and emit DriveAb on cryocooler cooldown"
+            "should auto-trigger RUNNING and emit DriveAb on cryocooler cooldown in engage band"
         );
 
-        // 3. Cold-end response calibration: dynamic q_c - B_obj vs stationary shelf P_h (no reversal!)
+        // 3. Cold-end response calibration: dynamic q_c - B_obj vs stationary shelf P_h (STRICTLY NO UPWARD REVERSAL!)
         let mut cal_cfg = CvtlRunConfig {
-            body_mass_kg: 0.05,
+            body_mass_kg: 0.5,
             bridge: BridgeModel::Constant {
                 conductance_w_per_k: 2.0,
             },
-            cold_entry_k: 10.0,
-            cold_q_finish_w: 0.5,
-            cold_confirm_points_w: vec![2.0],
+            t_engage_k: 35.0,
+            cold_entry_k: 12.0,
+            cold_q_finish_w: 5.0,
+            // 5.2 W is ABOVE current p_cmd (~0.1 W at cold end) -> MUST be skipped; 0.0 W is reachable!
+            cold_confirm_points_w: vec![5.2, 0.0],
             confirm_dwell_s: 15.0,
             confirm_slope_limit_k_per_min: 0.02,
             ..Default::default()
@@ -745,14 +867,15 @@ mod tests {
             ss304_fasteners_kg: 0.0,
         };
         let mut cal_eng = CvtlEngine::new(cal_cfg.clone());
-        cal_eng.arm(cal_cfg, Some(15.0)).unwrap();
+        cal_eng.arm(cal_cfg, Some(22.0)).unwrap();
         let mut t = 0.0;
-        // Cool down from 15 K -> 8.0 K with P_meas = 2.05 W + dH/dt (so dynamic q_c ~ 2.05 W near 8 K)
-        for step in 0..100 {
+        let mut peak_after_cold = f64::INFINITY;
+        // Cool down from 22 K -> 8.0 K over 120 s (enough for 60 s OLS window + balance ring)
+        for step in 0..140 {
             t += 1.0;
-            let temp = (15.0 - 0.12 * (step as f64)).max(8.0);
-            let p_sim = if temp > 8.05 { 2.05 } else { 2.00 };
-            cal_eng.tick(&SensorFrame {
+            let temp = (22.0 - 0.14 * (step as f64)).max(8.0);
+            let p_sim = if temp > 8.05 { 1.05 } else { 0.0 };
+            let (_, tel) = cal_eng.tick(&SensorFrame {
                 now_s: t,
                 t2_k: Some(temp),
                 tf_hot_k: Some(temp),
@@ -763,21 +886,37 @@ mod tests {
                 grant_valid: true,
                 ..Default::default()
             });
+            if cal_eng.state() == CvtlState::ColdConfirm {
+                if peak_after_cold.is_infinite() {
+                    peak_after_cold = tel.p_cmd_w;
+                }
+                assert!(
+                    tel.p_cmd_w <= peak_after_cold + 1e-6,
+                    "ColdConfirm must NEVER ramp upward: {} > {}",
+                    tel.p_cmd_w,
+                    peak_after_cold
+                );
+            }
         }
-        // Hold flat at 8.0 K with stationary shelf P_h = 2.00 W -> completes ColdConfirm -> Done
-        for _ in 0..80 {
+        // Hold flat at 8.0 K with real measured power = 0.0 W -> completes ColdConfirm -> Done
+        for _ in 0..100 {
             t += 1.0;
-            cal_eng.tick(&SensorFrame {
+            let (_, tel) = cal_eng.tick(&SensorFrame {
                 now_s: t,
                 t2_k: Some(8.0),
                 tf_hot_k: Some(8.0),
                 tf_mid_k: Some(8.0),
                 tf_tail_k: Some(8.0),
-                p_meas_a_w: Some(2.00 * (44.0 / 66.0)),
-                p_meas_b_w: Some(2.00 * (22.0 / 66.0)),
+                p_meas_a_w: Some(0.0),
+                p_meas_b_w: Some(0.0),
                 grant_valid: true,
                 ..Default::default()
             });
+            assert!(
+                tel.p_cmd_w <= 0.5,
+                "unreachable 5.2 W shelf must be skipped, got p_cmd={}",
+                tel.p_cmd_w
+            );
             if cal_eng.state() == CvtlState::Done {
                 break;
             }
@@ -786,10 +925,7 @@ mod tests {
         assert_eq!(cal_eng.calibration_points().len(), 1);
         let cp = cal_eng.calibration_points()[0];
         assert!((cp.t2_k - 8.0).abs() < 1e-6);
-        assert!(
-            cp.delta_resp_mw.is_some(),
-            "expected dynamic vs shelf response calibration delta"
-        );
+        assert!(cp.p_shelf_w.abs() < 1e-6);
 
         // Verify Tf_check never contaminates 3-zone enthalpy balance
         cfg.cold_confirm_points_w.clear();
@@ -833,10 +969,85 @@ mod tests {
     }
 
     #[test]
+    fn missing_t2_fails_closed_even_when_tf_mid_is_fresh() {
+        let mut eng = CvtlEngine::new(CvtlRunConfig::default());
+        eng.arm(CvtlRunConfig::default(), Some(25.0)).unwrap();
+        for s in 0..60 {
+            let t = 25.0 - 0.1 * (s as f64);
+            eng.tick(&SensorFrame {
+                now_s: s as f64,
+                t2_k: Some(t),
+                tf_mid_k: Some(t),
+                grant_valid: true,
+                ..Default::default()
+            });
+        }
+        assert_eq!(eng.state(), CvtlState::Running);
+        // Drop T2 while Tf_mid stays completely fresh -> MUST fail closed!
+        let (act, tel) = eng.tick(&SensorFrame {
+            now_s: 61.0,
+            t2_k: None,
+            t2_age_s: f64::INFINITY,
+            tf_mid_k: Some(18.9),
+            tf_mid_age_s: 0.1,
+            grant_valid: true,
+            ..Default::default()
+        });
+        assert_eq!(eng.state(), CvtlState::Fault);
+        assert!(matches!(act, CvtlAction::Stop { .. }));
+        assert_eq!(tel.p_cmd_w, 0.0);
+    }
+
+    #[test]
+    fn shelf_never_accepted_without_measured_power() {
+        let cfg = CvtlRunConfig {
+            body_mass_kg: 0.05,
+            cold_entry_k: 12.0,
+            cold_q_finish_w: 5.0,
+            cold_confirm_points_w: vec![0.0],
+            confirm_dwell_s: 10.0,
+            confirm_slope_limit_k_per_min: 0.05,
+            ..Default::default()
+        };
+        let mut eng = CvtlEngine::new(cfg.clone());
+        eng.arm(cfg, Some(20.0)).unwrap();
+        let mut t = 0.0;
+        for s in 0..100 {
+            t += 1.0;
+            let temp = (20.0 - 0.15 * (s as f64)).max(8.0);
+            eng.tick(&SensorFrame {
+                now_s: t,
+                t2_k: Some(temp),
+                tf_mid_k: Some(temp),
+                p_meas_a_w: None,
+                p_meas_b_w: None,
+                grant_valid: true,
+                ..Default::default()
+            });
+        }
+        for _ in 0..90 {
+            t += 1.0;
+            eng.tick(&SensorFrame {
+                now_s: t,
+                t2_k: Some(8.0),
+                tf_mid_k: Some(8.0),
+                p_meas_a_w: None,
+                p_meas_b_w: None,
+                grant_valid: true,
+                ..Default::default()
+            });
+        }
+        assert!(
+            eng.calibration_points().is_empty(),
+            "shelf MUST NOT be recorded when p_meas is absent"
+        );
+    }
+
+    #[test]
     fn stale_sensor_during_active_heating_fails_closed_to_stop() {
         let mut eng = CvtlEngine::new(CvtlRunConfig::default());
         eng.arm(CvtlRunConfig::default(), Some(20.0)).unwrap();
-        for s in 0..30 {
+        for s in 0..60 {
             let t = 20.0 - 0.1 * (s as f64);
             eng.tick(&SensorFrame {
                 now_s: s as f64,
@@ -848,10 +1059,10 @@ mod tests {
         }
         assert_eq!(eng.state(), CvtlState::Running);
         let (act, tel) = eng.tick(&SensorFrame {
-            now_s: 31.0,
-            t2_k: Some(17.0),
+            now_s: 61.0,
+            t2_k: Some(14.0),
             t2_age_s: 25.0, // exceeds max_sensor_age_s=15
-            tf_mid_k: Some(17.0),
+            tf_mid_k: Some(14.0),
             tf_mid_age_s: 25.0,
             grant_valid: true,
             ..Default::default()

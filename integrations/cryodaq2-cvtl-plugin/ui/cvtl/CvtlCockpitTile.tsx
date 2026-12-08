@@ -76,7 +76,9 @@ export function CvtlCockpitTile(_props: TileProps) {
 
   const tfCheckWarning = createMemo(() => {
     const a = snap().tfCheckAsymMk;
-    return a !== null && Math.abs(a) > 250;
+    const p = snap().pMeasTotalW ?? snap().pCmdW ?? 0;
+    const limitMk = 200 + 15 * Math.max(0, p);
+    return a !== null && Math.abs(a) > limitMk;
   });
 
   const isArmedOrActive = createMemo(() => snap().state.code >= 1 && snap().state.code <= 3);
@@ -105,7 +107,7 @@ export function CvtlCockpitTile(_props: TileProps) {
           allowed_ops: ['set_setpoint', 'stop'],
           min_value: 0,
           max_value: precheck.pMaxW,
-          ttl_ms: 4 * 24 * 3600 * 1000,
+          ttl_ms: 12 * 3600 * 1000,
         },
         'keithley-1',
         'оператор: однокнопочное взведение КВТН',
@@ -153,21 +155,29 @@ export function CvtlCockpitTile(_props: TileProps) {
   async function onStop(): Promise<void> {
     if (replay()) return;
     setBusy(true);
-    setStatusMsg('перехват и останов…');
+    setStatusMsg('перехват и аппаратный стоп Keithley…');
     setStatusFault(false);
     try {
-      await send(
-        { op: 'configure', key: 'run', value: { command: 'stop' } },
-        'cvtl',
-        'оператор: останов КВТН',
-      );
+      // 1. Fence agent grant immediately, 2. Send direct operator Stop to Keithley,
+      // 3. Persist stop in config.cvtl.run so a restarted plugin cannot re-arm.
       const takeRes = await send(
         { op: 'takeover' },
         'authority',
         'оператор: перехват и сброс гранта КВТН',
       );
-      setStatusMsg(`стоп · ${outcomeText(takeRes)}`);
-      setStatusFault(outcomeIsFailure(takeRes));
+      const stopRes = await send(
+        { op: 'stop' },
+        'keithley-1',
+        'оператор: прямой аппаратный стоп Keithley из КВТН',
+      );
+      await send(
+        { op: 'configure', key: 'run', value: { command: 'stop' } },
+        'cvtl',
+        'оператор: фиксация останова КВТН',
+      );
+      const anyFailed = outcomeIsFailure(takeRes) || outcomeIsFailure(stopRes);
+      setStatusMsg(`Keithley OFF: ${outcomeText(stopRes)} · takeover: ${outcomeText(takeRes)}`);
+      setStatusFault(anyFailed);
       await refreshSnapshot();
     } finally {
       setBusy(false);

@@ -210,31 +210,55 @@ impl VirtualBody {
         self.enthalpy_j
     }
 
-    /// Advance the virtual body across `dt_s` using sub-stepped RK2 (midpoint) enthalpy integration.
-    /// Returns the step-average heat flow `q_bridge_w` from the virtual body into the cold port.
+    /// Advance the virtual body across `dt_s` using an unconditionally stable implicit
+    /// (backward-Euler) enthalpy step solved by monotone bisection, optionally capped at `p_max_w`.
+    /// Returns the step-average heat flow `q_bridge_w` (W) transferred from the virtual body.
     pub fn step(&mut self, t_port_k: f64, dt_s: f64) -> f64 {
-        if !dt_s.is_finite() || dt_s <= 0.0 || !t_port_k.is_finite() {
-            return self.bridge.flow_w(self.temp_k, t_port_k.clamp(2.0, 320.0));
-        }
+        self.step_capped(t_port_k, dt_s, f64::INFINITY)
+    }
+
+    pub fn step_capped(&mut self, t_port_k: f64, dt_s: f64, p_max_w: f64) -> f64 {
         let t_port = t_port_k.clamp(2.0, 320.0);
-        // Sub-step so stiff cryogenic heat capacity (low C at 5 K) stays strictly stable.
-        let n_sub = ((dt_s / 0.25).ceil() as usize).clamp(1, 64);
-        let h_step = dt_s / (n_sub as f64);
-        let mut energy_out_j = 0.0;
-        let h_max = self.mass_kg * specific_enthalpy_j_kg(self.material, 320.0);
-        for _ in 0..n_sub {
-            let q1 = self.bridge.flow_w(self.temp_k, t_port);
-            let h_mid =
-                (self.enthalpy_j + 0.5 * h_step * (self.body_heat_w - q1)).clamp(0.0, h_max);
-            let t_mid = temperature_from_enthalpy_k(self.material, h_mid / self.mass_kg);
-            let q_mid = self.bridge.flow_w(t_mid, t_port);
-            self.enthalpy_j =
-                (self.enthalpy_j + h_step * (self.body_heat_w - q_mid)).clamp(0.0, h_max);
-            self.temp_k =
-                temperature_from_enthalpy_k(self.material, self.enthalpy_j / self.mass_kg);
-            energy_out_j += q_mid * h_step;
+        let p_cap = if p_max_w.is_finite() && p_max_w >= 0.0 {
+            p_max_w
+        } else {
+            f64::INFINITY
+        };
+        let q_now = self.bridge.flow_w(self.temp_k, t_port).min(p_cap);
+        if !dt_s.is_finite() || dt_s <= 0.0 || !t_port_k.is_finite() {
+            return q_now;
         }
-        energy_out_j / dt_s
+        let h_max = self.mass_kg * specific_enthalpy_j_kg(self.material, 320.0);
+        let h_old = self.enthalpy_j;
+        let q_eval = |t: f64| -> f64 { self.bridge.flow_w(t, t_port).min(p_cap) };
+        // Residual f(T) = H(T) - H_old - dt * (body_heat - q(T)) is strictly increasing in T
+        // because H(T) is strictly increasing and q(T, T_port) is non-decreasing in T.
+        let resid = |t: f64| -> f64 {
+            let h_t = self.mass_kg * specific_enthalpy_j_kg(self.material, t);
+            h_t - h_old - dt_s * (self.body_heat_w - q_eval(t))
+        };
+        let t_new = if resid(2.0) >= 0.0 {
+            2.0
+        } else if resid(320.0) <= 0.0 {
+            320.0
+        } else {
+            let mut lo = 2.0_f64;
+            let mut hi = 320.0_f64;
+            for _ in 0..48 {
+                let mid = 0.5 * (lo + hi);
+                if resid(mid) < 0.0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            0.5 * (lo + hi)
+        };
+        let h_new = (self.mass_kg * specific_enthalpy_j_kg(self.material, t_new)).clamp(0.0, h_max);
+        let q_avg = self.body_heat_w - (h_new - h_old) / dt_s;
+        self.enthalpy_j = h_new;
+        self.temp_k = t_new;
+        q_avg
     }
 }
 
@@ -360,6 +384,34 @@ mod tests {
         let dh = h0 - vb.enthalpy_j();
         assert!((dh - e_out).abs() < 1e-6, "dh={dh} e_out={e_out}");
         assert!(vb.temperature_k() < 20.0 && vb.temperature_k() > 10.0);
+    }
+
+    #[test]
+    fn virtual_body_stays_strictly_stable_at_5k_stiff_regime() {
+        // Reproduces reviewer stiff-regime test: 1.5 kg Cu, T0 = 5.1 K, T_port = 5.0 K, G = 2 W/K, dt = 0.5 s.
+        let mut vb = VirtualBody::new(
+            MaterialKind::CopperOfhc,
+            1.5,
+            0.0,
+            BridgeModel::Constant {
+                conductance_w_per_k: 2.0,
+            },
+            5.1,
+        );
+        for _ in 0..80 {
+            let q = vb.step_capped(5.0, 0.5, 22.0);
+            assert!(q >= -1e-9, "flow must remain non-negative, got {q}");
+            assert!(
+                vb.temperature_k() >= 5.0 - 1e-6 && vb.temperature_k() <= 5.1 + 1e-6,
+                "stiff implicit step must stay bounded in [5.0, 5.1], got {}",
+                vb.temperature_k()
+            );
+        }
+        assert!(
+            (vb.temperature_k() - 5.0).abs() < 1e-4,
+            "expected convergence to 5.0 K, got {}",
+            vb.temperature_k()
+        );
     }
 
     #[test]
