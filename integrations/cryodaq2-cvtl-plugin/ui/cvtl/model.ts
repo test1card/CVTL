@@ -167,7 +167,9 @@ export function parseColdConfirmPoints(enabled: boolean, rawCsv: string, pMaxW: 
   if (!enabled) return [];
   const nums = rawCsv
     .split(/[;,\s]+/)
-    .map((s) => Number(s.trim().replace(',', '.')))
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0)
+    .map((s) => Number(s.replace(',', '.')))
     .filter((v) => Number.isFinite(v) && v >= 0 && v <= pMaxW);
   nums.sort((a, b) => b - a);
   return nums.filter((v, idx) => idx === 0 || Math.abs(v - nums[idx - 1]!) > 1e-4);

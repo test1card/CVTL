@@ -304,7 +304,13 @@ impl C1FixtureMasses {
 
 /// Keithley 2604B continuous DC envelope (6 V / 3 A and 40 V / 1 A) with safety margins `k_v`, `k_i`.
 pub fn max_2604b_branch_power_w(resistance_ohm: f64, k_v: f64, k_i: f64) -> f64 {
-    if !resistance_ohm.is_finite() || resistance_ohm <= 0.0 {
+    if !resistance_ohm.is_finite()
+        || resistance_ohm <= 0.0
+        || !k_v.is_finite()
+        || !(0.0..=1.0).contains(&k_v)
+        || !k_i.is_finite()
+        || !(0.0..=1.0).contains(&k_i)
+    {
         return 0.0;
     }
     let r = resistance_ohm;
@@ -326,7 +332,13 @@ pub fn allocate_ab_equal_current(
     k_v: f64,
     k_i: f64,
 ) -> (f64, f64) {
-    if !p_total_req_w.is_finite() || p_total_req_w <= 0.0 || r_a_ohm <= 0.0 || r_b_ohm <= 0.0 {
+    if !p_total_req_w.is_finite()
+        || p_total_req_w <= 0.0
+        || !r_a_ohm.is_finite()
+        || r_a_ohm <= 0.0
+        || !r_b_ohm.is_finite()
+        || r_b_ohm <= 0.0
+    {
         return (0.0, 0.0);
     }
     let p_a_max = max_2604b_branch_power_w(r_a_ohm, k_v, k_i);
@@ -424,5 +436,23 @@ mod tests {
         assert!((pa / 44.0 - pb / 22.0).abs() < 1e-9);
         let (pa_hi, pb_hi) = allocate_ab_equal_current(100.0, 44.0, 22.0, 0.9, 0.9);
         assert!(pa_hi + pb_hi > 40.0 && pa_hi + pb_hi < 45.0);
+
+        // Negative or > 1.0 envelope margins must be rejected (0 W), never squared into positive limits
+        assert_eq!(
+            allocate_ab_equal_current(100.0, 44.0, 22.0, 0.9, -0.9),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            allocate_ab_equal_current(100.0, 44.0, 22.0, -0.9, 0.9),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            allocate_ab_equal_current(100.0, 44.0, 22.0, 1.2, 0.9),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            allocate_ab_equal_current(100.0, 44.0, 22.0, 0.9, f64::NAN),
+            (0.0, 0.0)
+        );
     }
 }

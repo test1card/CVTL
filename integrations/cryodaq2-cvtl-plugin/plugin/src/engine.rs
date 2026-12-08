@@ -338,6 +338,19 @@ impl CvtlEngine {
         if !cfg.max_sensor_age_s.is_finite() || cfg.max_sensor_age_s <= 0.0 {
             return Err("max_sensor_age_s must be positive finite".into());
         }
+        if !cfg.k_v.is_finite() || !(0.0..=1.0).contains(&cfg.k_v) {
+            return Err("k_v must be finite within [0, 1]".into());
+        }
+        if !cfg.k_i.is_finite() || !(0.0..=1.0).contains(&cfg.k_i) {
+            return Err("k_i must be finite within [0, 1]".into());
+        }
+        if !cfg.r_branch_a_ohm.is_finite()
+            || cfg.r_branch_a_ohm <= 0.0
+            || !cfg.r_branch_b_ohm.is_finite()
+            || cfg.r_branch_b_ohm <= 0.0
+        {
+            return Err("branch resistances must be positive finite".into());
+        }
         // Enforce strictly descending cold confirmation points (NO upward reversal!)
         cfg.cold_confirm_points_w
             .retain(|p| p.is_finite() && *p >= 0.0 && *p <= cfg.p_max_w);
@@ -1538,6 +1551,16 @@ mod tests {
             ..Default::default()
         };
         assert!(eng.arm(bad_up, Some(20.0)).is_err());
+        let bad_ki = CvtlRunConfig {
+            k_i: -0.9,
+            ..Default::default()
+        };
+        assert!(eng.arm(bad_ki, Some(20.0)).is_err());
+        let bad_kv = CvtlRunConfig {
+            k_v: 1.5,
+            ..Default::default()
+        };
+        assert!(eng.arm(bad_kv, Some(20.0)).is_err());
         assert_eq!(eng.state(), CvtlState::Idle);
     }
 

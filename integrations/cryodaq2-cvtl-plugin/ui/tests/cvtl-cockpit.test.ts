@@ -31,6 +31,8 @@ describe('cvtl cockpit model', () => {
   it('sorts cold confirmation points strictly descending (no upward reversal) and filters bounds', () => {
     expect(parseColdConfirmPoints(false, '5.2, 1.5, 0', 22)).toEqual([]);
     expect(parseColdConfirmPoints(true, '0, 5.2, 1.5, 5.2, 99, -1', 22)).toEqual([5.2, 1.5, 0]);
+    expect(parseColdConfirmPoints(true, '5.2, 1.5 ', 22)).toEqual([5.2, 1.5]);
+    expect(parseColdConfirmPoints(true, '  , ;  ', 22)).toEqual([]);
   });
 
   it('validates arm payload and rejects invalid power or mass', () => {
