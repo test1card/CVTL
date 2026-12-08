@@ -149,11 +149,12 @@ def residual_and_ppc_diagnostics(
         std_innovs.append(si_np)
         std_innovs_eta1.append(np.asarray(si1, dtype=float)[use[:, col]])
         c_acf = []
-        if si_np.size > max_lag + 2:
+        if si_np.size >= 3:
             x = si_np - si_np.mean()
             denom = float(x @ x)
-            for lag in range(1, max_lag + 1):
-                c_acf.append(float((x[:-lag] @ x[lag:]) / denom) if denom > 0 else 0.0)
+            n_lags = min(max_lag, int(si_np.size) - 2)
+            for lag in range(1, n_lags + 1):
+                c_acf.append(float((x[:-lag] @ x[lag:]) / denom) if denom > 0.0 else float("nan"))
         acfs.append(c_acf)
 
     # Pairwise empirical cross-channel residual correlation matrix (never hides pair correlation when a 3rd channel is missing!)
@@ -228,7 +229,12 @@ def residual_and_ppc_diagnostics(
         "whitened_innov_sd": float(np.std(all_si)) if all_si.size else float("nan"),
         "whitened_innov_sd_at_eta1": float(np.std(all_si1)) if all_si1.size else float("nan"),
         "whitened_acf_by_sensor": acfs,
-        "max_abs_acf_lag1": float(max((abs(a[0]) for a in acfs if a), default=0.0)),
+        "max_abs_acf_lag1": (
+            float("nan")
+            if not any(a for a in acfs)
+            or any(not math.isfinite(a[0]) for a in acfs if a)
+            else float(max(abs(a[0]) for a in acfs if a))
+        ),
         "residual_channel_corr": corr_mat.tolist(),
         "residual_channel_pair_counts": pair_counts.tolist(),
         "max_offdiag_channel_corr": max_offdiag_corr,
@@ -429,6 +435,47 @@ def posterior_sbc(
     }
 
 
+_SUITABILITY_PROFILES: dict[str, dict[str, float | int | bool | str]] = {
+    "strict": {
+        "rhat_max_limit": 1.01,
+        "rhat_op": "<",
+        "ess_min_limit": 400.0,
+        "ess_op": ">",
+        "divergences_max": 0,
+        "ebfmi_min_limit": 0.3,
+        "ebfmi_op": ">=",
+        "ppc_p_min": 0.02,
+        "ppc_p_max": 0.98,
+        "acf_lag1_max": 0.6,
+    },
+    "exploratory": {
+        "rhat_max_limit": 1.05,
+        "rhat_op": "<=",
+        "ess_min_limit": 100.0,
+        "ess_op": ">=",
+        "divergences_max": 0,
+        "ebfmi_min_limit": 0.2,
+        "ebfmi_op": ">=",
+        "ppc_p_min": 0.02,
+        "ppc_p_max": 0.98,
+        "acf_lag1_max": 0.6,
+    },
+}
+
+
+def _extract_finite_float(mapping: dict, key: str) -> tuple[float | None, str | None]:
+    """Return (float_value, None) when key is present and finite, else (None, failure_tag)."""
+    if key not in mapping or mapping[key] is None:
+        return None, "missing"
+    try:
+        val = float(mapping[key])
+    except (TypeError, ValueError):
+        return None, "nonfinite"
+    if not math.isfinite(val):
+        return None, "nonfinite"
+    return val, None
+
+
 def assess_inference_suitability(
     *,
     map_res: object | None = None,
@@ -436,14 +483,45 @@ def assess_inference_suitability(
     nuts_res: dict | None = None,
     ppc_res: dict | None = None,
     adapter_meta: dict | None = None,
-    rhat_max_limit: float = 1.05,
-    ess_min_limit: float = 100.0,
+    profile: str = "strict",
+    rhat_max_limit: float | None = None,
+    ess_min_limit: float | None = None,
+    ebfmi_min_limit: float | None = None,
 ) -> dict:
     """Separate computational convergence, physical identifiability, and metrological readiness.
 
-    Fail-closed decision layer ensuring invalid IS/NUTS runs or unidentifiable inputs are
-    never silently reported as publishable uncertainty intervals.
+    Fail-closed decision layer ensuring invalid IS/NUTS runs, non-finite or missing mandatory
+    diagnostics, or unidentifiable inputs are never silently reported as publishable uncertainty
+    intervals. Defaults to the strict ``cae-thermal-vv`` profile (``rhat < 1.01``,
+    ``ess_bulk > 400``, ``ess_tail > 400``, ``divergences == 0``, ``ebfmi >= 0.3``).
     """
+    if profile not in _SUITABILITY_PROFILES:
+        raise ValueError(
+            f"unsupported suitability profile: {profile!r} (expected one of {sorted(_SUITABILITY_PROFILES)})"
+        )
+    prof = _SUITABILITY_PROFILES[profile]
+    eff_rhat_limit = float(prof["rhat_max_limit"] if rhat_max_limit is None else rhat_max_limit)
+    eff_ess_limit = float(prof["ess_min_limit"] if ess_min_limit is None else ess_min_limit)
+    eff_ebfmi_limit = float(prof["ebfmi_min_limit"] if ebfmi_min_limit is None else ebfmi_min_limit)
+    rhat_strict = prof["rhat_op"] == "<"
+    ess_strict = prof["ess_op"] == ">"
+    div_max = int(prof["divergences_max"])
+    ppc_p_min = float(prof["ppc_p_min"])
+    ppc_p_max = float(prof["ppc_p_max"])
+    acf_lag1_max = float(prof["acf_lag1_max"])
+    thresholds = {
+        "rhat_max_limit": eff_rhat_limit,
+        "rhat_op": str(prof["rhat_op"]),
+        "ess_min_limit": eff_ess_limit,
+        "ess_op": str(prof["ess_op"]),
+        "divergences_max": div_max,
+        "ebfmi_min_limit": eff_ebfmi_limit,
+        "ebfmi_op": str(prof["ebfmi_op"]),
+        "ppc_p_min": ppc_p_min,
+        "ppc_p_max": ppc_p_max,
+        "acf_lag1_max": acf_lag1_max,
+    }
+
     comp_reasons: list[str] = []
     ident_reasons: list[str] = []
     metro_reasons: list[str] = []
@@ -453,36 +531,65 @@ def assess_inference_suitability(
     else:
         if not bool(getattr(map_res, "converged", False)):
             comp_reasons.append("map_not_converged")
-        min_eig = float(getattr(map_res, "min_hessian_eig", float("nan")))
+        raw_eig = getattr(map_res, "min_hessian_eig", None)
+        try:
+            min_eig = float(raw_eig) if raw_eig is not None else float("nan")
+        except (TypeError, ValueError):
+            min_eig = float("nan")
         if not math.isfinite(min_eig) or min_eig <= 0.0:
             comp_reasons.append("map_hessian_not_positive_definite")
         n_modes = int(getattr(map_res, "n_distinct_modes", 1))
         if n_modes > 1:
             ident_reasons.append(f"multimodal_map_basins:{n_modes}")
 
-    if is_res is not None and not bool(is_res.get("is_valid", False)):
-        reasons_list = is_res.get("invalid_reasons") or ["unknown"]
-        comp_reasons.append(f"psis_is_invalid:{';'.join(str(r) for r in reasons_list)}")
+    if is_res is not None:
+        if not bool(is_res.get("is_valid", False)):
+            reasons_list = is_res.get("invalid_reasons") or ["unknown"]
+            comp_reasons.append(f"psis_is_invalid:{';'.join(str(r) for r in reasons_list)}")
+        for is_key in ("pareto_k", "ess"):
+            if is_key in is_res:
+                _val_is, err_is = _extract_finite_float(is_res, is_key)
+                if err_is is not None:
+                    comp_reasons.append(f"psis_is_{is_key}_{err_is}")
 
     if nuts_res is not None:
-        max_rhat = float(nuts_res.get("max_rhat", float("nan")))
-        min_ess_b = float(nuts_res.get("min_ess_bulk", float("nan")))
-        min_ess_t = float(nuts_res.get("min_ess_tail", float("nan")))
         bad_coords = list(nuts_res.get("diagnostic_invalid_coords", ()))
         if bad_coords:
             comp_reasons.append(f"nuts_invalid_diagnostic_coords:{bad_coords}")
-        if not math.isfinite(max_rhat) or max_rhat > rhat_max_limit:
+
+        max_rhat, rhat_err = _extract_finite_float(nuts_res, "max_rhat")
+        if rhat_err is not None:
+            comp_reasons.append(f"nuts_rhat_{rhat_err}")
+        elif (max_rhat >= eff_rhat_limit) if rhat_strict else (max_rhat > eff_rhat_limit):
             comp_reasons.append(f"nuts_rhat_exceeds_limit:{max_rhat:.4f}")
-        if not math.isfinite(min_ess_b) or min_ess_b < ess_min_limit:
+
+        min_ess_b, ess_b_err = _extract_finite_float(nuts_res, "min_ess_bulk")
+        if ess_b_err is not None:
+            comp_reasons.append(f"nuts_ess_bulk_{ess_b_err}")
+        elif (min_ess_b <= eff_ess_limit) if ess_strict else (min_ess_b < eff_ess_limit):
             comp_reasons.append(f"nuts_ess_bulk_below_limit:{min_ess_b:.1f}")
-        if not math.isfinite(min_ess_t) or min_ess_t < ess_min_limit:
+
+        min_ess_t, ess_t_err = _extract_finite_float(nuts_res, "min_ess_tail")
+        if ess_t_err is not None:
+            comp_reasons.append(f"nuts_ess_tail_{ess_t_err}")
+        elif (min_ess_t <= eff_ess_limit) if ess_strict else (min_ess_t < eff_ess_limit):
             comp_reasons.append(f"nuts_ess_tail_below_limit:{min_ess_t:.1f}")
-        if "divergences" not in nuts_res:
-            comp_reasons.append("nuts_missing_divergences_field")
+
+        n_div_f, div_err = _extract_finite_float(nuts_res, "divergences")
+        if div_err is not None:
+            comp_reasons.append(f"nuts_divergences_{div_err}")
         else:
-            n_div = int(nuts_res["divergences"])
-            if n_div > 0:
+            n_div = int(n_div_f)
+            if n_div < 0 or float(n_div) != n_div_f:
+                comp_reasons.append(f"nuts_divergences_invalid:{n_div_f}")
+            elif n_div > div_max:
                 comp_reasons.append(f"nuts_divergences:{n_div}")
+
+        min_ebfmi, ebfmi_err = _extract_finite_float(nuts_res, "min_ebfmi")
+        if ebfmi_err is not None:
+            comp_reasons.append(f"nuts_ebfmi_{ebfmi_err}")
+        elif min_ebfmi < eff_ebfmi_limit:
+            comp_reasons.append(f"nuts_ebfmi_below_limit:{min_ebfmi:.3f}")
 
     if is_res is None and nuts_res is None:
         comp_reasons.append("no_posterior_sampler_result")
@@ -492,7 +599,8 @@ def assess_inference_suitability(
     else:
         if not bool(adapter_meta.get("scale_identifiable", False)):
             ident_reasons.append("scale_not_identifiable")
-        if int(adapter_meta.get("n_usable_obs", 0)) <= 0:
+        n_obs_f, n_obs_err = _extract_finite_float(adapter_meta, "n_usable_obs")
+        if n_obs_err is not None or n_obs_f <= 0.0:
             ident_reasons.append("zero_usable_observations")
         if bool(adapter_meta.get("pure_cooldown_zero_power", False)):
             ident_reasons.append("pure_cooldown_zero_power_no_watt_anchor")
@@ -504,13 +612,16 @@ def assess_inference_suitability(
     if ppc_res is None:
         metro_reasons.append("missing_ppc_diagnostics")
     else:
-        ppc_p = float(ppc_res.get("ppc_rmse_p_value", float("nan")))
-        if not math.isfinite(ppc_p):
-            metro_reasons.append("ppc_rmse_p_value_nonfinite")
-        elif ppc_p < 0.02 or ppc_p > 0.98:
+        ppc_p, ppc_err = _extract_finite_float(ppc_res, "ppc_rmse_p_value")
+        if ppc_err is not None:
+            metro_reasons.append(f"ppc_rmse_p_value_{ppc_err}")
+        elif ppc_p < ppc_p_min or ppc_p > ppc_p_max:
             metro_reasons.append(f"ppc_rmse_p_value_extreme:{ppc_p:.3f}")
-        max_lag1 = float(ppc_res.get("max_abs_acf_lag1", float("nan")))
-        if math.isfinite(max_lag1) and max_lag1 > 0.6:
+
+        max_lag1, acf_err = _extract_finite_float(ppc_res, "max_abs_acf_lag1")
+        if acf_err is not None:
+            metro_reasons.append(f"max_abs_acf_lag1_{acf_err}")
+        elif max_lag1 > acf_lag1_max:
             metro_reasons.append(f"residual_strong_autocorrelation:{max_lag1:.3f}")
 
     computational_ok = len(comp_reasons) == 0
@@ -526,6 +637,8 @@ def assess_inference_suitability(
 
     return {
         "overall_status": overall,
+        "profile": profile,
+        "thresholds": thresholds,
         "computational_ok": computational_ok,
         "identifiability_ok": identifiability_ok,
         "metrological_ok": metrological_ok,

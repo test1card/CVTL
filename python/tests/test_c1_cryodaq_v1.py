@@ -295,14 +295,31 @@ def test_cryodaq_v1_sqlite_dir_zero_adc_noise_poll_jitter_vacuum_and_inst_u(tmp_
     passport_path = tmp_path / "passport.json"
     passport_path.write_text(json.dumps(p), encoding="utf-8")
 
+    # Without respect_declared_max_gap, allow_unvalidated_aperture alone must NOT silently relax the 4.5 s gap
+    out_strict_gap = tmp_path / "sqlite-report-strict-gap"
+    strict_gap_summary = run_c1_pipeline(
+        db_dir, passport_path, out_strict_gap, input_format="cryodaq-v1", mapping_path=mapping_path,
+        min_duration_s=300.0, slope_limit_k_min=0.01, range_limit_k=0.1,
+        t1_slope_limit_k_min=0.02, t2_range_limit_k=0.2, allow_unvalidated_aperture=True,
+        instrument_t2_u_k=0.05, instrument_p_rel=0.005, instrument_p_abs_w=0.005,
+    )
+    assert strict_gap_summary["accepted_plateaus"] == 1
+
     out = tmp_path / "sqlite-report"
     summary = run_c1_pipeline(
         db_dir, passport_path, out, input_format="cryodaq-v1", mapping_path=mapping_path,
         min_duration_s=300.0, slope_limit_k_min=0.01, range_limit_k=0.1,
         t1_slope_limit_k_min=0.02, t2_range_limit_k=0.2, allow_unvalidated_aperture=True,
+        respect_declared_max_gap=True,
         instrument_t2_u_k=0.05, instrument_p_rel=0.005, instrument_p_abs_w=0.005,
     )
     assert summary["accepted_plateaus"] == 2
+    assert any(
+        rel["rule"] == "respect_declared_max_gap" and rel["channel"] == "T2"
+        and rel["gap_s"] == pytest.approx(4.5, abs=1e-6)
+        for rel in summary["policy_relaxations"]
+    )
+    assert "cadence_gap_policy_relaxed:T2" in summary["limitations"]
     assert summary["plateau_p_vac_max_Pa"] == pytest.approx(4.0e-4)
     with (out / "plateaus.csv").open(encoding="utf-8") as handle:
         prows = list(csv.DictReader(handle))

@@ -173,7 +173,7 @@ def _historical(path):
 
 
 def _transition(windows, journal, passport, accepted, cooldown_end_s, plot_window_s,
-                *, allow_unvalidated_aperture=False):
+                *, allow_unvalidated_aperture=False, respect_declared_max_gap=False):
     stop = cooldown_end_s if cooldown_end_s is not None else (accepted[0]["start_s"] if accepted else math.inf)
     length = plot_window_s if plot_window_s is not None else min(passport["window_lengths_s"], key=lambda x: abs(x - 12))
     chosen = sorted((r for r in windows if math.isclose(r["L_s"], length) and r["b_s"] <= stop),
@@ -187,7 +187,9 @@ def _transition(windows, journal, passport, accepted, cooldown_end_s, plot_windo
                       "Условный интервал переходных окон" if passport["uncertainty"]["kind"] == "gaussian"
                       else "Сценарный диапазон переходных окон"))
     sensor_vals, sensor_lims = sensor_window_balance(
-        journal, passport, chosen, allow_unvalidated_aperture=allow_unvalidated_aperture)
+        journal, passport, chosen,
+        allow_unvalidated_aperture=allow_unvalidated_aperture,
+        respect_declared_max_gap=respect_declared_max_gap)
     rows = []
     for r in chosen:
         lo, hi = bounds.get(r["window_id"], (None, None))
@@ -237,7 +239,8 @@ def _outcomes(path, summary):
 def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="journal", mapping_path=None,
                     reference_stage1_csv=None, plateaus=None, min_duration_s=300., slope_limit_k_min=.005,
                     range_limit_k=.05, t1_slope_limit_k_min=None, t2_range_limit_k=None,
-                    allow_unvalidated_aperture=False, cooldown_end_s=None, plot_window_s=None, conditions=None,
+                    allow_unvalidated_aperture=False, respect_declared_max_gap=False,
+                    cooldown_end_s=None, plot_window_s=None, conditions=None,
                     instrument_t2_u_k=None, instrument_p_rel=None, instrument_p_abs_w=None,
                     max_clock_rollback_s=1.0):
     """Publish an atomic directory; a failed run leaves no apparently complete report."""
@@ -309,7 +312,8 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
         options = {"min_duration_s": min_duration_s, "slope_limit_k_min": slope_limit_k_min,
                    "range_limit_k": range_limit_k, "t1_slope_limit_k_min": t1_slope_limit_k_min,
                    "t2_range_limit_k": t2_range_limit_k,
-                   "allow_unvalidated_aperture": allow_unvalidated_aperture, "plateaus": intervals}
+                   "allow_unvalidated_aperture": allow_unvalidated_aperture,
+                   "respect_declared_max_gap": respect_declared_max_gap, "plateaus": intervals}
         rows = detect_stationary_plateaus(journal, passport, **options, include_rejected=True)
         if instrument_t2_u_k is not None or instrument_p_rel is not None or instrument_p_abs_w is not None:
             for row in rows:
@@ -325,14 +329,31 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
         rejected = sorted((r for r in rows if r["status"] != "accepted"), key=lambda r: r["start_s"])
         transition, length, band, sensor_lims = _transition(
             windows, journal, passport, accepted, cooldown_end_s, plot_window_s,
-            allow_unvalidated_aperture=allow_unvalidated_aperture)
-        respect_max_gap = bool(allow_unvalidated_aperture and journal["origin"]["kind"] != "test_only")
-        traces, gradients = _diagnostics(journal, passport, respect_declared_max_gap=respect_max_gap)
+            allow_unvalidated_aperture=allow_unvalidated_aperture,
+            respect_declared_max_gap=respect_declared_max_gap)
+        traces, gradients = _diagnostics(journal, passport, respect_declared_max_gap=respect_declared_max_gap)
         history = _historical(reference)
         unknown = passport["background"]["status"] == "unknown"
         origin = journal["origin"]["kind"]
         conditions = conditions or "Условия рубашки, вакуума и экранов задаются в протоколе прохода"
-        aperture_lims = sorted({*(note for r in rows for note in r.get("aperture_limitations", ())), *sensor_lims})
+        policy_relaxations = [
+            {"plateau_id": r["plateau_id"], **rel}
+            for r in rows
+            for rel in r.get("policy_relaxations", ())
+        ]
+        gap_lims = sorted({
+            f"cadence_gap_policy_relaxed:{rel['channel']}"
+            for rel in policy_relaxations
+            if rel.get("rule") == "respect_declared_max_gap"
+        })
+        aperture_lims = sorted({
+            *(note for r in rows for note in r.get("aperture_limitations", ())),
+            *(note for note in sensor_lims if not note.startswith("cadence_gap_policy_relaxed:")),
+        })
+        gap_lims = sorted({
+            *gap_lims,
+            *(note for note in sensor_lims if note.startswith("cadence_gap_policy_relaxed:")),
+        })
         if allow_unvalidated_aperture:
             cal = journal["snapshot"].get("calibration", {})
             ap = cal.get("aperture")
@@ -347,7 +368,7 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
             )
             if aperture_lims or has_unvalidated_eff:
                 aperture_lims = ["unvalidated_aperture", *aperture_lims]
-        limitations = list(aperture_lims)
+        limitations = [*aperture_lims, *gap_lims]
         if passport["field_correction"]["status"] in {"unknown", "unvalidated"}:
             limitations.append("field_correction_unknown")
         if unknown:
@@ -371,6 +392,7 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
                 "t2_max_local_slope_k_min": r.get("T2_max_local_slope_K_min"),
                 "t1_max_local_slope_k_min": r.get("T1_max_local_slope_K_min"),
                 "rejection_reasons": list(r.get("rejection_reasons", ())),
+                "policy_relaxations": list(r.get("policy_relaxations", ())),
             }
             for r in rows
         ]
@@ -384,6 +406,7 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
                    "combination_windows": sum(r["measurable_combination_W"] is not None for r in windows),
                    "diagnostic_sensor_windows": sum(r["sensor_combination_W"] is not None for r in transition),
                    "limitations": limitations,
+                   "policy_relaxations": policy_relaxations,
                    "not_determined_reasons": dict(Counter(x for r in windows for x in r["reasons"])),
                    "transition_T2_support_K": [min(ts), max(ts)] if ts else None,
                    "transition_window_s": length, "transition_interval_windows": sum(r["lower_W"] is not None for r in transition),
@@ -405,7 +428,7 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
              "dH_residual_mW", "dH_status",
              "qc_window_mean_W", "screens_mean_K", "status", "rejection_reasons",
              "t2_slope_k_min", "t1_slope_k_min", "t2_range_k", "mean_power_w", "mean_t2_k",
-             "aperture_limitations"])
+             "aperture_limitations", "policy_relaxations"])
         _csv(stage / "fixture_diagnostics.csv", gradients, ["t_s", "hot_minus_tail_K", "check_minus_mid_K"])
         _csv(stage / "transition.csv", transition, ["window_id", "a_s", "b_s", "T2_mean_K", "status",
              "value_W", "lower_W", "upper_W", "sensor_combination_W"])
@@ -447,6 +470,8 @@ def main(argv=None):
     parser.add_argument("--t1-slope-limit-k-min", type=float)
     parser.add_argument("--t2-range-limit-k", type=float)
     parser.add_argument("--allow-unvalidated-aperture", action="store_true")
+    parser.add_argument("--respect-declared-max-gap", action="store_true",
+                        help="Relax strict 1.5*cadence gap check up to declared channel max_gap_s (logged in policy_relaxations)")
     parser.add_argument("--cooldown-end-s", type=float)
     parser.add_argument("--plot-window-s", type=float)
     parser.add_argument("--conditions")

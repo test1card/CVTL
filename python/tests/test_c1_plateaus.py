@@ -556,3 +556,131 @@ def test_slow_cadence_does_not_inflate_hf_noise_allowance_and_rejects_150s_t1_os
     assert "temperature_local_slope_exceeds_limit:T1" in manual["rejection_reasons"]
     assert manual["T1_local_slope_satisfied_s"] == pytest.approx(0.0, abs=1e-6)
     assert detect_stationary_plateaus(j, p, min_duration_s=600.0, t1_slope_limit_k_min=0.02) == []
+
+
+def test_r2_p1_2a_alternating_ripple_cannot_mask_slow_triangular_drift():
+    """Round-2 P1-2a: 300 s +-0.020 K/min triangle + +-0.075 K alternating ripple MUST be rejected;
+    flat 0.0 K/min + +-0.075 K GM/alternating ripple MUST still be accepted."""
+    j, p = _fixture(300, step=2)
+    t = np.arange(0.0, 301.0, 2.0)
+    tri = 4.5 + 0.020 * (150.0 - np.abs(t - 150.0)) / 60.0
+    alt = 0.075 * np.where(np.arange(len(t)) % 2 == 0, 1.0, -1.0)
+
+    # 1) Pure triangular slow drift (+-0.020 K/min, net full-window slope ~0): REJECTED
+    _replace(j, "T2", t, tri)
+    m_tri, = detect_stationary_plateaus(
+        j, p, plateaus=[(0.0, 300.0)], min_duration_s=300.0,
+        slope_limit_k_min=0.005, t2_range_limit_k=0.35,
+    )
+    assert m_tri["status"] == "rejected"
+    assert "temperature_local_slope_exceeds_limit:T2" in m_tri["rejection_reasons"]
+    assert detect_stationary_plateaus(
+        j, p, min_duration_s=300.0, slope_limit_k_min=0.005, t2_range_limit_k=0.35,
+    ) == []
+
+    # 2) Same +-0.020 K/min triangular drift PLUS +-0.075 K alternating ripple: MUST STILL BE REJECTED
+    _replace(j, "T2", t, tri + alt)
+    m_tri_alt, = detect_stationary_plateaus(
+        j, p, plateaus=[(0.0, 300.0)], min_duration_s=300.0,
+        slope_limit_k_min=0.005, t2_range_limit_k=0.35,
+    )
+    assert m_tri_alt["status"] == "rejected"
+    assert "temperature_local_slope_exceeds_limit:T2" in m_tri_alt["rejection_reasons"]
+    assert detect_stationary_plateaus(
+        j, p, min_duration_s=300.0, slope_limit_k_min=0.005, t2_range_limit_k=0.35,
+    ) == []
+
+    # Also verify with 1.05 Hz aliased +-0.075 K GM ripple on top of the +-0.020 K/min triangle: REJECTED
+    aliased = 0.075 * np.sin(2.0 * np.pi * 1.05 * t + 0.3)
+    _replace(j, "T2", t, tri + aliased)
+    m_tri_ali, = detect_stationary_plateaus(
+        j, p, plateaus=[(0.0, 300.0)], min_duration_s=300.0,
+        slope_limit_k_min=0.005, t2_range_limit_k=0.35,
+    )
+    assert m_tri_ali["status"] == "rejected"
+    assert "temperature_local_slope_exceeds_limit:T2" in m_tri_ali["rejection_reasons"]
+
+    # 3) Genuinely flat 0.0 K/min plateau with +-0.075 K alternating OR aliased GM ripple: ACCEPTED
+    for rip in (alt, aliased):
+        _replace(j, "T2", t, 4.5 + rip)
+        m_flat, = detect_stationary_plateaus(
+            j, p, plateaus=[(0.0, 300.0)], min_duration_s=300.0,
+            slope_limit_k_min=0.005, t2_range_limit_k=0.35,
+        )
+        assert m_flat["status"] == "accepted", m_flat["rejection_reasons"]
+        auto_flat = detect_stationary_plateaus(
+            j, p, min_duration_s=300.0, slope_limit_k_min=0.005, t2_range_limit_k=0.35,
+        )
+        assert len(auto_flat) == 1 and auto_flat[0]["status"] == "accepted"
+
+
+def test_r2_p1_2b_aperture_flag_does_not_relax_point_channel_gap_policy():
+    """Round-2 P1-2b: allow_unvalidated_aperture=True must NEVER weaken cadence/gap checks for point channels,
+    and explicit respect_declared_max_gap=True must record the relaxed rule, channel, and bridged gap."""
+    j, p = _fixture(400, step=2)
+    j["origin"]["kind"], p["status"] = "external", "owner_accepted"
+    p["field_correction"].update(status="unknown", constant_W=None)
+    # All channels remain aperture_model='point' with max_gap_s=8 s and 2 s cadence;
+    # drop a single tick at t=200 s on T2 to create one 4 s gap (within declared max_gap_s=8 s).
+    j["records"] = [r for r in j["records"] if not (r["channel"] == "T2" and r["t_s"] == 200.0)]
+
+    # 1) Strict default: REJECTED due to 4 s gap (> 1.5 * 2 s cadence)
+    strict, = detect_stationary_plateaus(j, p, plateaus=[(0.0, 400.0)], min_duration_s=300.0)
+    assert strict["status"] == "rejected"
+    assert "measurement_gap:T2" in strict["rejection_reasons"]
+    assert detect_stationary_plateaus(j, p, min_duration_s=300.0) == []
+
+    # 2) allow_unvalidated_aperture=True alone: MUST STILL BE REJECTED!
+    ap_only, = detect_stationary_plateaus(
+        j, p, plateaus=[(0.0, 400.0)], min_duration_s=300.0, allow_unvalidated_aperture=True,
+    )
+    assert ap_only["status"] == "rejected"
+    assert "measurement_gap:T2" in ap_only["rejection_reasons"]
+    assert detect_stationary_plateaus(j, p, min_duration_s=300.0, allow_unvalidated_aperture=True) == []
+
+    # 3) Explicit respect_declared_max_gap=True: ACCEPTED and policy_relaxations is non-empty with exact details
+    relaxed, = detect_stationary_plateaus(
+        j, p, plateaus=[(0.0, 400.0)], min_duration_s=300.0, respect_declared_max_gap=True,
+    )
+    assert relaxed["status"] == "accepted"
+    assert relaxed["aperture_limitations"] == []
+    assert relaxed["policy_relaxations"], "policy_relaxations must never be empty when gap policy was relaxed"
+    t2_relax = [
+        rel for rel in relaxed["policy_relaxations"]
+        if rel["rule"] == "respect_declared_max_gap" and rel["channel"] == "T2"
+    ]
+    assert len(t2_relax) == 1
+    assert t2_relax[0]["a_s"] == pytest.approx(198.0)
+    assert t2_relax[0]["b_s"] == pytest.approx(202.0)
+    assert t2_relax[0]["gap_s"] == pytest.approx(4.0)
+    assert t2_relax[0]["strict_limit_s"] == pytest.approx(3.0, abs=1e-6)
+    assert t2_relax[0]["declared_max_gap_s"] == pytest.approx(8.0, abs=1e-6)
+
+
+def test_r2_p2_2_short_power_dwell_emitted_in_rejected_diagnostics():
+    """Round-2 P2-2: A 298 s constant-power dwell between two 300 s dwells must be reported in rejected
+    diagnostics with reason='duration_below_min' and actual duration, without being accepted."""
+    j, p = _fixture(900, step=2)
+    t = np.arange(0.0, 901.0, 2.0)
+    # Three constant-power dwells:
+    # [0, 300] (300 s, 2 W), [300, 598] (298 s, 5 W), [598, 900] (302 s, 10 W)
+    power = np.select([t < 300.0, t < 598.0], [2.0, 5.0], default=10.0)
+    _replace(j, "U_sense", t, power)
+    _replace(j, "I_sense", t, np.ones_like(t))
+
+    # Default (include_rejected=False): only the two >= 300 s dwells are accepted
+    accepted = detect_stationary_plateaus(j, p, min_duration_s=300.0)
+    assert len(accepted) == 2
+    assert [(r["start_s"], r["end_s"]) for r in accepted] == [(0.0, 300.0), (598.0, 900.0)]
+
+    # With include_rejected=True: the 298 s dwell appears as rejected with duration_below_min and actual duration
+    all_rows = detect_stationary_plateaus(j, p, min_duration_s=300.0, include_rejected=True)
+    assert len(all_rows) == 3
+    assert [r["status"] for r in all_rows] == ["accepted", "rejected", "accepted"]
+    short_row = all_rows[1]
+    assert short_row["start_s"] == pytest.approx(300.0)
+    assert short_row["end_s"] == pytest.approx(598.0)
+    assert short_row["duration_s"] == pytest.approx(298.0)
+    assert short_row["mean_power_w"] == pytest.approx(5.0)
+    assert "duration_below_min" in short_row["rejection_reasons"]
+    assert not short_row["is_stationary_candidate"]

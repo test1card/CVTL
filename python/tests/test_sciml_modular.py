@@ -114,6 +114,155 @@ def test_assess_inference_suitability_separates_comp_ident_and_metrology():
     assert not bad_ppc["metrological_ok"]
 
 
+def test_r2_p1_3a_suitability_strict_profile_nan_equality_and_missing_fields():
+    """Round-2 P1-3a: strict cae-thermal-vv profile default, NaN/missing fail-closed, boundary equality."""
+    good_map = SimpleNamespace(converged=True, min_hessian_eig=1.5)
+    good_meta = {
+        "scale_identifiable": True,
+        "n_usable_obs": 40,
+        "pure_cooldown_zero_power": False,
+        "screen_fallback_to_t1": False,
+        "t1_fallback_to_t2": False,
+    }
+    good_ppc = {"ppc_rmse_p_value": 0.50, "max_abs_acf_lag1": 0.15}
+    strict_nuts = {
+        "max_rhat": 1.005,
+        "min_ess_bulk": 520.0,
+        "min_ess_tail": 480.0,
+        "divergences": 0,
+        "min_ebfmi": 0.75,
+        "diagnostic_invalid_coords": [],
+    }
+
+    # 1) Strict profile passes when all strict cae-thermal-vv gates hold and records profile + thresholds
+    ok = assess_inference_suitability(
+        map_res=good_map, nuts_res=strict_nuts, ppc_res=good_ppc, adapter_meta=good_meta
+    )
+    assert ok["overall_status"] == "suitable"
+    assert ok["profile"] == "strict"
+    assert ok["thresholds"]["rhat_max_limit"] == pytest.approx(1.01)
+    assert ok["thresholds"]["rhat_op"] == "<"
+    assert ok["thresholds"]["ess_min_limit"] == pytest.approx(400.0)
+    assert ok["thresholds"]["ess_op"] == ">"
+    assert ok["thresholds"]["ebfmi_min_limit"] == pytest.approx(0.3)
+
+    # 2) Exact Round-2 repro: max_abs_acf_lag1=NaN with rhat=1.04, ess=101, ppc_p=0.5 MUST NEVER be suitable!
+    repro = assess_inference_suitability(
+        map_res=good_map,
+        nuts_res={
+            "max_rhat": 1.04,
+            "min_ess_bulk": 101.0,
+            "min_ess_tail": 101.0,
+            "divergences": 0,
+            "min_ebfmi": 0.6,
+            "diagnostic_invalid_coords": [],
+        },
+        ppc_res={"ppc_rmse_p_value": 0.50, "max_abs_acf_lag1": float("nan")},
+        adapter_meta=good_meta,
+    )
+    assert repro["overall_status"] == "rejected"
+    assert "max_abs_acf_lag1_nonfinite" in repro["metrological_reasons"]
+    assert any("nuts_rhat_exceeds_limit" in r for r in repro["computational_reasons"])
+    assert any("nuts_ess_bulk_below_limit" in r for r in repro["computational_reasons"])
+
+    # Even under exploratory profile or with strict NUTS, NaN max_abs_acf_lag1 MUST downgrade to diagnostic_only
+    nan_acf = assess_inference_suitability(
+        map_res=good_map,
+        nuts_res=strict_nuts,
+        ppc_res={"ppc_rmse_p_value": 0.50, "max_abs_acf_lag1": float("nan")},
+        adapter_meta=good_meta,
+    )
+    assert nan_acf["overall_status"] == "diagnostic_only"
+    assert not nan_acf["metrological_ok"]
+    assert "max_abs_acf_lag1_nonfinite" in nan_acf["metrological_reasons"]
+
+    # Missing max_abs_acf_lag1 or ppc_rmse_p_value -> diagnostic_only
+    missing_acf = assess_inference_suitability(
+        map_res=good_map,
+        nuts_res=strict_nuts,
+        ppc_res={"ppc_rmse_p_value": 0.50},
+        adapter_meta=good_meta,
+    )
+    assert missing_acf["overall_status"] == "diagnostic_only"
+    assert "max_abs_acf_lag1_missing" in missing_acf["metrological_reasons"]
+
+    # 3) Strict threshold equality MUST FAIL (rhat == 1.01, ess_bulk == 400, ess_tail == 400)
+    eq_rhat = assess_inference_suitability(
+        map_res=good_map,
+        nuts_res={**strict_nuts, "max_rhat": 1.01},
+        ppc_res=good_ppc,
+        adapter_meta=good_meta,
+    )
+    assert eq_rhat["overall_status"] == "rejected"
+    assert any("nuts_rhat_exceeds_limit" in r for r in eq_rhat["computational_reasons"])
+
+    eq_ess_b = assess_inference_suitability(
+        map_res=good_map,
+        nuts_res={**strict_nuts, "min_ess_bulk": 400.0},
+        ppc_res=good_ppc,
+        adapter_meta=good_meta,
+    )
+    assert eq_ess_b["overall_status"] == "rejected"
+    assert any("nuts_ess_bulk_below_limit" in r for r in eq_ess_b["computational_reasons"])
+
+    eq_ess_t = assess_inference_suitability(
+        map_res=good_map,
+        nuts_res={**strict_nuts, "min_ess_tail": 400.0},
+        ppc_res=good_ppc,
+        adapter_meta=good_meta,
+    )
+    assert eq_ess_t["overall_status"] == "rejected"
+    assert any("nuts_ess_tail_below_limit" in r for r in eq_ess_t["computational_reasons"])
+
+    # 4) E-BFMI boundary (< 0.3 rejected, == 0.3 accepted, NaN/missing rejected)
+    low_ebfmi = assess_inference_suitability(
+        map_res=good_map,
+        nuts_res={**strict_nuts, "min_ebfmi": 0.29},
+        ppc_res=good_ppc,
+        adapter_meta=good_meta,
+    )
+    assert low_ebfmi["overall_status"] == "rejected"
+    assert any("nuts_ebfmi_below_limit" in r for r in low_ebfmi["computational_reasons"])
+
+    eq_ebfmi = assess_inference_suitability(
+        map_res=good_map,
+        nuts_res={**strict_nuts, "min_ebfmi": 0.30},
+        ppc_res=good_ppc,
+        adapter_meta=good_meta,
+    )
+    assert eq_ebfmi["overall_status"] == "suitable"
+
+    for bad_key in ("max_rhat", "min_ess_bulk", "min_ess_tail", "divergences", "min_ebfmi"):
+        nuts_missing = {k: v for k, v in strict_nuts.items() if k != bad_key}
+        res_m = assess_inference_suitability(
+            map_res=good_map, nuts_res=nuts_missing, ppc_res=good_ppc, adapter_meta=good_meta
+        )
+        assert res_m["overall_status"] == "rejected", f"missing {bad_key} should reject"
+
+        nuts_nan = {**strict_nuts, bad_key: float("nan")}
+        res_n = assess_inference_suitability(
+            map_res=good_map, nuts_res=nuts_nan, ppc_res=good_ppc, adapter_meta=good_meta
+        )
+        assert res_n["overall_status"] == "rejected", f"NaN {bad_key} should reject"
+
+    # 5) Exploratory profile explicitly records looser bounds and still rejects NaN
+    exp_ok = assess_inference_suitability(
+        map_res=good_map,
+        nuts_res={**strict_nuts, "max_rhat": 1.04, "min_ess_bulk": 150.0, "min_ess_tail": 150.0},
+        ppc_res=good_ppc,
+        adapter_meta=good_meta,
+        profile="exploratory",
+    )
+    assert exp_ok["overall_status"] == "suitable"
+    assert exp_ok["profile"] == "exploratory"
+    assert exp_ok["thresholds"]["rhat_max_limit"] == pytest.approx(1.05)
+
+    with pytest.raises(ValueError, match="unsupported suitability profile"):
+        assess_inference_suitability(
+            map_res=good_map, nuts_res=strict_nuts, ppc_res=good_ppc, adapter_meta=good_meta, profile="bogus"
+        )
+
+
 def test_sciml_offline_cli_receipt_boundary_gate_and_tf_check_invariance(tmp_path: Path):
     root = Path(__file__).resolve().parents[2]
     passport = load_passport(root / "docs/bench/c1-fixture-passport.template.json")
