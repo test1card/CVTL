@@ -110,14 +110,15 @@ def _make_sciml_model(
     topology: str = "c1_t_branch",
     cold_lead_loss_fraction: float = 0.0,
     r_cold_lead_ohm: float = 0.0,
-    r_heater_ohm: float = 11.0,
+    r_heater_ohm: float | None = None,
     g_mli_w_per_k: float = 0.0,
+    t_screen_k: float = 35.0,
 ) -> BayesV2Model:
     times = np.arange(0.0, 121.0, 10.0)
     t2 = 4.6 + 2.0 * np.exp(-times / 40.0)
     power = np.where(times < 60.0, 0.0, 4.0)
     forcing = np.column_stack(
-        (t2, np.full_like(times, 35.0), np.full_like(times, 30.0), power)
+        (t2, np.full_like(times, t_screen_k), np.full_like(times, 30.0), power)
     )
     assembly = np.array([0.12, 0.70, 0.15, 5.0, 0.010, 0.025], dtype=float)
     initial_k = np.array([7.0, 6.8, 6.6, 6.6], dtype=float)
@@ -182,6 +183,8 @@ def test_diagnose_stage_anticorrelation_seal_leak_and_regime_tags():
     assert diag["seal_leak_events"][0]["t_to_s"] == pytest.approx(6.0)
     assert diag["seal_leak_events"][0]["dT1_K"] == pytest.approx(-0.15)
     assert diag["seal_leak_events"][0]["dT2_K"] == pytest.approx(0.12)
+    assert diag["regime_tags_exploratory"] is True
+    assert diag["regime_tags_gating"] is False
     assert "excess_cooling_lt_5K" in diag["regime_tags"]
     assert "hocu2_inversion_6_to_8p5K" not in diag["regime_tags"]
 
@@ -235,9 +238,66 @@ def test_c1_plateaus_records_regime_and_stage_metadata_without_unexpected_reject
     assert all(r["status"] == "accepted" for r in auto_4p8)
 
 
+def test_plambeck_detector_ignores_1hz_gm_ripple_and_jitter_on_clean_plateau():
+    # Counterexample 1 from R3 audit: 900 s plateau at 5 s cadence + +/-25 ms alternating jitter
+    # with 1 Hz 0.3 K sinusoidal GM ripple produces 0 false events (previously 89!).
+    j, p = _c1_journal_and_passport(end=900, step=5)
+    n = np.arange(181)
+    t = 5.0 * n + ((-1.0) ** n) * 0.025
+    t[[0, -1]] = [0.0, 900.0]
+    ripple = 0.3 * np.sin(2.0 * math.pi * t)
+    _replace_channel(j, "T2", t, 4.8 + ripple)
+    _replace_channel(j, "T1", t, 32.0 - ripple)
+
+    for bounds in ([(0.0, 900.0)], None):
+        (row,) = detect_stationary_plateaus(
+            j, p, plateaus=bounds, min_duration_s=300.0, range_limit_k=0.10, t2_range_limit_k=0.35
+        )
+        assert row["status"] == "accepted"
+        anti = row["stage_anticorrelation"]
+        assert anti["plambeck_seal_leak_detected"] is False
+        assert anti["seal_leak_event_count"] == 0
+        assert anti["seal_leak_events"] == []
+
+    # 10 s 4 Hz (dt=0.25 s) 1 Hz 0.3 K GM ripple -> 0 false events (previously 19/39)
+    t_fast = np.arange(0.0, 10.0 + 1e-9, 0.25)
+    r_fast = 0.3 * np.sin(2.0 * math.pi * t_fast)
+    diag_fast = diagnose_stage_anticorrelation(32.0 - r_fast, 4.8 + r_fast, t_fast)
+    assert diag_fast["plambeck_seal_leak_detected"] is False
+    assert diag_fast["seal_leak_event_count"] == 0
+
+    # Random +/-25 ms jitter over 900 s with 1 Hz 0.3 K ripple -> 0 false events
+    rng = np.random.default_rng(101)
+    t_rand = 5.0 * n + rng.uniform(-0.025, 0.025, size=n.size)
+    t_rand[[0, -1]] = [0.0, 900.0]
+    r_rand = 0.3 * np.sin(2.0 * math.pi * t_rand)
+    diag_rand = diagnose_stage_anticorrelation(32.0 - r_rand, 4.8 + r_rand, t_rand)
+    assert diag_rand["plambeck_seal_leak_detected"] is False
+    assert diag_rand["seal_leak_event_count"] == 0
+
+    # Genuine sustained Plambeck-style step superimposed on 1 Hz ripple IS detected
+    step_mask = t >= 450.0
+    t2_step = 4.8 + ripple + np.where(step_mask, 0.22, 0.0)
+    t1_step = 32.0 - ripple - np.where(step_mask, 0.28, 0.0)
+    diag_real = diagnose_stage_anticorrelation(t1_step, t2_step, t)
+    assert diag_real["plambeck_seal_leak_detected"] is True
+    assert diag_real["seal_leak_event_count"] >= 1
+
+    # Duplicate timestamps do not create 0-second events
+    diag_dup = diagnose_stage_anticorrelation(
+        [32.0, 32.0, 31.8, 31.8],
+        [4.8, 4.8, 5.0, 5.0],
+        [0.0, 2.0, 2.0, 4.0],
+    )
+    assert all(ev["t_to_s"] > ev["t_from_s"] for ev in diag_dup["seal_leak_events"])
+
+
 @pytest.mark.parametrize("topology", ["c1_t_branch", "serial"])
 def test_sciml_cold_lead_and_mli_conductance_energy_balance_and_ad(topology: str):
     m_base = _make_sciml_model(topology=topology)
+    m_lead_only = _make_sciml_model(topology=topology, cold_lead_loss_fraction=0.03)
+    m_mli_only = _make_sciml_model(topology=topology, g_mli_w_per_k=2.5e-4)
+    m_mli_cold_screen = _make_sciml_model(topology=topology, g_mli_w_per_k=2.5e-4, t_screen_k=4.0)
     m_phys = _make_sciml_model(
         topology=topology,
         cold_lead_loss_fraction=0.03,
@@ -252,6 +312,9 @@ def test_sciml_cold_lead_and_mli_conductance_energy_balance_and_ad(topology: str
 
     z0 = jnp.zeros(m_base.dimension, dtype=jnp.float64)
     run_base = m_base.forward(z0)
+    run_lead = m_lead_only.forward(z0)
+    run_mli = m_mli_only.forward(z0)
+    run_mli_cold = m_mli_cold_screen.forward(z0)
     run_phys = m_phys.forward(z0)
     run_ohm = m_ohm.forward(z0)
     assert bool(run_base.ok) and bool(run_phys.ok) and bool(run_ohm.ok)
@@ -260,31 +323,50 @@ def test_sciml_cold_lead_and_mli_conductance_energy_balance_and_ad(topology: str
     np.testing.assert_allclose(run_phys.temperatures_k, run_ohm.temperatures_k, atol=1e-12, rtol=0.0)
     np.testing.assert_allclose(run_phys.states_j, run_ohm.states_j, atol=1e-12, rtol=0.0)
 
-    # Strict <= 1 uW enthalpy balance conservation with both cold_lead_loss_fraction > 0 and g_mli_w_per_k > 0
-    st = np.asarray(run_phys.states_j)
-    h_tot = st[:, :4].sum(axis=1)
-    dur_s = float(m_phys.times_s[-1] - m_phys.times_s[0])
-    bal_err_w = float(np.max(np.abs((st[:, 4] + st[:, 5] - st[:, 6]) - (h_tot - h_tot[0]))) / dur_s)
-    assert bal_err_w <= 1e-6, f"energy balance residual {bal_err_w:.3e} W exceeds 1 uW"
+    # Strict <= 1 uW per-interval AND cumulative enthalpy balance conservation
+    for r_chk in (run_lead, run_mli, run_mli_cold, run_phys):
+        st = np.asarray(r_chk.states_j)
+        h_tot = st[:, :4].sum(axis=1)
+        net_step = np.diff((st[:, 4] + st[:, 5] - st[:, 6]) - (h_tot - h_tot[0]))
+        dt_step = np.diff(m_phys.times_s)
+        max_step_err_w = float(np.max(np.abs(net_step) / dt_step))
+        dur_s = float(m_phys.times_s[-1] - m_phys.times_s[0])
+        bal_err_w = float(np.max(np.abs((st[:, 4] + st[:, 5] - st[:, 6]) - (h_tot - h_tot[0]))) / dur_s)
+        assert max_step_err_w <= 1e-6, f"per-interval energy residual {max_step_err_w:.3e} W exceeds 1 uW"
+        assert bal_err_w <= 1e-6, f"cumulative energy residual {bal_err_w:.3e} W exceeds 1 uW"
 
-    # Physical directionality: warmer T_screen (+MLI conductance) and cold-lead heating warm cu_hot and raise E_B
-    assert float(run_phys.temperatures_k[-1, 1]) > float(run_base.temperatures_k[-1, 1])
-    assert float(run_phys.states_j[-1, 5]) > float(run_base.states_j[-1, 5])
+    # Separate physical directionality checks:
+    # 1) Cold lead heating alone warms cu_hot and increases E_B
+    assert float(run_lead.temperatures_k[-1, 1]) > float(run_base.temperatures_k[-1, 1])
+    assert float(run_lead.states_j[-1, 5]) > float(run_base.states_j[-1, 5])
+    # 2) MLI conductance with warm screen warms copper nodes and raises E_B; cold screen lowers E_B
+    assert float(run_mli.temperatures_k[-1, 1]) > float(run_base.temperatures_k[-1, 1])
+    assert float(run_mli.states_j[-1, 5]) > float(run_base.states_j[-1, 5])
+    assert float(run_mli_cold.states_j[-1, 5]) < float(run_base.states_j[-1, 5])
 
-    # AD vs ForwardMode gradient stays exact (< 1e-7) with both terms enabled
+    # AD vs ForwardMode (< 1e-7) and central FD (< 1e-5) stay exact with both terms enabled
     y_obs = np.asarray(m_phys.predict(z0), dtype=float) + 0.005
     mask = np.ones_like(y_obs, dtype=bool)
     mask[0, :] = False
     gchk = verify_gradient_ad_vs_fd(m_phys, np.zeros(m_phys.dimension), y_obs, mask, eps=1e-5)
     assert gchk["passed_rev_vs_fwd_1e7"], gchk
+    assert gchk["passed_1e5"], gchk
 
-    # Validation guards
+    # Validation guards (including mandatory explicit positive r_heater_ohm when r_cold_lead_ohm > 0)
+    with pytest.raises(ValueError, match="r_heater_ohm must be explicitly provided"):
+        _make_sciml_model(topology=topology, r_cold_lead_ohm=0.66)
+    with pytest.raises(ValueError, match="strictly positive"):
+        _make_sciml_model(topology=topology, r_cold_lead_ohm=0.66, r_heater_ohm=0.0)
+    with pytest.raises(ValueError, match="strictly positive"):
+        _make_sciml_model(topology=topology, r_cold_lead_ohm=0.66, r_heater_ohm=-11.0)
+    with pytest.raises(ValueError, match="strictly positive"):
+        _make_sciml_model(topology=topology, r_heater_ohm=0.0)
     with pytest.raises(ValueError, match="nonnegative"):
-        _make_sciml_model(cold_lead_loss_fraction=-0.01)
+        _make_sciml_model(topology=topology, cold_lead_loss_fraction=-0.01)
     with pytest.raises(ValueError, match="nonnegative"):
-        _make_sciml_model(g_mli_w_per_k=-1e-5)
+        _make_sciml_model(topology=topology, g_mli_w_per_k=-1e-5)
     with pytest.raises(ValueError, match="at most one"):
-        _make_sciml_model(cold_lead_loss_fraction=0.02, r_cold_lead_ohm=0.2)
+        _make_sciml_model(topology=topology, cold_lead_loss_fraction=0.02, r_cold_lead_ohm=0.2, r_heater_ohm=11.0)
 
 
 def test_psis_loo_pit_calibrated_vs_miscalibrated_and_multichannel():
@@ -312,8 +394,9 @@ def test_psis_loo_pit_calibrated_vs_miscalibrated_and_multichannel():
     # Miscalibrated / overconfident + biased y_rep -> KS and Cauchy combination strongly reject
     y_rep_bad = (mu_draws[:, None] + 1.5) + rng.normal(0.0, 0.1 * sigma, size=(n_draws, n_obs))
     res_bad = psis_loo_pit(y_obs, y_rep_bad, log_lik, seed=1)
+    assert res_bad["n_boundary_ranks"] == n_obs
     assert res_bad["ks_p_value"] < 1e-4
-    assert res_bad["cauchy_combination_p"] < 1e-4
+    assert res_bad["cauchy_combination_p"] < 1e-2
 
     # 2D (T, C) sensor matrix with missing entries + per-channel summary + khat_draws scalar check
     y_2d = y_obs.reshape(20, 3).copy()
@@ -329,11 +412,71 @@ def test_psis_loo_pit_calibrated_vs_miscalibrated_and_multichannel():
         seed=2,
     )
     assert res_2d["n_valid_obs"] == 57
+    assert res_2d["n_missing_obs"] == 3
     assert np.all(np.isnan(res_2d["pit_values"][0, :]))
     assert np.all(np.isfinite(res_2d["pit_values"][1:, :]))
     assert len(res_2d["by_channel"]) == 3
     assert res_2d["channel_cauchy_combination_p"] > 0.05
     assert res_2d["input_base_khat"] == pytest.approx(0.25)
+
+
+def test_psis_loo_pit_finite_sample_calibration_and_guards():
+    # Counterexample 3a from R3 audit: well-specified independent Uniform(0,1) with S=40, n=80, B=200
+    # Previously produced 135/200 (67.5%) Cauchy rejections; must now sit near nominal 5% (~10/200).
+    rng = np.random.default_rng(42)
+    cct_rejects = 0
+    ks_rejects = 0
+    for trial in range(200):
+        y = rng.random(80)
+        rep = rng.random((40, 80))
+        d = psis_loo_pit(y, rep, np.zeros_like(rep), seed=trial)
+        assert d["calibration_reliable"] is True
+        cct_rejects += int(d["cauchy_combination_p"] < 0.05)
+        ks_rejects += int(d["ks_p_value"] < 0.05)
+    assert cct_rejects <= 20, f"expected nominal ~5% FPR (<=20/200), got {cct_rejects}/200"
+    assert ks_rejects <= 20, f"expected nominal ~5% FPR (<=20/200), got {ks_rejects}/200"
+
+    # Guard against unfactored joint OU likelihoods and broadcasted scalar log-likelihoods
+    y_test = rng.normal(size=10)
+    rep_test = rng.normal(size=(30, 10))
+    ll_valid = rng.normal(size=(30, 10))
+    with pytest.raises(ValueError, match="unfactored joint OU"):
+        psis_loo_pit(y_test, rep_test, ll_valid, likelihood_structure="joint_ou")
+    ll_broadcast = np.broadcast_to(rng.normal(size=(30, 1)), (30, 10)).copy()
+    with pytest.raises(ValueError, match="broadcasted joint/draw-level log-likelihood"):
+        psis_loo_pit(y_test, rep_test, ll_broadcast)
+
+    # Guard against NaN in float mask
+    bad_mask = np.ones(10, dtype=float)
+    bad_mask[0] = np.nan
+    with pytest.raises(ValueError, match="without NaN"):
+        psis_loo_pit(y_test, rep_test, ll_valid, mask=bad_mask)
+
+    # Pareto-k reliability gating: S=4 gives NaN khat -> gates p-values to None and requires exact LOO
+    d_small = psis_loo_pit(y_test[:3], rep_test[:4, :3], ll_valid[:4, :3], seed=0)
+    assert math.isnan(d_small["max_pareto_k"])
+    assert d_small["n_nonfinite_khat"] == 3
+    assert d_small["calibration_reliable"] is False
+    assert d_small["requires_exact_loo_refit"] is True
+    assert d_small["ks_p_value"] is None
+    assert d_small["cauchy_combination_p"] is None
+
+    # External khat_draws=zeros cannot mask bad computed Pareto-k (tail jump > 500 -> khat=inf)
+    ll_bad_tail = np.zeros((20, 1), dtype=float)
+    ll_bad_tail[0, 0] = -800.0
+    d_tail = psis_loo_pit(
+        y_test[:1],
+        rep_test[:20, :1],
+        ll_bad_tail,
+        khat_draws=np.zeros(1, dtype=float),
+        seed=0,
+    )
+    assert math.isinf(d_tail["max_pareto_k"])
+    assert d_tail["external_max_pareto_k"] == pytest.approx(0.0)
+    assert d_tail["calibration_reliable"] is False
+    assert d_tail["requires_exact_loo_refit"] is True
+    assert d_tail["ks_p_value"] is None
+    assert d_tail["cauchy_combination_p"] is None
 
 
 def test_two_stage_cut_feedback_summary_variance_decomposition():
@@ -379,3 +522,51 @@ def test_two_stage_cut_feedback_summary_variance_decomposition():
         two_stage_cut_feedback_summary(stage1, eval_stage2, max_j=31)
     with pytest.raises(ValueError, match="\\[1, 30\\]"):
         two_stage_cut_feedback_summary(stage1, eval_stage2, max_j=0)
+
+
+def test_two_stage_cut_feedback_exact_mixture_counterexamples():
+    # Counterexample 4 from R3 audit: stage1=[0, 2] with constant conditional draws and K=(2,2) or (2,8)
+    # Previously returned between_var_fraction = 1.5 and 2.8125; exact 1/J mixture must return 1.0!
+    stage1_two = np.array([0.0, 2.0])
+    for k2 in (2, 8):
+        d = two_stage_cut_feedback_summary(
+            stage1_two, lambda x, k2=k2: np.repeat(x, k2 if x == 2.0 else 2)
+        )
+        assert d["cut_mean"] == pytest.approx(1.0)
+        assert d["cut_var"] == pytest.approx(1.0)
+        assert d["within_stage2_var"] == pytest.approx(0.0)
+        assert d["between_stage1_var"] == pytest.approx(1.0)
+        assert d["between_var_fraction"] == pytest.approx(1.0)
+        assert 0.0 <= d["between_var_fraction"] <= 1.0
+        # Zero plugin variance -> None (not 1e30)
+        assert d["variance_inflation_ratio"] is None
+        assert d["sd_inflation_ratio"] is None
+
+    # Exact invariance to duplicating samples inside a single Stage-1 group
+    def eval_unbalanced(x: float, mult_hi: int) -> np.ndarray:
+        base = np.array([float(x) - 0.5, float(x) + 0.5])
+        return np.tile(base, mult_hi if float(x) == 2.0 else 1)
+
+    d_bal = two_stage_cut_feedback_summary(stage1_two, lambda x: eval_unbalanced(x, 1))
+    d_dup = two_stage_cut_feedback_summary(stage1_two, lambda x: eval_unbalanced(x, 4))
+    for key in (
+        "cut_mean",
+        "cut_var",
+        "within_stage2_var",
+        "between_stage1_var",
+        "between_var_fraction",
+        "cut_q05",
+        "cut_q50",
+        "cut_q95",
+    ):
+        assert d_dup[key] == pytest.approx(d_bal[key])
+
+    # J=1 single-point empirical mixture and vector target with one constant column
+    d_j1 = two_stage_cut_feedback_summary(
+        np.array([1.5]), lambda x: np.column_stack((np.array([x, x, x]), np.array([x - 1.0, x, x + 1.0])))
+    )
+    assert d_j1["n_stage1_resamples"] == 1
+    assert d_j1["stage1_uncertainty_identifiable"] is False
+    assert d_j1["between_stage1_var"] == [0.0, 0.0]
+    assert d_j1["between_var_fraction"] == [None, 0.0]
+    assert d_j1["variance_inflation_ratio"] == [None, pytest.approx(1.0)]

@@ -796,7 +796,15 @@ def _t2_regime_tags(
     hocu2_t2_min_k: float = 6.0,
     hocu2_t2_max_k: float = 8.5,
 ) -> list[str]:
-    """Tag T2 values/windows falling in the <5.0 K excess-cooling or 6.0–8.5 K HoCu2 inversion zone."""
+    """Return exploratory, non-gating regime tags for T2 values in low-T GM bands.
+
+    Strictly exploratory informational markers — never used as acceptance/rejection gates:
+    - ``excess_cooling_lt_5K``: ``T2 < 5.0 K`` (inspired by Wei et al. 2025, where 4.8 K is
+      the local regenerator heat-extraction temperature rather than a universal T2 sensor gate).
+    - ``hocu2_inversion_6_to_8p5K``: ``6.0 <= T2 <= 8.5 K`` (inspired by Snodgrass et al. 2022
+      on pulse-tube regenerators, where asymmetry onset near ~8 K depends on material, warm-end
+      temperature, and mass flow).
+    """
     if t2_k is None:
         return []
     arr = np.asarray(t2_k, dtype=float)
@@ -811,6 +819,55 @@ def _t2_regime_tags(
     return tags
 
 
+def _coalesce_duplicate_times(
+    times_s: np.ndarray, t1_k: np.ndarray, t2_k: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Sort by time and average any exact duplicate timestamps so step dt > 0 strictly."""
+    if times_s.size < 2:
+        return times_s, t1_k, t2_k
+    if np.any(np.diff(times_s) < 0.0):
+        order = np.argsort(times_s, kind="mergesort")
+        times_s = times_s[order]
+        t1_k = t1_k[order]
+        t2_k = t2_k[order]
+    if not np.any(np.diff(times_s) <= 0.0):
+        return times_s, t1_k, t2_k
+    uniq_t, inv = np.unique(times_s, return_inverse=True)
+    counts = np.bincount(inv).astype(float)
+    t1_avg = np.bincount(inv, weights=t1_k) / counts
+    t2_avg = np.bincount(inv, weights=t2_k) / counts
+    return uniq_t, t1_avg, t2_avg
+
+
+def _slow_window_samples(times_s: np.ndarray | None, n: int) -> int:
+    """Choose pre/post persistence window width (samples) that cancels 1 Hz GM ripple & Nyquist aliasing."""
+    if n < 8:
+        return 2
+    if times_s is not None:
+        dts = np.diff(times_s)
+        dt_med = float(np.median(dts))
+        dur_s = float(times_s[-1] - times_s[0])
+        if dt_med > 0.0 and dur_s >= 8.0:
+            if dt_med <= 1.5:
+                # Integer seconds (>= 2 s) annihilate 1 Hz GM cycle ripple cleanly.
+                target_s = float(max(2, min(16, int(0.25 * dur_s))))
+                k_win = max(2, round(target_s / dt_med))
+            else:
+                # Even number of coarse steps annihilates alternating (+/-) Nyquist aliasing.
+                k_win = max(2, round(15.0 / dt_med))
+                if k_win % 2 == 1:
+                    k_win += 1
+            k_cap = max(2, n // 4)
+            k_win = min(k_win, k_cap)
+            if k_win > 2 and k_win % 2 == 1 and dt_med > 1.5:
+                k_win -= 1
+            return max(2, k_win)
+    k_win = min(4, max(2, n // 4))
+    if k_win > 2 and k_win % 2 == 1:
+        k_win -= 1
+    return max(2, k_win)
+
+
 def diagnose_stage_anticorrelation(
     t1_k: np.ndarray | list[float],
     t2_k: np.ndarray | list[float],
@@ -821,13 +878,19 @@ def diagnose_stage_anticorrelation(
     excess_cooling_t2_max_k: float = 5.0,
     hocu2_t2_min_k: float = 6.0,
     hocu2_t2_max_k: float = 8.5,
+    max_gap_s: float | None = None,
 ) -> dict:
-    """Diagnose Stage-1/Stage-2 anticorrelation, Plambeck seal-leak events, and low-T GM regime tags.
+    """Diagnose sustained Stage-1/Stage-2 anticorrelation and exploratory low-T GM regime tags.
 
-    Detects intervals where ``dT2 > +0.05 K`` while ``dT1 < -0.05 K`` (characteristic of Plambeck
-    stage-seal leakage / helium-condensation coupling), reports Pearson ``corr(T1, T2)`` and
-    ``corr(dT1, dT2)``, and tags samples falling in the ``4.8 K`` excess-cooling zone
-    (``T2 < 5.0 K``) or ``HoCu2`` regenerator inversion transition (``6.0 <= T2 <= 8.5 K``).
+    Motivated by Plambeck, Thatte & Sykes (1992), BIMA Memo 28, Fig. 10 (3rd/2nd stages, 15 s
+    cadence: "Often the 2nd stage temperature decreases at the moment the 3rd stage temperature
+    increases"), and Plambeck (1994) distinguishing ~0.3 K GM cyclic ripple from sustained drifts.
+    To avoid false positives from 1 Hz GM cycle ripple and sampling jitter/aliasing, candidate
+    steps (``dT2 > +0.05 K`` and ``dT1 < -0.05 K``) are accepted only when confirmed by a sustained
+    slow-band pre/post mean and median shift across ripple-annihilating windows (and positive
+    ``dt <= max_gap_s`` when timestamps are given). This diagnostic is exploratory and non-gating.
+
+    Regime tags (``T2 < 5.0 K`` and ``6.0 <= T2 <= 8.5 K``) are exploratory non-gating markers only.
     Uses ``None`` (never ``NaN``) for undefined correlations so JSON/CSV outputs remain strict.
     """
     t1_arr = np.asarray(t1_k, dtype=float)
@@ -844,41 +907,81 @@ def diagnose_stage_anticorrelation(
         times_valid = times_arr[valid]
     t1_v = t1_arr[valid]
     t2_v = t2_arr[valid]
-    if times_valid is not None and times_valid.size >= 2 and np.any(np.diff(times_valid) < 0.0):
-        order = np.argsort(times_valid, kind="mergesort")
-        times_valid = times_valid[order]
-        t1_v = t1_v[order]
-        t2_v = t2_v[order]
+    if times_valid is not None:
+        times_valid, t1_v, t2_v = _coalesce_duplicate_times(times_valid, t1_v, t2_v)
 
+    n = int(t1_v.size)
     dt1 = np.diff(t1_v)
     dt2 = np.diff(t2_v)
     corr_t1_t2 = _pearson_corr(t1_v, t2_v)
     corr_dt1_dt2 = _pearson_corr(dt1, dt2)
 
-    leak_mask = (dt2 > float(dt2_threshold_k)) & (dt1 < float(dt1_threshold_k))
-    events: list[dict] = []
-    for idx in np.flatnonzero(leak_mask):
-        ev = {
-            "index": int(idx),
-            "dT1_K": float(dt1[idx]),
-            "dT2_K": float(dt2[idx]),
-            "T1_after_K": float(t1_v[idx + 1]),
-            "T2_after_K": float(t2_v[idx + 1]),
-        }
-        if times_valid is not None:
-            ev["t_from_s"] = float(times_valid[idx])
-            ev["t_to_s"] = float(times_valid[idx + 1])
-        events.append(ev)
+    k_win = _slow_window_samples(times_valid, n)
+    n_blocks = n // k_win if n >= 2 * k_win else 0
+    if n_blocks >= 2:
+        t1_blk = np.mean(t1_v[: n_blocks * k_win].reshape(n_blocks, k_win), axis=1)
+        t2_blk = np.mean(t2_v[: n_blocks * k_win].reshape(n_blocks, k_win), axis=1)
+        corr_t1_t2_slow = _pearson_corr(t1_blk, t2_blk)
+        corr_dt1_dt2_slow = _pearson_corr(np.diff(t1_blk), np.diff(t2_blk))
+    else:
+        corr_t1_t2_slow = None
+        corr_dt1_dt2_slow = None
 
-    t2_mean = float(np.mean(t2_v)) if t2_v.size else None
+    events: list[dict] = []
+    if n >= 4:
+        dts = np.diff(times_valid) if times_valid is not None else None
+        raw_mask = (dt2 > float(dt2_threshold_k)) & (dt1 < float(dt1_threshold_k))
+        for idx in np.flatnonzero(raw_mask):
+            if idx < k_win - 1 or idx + k_win >= n:
+                continue
+            if dts is not None:
+                if dts[idx] <= 0.0:
+                    continue
+                if max_gap_s is not None and dts[idx] > float(max_gap_s):
+                    continue
+            pre_sl = slice(idx - k_win + 1, idx + 1)
+            post_sl = slice(idx + 1, idx + 1 + k_win)
+            shift_t2_mean = float(np.mean(t2_v[post_sl]) - np.mean(t2_v[pre_sl]))
+            shift_t1_mean = float(np.mean(t1_v[post_sl]) - np.mean(t1_v[pre_sl]))
+            shift_t2_med = float(np.median(t2_v[post_sl]) - np.median(t2_v[pre_sl]))
+            shift_t1_med = float(np.median(t1_v[post_sl]) - np.median(t1_v[pre_sl]))
+            if not (
+                shift_t2_mean > float(dt2_threshold_k)
+                and shift_t1_mean < float(dt1_threshold_k)
+                and shift_t2_med > float(dt2_threshold_k)
+                and shift_t1_med < float(dt1_threshold_k)
+            ):
+                continue
+            ev = {
+                "index": int(idx),
+                "dT1_K": float(dt1[idx]),
+                "dT2_K": float(dt2[idx]),
+                "slow_shift_T1_K": shift_t1_mean,
+                "slow_shift_T2_K": shift_t2_mean,
+                "T1_after_K": float(t1_v[idx + 1]),
+                "T2_after_K": float(t2_v[idx + 1]),
+            }
+            if times_valid is not None:
+                ev["t_from_s"] = float(times_valid[idx])
+                ev["t_to_s"] = float(times_valid[idx + 1])
+            events.append(ev)
+
+    t2_mean = float(np.mean(t2_v)) if n else None
     return {
-        "n_samples": int(t1_v.size),
+        "n_samples": n,
+        "status": "ok" if n >= 4 else "insufficient_samples",
+        "detector_basis": "sustained_slow_band_anticorrelation",
+        "slow_block_samples": int(k_win),
         "corr_t1_t2": corr_t1_t2,
         "corr_dt1_dt2": corr_dt1_dt2,
+        "corr_t1_t2_slow": corr_t1_t2_slow,
+        "corr_dt1_dt2_slow": corr_dt1_dt2_slow,
         "plambeck_seal_leak_detected": bool(events),
         "seal_leak_event_count": len(events),
         "seal_leak_events": events,
         "t2_mean_K": t2_mean,
+        "regime_tags_exploratory": True,
+        "regime_tags_gating": False,
         "regime_tags": _t2_regime_tags(
             t2_v,
             excess_cooling_t2_max_k=excess_cooling_t2_max_k,
@@ -1023,10 +1126,18 @@ def _summarize(journal, passport, traces, sources, required, objects, branches, 
     t1_name, t2_name = tmap["T1"], tmap["T2"]
     stage_anticorr: dict | None = None
     if t1_name in data and t2_name in data:
-        grid_12 = _knots([data[t1_name], data[t2_name]], a, b)
+        t1_s, t2_s = data[t1_name], data[t2_name]
+        if t1_s.t.shape == t2_s.t.shape and np.allclose(t1_s.t, t2_s.t, atol=_EPS_S, rtol=0.0):
+            grid_12 = t1_s.t
+        else:
+            dt1_m = float(np.median(np.diff(t1_s.t))) if t1_s.t.size >= 2 else length
+            dt2_m = float(np.median(np.diff(t2_s.t))) if t2_s.t.size >= 2 else length
+            dt_u = max(dt1_m, dt2_m, 1e-3)
+            n_u = max(2, round(length / dt_u) + 1)
+            grid_12 = np.linspace(a, b, n_u)
         stage_anticorr = diagnose_stage_anticorrelation(
-            data[t1_name].at(grid_12),
-            data[t2_name].at(grid_12),
+            t1_s.at(grid_12),
+            t2_s.at(grid_12),
             grid_12,
         )
     out = {"plateau_id": None, "direction": None, "start_s": a, "end_s": b, "duration_s": length,

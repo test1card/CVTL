@@ -200,9 +200,20 @@ class BayesV2Model:
         n_sub_jump: int | None = None,
         cold_lead_loss_fraction: float = 0.0,
         r_cold_lead_ohm: float = 0.0,
-        r_heater_ohm: float = 11.0,
+        r_heater_ohm: float | None = None,
         g_mli_w_per_k: float = 0.0,
     ):
+        """Initialize the 4-node cryogenic calorimeter ODE model.
+
+        Notes on optional parasitic terms:
+        - ``r_heater_ohm`` defaults to ``None`` (no silent stand resistance assumption). Whenever
+          ``r_cold_lead_ohm > 0``, callers (including CLI/config adapters) must explicitly provide
+          a finite positive ``r_heater_ohm`` matching the actual powered heater resistance at the
+          four-wire ``heater_sense`` boundary, or supply ``cold_lead_loss_fraction`` directly.
+        - ``q_lead = cold_lead_frac * P`` deposits uniform-wire Joule heat onto ``cu_hot`` under
+          constant-property 50/50 split; it does not apply to arbitrary thermal anchors or ``R(T)``.
+        - ``g_mli_w_per_k`` adds a local linear MLI spacer conductance distributed by ``rad_fractions``.
+        """
         self.times_s = np.asarray(times_s, dtype=float)
         self.forcing = np.asarray(forcing, dtype=float)
         self.assembly = np.asarray(assembly_si, dtype=float)
@@ -249,26 +260,30 @@ class BayesV2Model:
             raise ValueError("eta_min must be nonnegative")
         self.cold_lead_loss_fraction = float(cold_lead_loss_fraction)
         self.r_cold_lead_ohm = float(r_cold_lead_ohm)
-        self.r_heater_ohm = float(r_heater_ohm)
+        self.r_heater_ohm = None if r_heater_ohm is None else float(r_heater_ohm)
         self.g_mli_w_per_k = float(g_mli_w_per_k)
         if not (
             math.isfinite(self.cold_lead_loss_fraction)
             and math.isfinite(self.r_cold_lead_ohm)
-            and math.isfinite(self.r_heater_ohm)
             and math.isfinite(self.g_mli_w_per_k)
+            and (self.r_heater_ohm is None or math.isfinite(self.r_heater_ohm))
         ):
             raise ValueError("cold_lead_loss_fraction, r_cold_lead_ohm, r_heater_ohm, and g_mli_w_per_k must be finite")
         if self.cold_lead_loss_fraction < 0.0 or self.r_cold_lead_ohm < 0.0 or self.g_mli_w_per_k < 0.0:
             raise ValueError("cold_lead_loss_fraction, r_cold_lead_ohm, and g_mli_w_per_k must be nonnegative")
-        if self.r_heater_ohm <= 0.0:
+        if self.r_heater_ohm is not None and self.r_heater_ohm <= 0.0:
             raise ValueError("r_heater_ohm must be strictly positive")
         if self.cold_lead_loss_fraction > 0.0 and self.r_cold_lead_ohm > 0.0:
             raise ValueError("specify at most one of cold_lead_loss_fraction or r_cold_lead_ohm")
-        self.effective_cold_lead_fraction = (
-            self.cold_lead_loss_fraction
-            if self.cold_lead_loss_fraction > 0.0
-            else (0.5 * self.r_cold_lead_ohm / self.r_heater_ohm)
-        )
+        if self.r_cold_lead_ohm > 0.0 and self.r_heater_ohm is None:
+            raise ValueError("r_heater_ohm must be explicitly provided and strictly positive when r_cold_lead_ohm > 0")
+        if self.cold_lead_loss_fraction > 0.0:
+            self.effective_cold_lead_fraction = self.cold_lead_loss_fraction
+        elif self.r_cold_lead_ohm > 0.0:
+            assert self.r_heater_ohm is not None
+            self.effective_cold_lead_fraction = 0.5 * self.r_cold_lead_ohm / self.r_heater_ohm
+        else:
+            self.effective_cold_lead_fraction = 0.0
         if solver not in {"kvaerno3", "kvaerno5"}:
             raise ValueError(f"unsupported solver: {solver!r} (expected 'kvaerno3' or 'kvaerno5')")
         self.solver = str(solver)
