@@ -49,10 +49,14 @@ def prior_sensitivity_audit(
     mask: np.ndarray,
     *,
     powers: tuple[float, ...] = (0.25, 1.0, 4.0),
-    is_draws: int = 256,
+    is_draws: int = 2048,
     seed: int = 0,
 ) -> dict:
-    """Power-scaling prior sensitivity (Kallioinen et al. 2024): p(z)^gamma for gamma in powers."""
+    """Power-scaling prior sensitivity (Kallioinen et al. 2024): p(z)^gamma for gamma in powers.
+
+    Defaults to ``is_draws=2048`` because 22D Student-t Laplace importance sampling typically
+    needs at least 2048 draws to clear the strict fail-closed ``ESS >= 128`` gate.
+    """
     results = {}
     for idx, gamma in enumerate(powers):
         fit = fit_map_laplace_v2(
@@ -250,7 +254,7 @@ def posterior_sbc(
     observations_obs: np.ndarray | None = None,
     posterior_weights: np.ndarray | None = None,
     n_reps: int = 32,
-    is_draws: int = 256,
+    is_draws: int = 2048,
     starts: int = 2,
     lbfgs_maxiter: int = 70,
     newton_steps: int = 8,
@@ -261,6 +265,12 @@ def posterior_sbc(
     Draws z* ~ p(z | y_obs), simulates y* ~ p(y | z*), and fits the JOINT posterior
     p(z | y_obs, y*) proportional to p(z) p(y_obs | z) p(y* | z) when ``observations_obs``
     is supplied (mathematically guaranteeing uniform ranks for an exact sampler).
+
+    Physical parameter ranks (``ranks_param``, ``param_cov90_mean``, ``param_cov90_by_name``)
+    are computed in physical coordinates ``theta = model.theta(z)`` because non-diagonal GP
+    prior Cholesky factors ``L`` do not preserve marginal ranks. Whitened-coordinate ranks are
+    reported separately under ``ranks_z`` and ``z_cov90_by_index`` (``z_0..z_{d-1}``).
+    Defaults to ``is_draws=2048`` so 22D Student-t Laplace IS clears the strict ``ESS >= 128`` gate.
     """
     rng = np.random.default_rng(seed)
     z_pool = np.asarray(posterior_z_draws, dtype=float)
@@ -298,7 +308,12 @@ def posterior_sbc(
         def _single_ll(z, o_star):
             return model.log_likelihood(z, o_star, mask_j)
 
+    @jax.jit
+    def _batch_theta(zs):
+        return jax.vmap(model.theta)(zs)
+
     ranks_param = []
+    ranks_z = []
     ranks_ll = []
     cov90_comb_by_rep: list[list[bool]] = []
     widths90_comb_by_rep: list[list[float]] = []
@@ -346,8 +361,19 @@ def posterior_sbc(
         })
         khats.append(is_res["pareto_k"])
         w = is_res["weights"]
-        r_vec = np.array([float(np.sum(w[is_res["samples"][:, d] < z_star[d]])) for d in range(model.dimension)])
-        ranks_param.append(r_vec)
+        z_samples = np.asarray(is_res["samples"], dtype=float)
+        theta_star = np.asarray(model.theta(jnp.asarray(z_star, dtype=jnp.float64)), dtype=float)
+        theta_samples = np.asarray(_batch_theta(jnp.asarray(z_samples, dtype=jnp.float64)), dtype=float)
+        r_theta = np.array(
+            [float(np.sum(w[theta_samples[:, d] < theta_star[d]])) for d in range(model.dimension)],
+            dtype=float,
+        )
+        r_z = np.array(
+            [float(np.sum(w[z_samples[:, d] < z_star[d]])) for d in range(model.dimension)],
+            dtype=float,
+        )
+        ranks_param.append(r_theta)
+        ranks_z.append(r_z)
 
         t_star = np.asarray(model.targets(jnp.asarray(z_star)), dtype=float)[:, 1]
         t_post = evaluate_targets_batch(model, is_res["samples"])[:, :, 1]
@@ -367,19 +393,24 @@ def posterior_sbc(
         ranks_ll.append(float(np.sum(w[ll_post < ll_star])))
 
     ranks_param_arr = np.asarray(ranks_param, dtype=float)
+    ranks_z_arr = np.asarray(ranks_z, dtype=float)
     ranks_ll_arr = np.asarray(ranks_ll, dtype=float)
     cov90_comb = [c for row in cov90_comb_by_rep for c in row]
     widths90_comb = [wv for row in widths90_comb_by_rep for wv in row]
     param_cov90 = np.mean((ranks_param_arr >= 0.05) & (ranks_param_arr <= 0.95), axis=0)
+    z_cov90 = np.mean((ranks_z_arr >= 0.05) & (ranks_z_arr <= 0.95), axis=0)
+    z_names = tuple(f"z_{idx}" for idx in range(model.dimension))
 
     # Separate valid-only aggregation (strictly IS-valid replicates, never conflated with unconditional denominator)
     valid_idx = [i for i, ok in enumerate(valid_rep_mask) if ok]
     if valid_idx:
         rp_val = ranks_param_arr[valid_idx]
+        rz_val = ranks_z_arr[valid_idx]
         rl_val = ranks_ll_arr[valid_idx]
         cov_val = [c for i in valid_idx for c in cov90_comb_by_rep[i]]
         w90_val = [wv for i in valid_idx for wv in widths90_comb_by_rep[i]]
         pcov_val = np.mean((rp_val >= 0.05) & (rp_val <= 0.95), axis=0)
+        zcov_val = np.mean((rz_val >= 0.05) & (rz_val <= 0.95), axis=0)
         valid_only = {
             "n_valid_reps": len(valid_idx),
             "n_total_reps": n_reps,
@@ -393,6 +424,11 @@ def posterior_sbc(
                 name: float(val) for name, val in zip(model.parameter_names, pcov_val, strict=True)
             },
             "ranks_param": rp_val.tolist(),
+            "z_cov90_mean": float(np.mean(zcov_val)),
+            "z_cov90_by_index": {
+                name: float(val) for name, val in zip(z_names, zcov_val, strict=True)
+            },
+            "ranks_z": rz_val.tolist(),
             "ranks_loglik": rl_val.tolist(),
             "loglik_cov90": float(np.mean((rl_val >= 0.05) & (rl_val <= 0.95))),
         }
@@ -408,6 +444,9 @@ def posterior_sbc(
             "param_cov90_mean": float("nan"),
             "param_cov90_by_name": {name: float("nan") for name in model.parameter_names},
             "ranks_param": [],
+            "z_cov90_mean": float("nan"),
+            "z_cov90_by_index": {name: float("nan") for name in z_names},
+            "ranks_z": [],
             "ranks_loglik": [],
             "loglik_cov90": float("nan"),
         }
@@ -429,6 +468,11 @@ def posterior_sbc(
             name: float(val) for name, val in zip(model.parameter_names, param_cov90, strict=True)
         },
         "ranks_param": ranks_param_arr.tolist(),
+        "z_cov90_mean": float(np.mean(z_cov90)),
+        "z_cov90_by_index": {
+            name: float(val) for name, val in zip(z_names, z_cov90, strict=True)
+        },
+        "ranks_z": ranks_z_arr.tolist(),
         "ranks_loglik": ranks_ll_arr.tolist(),
         "loglik_cov90": float(np.mean((ranks_ll_arr >= 0.05) & (ranks_ll_arr <= 0.95))),
         "valid_only": valid_only,

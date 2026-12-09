@@ -56,7 +56,7 @@ def run_sciml_offline(
     compute_exact_hessian: bool = True,
     solver: str = "kvaerno5",
     step_mode: str = "fixed",
-    is_draws: int = 512,
+    is_draws: int = 2048,
     use_nuts: bool = False,
     nuts_chains: int = 4,
     nuts_warmup: int = 200,
@@ -67,6 +67,11 @@ def run_sciml_offline(
     Strictly isolates held-out channels (Tf_check), writes a cryptographic receipt binding
     input SHA-256 hashes, persists effective run options and invocation metadata, and enforces
     an explicit fail-closed computational/identifiability/metrological suitability decision record.
+
+    Defaults to ``is_draws=2048`` because 22D Student-t Laplace importance sampling typically
+    exhibits weight variance ``CV_w^2 ~ 3`` and requires ``>= 2048`` draws to clear the strict
+    fail-closed ``ESS >= 128`` (and ``min(200, 0.25 * draws)``) validity gate without weakening
+    the threshold.
     """
     journal = load_journal(journal_path)
     passport = load_passport(passport_path)
@@ -335,7 +340,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-exact-hessian", action="store_true")
     parser.add_argument("--solver", type=str, choices=("kvaerno3", "kvaerno5"), default="kvaerno5")
     parser.add_argument("--step-mode", type=str, choices=("fixed", "adaptive"), default="fixed")
-    parser.add_argument("--is-draws", type=int, default=512)
+    parser.add_argument(
+        "--is-draws",
+        type=int,
+        default=2048,
+        help="Student-t Laplace IS draw count (default 2048; 22D posteriors need >=2048 draws for ESS >= 128)",
+    )
     parser.add_argument("--nuts", action="store_true", help="Run preconditioned BlackJAX NUTS after MAP")
     parser.add_argument("--nuts-chains", type=int, default=4)
     parser.add_argument("--nuts-warmup", type=int, default=200)

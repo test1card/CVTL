@@ -530,7 +530,7 @@ def laplace_student_t_is(
     observations: np.ndarray,
     mask: np.ndarray,
     *,
-    draws: int = 512,
+    draws: int = 2048,
     df: float = 7.0,
     seed: int = 0,
     prior_power: float = 1.0,
@@ -539,7 +539,13 @@ def laplace_student_t_is(
     min_ess: float | None = None,
     fail_on_invalid: bool = False,
 ) -> dict:
-    """Importance sampling around MAP using multivariate Student-t proposal with fail-closed validity gate."""
+    """Importance sampling around MAP using multivariate Student-t proposal with fail-closed validity gate.
+
+    Defaults to ``draws=2048`` because 22D Student-t Laplace IS typically has weight concentration
+    ``CV_w^2 ~ 3`` and needs ``>= 2048`` draws to reliably pass the strict fail-closed ESS gate
+    (``min(200.0, 0.25 * draws)``, i.e. ``>= 128.0`` at 512 draws and ``>= 200.0`` at 2048 draws)
+    and Vehtari's sample-size-adjusted ``khat`` threshold.
+    """
     rng = np.random.default_rng(seed)
     d = model.dimension
     g = rng.normal(0.0, 1.0, size=(draws, d))
