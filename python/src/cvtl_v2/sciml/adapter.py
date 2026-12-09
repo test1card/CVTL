@@ -49,7 +49,7 @@ def _resample_forcing_antialiased(
         return out
 
     a_s, b_s = float(t_grid[0]), float(t_grid[-1])
-    raw_lo, raw_hi = float(rt[0]), float(rt[-1])
+    dom_lo, dom_hi = max(a_s, float(rt[0])), min(b_s, float(rt[-1]))
     in_dom = (rt >= a_s - 1e-9) & (rt <= b_s + 1e-9)
     rt_in = rt[in_dom]
     if rt_in.size < 3:
@@ -70,19 +70,20 @@ def _resample_forcing_antialiased(
     for k in range(n_grid):
         tk = float(t_grid[k])
         if k == 0:
-            c_lo = max(raw_lo, tk - 0.5 * (float(t_grid[1]) - tk))
-            c_hi = min(raw_hi, 0.5 * (tk + float(t_grid[1])))
+            c_lo = dom_lo
+            c_hi = min(dom_hi, 0.5 * (tk + float(t_grid[1])))
         elif k == n_grid - 1:
-            c_lo = max(raw_lo, 0.5 * (float(t_grid[k - 1]) + tk))
-            c_hi = min(raw_hi, tk + 0.5 * (tk - float(t_grid[k - 1])))
+            c_lo = max(dom_lo, 0.5 * (float(t_grid[k - 1]) + tk))
+            c_hi = dom_hi
         else:
-            c_lo = max(raw_lo, 0.5 * (float(t_grid[k - 1]) + tk))
-            c_hi = min(raw_hi, 0.5 * (tk + float(t_grid[k + 1])))
+            c_lo = max(dom_lo, 0.5 * (float(t_grid[k - 1]) + tk))
+            c_hi = min(dom_hi, 0.5 * (tk + float(t_grid[k + 1])))
 
-        # Keep a consistent anti-aliasing aperture around tightly spaced pulse-edge knots
+        # Keep a consistent anti-aliasing aperture around tightly spaced pulse-edge knots,
+        # strictly clamped to the validated [dom_lo, dom_hi] interval (never cross [a_s, b_s]!).
         if (c_hi - c_lo) < 2.0 * min_half_w:
-            c_lo = max(raw_lo, min(c_lo, tk - min_half_w))
-            c_hi = min(raw_hi, max(c_hi, tk + min_half_w))
+            c_lo = max(dom_lo, min(c_lo, tk - min_half_w))
+            c_hi = min(dom_hi, max(c_hi, tk + min_half_w))
 
         width = c_hi - c_lo
         if width <= 1.5 * raw_dt_med:

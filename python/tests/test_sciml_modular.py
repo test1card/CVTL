@@ -570,6 +570,13 @@ def test_resample_forcing_antialiased_gm_ripple_and_linear_ramp():
         np.interp(times, coarse_t, coarse_y),
     )
 
+    # 4b. Endpoint aperture MUST NOT reach outside validated [a_s, b_s] across an unchecked gap
+    sub_times = np.arange(100.0, 200.1, 10.0)
+    raw_with_out_of_domain = np.concatenate(([0.0], np.arange(100.0, 200.0 + 1e-9, 0.25), [300.0]))
+    val_with_out_of_domain = np.concatenate(([100.0], np.full(401, 5.0), [100.0]))
+    est_sub = _resample_forcing_antialiased(sub_times, raw_with_out_of_domain, val_with_out_of_domain)
+    assert float(np.max(np.abs(est_sub - 5.0))) < 1e-12
+
     # 5. End-to-end adapter check with 4 Hz GM ripple on T2
     root = Path(__file__).resolve().parents[2]
     passport = load_passport(root / "docs/bench/c1-fixture-passport.template.json")
