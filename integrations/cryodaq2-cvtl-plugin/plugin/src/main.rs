@@ -91,26 +91,34 @@ fn needs_exit_shutdown(state: CvtlState, pending_stop: &Option<StopDispatch>) ->
     is_heating_state(state) || pending_stop.as_ref().is_some_and(|s| s.was_heating)
 }
 
-fn attempt_shutdown_on_exit(
-    http: &CoreClient,
-    engine: &CvtlEngine,
-    pending_stop: &Option<StopDispatch>,
-    rid_seq: &mut u64,
-    exit_reason: &str,
-) {
-    if !needs_exit_shutdown(engine.state(), pending_stop) {
-        return;
+fn execute_stop_dispatch<F>(
+    pending_stop: &mut Option<StopDispatch>,
+    stop: StopDispatch,
+    mut dispatch_fn: F,
+) -> Result<(), String>
+where
+    F: FnMut(&StopDispatch) -> Result<(), String>,
+{
+    match dispatch_fn(&stop) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if stop.was_heating && !is_permanent_grant_rejection(&err) {
+                merge_stop(
+                    pending_stop,
+                    stop.reason,
+                    true,
+                    &stop.target_source,
+                    stop.grant_id.as_deref(),
+                );
+            }
+            Err(err)
+        }
     }
-    let cfg = engine.config();
-    let (target, grant) = match pending_stop {
-        Some(stop) => (stop.target_source.as_str(), stop.grant_id.as_deref()),
-        None => (cfg.target_source.as_str(), cfg.grant_id.as_deref()),
-    };
-    if let Err(err) = dispatch_stop(http, target, grant, rid_seq, exit_reason) {
-        eprintln!(
-            "cvtl-virtual-load: best-effort Stop before exit failed ({err}); verify Keithley OFF directly"
-        );
-    }
+}
+
+struct DriveAbFailure {
+    err: String,
+    stop_retry_err: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -162,17 +170,17 @@ fn register_plugin(
         (
             "cvtl_dh_dt_60s_w",
             "W",
-            "3-zone C1 fixture enthalpy rate (60 s)",
+            "3-zone Cu+SS304 fixture body enthalpy rate (60 s; excludes heater-core dH_h/dt)",
         ),
         (
             "cvtl_qc_minus_b_60s_w",
             "W",
-            "non-stationary contact flow q_c - B_obj (60 s)",
+            "online Cu+SS304-only balance (E_h - dH_Cu+SS)/60s (excludes heater-core dH_h/L; full balance offline)",
         ),
         (
             "cvtl_qc_minus_b_90s_w",
             "W",
-            "non-stationary contact flow q_c - B_obj (90 s)",
+            "online Cu+SS304-only balance (E_h - dH_Cu+SS)/90s (excludes heater-core dH_h/L; full balance offline)",
         ),
         (
             "cvtl_t2_win_mean_60s_k",
@@ -295,13 +303,17 @@ fn send_with_commands(
     }
 }
 
+struct TelemetryStream<'a> {
+    producer_id: &'a str,
+    epoch: &'a str,
+    seq: &'a mut u64,
+}
+
 fn emit_telemetry(
     client: &mut IngressClient,
     engine: &mut CvtlEngine,
     pending_stop: &mut Option<StopDispatch>,
-    producer_id: &str,
-    epoch: &str,
-    seq: &mut u64,
+    stream: TelemetryStream<'_>,
     tel: &CvtlTelemetry,
 ) -> Result<(), IngressError> {
     let ts_utc_us = Utc::now().timestamp_micros();
@@ -323,17 +335,17 @@ fn emit_telemetry(
     ];
 
     for (channel, unit, maybe_val) in pairs {
-        let start_ns = now_monotonic_ns();
+        let start_ns = now_monotonic_ns().max(1);
         let end_ns = now_monotonic_ns().max(start_ns).saturating_add(1);
-        let s = *seq;
-        *seq = seq.saturating_add(1);
+        let s = *stream.seq;
+        *stream.seq = stream.seq.saturating_add(1);
         let (quality, value) = match maybe_val {
             Some(v) if v.is_finite() => (Quality::Good, Some(v)),
             _ => (Quality::Missing, None),
         };
         let msg = PluginMessage::Measurement(Measurement {
-            producer_id: producer_id.to_string(),
-            epoch: epoch.to_string(),
+            producer_id: stream.producer_id.to_string(),
+            epoch: stream.epoch.to_string(),
             sequence: s,
             monotonic_ns: end_ns,
             utc_us: ts_utc_us,
@@ -433,7 +445,7 @@ fn dispatch_drive_ab(
     rid_seq: &mut u64,
     p_a_w: f64,
     p_b_w: f64,
-) -> Result<(), String> {
+) -> Result<(), DriveAbFailure> {
     let BranchDispatch::SetBoth { p_a_w, p_b_w } = classify_drive_ab(p_a_w, p_b_w) else {
         return dispatch_stop(
             http,
@@ -441,7 +453,11 @@ fn dispatch_drive_ab(
             grant_id,
             rid_seq,
             "уставка ветви ниже порога привода -> явный Stop",
-        );
+        )
+        .map_err(|err| DriveAbFailure {
+            err: err.clone(),
+            stop_retry_err: Some(err),
+        });
     };
     let res_a = send_control_op(
         http,
@@ -472,7 +488,8 @@ fn dispatch_drive_ab(
         Ok(())
     };
     if let Err(err) = res_a.and(res_b) {
-        // Best-effort fail-closed Stop on partial A/B failure; return error so caller latches Fault.
+        // Best-effort fail-closed Stop on partial A/B failure; retain StopDispatch for retry
+        // only when the fallback Stop RPC itself fails transiently.
         if let Err(stop_err) = dispatch_stop(
             http,
             target,
@@ -480,11 +497,170 @@ fn dispatch_drive_ab(
             rid_seq,
             &format!("частичный отказ A/B: {err}"),
         ) {
-            return Err(format!("{err}; повторный Stop также не удался: {stop_err}"));
+            return Err(DriveAbFailure {
+                err: format!("{err}; повторный Stop также не удался: {stop_err}"),
+                stop_retry_err: Some(stop_err),
+            });
         }
-        return Err(err);
+        return Err(DriveAbFailure {
+            err,
+            stop_retry_err: None,
+        });
     }
     Ok(())
+}
+
+fn is_permanent_grant_rejection(err: &str) -> bool {
+    err.contains("missing grant_id")
+        || err.contains("grant_missing")
+        || err.contains("grant_fenced")
+        || err.contains("grant_expired")
+        || err.contains("grant_scope_mismatch")
+        || err.contains("grant_op_denied")
+}
+
+fn shutdown_active_source_with_retries<F>(
+    engine: &mut CvtlEngine,
+    pending_stop: &mut Option<StopDispatch>,
+    exit_reason: &str,
+    max_attempts: usize,
+    retry_delay: Duration,
+    mut dispatch_stop_fn: F,
+) -> Result<(), String>
+where
+    F: FnMut(&StopDispatch) -> Result<(), String>,
+{
+    if !needs_exit_shutdown(engine.state(), pending_stop) {
+        return Ok(());
+    }
+    let stop = match pending_stop.take() {
+        Some(existing) => {
+            if is_heating_state(engine.state()) {
+                let _ = engine.request_stop(exit_reason);
+            }
+            existing
+        }
+        None => {
+            let cfg_snap = engine.config().clone();
+            let _ = engine.request_stop(exit_reason);
+            StopDispatch {
+                reason: exit_reason.to_string(),
+                was_heating: true,
+                target_source: cfg_snap.target_source,
+                grant_id: cfg_snap.grant_id,
+            }
+        }
+    };
+
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        match dispatch_stop_fn(&stop) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if is_permanent_grant_rejection(&err) || attempt + 1 >= attempts {
+                    engine.latch_fault(format!("отказ Stop при выходе: {err}"));
+                    return Err(err);
+                }
+                if !retry_delay.is_zero() {
+                    std::thread::sleep(retry_delay);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn matches_source_target(fault_target: &str, target_source: &str) -> bool {
+    fault_target == target_source
+        || fault_target
+            .strip_prefix(target_source)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn has_latched_source_fault(
+    source_faults: &BTreeMap<String, SourceFaultLatch>,
+    target_source: &str,
+) -> bool {
+    source_faults
+        .iter()
+        .any(|(target, latch)| latch.latched && matches_source_target(target, target_source))
+}
+
+fn grant_stop_margin_us(grant: &GrantRecord, interval_ms: u64) -> i64 {
+    let desired_us = (interval_ms.saturating_mul(3).max(5_000) as i64).saturating_mul(1_000);
+    let ttl_us = grant
+        .expires_utc_us
+        .saturating_sub(grant.issued_utc_us)
+        .max(0);
+    desired_us.min(ttl_us / 4)
+}
+
+fn is_grant_usable_for_heating(
+    grant: &GrantRecord,
+    core_generation: u64,
+    now_us: i64,
+    target_source: &str,
+    interval_ms: u64,
+) -> bool {
+    let margin_us = grant_stop_margin_us(grant, interval_ms);
+    !grant.revoked
+        && grant.generation == core_generation
+        && now_us.saturating_add(margin_us) < grant.expires_utc_us
+        && grant.delegate_id == DELEGATE_ID
+        && grant.target == target_source
+        && grant.allowed_ops.iter().any(|op| op == "set_setpoint")
+        && grant.allowed_ops.iter().any(|op| op == "stop")
+}
+
+struct ConfigSnapshotTracker {
+    startup_snapshot_established: bool,
+    last_applied_cfg: Option<Value>,
+}
+
+impl ConfigSnapshotTracker {
+    fn new(initial_fetch: Option<Option<Value>>) -> Self {
+        match initial_fetch {
+            Some(run_val) => Self {
+                startup_snapshot_established: true,
+                last_applied_cfg: run_val,
+            },
+            None => Self {
+                startup_snapshot_established: false,
+                last_applied_cfg: None,
+            },
+        }
+    }
+
+    fn poll_update(&mut self, fetched: Option<Option<Value>>) -> Option<Value> {
+        let maybe_run = fetched?;
+        if !self.startup_snapshot_established {
+            self.startup_snapshot_established = true;
+            self.last_applied_cfg = maybe_run;
+            return None;
+        }
+        let run_val = maybe_run?;
+        if self.last_applied_cfg.as_ref() != Some(&run_val) {
+            self.last_applied_cfg = Some(run_val.clone());
+            Some(run_val)
+        } else {
+            None
+        }
+    }
+}
+
+fn fetch_cvtl_run_config(http: &CoreClient) -> Option<Option<Value>> {
+    let (st, val) = http.get_json("/config").ok()?;
+    if st != 200 {
+        return None;
+    }
+    let parsed = serde_json::from_value::<ConfigResp>(val).ok()?;
+    Some(
+        parsed
+            .config
+            .get("cvtl")
+            .and_then(|m| m.get("run"))
+            .cloned(),
+    )
 }
 
 fn main() -> ExitCode {
@@ -541,20 +717,10 @@ fn main() -> ExitCode {
     let mut seq: u64 = 1;
     let mut rid_seq: u64 = 0;
     let mut pending_stop: Option<StopDispatch> = None;
-    // Track startup `/config` sync explicitly: NEVER accept an `arm` command until at least one
-    // `/config` read has succeeded and its pre-existing value has been consumed (Codex P1 fix).
-    let mut startup_config_synced = false;
-    let mut last_applied_cfg: Option<Value> = None;
-    if let Ok((200, val)) = http.get_json("/config") {
-        if let Ok(parsed) = serde_json::from_value::<ConfigResp>(val) {
-            startup_config_synced = true;
-            last_applied_cfg = parsed
-                .config
-                .get("cvtl")
-                .and_then(|m| m.get("run"))
-                .cloned();
-        }
-    }
+    // Snapshot any pre-existing `config.cvtl.run` on startup so a process restart NEVER
+    // silently re-arms from a stale persisted `arm` command (even if the initial /config
+    // read fails transiently and succeeds later in the loop).
+    let mut cfg_tracker = ConfigSnapshotTracker::new(fetch_cvtl_run_config(&http));
     let boot = Instant::now();
 
     loop {
@@ -577,77 +743,66 @@ fn main() -> ExitCode {
             .unwrap_or_default();
 
         // Poll operator config updates (`config.cvtl.run`) for one-button Arm / Stop
-        if let Ok((200, val)) = http.get_json("/config") {
-            if let Ok(parsed) = serde_json::from_value::<ConfigResp>(val) {
-                let run_val_opt = parsed.config.get("cvtl").and_then(|m| m.get("run"));
-                if !startup_config_synced {
-                    // Consume the first successful config snapshot without executing any stale `arm`.
-                    startup_config_synced = true;
-                    last_applied_cfg = run_val_opt.cloned();
-                } else if let Some(run_val) = run_val_opt {
-                    if last_applied_cfg.as_ref() != Some(run_val) {
-                        last_applied_cfg = Some(run_val.clone());
-                        if let Ok(new_cfg) =
-                            serde_json::from_value::<CvtlRunConfig>(run_val.clone())
-                        {
-                            match new_cfg.command.as_str() {
-                                "arm" => {
-                                    if is_heating_state(engine.state()) {
-                                        eprintln!(
-                                            "cvtl-virtual-load: rejecting re-arm while actively heating; stop first"
+        if let Some(run_val) = cfg_tracker.poll_update(fetch_cvtl_run_config(&http)) {
+            if let Ok(new_cfg) = serde_json::from_value::<CvtlRunConfig>(run_val) {
+                match new_cfg.command.as_str() {
+                    "arm" => {
+                        if is_heating_state(engine.state()) {
+                            eprintln!(
+                                "cvtl-virtual-load: rejecting re-arm while actively heating; stop first"
+                            );
+                        } else {
+                            // Flush any queued Stop on the previous target before replacing
+                            // config so a changed `target_source` never drops its Stop.
+                            let mut flush_faulted = false;
+                            if let Some(stop) = stop_dispatch.take() {
+                                let was_heating = stop.was_heating;
+                                let stop_target = stop.target_source.clone();
+                                if let Err(err) =
+                                    execute_stop_dispatch(&mut pending_stop, stop, |s| {
+                                        dispatch_stop(
+                                            &http,
+                                            &s.target_source,
+                                            s.grant_id.as_deref(),
+                                            &mut rid_seq,
+                                            &s.reason,
+                                        )
+                                    })
+                                {
+                                    eprintln!(
+                                        "cvtl-virtual-load: queued Stop RPC to {stop_target} before re-arm failed ({err}); verify Keithley OFF directly"
+                                    );
+                                    if was_heating {
+                                        let msg = format!(
+                                            "ошибка команды Stop на {stop_target} перед повторным Arm ({err}); проверьте OFF на приборе"
                                         );
-                                    } else {
-                                        // Flush any queued Stop on the previous target before replacing
-                                        // config so a changed `target_source` never drops its Stop.
-                                        let mut flush_faulted = false;
-                                        if let Some(stop) = stop_dispatch.take() {
-                                            if let Err(err) = dispatch_stop(
-                                                &http,
-                                                &stop.target_source,
-                                                stop.grant_id.as_deref(),
-                                                &mut rid_seq,
-                                                &stop.reason,
-                                            ) {
-                                                eprintln!(
-                                                    "cvtl-virtual-load: queued Stop RPC to {} before re-arm failed ({err}); verify Keithley OFF directly",
-                                                    stop.target_source
-                                                );
-                                                if stop.was_heating {
-                                                    let msg = format!(
-                                                        "ошибка команды Stop на {} перед повторным Arm ({err}); проверьте OFF на приборе",
-                                                        stop.target_source
-                                                    );
-                                                    engine.latch_fault(msg);
-                                                    flush_faulted = true;
-                                                }
-                                            }
-                                        }
-                                        if !flush_faulted {
-                                            let (t2, _, _) =
-                                                read_channel(&latest, &new_cfg.t2_channel, now_us);
-                                            if let Err(err) = engine.arm(new_cfg, t2) {
-                                                eprintln!("cvtl-virtual-load: arm rejected: {err}");
-                                            }
-                                        }
+                                        engine.latch_fault(msg);
+                                        flush_faulted = true;
                                     }
                                 }
-                                "stop" => {
-                                    let was_heating = is_heating_state(engine.state());
-                                    let target_source = engine.config().target_source.clone();
-                                    let grant_id = engine.config().grant_id.clone();
-                                    let _ = engine.request_stop("команда оператора из UI");
-                                    merge_stop(
-                                        &mut stop_dispatch,
-                                        "команда оператора из UI".into(),
-                                        was_heating,
-                                        &target_source,
-                                        grant_id.as_deref(),
-                                    );
+                            }
+                            if !flush_faulted {
+                                let (t2, _, _) = read_channel(&latest, &new_cfg.t2_channel, now_us);
+                                if let Err(err) = engine.arm(new_cfg, t2) {
+                                    eprintln!("cvtl-virtual-load: arm rejected: {err}");
                                 }
-                                _ => {}
                             }
                         }
                     }
+                    "stop" => {
+                        let was_heating = is_heating_state(engine.state());
+                        let target_source = engine.config().target_source.clone();
+                        let grant_id = engine.config().grant_id.clone();
+                        let _ = engine.request_stop("команда оператора из UI");
+                        merge_stop(
+                            &mut stop_dispatch,
+                            "команда оператора из UI".into(),
+                            was_heating,
+                            &target_source,
+                            grant_id.as_deref(),
+                        );
+                    }
+                    _ => {}
                 }
             }
         }
@@ -659,7 +814,8 @@ fn main() -> ExitCode {
         let (tf_mid_k, tf_mid_age_s, _) = read_channel(&latest, &cfg_snap.tf_mid_channel, now_us);
         let (tf_tail_k, tf_tail_age_s, _) =
             read_channel(&latest, &cfg_snap.tf_tail_channel, now_us);
-        let (tf_check_k, _, _) = read_channel(&latest, &cfg_snap.tf_check_channel, now_us);
+        let (tf_check_k, tf_check_age_s, _) =
+            read_channel(&latest, &cfg_snap.tf_check_channel, now_us);
         let (p_meas_a_w, p_meas_a_age_s, _) =
             read_channel(&latest, &cfg_snap.power_a_channel, now_us);
         let (p_meas_b_w, p_meas_b_age_s, _) =
@@ -668,7 +824,7 @@ fn main() -> ExitCode {
         // Fail-closed: transport/parse failure reading `/alarms` counts as latched fault!
         let source_fault_latched = match http.get_json("/alarms") {
             Ok((200, val)) => match serde_json::from_value::<AlarmsResp>(val) {
-                Ok(r) => r.source_faults.contains_key(&cfg_snap.target_source),
+                Ok(r) => has_latched_source_fault(&r.source_faults, &cfg_snap.target_source),
                 Err(_) => true,
             },
             _ => true,
@@ -686,11 +842,13 @@ fn main() -> ExitCode {
                 })
                 .is_some_and(|lim| {
                     lim.grants.get(gid).is_some_and(|g| {
-                        !g.revoked
-                            && g.generation == lim.generation
-                            && now_us <= g.expires_utc_us
-                            && g.delegate_id == DELEGATE_ID
-                            && g.target == cfg_snap.target_source
+                        is_grant_usable_for_heating(
+                            g,
+                            lim.generation,
+                            now_us,
+                            &cfg_snap.target_source,
+                            interval_ms,
+                        )
                     })
                 })
         } else {
@@ -711,6 +869,7 @@ fn main() -> ExitCode {
             tf_tail_k,
             tf_tail_age_s,
             tf_check_k,
+            tf_check_age_s,
             p_meas_a_w,
             p_meas_a_age_s,
             p_meas_b_w,
@@ -732,22 +891,26 @@ fn main() -> ExitCode {
 
         // Honest shutdown semantics: send Stop command without attempting to confirm physical OFF
         // via telemetry (verifying physical Keithley OFF is the operator's responsibility).
+        // Retain StopDispatch only if Stop RPC failed transiently during active heating so subsequent
+        // ticks and exit shutdown retry delivery to the original target_source.
         if let Some(stop) = stop_dispatch {
-            if let Err(err) = dispatch_stop(
-                &http,
-                &stop.target_source,
-                stop.grant_id.as_deref(),
-                &mut rid_seq,
-                &stop.reason,
-            ) {
+            let was_heating = stop.was_heating;
+            let stop_target = stop.target_source.clone();
+            if let Err(err) = execute_stop_dispatch(&mut pending_stop, stop, |s| {
+                dispatch_stop(
+                    &http,
+                    &s.target_source,
+                    s.grant_id.as_deref(),
+                    &mut rid_seq,
+                    &s.reason,
+                )
+            }) {
                 eprintln!(
-                    "cvtl-virtual-load: Stop RPC to {} failed ({err}); verify Keithley OFF directly",
-                    stop.target_source
+                    "cvtl-virtual-load: Stop RPC to {stop_target} failed ({err}); verify Keithley OFF directly"
                 );
-                if stop.was_heating {
+                if was_heating {
                     let msg = format!(
-                        "ошибка команды Stop на {} ({err}); проверьте OFF на приборе",
-                        stop.target_source
+                        "ошибка команды Stop на {stop_target} ({err}); проверьте OFF на приборе"
                     );
                     engine.latch_fault(msg.clone());
                     tel.state = CvtlState::Fault;
@@ -759,7 +922,7 @@ fn main() -> ExitCode {
             }
         } else if is_heating_state(engine.state()) {
             if let CvtlAction::DriveAb { p_a_w, p_b_w } = action {
-                if let Err(err) = dispatch_drive_ab(
+                if let Err(failure) = dispatch_drive_ab(
                     &http,
                     &cfg_snap.target_source,
                     cfg_snap.grant_id.as_deref(),
@@ -767,7 +930,19 @@ fn main() -> ExitCode {
                     p_a_w,
                     p_b_w,
                 ) {
-                    let msg = format!("отказ доставки уставки A/B: {err}");
+                    if let Some(ref stop_err) = failure.stop_retry_err {
+                        if !is_permanent_grant_rejection(stop_err) {
+                            merge_stop(
+                                &mut pending_stop,
+                                format!("частичный отказ A/B: {}", failure.err),
+                                true,
+                                &cfg_snap.target_source,
+                                cfg_snap.grant_id.as_deref(),
+                            );
+                        }
+                    }
+                    let msg = format!("отказ доставки уставки A/B: {}", failure.err);
+                    eprintln!("cvtl-virtual-load: {msg}");
                     engine.latch_fault(msg.clone());
                     tel.state = CvtlState::Fault;
                     tel.p_cmd_w = 0.0;
@@ -782,18 +957,33 @@ fn main() -> ExitCode {
             &mut ingress,
             &mut engine,
             &mut pending_stop,
-            &producer_id,
-            &epoch,
-            &mut seq,
+            TelemetryStream {
+                producer_id: &producer_id,
+                epoch: &epoch,
+                seq: &mut seq,
+            },
             &tel,
         ) {
-            attempt_shutdown_on_exit(
-                &http,
-                &engine,
-                &pending_stop,
-                &mut rid_seq,
-                "обрыв ingress при отправке телеметрии КВТН",
+            let stop_res = shutdown_active_source_with_retries(
+                &mut engine,
+                &mut pending_stop,
+                "потеря ingress-канала КВТН при активном нагреве",
+                3,
+                Duration::from_millis(100),
+                |s| {
+                    dispatch_stop(
+                        &http,
+                        &s.target_source,
+                        s.grant_id.as_deref(),
+                        &mut rid_seq,
+                        &s.reason,
+                    )
+                },
             );
+            if let Err(err) = stop_res {
+                eprintln!("cvtl-virtual-load: exit Stop failed: {err}");
+                return ExitCode::FAILURE;
+            }
             if e.is_disconnected() {
                 return ExitCode::SUCCESS;
             }
@@ -805,24 +995,30 @@ fn main() -> ExitCode {
             handle_core_command(&mut engine, &mut pending_stop, cmd)
         }) {
             Ok(()) => {}
-            Err(e) if e.is_disconnected() => {
-                attempt_shutdown_on_exit(
-                    &http,
-                    &engine,
-                    &pending_stop,
-                    &mut rid_seq,
-                    "разрыв ingress в цикле ожидания КВТН",
-                );
-                return ExitCode::SUCCESS;
-            }
             Err(e) => {
-                attempt_shutdown_on_exit(
-                    &http,
-                    &engine,
-                    &pending_stop,
-                    &mut rid_seq,
-                    "ошибка ingress в цикле ожидания КВТН",
+                let stop_res = shutdown_active_source_with_retries(
+                    &mut engine,
+                    &mut pending_stop,
+                    "разрыв ingress-ожидания КВТН при активном нагреве",
+                    3,
+                    Duration::from_millis(100),
+                    |s| {
+                        dispatch_stop(
+                            &http,
+                            &s.target_source,
+                            s.grant_id.as_deref(),
+                            &mut rid_seq,
+                            &s.reason,
+                        )
+                    },
                 );
+                if let Err(err) = stop_res {
+                    eprintln!("cvtl-virtual-load: exit Stop failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+                if e.is_disconnected() {
+                    return ExitCode::SUCCESS;
+                }
                 eprintln!("cvtl-virtual-load: wait loop error: {e}");
                 return ExitCode::FAILURE;
             }
@@ -833,6 +1029,30 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mk_measurement(
+        channel: &str,
+        value: Option<f64>,
+        quality: Quality,
+        utc_us: i64,
+    ) -> Measurement {
+        Measurement {
+            producer_id: "ls218-1".into(),
+            epoch: "ep-1".into(),
+            sequence: 1,
+            monotonic_ns: 100,
+            utc_us,
+            aperture_start_ns: 90,
+            aperture_end_ns: 100,
+            instrument_id: "LS218_1".into(),
+            channel: channel.into(),
+            value,
+            unit: "K".into(),
+            quality,
+            descriptor_hash: None,
+            clock_mode: ClockMode::RealUtc,
+        }
+    }
 
     #[test]
     fn classify_drive_ab_enforces_joint_ab_semantics_and_never_omits_one_branch() {
@@ -907,5 +1127,222 @@ mod tests {
         assert_eq!(hs.target_source, "keithley-old");
         assert_eq!(hs.grant_id.as_deref(), Some("grant-old"));
         assert!(needs_exit_shutdown(CvtlState::Idle, &heating_stop));
+    }
+
+    #[test]
+    fn failed_heating_stop_rpc_is_retained_for_retry_while_armed_failure_and_success_clear() {
+        let mut pending: Option<StopDispatch> = None;
+
+        // 1. Transient Stop failure while heating retains original target/grant for next tick & exit
+        let heating = StopDispatch {
+            reason: "T2 silence trip".into(),
+            was_heating: true,
+            target_source: "keithley-1".into(),
+            grant_id: Some("grant-1".into()),
+        };
+        let err = execute_stop_dispatch(&mut pending, heating, |_| {
+            Err("stop transport error: connection refused".into())
+        })
+        .unwrap_err();
+        assert!(err.contains("connection refused"));
+        let retained = pending
+            .take()
+            .expect("failed heating Stop must be retained");
+        assert!(retained.was_heating);
+        assert_eq!(retained.target_source, "keithley-1");
+        assert_eq!(retained.grant_id.as_deref(), Some("grant-1"));
+        assert!(needs_exit_shutdown(
+            CvtlState::Fault,
+            &Some(retained.clone())
+        ));
+
+        // 2. Retry succeeds -> cleared cleanly without OFF confirmation
+        execute_stop_dispatch(&mut pending, retained, |_| Ok(())).unwrap();
+        assert!(pending.is_none());
+
+        // 3. Transient Stop failure when NOT heating (e.g. Armed under driver-sim) is NOT retained
+        let armed_only = StopDispatch {
+            reason: "operator stop".into(),
+            was_heating: false,
+            target_source: "keithley-1".into(),
+            grant_id: Some("grant-2".into()),
+        };
+        assert!(execute_stop_dispatch(&mut pending, armed_only, |_| {
+            Err("stop transport error: connection refused".into())
+        })
+        .is_err());
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn source_fault_check_requires_latched_and_matches_subtargets() {
+        let mut faults = BTreeMap::new();
+        faults.insert(
+            "keithley-1".into(),
+            SourceFaultLatch {
+                target: "keithley-1".into(),
+                latched: false,
+                automatic_trip_armed: true,
+                cleared_via_override: false,
+                readback_verified: true,
+                updated_utc_us: 1_000,
+                last_fault_code: None,
+                reason: "armed only".into(),
+            },
+        );
+        assert!(!has_latched_source_fault(&faults, "keithley-1"));
+
+        faults.insert(
+            "keithley-1/smua".into(),
+            SourceFaultLatch {
+                target: "keithley-1/smua".into(),
+                latched: true,
+                automatic_trip_armed: true,
+                cleared_via_override: false,
+                readback_verified: true,
+                updated_utc_us: 2_000,
+                last_fault_code: Some("OCP".into()),
+                reason: "tripped".into(),
+            },
+        );
+        assert!(has_latched_source_fault(&faults, "keithley-1"));
+        assert!(!has_latched_source_fault(&faults, "keithley-2"));
+    }
+
+    #[test]
+    fn read_channel_rejects_bad_and_missing_quality() {
+        let mut latest = BTreeMap::new();
+        latest.insert(
+            "T6".into(),
+            mk_measurement("T6", Some(380.0), Quality::Bad, 1_000_000),
+        );
+        latest.insert(
+            "T2".into(),
+            mk_measurement("T2", Some(18.5), Quality::Good, 1_000_000),
+        );
+        let (t6, _, _) = read_channel(&latest, "T6", 2_000_000);
+        let (t2, age_s, ts) = read_channel(&latest, "T2", 2_000_000);
+        assert!(t6.is_none());
+        assert_eq!(t2, Some(18.5));
+        assert!((age_s - 1.0).abs() < 1e-6);
+        assert_eq!(ts, Some(1_000_000));
+    }
+
+    #[test]
+    fn grant_triggers_proactive_stop_before_authority_expiry() {
+        let grant = GrantRecord {
+            grant_id: "g-1".into(),
+            delegate_id: DELEGATE_ID.into(),
+            target: "keithley-1".into(),
+            allowed_ops: vec!["set_setpoint".into(), "stop".into()],
+            min_value: Some(0.0),
+            max_value: Some(25.0),
+            generation: 3,
+            issued_utc_us: 0,
+            expires_utc_us: 60_000_000, // 60 s TTL -> 5 s stop margin
+            revoked: false,
+            reason: "cvtl test".into(),
+        };
+        assert!(is_grant_usable_for_heating(
+            &grant,
+            3,
+            50_000_000,
+            "keithley-1",
+            500
+        ));
+        // At 56 s (4 s left before expiry, while grant is STILL valid in AuthorityEngine),
+        // CVTL must treat grant as expiring so Stop is dispatched before grant_expired.
+        assert!(!is_grant_usable_for_heating(
+            &grant,
+            3,
+            56_000_000,
+            "keithley-1",
+            500
+        ));
+    }
+
+    #[test]
+    fn startup_config_snapshot_waits_for_first_successful_read() {
+        let mut tracker = ConfigSnapshotTracker::new(None);
+        let stale_arm = json!({ "command": "arm", "arm_nonce": "old-1" });
+        // Transient failed poll keeps snapshot pending
+        assert!(tracker.poll_update(None).is_none());
+        // First successful /config establishes baseline snapshot without firing stale arm
+        assert!(tracker.poll_update(Some(Some(stale_arm.clone()))).is_none());
+        // Repeating the same config does not trigger
+        assert!(tracker.poll_update(Some(Some(stale_arm))).is_none());
+        // Subsequent new arm config DOES trigger
+        let fresh_arm = json!({ "command": "arm", "arm_nonce": "new-2" });
+        assert_eq!(
+            tracker.poll_update(Some(Some(fresh_arm.clone()))),
+            Some(fresh_arm)
+        );
+    }
+
+    #[test]
+    fn exit_shutdown_stops_active_source_with_bounded_retry_and_noop_when_idle() {
+        // 1. Idle without pending stop is an immediate no-op (preserves PLG-09 exit timing).
+        let mut idle_eng = CvtlEngine::new(CvtlRunConfig::default());
+        let mut none_pending = None;
+        let mut calls = 0usize;
+        shutdown_active_source_with_retries(
+            &mut idle_eng,
+            &mut none_pending,
+            "ingress disconnect",
+            3,
+            Duration::ZERO,
+            |_| {
+                calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 0);
+
+        // 2. Active Running state dispatches Stop on exit and retries transient HTTP errors.
+        let mut active_eng = CvtlEngine::new(CvtlRunConfig::default());
+        let arm_cfg = CvtlRunConfig {
+            grant_id: Some("g-active".into()),
+            target_source: "keithley-1".into(),
+            ..Default::default()
+        };
+        active_eng.arm(arm_cfg, Some(25.0)).unwrap();
+        for s in 0..60 {
+            let t = 25.0 - 0.1 * (s as f64);
+            active_eng.tick(&SensorFrame {
+                now_s: s as f64,
+                t2_k: Some(t),
+                tf_mid_k: Some(t),
+                grant_valid: true,
+                ..Default::default()
+            });
+        }
+        assert_eq!(active_eng.state(), CvtlState::Running);
+
+        let mut active_pending = None;
+        let mut attempts = 0usize;
+        let mut stopped_target = None;
+        shutdown_active_source_with_retries(
+            &mut active_eng,
+            &mut active_pending,
+            "ingress disconnect",
+            3,
+            Duration::ZERO,
+            |s| {
+                attempts += 1;
+                if attempts < 2 {
+                    return Err("transient transport error".into());
+                }
+                stopped_target = Some((s.target_source.clone(), s.grant_id.clone()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(
+            stopped_target,
+            Some(("keithley-1".into(), Some("g-active".into())))
+        );
+        assert_eq!(active_eng.state(), CvtlState::Idle);
     }
 }
