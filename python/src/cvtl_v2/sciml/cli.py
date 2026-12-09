@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import json
 import math
+import platform
 import shlex
 import sys
 from pathlib import Path
 
 import numpy as np
 
+from .. import __version__ as _CVTL_V2_VERSION
 from ..contracts import (
     ContractError,
     build_receipt,
@@ -27,6 +30,28 @@ from .inference import (
     weighted_quantiles,
 )
 from .model import evaluate_targets_batch
+
+
+def _collect_package_versions() -> dict[str, str | None]:
+    versions: dict[str, str | None] = {
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+    }
+    for key, dist_name in (
+        ("cvtl_v2", "cvtl-v2"),
+        ("jax", "jax"),
+        ("jaxlib", "jaxlib"),
+        ("diffrax", "diffrax"),
+        ("equinox", "equinox"),
+        ("numpy", "numpy"),
+        ("scipy", "scipy"),
+        ("blackjax", "blackjax"),
+    ):
+        try:
+            versions[key] = importlib.metadata.version(dist_name)
+        except importlib.metadata.PackageNotFoundError:
+            versions[key] = _CVTL_V2_VERSION if key == "cvtl_v2" else None
+    return versions
 
 
 def _json_safe(obj):
@@ -62,6 +87,10 @@ def run_sciml_offline(
     nuts_chains: int = 4,
     nuts_warmup: int = 200,
     nuts_samples: int = 200,
+    nuts_max_depth: int = 8,
+    nuts_target_accept: float = 0.85,
+    nuts_init_scale: float = 1.2,
+    nuts_prior_power: float = 1.0,
     unshielded_ambient_k: float | None = None,
 ) -> dict:
     """Run validated offline SciML inference from canonical journal v1 + passport v1 + inference-config v1.
@@ -122,6 +151,25 @@ def run_sciml_offline(
         else (float(params_cfg["unshielded_ambient_k"]) if "unshielded_ambient_k" in params_cfg else None)
     )
 
+    package_versions = _collect_package_versions()
+    configured_nuts_settings = (
+        {
+            "chains": int(nuts_chains),
+            "warmup": int(nuts_warmup),
+            "samples": int(nuts_samples),
+            "max_depth": int(nuts_max_depth),
+            "target_accept": float(nuts_target_accept),
+            "prior_power": float(nuts_prior_power),
+            "init_scale": float(nuts_init_scale),
+            "seed": int(seed + 202),
+            "init_rng_seed": int(seed + 17),
+            "mass_matrix": "diagonal_laplace_preconditioned",
+            "initial_step_size": 0.6,
+            "adaptation": "blackjax.window_adaptation",
+        }
+        if (use_nuts or auto_escalate_nuts)
+        else None
+    )
     effective_run_options = {
         "code_version": code_version,
         "node_count": node_count,
@@ -145,9 +193,12 @@ def run_sciml_offline(
         "is_draws": int(is_draws),
         "use_nuts": bool(use_nuts),
         "auto_escalate_nuts": bool(auto_escalate_nuts),
+        "auto_escalate_ess_threshold": 400.0 if auto_escalate_nuts else None,
         "nuts_chains": int(nuts_chains) if use_nuts else None,
         "nuts_warmup": int(nuts_warmup) if use_nuts else None,
         "nuts_samples": int(nuts_samples) if use_nuts else None,
+        "requested_nuts_settings": configured_nuts_settings,
+        "nuts_settings": dict(configured_nuts_settings) if (use_nuts and configured_nuts_settings is not None) else None,
     }
     if command is None:
         command_str = "python_api:cvtl_v2.sciml.run_sciml_offline"
@@ -172,6 +223,9 @@ def run_sciml_offline(
         step_mode=step_mode,
         unshielded_ambient_k=eff_unshielded_ambient_k,
     )
+    effective_run_options["eta_min"] = float(meta["eta_min"])
+    effective_run_options["beta_sd"] = float(meta["beta_prior_sd"])
+    effective_run_options["beta_prior_center_log_w_k"] = list(meta["beta_prior_center_log_w_k"])
 
     map_res = fit_map_laplace_v2(
         model,
@@ -204,6 +258,7 @@ def run_sciml_offline(
         effective_run_options["nuts_chains"] = int(nuts_chains)
         effective_run_options["nuts_warmup"] = int(nuts_warmup)
         effective_run_options["nuts_samples"] = int(nuts_samples)
+        effective_run_options["nuts_settings"] = dict(configured_nuts_settings or {})
 
     nuts_res = None
     if run_nuts:
@@ -215,6 +270,10 @@ def run_sciml_offline(
             chains=nuts_chains,
             warmup=nuts_warmup,
             draws=nuts_samples,
+            max_depth=nuts_max_depth,
+            target_accept=nuts_target_accept,
+            prior_power=nuts_prior_power,
+            init_scale=nuts_init_scale,
             seed=seed + 202,
         )
         draws_z = np.asarray(nuts_res["samples_flat"], dtype=float)
@@ -286,6 +345,7 @@ def run_sciml_offline(
         "escalation_reasons": escalation_reasons if escalated_to_nuts else [],
         "command": command_str,
         "effective_run_options": effective_run_options,
+        "package_versions": package_versions,
         "receipt": receipt,
         "omitted_reason": omitted_reason,
         "adapter_meta": {
@@ -297,6 +357,9 @@ def run_sciml_offline(
             "scale_identifiable": bool(meta["scale_identifiable"]),
             "pure_cooldown_zero_power": bool(meta["pure_cooldown_zero_power"]),
             "exact_energy_total_J": float(meta["exact_energy_total_J"]),
+            "eta_min": float(meta["eta_min"]),
+            "beta_prior_kind": meta["beta_prior_kind"],
+            "beta_prior_sd": float(meta["beta_prior_sd"]),
             "screen_mode": meta["screen_mode"],
             "unshielded_ambient_k": meta["unshielded_ambient_k"],
             "screen_fallback_to_t1": bool(meta["screen_fallback_to_t1"]),
@@ -329,6 +392,16 @@ def run_sciml_offline(
                 "min_ebfmi": float(nuts_res["min_ebfmi"]),
                 "treedepth_saturated_frac": float(nuts_res["treedepth_saturated_frac"]),
                 "diagnostic_invalid_coords": list(nuts_res.get("diagnostic_invalid_coords", ())),
+                "effective_settings": dict(effective_run_options["nuts_settings"] or {}),
+                "package_versions": {
+                    "python": package_versions["python"],
+                    "cvtl_v2": package_versions["cvtl_v2"],
+                    "jax": package_versions["jax"],
+                    "jaxlib": package_versions["jaxlib"],
+                    "diffrax": package_versions["diffrax"],
+                    "equinox": package_versions["equinox"],
+                    "blackjax": package_versions["blackjax"],
+                },
             }
         ),
         "ppc_summary": (
@@ -383,6 +456,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--nuts-chains", type=int, default=4)
     parser.add_argument("--nuts-warmup", type=int, default=200)
     parser.add_argument("--nuts-samples", type=int, default=200)
+    parser.add_argument("--nuts-max-depth", type=int, default=8)
+    parser.add_argument("--nuts-target-accept", type=float, default=0.85)
+    parser.add_argument("--nuts-init-scale", type=float, default=1.2)
     parser.add_argument(
         "--unshielded-ambient-k",
         type=float,
@@ -415,6 +491,9 @@ def main(argv: list[str] | None = None) -> int:
         nuts_chains=args.nuts_chains,
         nuts_warmup=args.nuts_warmup,
         nuts_samples=args.nuts_samples,
+        nuts_max_depth=args.nuts_max_depth,
+        nuts_target_accept=args.nuts_target_accept,
+        nuts_init_scale=args.nuts_init_scale,
         unshielded_ambient_k=args.unshielded_ambient_k,
     )
     print(

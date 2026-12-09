@@ -736,10 +736,13 @@ def test_posterior_sbc_computes_physical_theta_ranks_not_whitened_z(monkeypatch)
     assert vo["z_cov90_by_index"] == sbc["z_cov90_by_index"]
     assert sbc["khat_threshold"] == pytest.approx(sciml_diag.vehtari_khat_threshold(2))
     assert all("khat_threshold" in row for row in sbc["replicate_status"])
-    assert sbc["ranks_log_prior"] == pytest.approx([1.0, 1.0])
-    assert sbc["log_prior_cov90"] == pytest.approx(0.0)
-    assert vo["ranks_log_prior"] == pytest.approx([1.0, 1.0])
-    assert vo["log_prior_cov90"] == pytest.approx(0.0)
+    assert sbc["cdf_diagnostic_meta"]["estimator"] == "importance_weighted_empirical_cdf"
+    assert sbc["cdf_diagnostic_meta"]["talts_exact_finite_sample_ranks"] is False
+    assert sbc["weighted_ecdf_log_prior"] == pytest.approx([1.0, 1.0])
+    assert sbc["log_prior_weighted_ecdf_cov90"] == pytest.approx(0.0)
+    assert vo["conditional_on_valid_is"] is True
+    assert vo["weighted_ecdf_log_prior"] == pytest.approx([1.0, 1.0])
+    assert vo["log_prior_weighted_ecdf_cov90"] == pytest.approx(0.0)
 
 
 def test_sciml_default_is_draws_budget_is_2048(monkeypatch):
@@ -895,6 +898,10 @@ def test_unshielded_ambient_300k_screen_and_legacy_t1_fallback(tmp_path: Path):
     assert meta_300["unshielded_ambient_k"] == pytest.approx(300.0)
     run_300 = m_300.forward(jnp.zeros(m_300.dimension))
     assert bool(run_300.ok)
+    h_300 = np.asarray(run_300.states_j, dtype=float)
+    dh_300 = h_300 - h_300[0]
+    closure_res_w = np.max(np.abs(dh_300[:, :4].sum(axis=1) - dh_300[:, 4] - dh_300[:, 5] + dh_300[:, 6])) / 120.0
+    assert closure_res_w < 1e-6
 
     # 2. Legacy no-screens fallback without unshielded_ambient_k still uses T1 and flags fallback
     m_leg, _, _, meta_leg = from_journal_and_passport(
@@ -908,6 +915,12 @@ def test_unshielded_ambient_300k_screen_and_legacy_t1_fallback(tmp_path: Path):
     assert meta_leg["screen_fallback_to_t1"] is True
     assert meta_leg["screen_mode"] == "t1_fallback"
     assert meta_leg["unshielded_ambient_k"] is None
+    run_leg = m_leg.forward(jnp.zeros(m_leg.dimension))
+    assert bool(run_leg.ok)
+    # 300 K ambient boundary adds substantial radiative background energy compared to 45 K T1 fallback
+    bg_energy_300 = float(run_300.states_j[-1, 5])
+    bg_energy_45 = float(run_leg.states_j[-1, 5])
+    assert bg_energy_300 - bg_energy_45 > 80.0
 
     # 3. Reject conflicting unshielded_ambient_k with declared screens or out-of-range values
     for bad_ambient in (1.5, 400.0, float("nan")):
@@ -920,7 +933,7 @@ def test_unshielded_ambient_300k_screen_and_legacy_t1_fallback(tmp_path: Path):
     with pytest.raises(ContractError, match="unshielded_ambient_k cannot be set"):
         from_journal_and_passport(j_sh, p_sh, unshielded_ambient_k=300.0)
 
-    # 4. Offline CLI propagates unshielded_ambient_k cleanly into report metadata
+    # 4. Offline CLI propagates unshielded_ambient_k into metadata and fails closed on smoke budget
     rep = run_sciml_offline(
         j_path,
         p_path,
@@ -937,7 +950,13 @@ def test_unshielded_ambient_300k_screen_and_legacy_t1_fallback(tmp_path: Path):
     assert rep["adapter_meta"]["screen_mode"] == "unshielded_ambient"
     assert rep["adapter_meta"]["unshielded_ambient_k"] == pytest.approx(300.0)
     assert rep["adapter_meta"]["screen_fallback_to_t1"] is False
+    assert rep["adapter_meta"]["eta_min"] == pytest.approx(0.95)
     assert rep["effective_run_options"]["unshielded_ambient_k"] == pytest.approx(300.0)
+    assert rep["package_versions"]["jax"] is not None
+    # Intentionally tiny smoke-test budget (1 start, 10 L-BFGS steps, 16 IS draws) must fail closed
+    assert rep["suitability"]["overall_status"] == "rejected"
+    assert rep["suitability"]["computational_ok"] is False
+    assert "screen_temperature_fallback_to_t1" not in rep["suitability"]["metrological_reasons"]
 
 
 def test_physical_beta_prior_and_eta_min_defaults(tmp_path: Path):
@@ -955,12 +974,16 @@ def test_physical_beta_prior_and_eta_min_defaults(tmp_path: Path):
         window_step_s=60.0,
         unshielded_ambient_k=300.0,
     )
-    assert model.eta_min == pytest.approx(0.25)
-    assert meta["eta_min"] == pytest.approx(0.25)
+    assert model.eta_min == pytest.approx(0.95)
+    assert meta["eta_min"] == pytest.approx(0.95)
+    assert meta["beta_prior_kind"] == "weakly_informative_engineering_gp_log_conductance"
+    assert meta["beta_prior_sd"] == pytest.approx(1.05)
+    assert meta["beta_prior_monotonic_per_draw"] is False
+    assert "does not establish a single universal" in meta["beta_prior_note"]
 
     k = len(model.knots_k)
     gc_knots = np.exp(model.theta0[k : 2 * k])
-    assert float(gc_knots[0]) < 0.5
+    assert float(gc_knots[0]) == pytest.approx(0.25, rel=1e-3)
     assert float(gc_knots[-1] / gc_knots[0]) >= 80.0
     assert np.all(np.diff(gc_knots) > 0.0)
 
@@ -1096,6 +1119,8 @@ def test_sciml_auto_escalate_nuts_opt_in_and_strict_default(tmp_path: Path, monk
     assert rep_default["sampler"] == "laplace_student_t_is"
     assert rep_default["escalated_to_nuts"] is False
     assert rep_default["suitability"]["overall_status"] == "rejected"
+    assert rep_default["effective_run_options"]["nuts_settings"] is None
+    assert rep_default["effective_run_options"]["requested_nuts_settings"] is None
 
     # 2. Opt-in auto_escalate_nuts=True escalates when is_valid=True but ESS < 400
     is_state.update(is_valid=True, ess=350.0, reasons=[])
@@ -1115,6 +1140,35 @@ def test_sciml_auto_escalate_nuts_opt_in_and_strict_default(tmp_path: Path, monk
     assert rep_esc_ess["nuts_summary"] is not None
     assert rep_esc_ess["is_summary"]["khat_threshold"] == pytest.approx(0.698)
     assert rep_esc_ess["suitability"]["overall_status"] == "suitable"
+    nuts_cfg = rep_esc_ess["effective_run_options"]["nuts_settings"]
+    assert nuts_cfg == {
+        "chains": 4,
+        "warmup": 200,
+        "samples": 200,
+        "max_depth": 8,
+        "target_accept": 0.85,
+        "prior_power": 1.0,
+        "init_scale": 1.2,
+        "seed": 213,
+        "init_rng_seed": 28,
+        "mass_matrix": "diagonal_laplace_preconditioned",
+        "initial_step_size": 0.6,
+        "adaptation": "blackjax.window_adaptation",
+    }
+    assert rep_esc_ess["nuts_summary"]["effective_settings"] == nuts_cfg
+    assert set(rep_esc_ess["package_versions"]) >= {
+        "python",
+        "platform",
+        "cvtl_v2",
+        "jax",
+        "jaxlib",
+        "diffrax",
+        "equinox",
+        "numpy",
+        "scipy",
+        "blackjax",
+    }
+    assert rep_esc_ess["nuts_summary"]["package_versions"]["jax"] == rep_esc_ess["package_versions"]["jax"]
 
     # 3. Opt-in auto_escalate_nuts=True does NOT escalate when is_valid=True and ESS >= 400
     is_state.update(is_valid=True, ess=450.0, reasons=[])
@@ -1130,6 +1184,9 @@ def test_sciml_auto_escalate_nuts_opt_in_and_strict_default(tmp_path: Path, monk
     assert nuts_calls["count"] == 1
     assert rep_no_esc["sampler"] == "laplace_student_t_is"
     assert rep_no_esc["escalated_to_nuts"] is False
+    assert rep_no_esc["effective_run_options"]["nuts_settings"] is None
+    assert rep_no_esc["effective_run_options"]["requested_nuts_settings"] is not None
+    assert rep_no_esc["effective_run_options"]["auto_escalate_ess_threshold"] == pytest.approx(400.0)
 
     # 4. CLI main() forwards --auto-escalate-nuts
     is_state.update(is_valid=False, ess=120.0, reasons=["pareto_k_exceeds_0.698(0.750)"])

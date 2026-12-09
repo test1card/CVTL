@@ -278,7 +278,7 @@ def from_journal_and_passport(
     topology: str = "auto",
     rad_fractions: tuple[float, float, float] = (0.25, 0.55, 0.20),
     channel_corr: float | None = None,
-    eta_min: float = 0.25,
+    eta_min: float = 0.95,
     adjoint: str = "direct",
     solver: str = "kvaerno5",
     step_mode: str = "fixed",
@@ -630,9 +630,16 @@ def from_journal_and_passport(
     b0_prior = 0.0 if bg_unknown or bg.get("constant_W") is None else float(bg["constant_W"])
     resolved_corr = (0.5 if len(sensor_nodes) >= 2 else 0.0) if channel_corr is None else float(channel_corr)
 
-    # Physical 4->300 K Cu contact conductance scaling (~115x over 4..300 K, Dhuley 2019 / Han 2023)
+    # Weakly-informative engineering GP prior on nodal log-conductances beta = ln(G_c / 1 W/K)
+    # at knots_k (not four power-law exponents, and per-draw monotonicity is not enforced).
+    # Anchoring 0.25 W/K at 4 K with log-T slope 1.10 spans ~0.25..28.9 W/K over 4..300 K
+    # (marginal 95% intervals ~[0.032, 1.96] W/K at 4 K and ~[3.69, 226] W/K at 300 K with
+    # beta_sd=1.05), reflecting unknown contact area, preload, and surface finish rather than
+    # claiming a single universal 4..300 K power law (Dhuley 2019 covers 4.2-12 K; Han et al. 2023
+    # covers 10-70 K; Gmelin et al. 1999 gives area-normalized h; Siddappa & Tariq 2023 shows
+    # non-monotonic behavior across 50-300 K).
     ln_knots = np.log(np.asarray(knots_k, dtype=float))
-    beta_prior = (-1.386 + 1.10 * (ln_knots - math.log(4.0))).tolist()
+    beta_prior = (math.log(0.25) + 1.10 * (ln_knots - math.log(4.0))).tolist()
 
     theta0 = np.array(
         [
@@ -723,6 +730,17 @@ def from_journal_and_passport(
         "ss304_mass_by_node": ss_masses,
         "rad_fractions": list(rad_fractions),
         "channel_corr": resolved_corr,
+        "knots_k": [float(x) for x in knots_k],
+        "beta_prior_kind": "weakly_informative_engineering_gp_log_conductance",
+        "beta_prior_center_log_w_k": [float(x) for x in beta_prior],
+        "beta_prior_center_w_k": [float(math.exp(x)) for x in beta_prior],
+        "beta_prior_sd": float(beta_sd),
+        "beta_prior_monotonic_per_draw": False,
+        "beta_prior_note": (
+            "Engineering nodal log-conductance GP prior (0.25 W/K at 4 K, log-T slope 1.10); "
+            "literature (Dhuley 2019 4.2-12 K, Han 2023 10-70 K, Gmelin 1999 area-scaled h, "
+            "Siddappa & Tariq 2023 non-monotonic 50-300 K) does not establish a single universal 4-300 K power law."
+        ),
         "eta_min": eta_min,
         "screen_mode": screen_mode,
         "unshielded_ambient_k": ambient_screen_k,

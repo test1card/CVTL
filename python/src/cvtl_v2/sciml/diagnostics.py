@@ -264,16 +264,27 @@ def posterior_sbc(
     newton_steps: int = 8,
     seed: int = 0,
 ) -> dict:
-    """Exact Local Posterior SBC (Sailynoja et al. 2025) around observed data y_obs.
+    """Local Posterior SBC conditioning around observed data y_obs (Sailynoja et al. 2025 target).
 
-    Draws z* ~ p(z | y_obs), simulates y* ~ p(y | z*), and fits the JOINT posterior
+    Draws z* ~ p(z | y_obs), simulates y* ~ p(y | z*), and fits the JOINT target
     p(z | y_obs, y*) proportional to p(z) p(y_obs | z) p(y* | z) when ``observations_obs``
-    is supplied (mathematically guaranteeing uniform ranks for an exact sampler).
+    is supplied (the exact Local Posterior SBC conditioning target; ``mode`` names this
+    target rather than guaranteeing exact finite-sample rank uniformity of the IS estimator).
 
-    Physical parameter ranks (``ranks_param``, ``param_cov90_mean``, ``param_cov90_by_name``)
-    are computed in physical coordinates ``theta = model.theta(z)`` because non-diagonal GP
-    prior Cholesky factors ``L`` do not preserve marginal ranks. Whitened-coordinate ranks are
-    reported separately under ``ranks_z`` and ``z_cov90_by_index`` (``z_0..z_{d-1}``).
+    Important statistical distinction:
+    - ``ranks_param``, ``ranks_z``, ``ranks_loglik``, and ``weighted_ecdf_log_prior`` are
+      **importance-weighted empirical CDFs** ``sum_s w_s * 1[f(z_s) < f(z*)]`` in ``[0, 1]``
+      evaluated over a finite Student-t Laplace IS pool, NOT exact finite-sample Talts et al.
+      (2018) discrete integer ranks on ``{0, ..., L}`` (unequal IS weights are not exchangeable
+      exact posterior draws, and strict ``<`` yields the lower CDF under ties).
+    - ``weighted_ecdf_log_prior`` evaluates ``model.log_prior(z)`` as a scalar test quantity
+      in the whitened Gaussian ``z`` measure (omitting normalization constants and physical
+      transform Jacobians ``-log|det A|`` or ``-log x``).
+    - Physical parameter ECDFs (``ranks_param``, ``param_cov90_mean``, ``param_cov90_by_name``)
+      are computed in physical coordinates ``theta = model.theta(z)`` because non-diagonal GP
+      prior Cholesky factors ``L`` do not preserve marginal quantiles.
+    - ``valid_only`` is conditional on IS passing the PSIS/ESS validity gate; calibration claims
+      must always report all replicates via ``n_valid_reps / n_total_reps``.
     Defaults to ``is_draws=2048`` so 22D Student-t Laplace IS clears the strict ``ESS >= 128`` gate.
     """
     rng = np.random.default_rng(seed)
@@ -332,7 +343,7 @@ def posterior_sbc(
     ranks_param = []
     ranks_z = []
     ranks_ll = []
-    ranks_lp = []
+    ecdf_lp = []
     cov90_comb_by_rep: list[list[bool]] = []
     widths90_comb_by_rep: list[list[float]] = []
     khats = []
@@ -409,19 +420,21 @@ def posterior_sbc(
         cov90_comb_by_rep.append(rep_cov)
         widths90_comb_by_rep.append(rep_w90)
 
-        # Modrak et al. (2023/2025) scalar test quantities: joint log-likelihood and log-prior
+        # Importance-weighted empirical CDFs for scalar test quantities (joint log-likelihood and
+        # whitened-z log-prior). Not exact finite-sample Talts discrete ranks (unequal IS weights
+        # break exchangeability, and strict `<` yields lower CDF on ties).
         obs_j = jnp.asarray(y_star, dtype=jnp.float64)
         ll_star = float(_single_ll(z_star_j, obs_j))
         ll_post = np.asarray(_batch_ll(z_samples_j, obs_j), dtype=float)
         ranks_ll.append(float(np.sum(w[ll_post < ll_star])))
         lp_star = float(_single_log_prior(z_star_j))
         lp_post = np.asarray(_batch_log_prior(z_samples_j), dtype=float)
-        ranks_lp.append(float(np.sum(w[lp_post < lp_star])))
+        ecdf_lp.append(float(np.sum(w[lp_post < lp_star])))
 
     ranks_param_arr = np.asarray(ranks_param, dtype=float)
     ranks_z_arr = np.asarray(ranks_z, dtype=float)
     ranks_ll_arr = np.asarray(ranks_ll, dtype=float)
-    ranks_lp_arr = np.asarray(ranks_lp, dtype=float)
+    ecdf_lp_arr = np.asarray(ecdf_lp, dtype=float)
     cov90_comb = [c for row in cov90_comb_by_rep for c in row]
     widths90_comb = [wv for row in widths90_comb_by_rep for wv in row]
     param_cov90 = np.mean((ranks_param_arr >= 0.05) & (ranks_param_arr <= 0.95), axis=0)
@@ -434,12 +447,13 @@ def posterior_sbc(
         rp_val = ranks_param_arr[valid_idx]
         rz_val = ranks_z_arr[valid_idx]
         rl_val = ranks_ll_arr[valid_idx]
-        rlp_val = ranks_lp_arr[valid_idx]
+        elp_val = ecdf_lp_arr[valid_idx]
         cov_val = [c for i in valid_idx for c in cov90_comb_by_rep[i]]
         w90_val = [wv for i in valid_idx for wv in widths90_comb_by_rep[i]]
         pcov_val = np.mean((rp_val >= 0.05) & (rp_val <= 0.95), axis=0)
         zcov_val = np.mean((rz_val >= 0.05) & (rz_val <= 0.95), axis=0)
         valid_only = {
+            "conditional_on_valid_is": True,
             "n_valid_reps": len(valid_idx),
             "n_total_reps": n_reps,
             "valid_fraction": float(len(valid_idx) / n_reps),
@@ -459,11 +473,12 @@ def posterior_sbc(
             "ranks_z": rz_val.tolist(),
             "ranks_loglik": rl_val.tolist(),
             "loglik_cov90": float(np.mean((rl_val >= 0.05) & (rl_val <= 0.95))),
-            "ranks_log_prior": rlp_val.tolist(),
-            "log_prior_cov90": float(np.mean((rlp_val >= 0.05) & (rlp_val <= 0.95))),
+            "weighted_ecdf_log_prior": elp_val.tolist(),
+            "log_prior_weighted_ecdf_cov90": float(np.mean((elp_val >= 0.05) & (elp_val <= 0.95))),
         }
     else:
         valid_only = {
+            "conditional_on_valid_is": True,
             "n_valid_reps": 0,
             "n_total_reps": n_reps,
             "valid_fraction": 0.0,
@@ -479,12 +494,19 @@ def posterior_sbc(
             "ranks_z": [],
             "ranks_loglik": [],
             "loglik_cov90": float("nan"),
-            "ranks_log_prior": [],
-            "log_prior_cov90": float("nan"),
+            "weighted_ecdf_log_prior": [],
+            "log_prior_weighted_ecdf_cov90": float("nan"),
         }
 
     return {
         "mode": "exact_posterior_sbc_sailynoja2025" if extra_obs is not None else "unconditioned_warning_missing_y_obs",
+        "cdf_diagnostic_meta": {
+            "estimator": "importance_weighted_empirical_cdf",
+            "talts_exact_finite_sample_ranks": False,
+            "tie_handling": "strict_inequality_lower_cdf",
+            "log_prior_measure": "whitened_z_prior_without_physical_jacobian",
+            "joint_conditioning_target": "p(z|y_obs,y_star)" if extra_obs is not None else "p(z|y_star)_unconditioned",
+        },
         "n_reps": n_reps,
         "map_converged_reps": converged,
         "valid_is_reps": valid_is_reps,
@@ -508,8 +530,8 @@ def posterior_sbc(
         "ranks_z": ranks_z_arr.tolist(),
         "ranks_loglik": ranks_ll_arr.tolist(),
         "loglik_cov90": float(np.mean((ranks_ll_arr >= 0.05) & (ranks_ll_arr <= 0.95))),
-        "ranks_log_prior": ranks_lp_arr.tolist(),
-        "log_prior_cov90": float(np.mean((ranks_lp_arr >= 0.05) & (ranks_lp_arr <= 0.95))),
+        "weighted_ecdf_log_prior": ecdf_lp_arr.tolist(),
+        "log_prior_weighted_ecdf_cov90": float(np.mean((ecdf_lp_arr >= 0.05) & (ecdf_lp_arr <= 0.95))),
         "valid_only": valid_only,
     }
 
