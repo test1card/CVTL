@@ -386,6 +386,17 @@ export function CvtlCockpitTile(_props: TileProps) {
               />
             </label>
             <label class="cvtl-field">
+              Мощность вирт. тела P_body, Вт
+              <input
+                type="text"
+                data-testid="cvtl-body-heat-input"
+                value={draft().bodyHeatW}
+                placeholder="0"
+                title="Постоянное внутреннее тепловыделение виртуального тела (0..44 Вт)"
+                onInput={(e) => updateField('bodyHeatW', e.currentTarget.value)}
+              />
+            </label>
+            <label class="cvtl-field">
               Проводимость моста G, Вт/К
               <input
                 type="text"

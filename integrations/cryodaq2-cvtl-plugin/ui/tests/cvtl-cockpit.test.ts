@@ -56,11 +56,45 @@ describe('cvtl cockpit model', () => {
       expect(ok.payload.command).toBe('arm');
       expect(ok.payload.grant_id).toBe('grant-42');
       expect(ok.payload.cold_confirm_points_w).toEqual([]);
+      expect(ok.payload.body_heat_w).toBe(0);
       expect(ok.payload.min_heat_capacity_j_per_k).toBe(0);
     }
 
     const bad = validateAndBuildArmConfig({ ...DEFAULT_CVTL_DRAFT, pMaxW: '80' }, 'grant-42');
     expect(bad.ok).toBe(false);
+  });
+
+  it('serializes and validates optional body_heat_w in [0, 44] W', () => {
+    const valid = validateAndBuildArmConfig({ ...DEFAULT_CVTL_DRAFT, bodyHeatW: '3.5' }, 'grant-42');
+    expect(valid.ok).toBe(true);
+    if (valid.ok) {
+      expect(valid.payload.body_heat_w).toBeCloseTo(3.5, 6);
+    }
+
+    const withComma = validateAndBuildArmConfig(
+      { ...DEFAULT_CVTL_DRAFT, bodyHeatW: '2,25' },
+      'grant-42',
+    );
+    expect(withComma.ok).toBe(true);
+    if (withComma.ok) {
+      expect(withComma.payload.body_heat_w).toBeCloseTo(2.25, 6);
+    }
+
+    const blank = validateAndBuildArmConfig({ ...DEFAULT_CVTL_DRAFT, bodyHeatW: '  ' }, 'grant-42');
+    expect(blank.ok).toBe(true);
+    if (blank.ok) {
+      expect(blank.payload.body_heat_w).toBe(0);
+    }
+
+    expect(
+      validateAndBuildArmConfig({ ...DEFAULT_CVTL_DRAFT, bodyHeatW: '-0.1' }, 'grant-42').ok,
+    ).toBe(false);
+    expect(
+      validateAndBuildArmConfig({ ...DEFAULT_CVTL_DRAFT, bodyHeatW: '44.5' }, 'grant-42').ok,
+    ).toBe(false);
+    expect(
+      validateAndBuildArmConfig({ ...DEFAULT_CVTL_DRAFT, bodyHeatW: 'abc' }, 'grant-42').ok,
+    ).toBe(false);
   });
 
   it('serializes and validates optional cold-end min_heat_capacity_j_per_k floor', () => {
@@ -167,6 +201,28 @@ describe('cvtl cockpit model', () => {
     rings.push('cvtl_t2_win_mean_60s_k', 10_000_000, 14.5);
     rings.push('cvtl_qc_minus_b_60s_w', 10_000_000, 9.6);
     expect(buildDynamicCurveFromRings(rings)).toEqual([{ t2K: 14.5, qcW: 9.6 }]);
+  });
+
+  it('strides long dynamic curves evenly to <= 240 points preserving first and last samples', () => {
+    const rings = new ChannelRings();
+    const total = 1200; // 4 minutes at 5 Hz (previously truncated to last 48 s!)
+    for (let i = 0; i < total; i += 1) {
+      const ts = 10_000_000 + i * 200_000;
+      const t2 = 25.0 - (20.0 * i) / (total - 1);
+      const qc = 22.0 - (22.0 * i) / (total - 1);
+      rings.push('cvtl_t2_win_mean_60s_k', ts, t2);
+      rings.push('cvtl_qc_minus_b_60s_w', ts, qc);
+    }
+    const curve = buildDynamicCurveFromRings(rings);
+    expect(curve).toHaveLength(240);
+    expect(curve[0]!.t2K).toBeCloseTo(25.0, 6);
+    expect(curve[0]!.qcW).toBeCloseTo(22.0, 6);
+    expect(curve[curve.length - 1]!.t2K).toBeCloseTo(5.0, 6);
+    expect(curve[curve.length - 1]!.qcW).toBeCloseTo(0.0, 6);
+    // Strictly monotone descending along the whole trajectory (no gaps or reversals)
+    for (let i = 1; i < curve.length; i += 1) {
+      expect(curve[i]!.t2K).toBeLessThan(curve[i - 1]!.t2K);
+    }
   });
 
   it('displays T1 mismatch warning badge in CvtlCockpitTile iff |cvtl_cal_t1_mismatch_k| > 2.0 K', () => {

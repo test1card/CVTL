@@ -663,6 +663,12 @@ fn fetch_cvtl_run_config(http: &CoreClient) -> Option<Option<Value>> {
     )
 }
 
+fn parse_poll_interval_ms(args: &[String]) -> Result<u64, String> {
+    parse_u64_flag(args, "--interval-ms", 200, false)
+        .map(|v| v.clamp(100, 10_000))
+        .map_err(|e| e.to_string())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if let Err(e) = validate_known_flags(
@@ -691,8 +697,8 @@ fn main() -> ExitCode {
         .or_else(|| parse_cli_flag(&args, "--producer-id"))
         .or_else(|| env::var("CRYODAQ_PLUGIN_ID").ok())
         .unwrap_or_else(|| PRODUCER_DEFAULT.into());
-    let interval_ms = match parse_u64_flag(&args, "--interval-ms", 1000, false) {
-        Ok(v) => v.clamp(200, 10_000),
+    let interval_ms = match parse_poll_interval_ms(&args) {
+        Ok(v) => v,
         Err(e) => {
             eprintln!("cvtl-virtual-load: {e}");
             return ExitCode::from(2);
@@ -1344,5 +1350,22 @@ mod tests {
             Some(("keithley-1".into(), Some("g-active".into())))
         );
         assert_eq!(active_eng.state(), CvtlState::Idle);
+    }
+
+    #[test]
+    fn poll_interval_defaults_to_200ms_and_clamps_to_100_10000() {
+        assert_eq!(parse_poll_interval_ms(&[]).unwrap(), 200);
+        assert_eq!(
+            parse_poll_interval_ms(&["--interval-ms".into(), "50".into()]).unwrap(),
+            100
+        );
+        assert_eq!(
+            parse_poll_interval_ms(&["--interval-ms".into(), "150".into()]).unwrap(),
+            150
+        );
+        assert_eq!(
+            parse_poll_interval_ms(&["--interval-ms".into(), "25000".into()]).unwrap(),
+            10_000
+        );
     }
 }

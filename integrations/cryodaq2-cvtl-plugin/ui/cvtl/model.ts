@@ -39,6 +39,7 @@ export const KDE420SA_REFERENCE: readonly { t2K: number; pW: number }[] = [
 export interface CvtlArmDraft {
   bodyMaterial: CvtlMaterial;
   bodyMassKg: string;
+  bodyHeatW: string;
   minHeatCapacityJK: string;
   bridgeKind: CvtlBridgeKind;
   bridgeG: string;
@@ -53,6 +54,7 @@ export interface CvtlArmDraft {
 export const DEFAULT_CVTL_DRAFT: CvtlArmDraft = {
   bodyMaterial: 'copper_ofhc',
   bodyMassKg: '1.5',
+  bodyHeatW: '0',
   minHeatCapacityJK: '0',
   bridgeKind: 'constant',
   bridgeG: '2.0',
@@ -180,7 +182,17 @@ export function buildDynamicCurveFromRings(rings: ChannelRings): DynamicCurvePoi
       points.push({ t2K: tv, qcW: qv });
     }
   }
-  return points.slice(-240);
+  const MAX_CURVE_POINTS = 240;
+  if (points.length <= MAX_CURVE_POINTS) {
+    return points;
+  }
+  const strided: DynamicCurvePoint[] = [];
+  const lastIdx = points.length - 1;
+  for (let k = 0; k < MAX_CURVE_POINTS; k += 1) {
+    const idx = Math.round((k * lastIdx) / (MAX_CURVE_POINTS - 1));
+    strided.push(points[idx]!);
+  }
+  return strided;
 }
 
 /** Parse descending cold-end confirmation points CSV (empty if disabled). */
@@ -201,6 +213,8 @@ export function validateAndBuildArmConfig(
   grantId: string,
 ): { ok: true; payload: Record<string, unknown>; pMaxW: number } | { ok: false; error: string } {
   const mass = Number(draft.bodyMassKg);
+  const rawBodyHeat = (draft.bodyHeatW ?? '0').trim().replace(',', '.');
+  const bodyHeatW = rawBodyHeat === '' ? 0 : Number(rawBodyHeat);
   const rawMinC = draft.minHeatCapacityJK.trim().replace(',', '.');
   const minHeatCapacityJK = rawMinC === '' ? 0 : Number(rawMinC);
   const gVal = Number(draft.bridgeG);
@@ -209,6 +223,12 @@ export function validateAndBuildArmConfig(
   const slope = Number(draft.triggerSlopeKMin);
   if (!Number.isFinite(mass) || mass <= 0 || mass > 500) {
     return { ok: false, error: 'масса виртуального тела должна быть в (0; 500] кг' };
+  }
+  if (!Number.isFinite(bodyHeatW) || bodyHeatW < 0 || bodyHeatW > 44) {
+    return {
+      ok: false,
+      error: 'собственное тепло вирт. тела P_body должно быть в [0; 44] Вт',
+    };
   }
   if (!Number.isFinite(minHeatCapacityJK) || minHeatCapacityJK < 0 || minHeatCapacityJK > 50_000) {
     return {
@@ -251,6 +271,7 @@ export function validateAndBuildArmConfig(
       target_source: 'keithley-1',
       body_material: draft.bodyMaterial,
       body_mass_kg: mass,
+      body_heat_w: bodyHeatW,
       min_heat_capacity_j_per_k: minHeatCapacityJK,
       bridge,
       p_max_w: pMax,
