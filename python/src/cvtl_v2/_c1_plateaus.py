@@ -775,6 +775,125 @@ def _is_zero_power_cooldown_sweep(t2_trace: _Trace | None, sa: float, sb: float,
     return span > max(5.0, 10.0 * t2_span_cap) and slope > max(0.5, 10.0 * slope_limit_k_min)
 
 
+def _pearson_corr(x: np.ndarray, y: np.ndarray) -> float | None:
+    """Return finite Pearson correlation in [-1, 1], or None when variance is zero or < 2 points."""
+    if x.size < 2 or y.size < 2:
+        return None
+    xc = x - float(np.mean(x))
+    yc = y - float(np.mean(y))
+    nx = float(np.linalg.norm(xc))
+    ny = float(np.linalg.norm(yc))
+    if nx <= 1e-15 or ny <= 1e-15:
+        return None
+    val = float((xc @ yc) / (nx * ny))
+    return max(-1.0, min(1.0, val))
+
+
+def _t2_regime_tags(
+    t2_k: float | np.ndarray | None,
+    *,
+    excess_cooling_t2_max_k: float = 5.0,
+    hocu2_t2_min_k: float = 6.0,
+    hocu2_t2_max_k: float = 8.5,
+) -> list[str]:
+    """Tag T2 values/windows falling in the <5.0 K excess-cooling or 6.0–8.5 K HoCu2 inversion zone."""
+    if t2_k is None:
+        return []
+    arr = np.asarray(t2_k, dtype=float)
+    finite = arr[np.isfinite(arr)]
+    if finite.size == 0:
+        return []
+    tags: list[str] = []
+    if bool(np.any(finite < excess_cooling_t2_max_k)):
+        tags.append("excess_cooling_lt_5K")
+    if bool(np.any((finite >= hocu2_t2_min_k) & (finite <= hocu2_t2_max_k))):
+        tags.append("hocu2_inversion_6_to_8p5K")
+    return tags
+
+
+def diagnose_stage_anticorrelation(
+    t1_k: np.ndarray | list[float],
+    t2_k: np.ndarray | list[float],
+    times_s: np.ndarray | list[float] | None = None,
+    *,
+    dt2_threshold_k: float = 0.05,
+    dt1_threshold_k: float = -0.05,
+    excess_cooling_t2_max_k: float = 5.0,
+    hocu2_t2_min_k: float = 6.0,
+    hocu2_t2_max_k: float = 8.5,
+) -> dict:
+    """Diagnose Stage-1/Stage-2 anticorrelation, Plambeck seal-leak events, and low-T GM regime tags.
+
+    Detects intervals where ``dT2 > +0.05 K`` while ``dT1 < -0.05 K`` (characteristic of Plambeck
+    stage-seal leakage / helium-condensation coupling), reports Pearson ``corr(T1, T2)`` and
+    ``corr(dT1, dT2)``, and tags samples falling in the ``4.8 K`` excess-cooling zone
+    (``T2 < 5.0 K``) or ``HoCu2`` regenerator inversion transition (``6.0 <= T2 <= 8.5 K``).
+    Uses ``None`` (never ``NaN``) for undefined correlations so JSON/CSV outputs remain strict.
+    """
+    t1_arr = np.asarray(t1_k, dtype=float)
+    t2_arr = np.asarray(t2_k, dtype=float)
+    if t1_arr.ndim != 1 or t2_arr.ndim != 1 or t1_arr.shape != t2_arr.shape:
+        raise ValueError("t1_k and t2_k must be 1D arrays with identical shape")
+    valid = np.isfinite(t1_arr) & np.isfinite(t2_arr)
+    times_valid: np.ndarray | None = None
+    if times_s is not None:
+        times_arr = np.asarray(times_s, dtype=float)
+        if times_arr.ndim != 1 or times_arr.shape != t1_arr.shape:
+            raise ValueError("times_s must be a 1D array matching t1_k/t2_k shape")
+        valid &= np.isfinite(times_arr)
+        times_valid = times_arr[valid]
+    t1_v = t1_arr[valid]
+    t2_v = t2_arr[valid]
+    if times_valid is not None and times_valid.size >= 2 and np.any(np.diff(times_valid) < 0.0):
+        order = np.argsort(times_valid, kind="mergesort")
+        times_valid = times_valid[order]
+        t1_v = t1_v[order]
+        t2_v = t2_v[order]
+
+    dt1 = np.diff(t1_v)
+    dt2 = np.diff(t2_v)
+    corr_t1_t2 = _pearson_corr(t1_v, t2_v)
+    corr_dt1_dt2 = _pearson_corr(dt1, dt2)
+
+    leak_mask = (dt2 > float(dt2_threshold_k)) & (dt1 < float(dt1_threshold_k))
+    events: list[dict] = []
+    for idx in np.flatnonzero(leak_mask):
+        ev = {
+            "index": int(idx),
+            "dT1_K": float(dt1[idx]),
+            "dT2_K": float(dt2[idx]),
+            "T1_after_K": float(t1_v[idx + 1]),
+            "T2_after_K": float(t2_v[idx + 1]),
+        }
+        if times_valid is not None:
+            ev["t_from_s"] = float(times_valid[idx])
+            ev["t_to_s"] = float(times_valid[idx + 1])
+        events.append(ev)
+
+    t2_mean = float(np.mean(t2_v)) if t2_v.size else None
+    return {
+        "n_samples": int(t1_v.size),
+        "corr_t1_t2": corr_t1_t2,
+        "corr_dt1_dt2": corr_dt1_dt2,
+        "plambeck_seal_leak_detected": bool(events),
+        "seal_leak_event_count": len(events),
+        "seal_leak_events": events,
+        "t2_mean_K": t2_mean,
+        "regime_tags": _t2_regime_tags(
+            t2_v,
+            excess_cooling_t2_max_k=excess_cooling_t2_max_k,
+            hocu2_t2_min_k=hocu2_t2_min_k,
+            hocu2_t2_max_k=hocu2_t2_max_k,
+        ),
+        "mean_regime_tags": _t2_regime_tags(
+            t2_mean,
+            excess_cooling_t2_max_k=excess_cooling_t2_max_k,
+            hocu2_t2_min_k=hocu2_t2_min_k,
+            hocu2_t2_max_k=hocu2_t2_max_k,
+        ),
+    }
+
+
 def _summarize(journal, passport, traces, sources, required, objects, branches, a, b,
                duration, slope_limit, range_limit, source, *, t1_slope_limit=None, t2_range_limit=None,
                vacuum_trace=None, forward_jumps=()):
@@ -900,6 +1019,16 @@ def _summarize(journal, passport, traces, sources, required, objects, branches, 
             if finite_seg.size:
                 p_vac_mean = float(np.mean(finite_seg))
                 p_vac_max = float(np.max(finite_seg))
+    t2_regime_tags = _t2_regime_tags((t2 or {}).get("mean_K"))
+    t1_name, t2_name = tmap["T1"], tmap["T2"]
+    stage_anticorr: dict | None = None
+    if t1_name in data and t2_name in data:
+        grid_12 = _knots([data[t1_name], data[t2_name]], a, b)
+        stage_anticorr = diagnose_stage_anticorrelation(
+            data[t1_name].at(grid_12),
+            data[t2_name].at(grid_12),
+            grid_12,
+        )
     out = {"plateau_id": None, "direction": None, "start_s": a, "end_s": b, "duration_s": length,
            "T2_mean_K": (t2 or {}).get("mean_K"), "T2_sd_K": (t2 or {}).get("std_K"),
            "T1_mean_K": (t1 or {}).get("mean_K"), **{f"{n}_mean_K": v for n, v in copper.items()},
@@ -929,6 +1058,8 @@ def _summarize(journal, passport, traces, sources, required, objects, branches, 
                    "reason": "utc_forward_jump"} for j in hit_jumps)],
                key=lambda span: (span["a_s"], span["b_s"], span["channel"])),
            "T1_local_slope_satisfied_s": t1_satisfied_s,
+           "T2_regime_tags": t2_regime_tags,
+           "stage_anticorrelation": stage_anticorr,
            **budget}
     for role in ("Tf", "T2", "T1"):
         for key in ("mean_K", "std_K", "slope_K_min", "max_local_slope_K_min", "span_K", "min_K", "max_K"):

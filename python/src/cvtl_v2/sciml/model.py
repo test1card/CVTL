@@ -198,6 +198,10 @@ class BayesV2Model:
         step_mode: str = "fixed",
         max_dt_s: float | None = None,
         n_sub_jump: int | None = None,
+        cold_lead_loss_fraction: float = 0.0,
+        r_cold_lead_ohm: float = 0.0,
+        r_heater_ohm: float = 11.0,
+        g_mli_w_per_k: float = 0.0,
     ):
         self.times_s = np.asarray(times_s, dtype=float)
         self.forcing = np.asarray(forcing, dtype=float)
@@ -243,6 +247,28 @@ class BayesV2Model:
         self.eta_min = float(eta_min)
         if self.eta_min < 0.0:
             raise ValueError("eta_min must be nonnegative")
+        self.cold_lead_loss_fraction = float(cold_lead_loss_fraction)
+        self.r_cold_lead_ohm = float(r_cold_lead_ohm)
+        self.r_heater_ohm = float(r_heater_ohm)
+        self.g_mli_w_per_k = float(g_mli_w_per_k)
+        if not (
+            math.isfinite(self.cold_lead_loss_fraction)
+            and math.isfinite(self.r_cold_lead_ohm)
+            and math.isfinite(self.r_heater_ohm)
+            and math.isfinite(self.g_mli_w_per_k)
+        ):
+            raise ValueError("cold_lead_loss_fraction, r_cold_lead_ohm, r_heater_ohm, and g_mli_w_per_k must be finite")
+        if self.cold_lead_loss_fraction < 0.0 or self.r_cold_lead_ohm < 0.0 or self.g_mli_w_per_k < 0.0:
+            raise ValueError("cold_lead_loss_fraction, r_cold_lead_ohm, and g_mli_w_per_k must be nonnegative")
+        if self.r_heater_ohm <= 0.0:
+            raise ValueError("r_heater_ohm must be strictly positive")
+        if self.cold_lead_loss_fraction > 0.0 and self.r_cold_lead_ohm > 0.0:
+            raise ValueError("specify at most one of cold_lead_loss_fraction or r_cold_lead_ohm")
+        self.effective_cold_lead_fraction = (
+            self.cold_lead_loss_fraction
+            if self.cold_lead_loss_fraction > 0.0
+            else (0.5 * self.r_cold_lead_ohm / self.r_heater_ohm)
+        )
         if solver not in {"kvaerno3", "kvaerno5"}:
             raise ValueError(f"unsupported solver: {solver!r} (expected 'kvaerno3' or 'kvaerno5')")
         self.solver = str(solver)
@@ -354,6 +380,8 @@ class BayesV2Model:
         has_ss304 = bool(np.any(ss_mass_np > 0.0))
         rad_f_j = jnp.asarray(self.rad_fractions)
         is_t_branch = self.topology == "c1_t_branch"
+        cold_lead_frac = float(self.effective_cold_lead_fraction)
+        g_mli = float(self.g_mli_w_per_k)
         init_j = jnp.asarray(self.initial_k)
         k = len(self.knots_k)
         n_sens = len(self.sensor_nodes)
@@ -508,35 +536,40 @@ class BayesV2Model:
             qc_lo_tail = g_lo * (jnp.minimum(t_contact, _T_EXT_MIN) - jnp.minimum(t2, _T_EXT_MIN))
             qc_hi_tail = g_hi * (jnp.maximum(t_contact, _T_EXT_MAX) - jnp.maximum(t2, _T_EXT_MAX))
             qc = qc_int + qc_lo_tail + qc_hi_tail
-            # Distributed radiation across copper zones (top, mid, bot); clip T^4 to [2, 330] K so
-            # transient negative-T guesses never flip the sign of d(rad)/dT.
+            # Distributed radiation + optional linear MLI spacer conductance across copper zones
+            # (top, mid, bot); clip T^4 to [2, 330] K so transient negative-T guesses never flip d(rad)/dT.
             t_rad = jnp.clip(temp[1:], _T_EXT_MIN, _T_EXT_MAX)
             rad_nodes = rad_f_j * eps_a * SIGMA * (screen - t_rad) * (screen + t_rad) * (
                 screen**2 + t_rad**2
             )
-            rad_tot = jnp.sum(rad_nodes)
+            mli_nodes = rad_f_j * g_mli * (screen - temp[1:])
+            bg_nodes = rad_nodes + mli_nodes
+            rad_tot = jnp.sum(bg_nodes)
             wire = gwire * (intercept - th)
+            # Optional cold-lead Joule heating (0.5 * I^2 * R_cold_lead = fraction * P_heater)
+            # injected onto cu_hot and tracked in cumulative background channel E_B for exact conservation.
+            q_lead = cold_lead_frac * power
             if is_t_branch:
                 # Real C1 CAD T-branch topology: heater -> cu_hot -> cu_mid <-> T2, cu_tail is dead-end stub off cu_mid
                 return jnp.stack(
                     (
                         power + wire - ht,
-                        ht + rad_nodes[0] - tm,
-                        tm + rad_nodes[1] - mb + b0 - qc,
-                        mb + rad_nodes[2],
+                        ht + bg_nodes[0] + q_lead - tm,
+                        tm + bg_nodes[1] - mb + b0 - qc,
+                        mb + bg_nodes[2],
                         power,
-                        rad_tot + wire + b0,
+                        rad_tot + wire + q_lead + b0,
                         qc,
                     )
                 )
             return jnp.stack(
                 (
                     power + wire - ht,
-                    ht + rad_nodes[0] - tm,
-                    tm + rad_nodes[1] - mb,
-                    mb + rad_nodes[2] + b0 - qc,
+                    ht + bg_nodes[0] + q_lead - tm,
+                    tm + bg_nodes[1] - mb,
+                    mb + bg_nodes[2] + b0 - qc,
                     power,
-                    rad_tot + wire + b0,
+                    rad_tot + wire + q_lead + b0,
                     qc,
                 )
             )
