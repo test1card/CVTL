@@ -525,3 +525,237 @@ def test_sciml_offline_cli_handles_collapsed_zero_weights_without_crash(tmp_path
     # Verify persisted JSON is strictly valid RFC-8259 JSON (no NaN/Inf tokens)
     parsed = json.loads((out_dir / "sciml_report.json").read_text(encoding="utf-8"))
     assert parsed["suitability"]["overall_status"] == "rejected"
+
+
+def test_resample_forcing_antialiased_gm_ripple_and_linear_ramp():
+    from cvtl_v2.sciml.adapter import (
+        _resample_forcing_antialiased,
+        from_journal_and_passport,
+    )
+
+    # Target 10 s grid including endpoints and non-uniform pulse-edge knots
+    times = np.unique(np.r_[np.arange(0.0, 200.1, 10.0), 62.3, 62.5])
+
+    for fs in (4.0, 10.0):
+        raw_t = np.arange(0.0, 200.0 + 1e-9, 1.0 / fs)
+
+        # 1. Astra Ultra 2.5 counterexample: 35 mK 1.00 Hz GM ripple -> naive interp gives +35 mK DC bias
+        raw_1hz_cos = 5.0 + 0.035 * np.cos(2.0 * np.pi * 1.00 * raw_t)
+        naive_1hz = np.interp(np.arange(0.0, 200.1, 10.0), raw_t, raw_1hz_cos)
+        assert float(np.mean(naive_1hz) - 5.0) == pytest.approx(0.035, abs=1e-9)
+
+        est_1hz_cos = _resample_forcing_antialiased(times, raw_t, raw_1hz_cos)
+        assert float(np.max(np.abs(est_1hz_cos - 5.0))) < 1.0e-3
+
+        raw_1hz_sin = 5.0 + 0.035 * np.sin(2.0 * np.pi * 1.00 * raw_t)
+        est_1hz_sin = _resample_forcing_antialiased(times, raw_t, raw_1hz_sin)
+        assert float(np.max(np.abs(est_1hz_sin - 5.0))) < 1.0e-3
+
+        # 2. Near-integer 1.01 Hz 35 mK ripple -> no fake 100 s oscillation
+        for fn in (np.cos, np.sin):
+            raw_101 = 5.0 + 0.035 * fn(2.0 * np.pi * 1.01 * raw_t)
+            est_101 = _resample_forcing_antialiased(times, raw_t, raw_101)
+            assert float(np.max(np.abs(est_101 - 5.0))) < 2.0e-3
+
+        # 3. Pure linear ramp (exact to < 1e-12 K even at endpoints and asymmetric step knots)
+        raw_ramp = 30.0 - 0.05 * raw_t
+        est_ramp = _resample_forcing_antialiased(times, raw_t, raw_ramp)
+        assert float(np.max(np.abs(est_ramp - (30.0 - 0.05 * times)))) < 1e-12
+
+    # 4. Coarse raw data falls back cleanly to exact np.interp
+    coarse_t = np.arange(0.0, 200.1, 10.0)
+    coarse_y = 4.5 + 6.0 * np.exp(-coarse_t / 40.0)
+    assert np.array_equal(
+        _resample_forcing_antialiased(times, coarse_t, coarse_y),
+        np.interp(times, coarse_t, coarse_y),
+    )
+
+    # 4b. Endpoint aperture MUST NOT reach outside validated [a_s, b_s] across an unchecked gap
+    sub_times = np.arange(100.0, 200.1, 10.0)
+    raw_with_out_of_domain = np.concatenate(([0.0], np.arange(100.0, 200.0 + 1e-9, 0.25), [300.0]))
+    val_with_out_of_domain = np.concatenate(([100.0], np.full(401, 5.0), [100.0]))
+    est_sub = _resample_forcing_antialiased(sub_times, raw_with_out_of_domain, val_with_out_of_domain)
+    assert float(np.max(np.abs(est_sub - 5.0))) < 1e-12
+
+    # 5. End-to-end adapter check with 4 Hz GM ripple on T2
+    root = Path(__file__).resolve().parents[2]
+    passport = load_passport(root / "docs/bench/c1-fixture-passport.template.json")
+    for part, m in zip(passport["parts"], (0.118, 0.705, 0.152, 0.045, 0.025), strict=True):
+        part["mass_kg"] = m
+    passport["assembly_id"] = "C1_ANTIALIAS"
+    passport["status"] = "owner_accepted"
+    passport["branches"] = [
+        {"id": "A", "voltage_channel": "U_A", "current_channel": "I_A", "current_sign": 1, "physical_boundary": "heater_sense"}
+    ]
+    passport["temperatures"]["screens"] = ["T_screen_1"]
+    passport["start_s"], passport["end_s"] = 0.0, 120.0
+    ts_fast = np.arange(0.0, 120.0 + 1e-9, 0.25)
+    ts_slow = np.arange(0.0, 120.0 + 1e-9, 10.0)
+    channels = {
+        ch: {"unit": "K", "location": ch, "reconstruction": "linear", "aperture_model": "point", "max_gap_s": 20.0}
+        for ch in ("T1", "T2", "T_screen_1", "Tf_hot", "Tf_mid", "Tf_tail")
+    }
+    channels["U_A"] = {"unit": "V", "location": "heater_sense", "reconstruction": "previous", "aperture_model": "point", "max_gap_s": 20.0}
+    channels["I_A"] = {"unit": "A", "location": "heater_sense", "reconstruction": "previous", "aperture_model": "point", "max_gap_s": 20.0}
+    records = [
+        {
+            "channel": "T2",
+            "t_s": float(t),
+            "value": float(5.0 + 0.035 * np.cos(2.0 * np.pi * 1.00 * t)),
+            "quality": "good",
+            "aperture_start_s": float(t),
+            "aperture_end_s": float(t),
+            "available_at_s": float(t),
+        }
+        for t in ts_fast
+    ]
+    records.extend(
+        {
+            "channel": ch,
+            "t_s": float(t),
+            "value": float(val),
+            "quality": "good",
+            "aperture_start_s": float(t),
+            "aperture_end_s": float(t),
+            "available_at_s": float(t),
+        }
+        for t in ts_slow
+        for ch, val in (("T1", 32.0), ("T_screen_1", 32.0), ("Tf_hot", 5.6), ("Tf_mid", 5.5), ("Tf_tail", 5.45), ("U_A", 2.0), ("I_A", 0.5))
+    )
+    journal = {
+        "schema_version": 1,
+        "run_id": "antialias-run",
+        "assembly_id": "C1_ANTIALIAS",
+        "origin": {"kind": "external"},
+        "snapshot": {"assembly": "C1", "scheme": "s", "calibration": {"aperture": "point"}, "software": "v1", "clock": "s"},
+        "channels": channels,
+        "records": records,
+        "commands": [],
+    }
+    model, _, _, _ = from_journal_and_passport(
+        journal, passport, grid_step_s=10.0, window_lengths_s=(60.0,), window_step_s=60.0
+    )
+    assert float(np.max(np.abs(model.forcing[:, 0] - 5.0))) < 1.0e-3
+
+
+def test_posterior_sbc_computes_physical_theta_ranks_not_whitened_z(monkeypatch):
+    import jax.numpy as jnp
+
+    from cvtl_v2.sciml import diagnostics as sciml_diag
+
+    # Exact Astra Ultra 2.6 counterexample: theta_2 = 0.9 * z_1 + sqrt(0.19) * z_2
+    # With z* = (0, 0) and draws (-10, 1), (-9, 2):
+    #   z_2 rank == 0.0 (both 1, 2 > 0)
+    #   theta_2 rank == 1.0 (both -9 + sqrt(0.19) and -8.1 + 2*sqrt(0.19) < 0)
+    chol = np.array([[1.0, 0.0], [0.9, float(np.sqrt(0.19))]], dtype=float)
+    theta0 = np.array([0.0, 0.0], dtype=float)
+
+    class _CorrelatedPriorModel:
+        dimension = 2
+        parameter_names = ("beta_1", "beta_2")
+
+        def theta(self, z):
+            return jnp.asarray(theta0) + jnp.asarray(chol) @ z
+
+        def log_likelihood(self, z, obs, mask):
+            return -0.5 * jnp.sum(z**2)
+
+        def targets(self, z):
+            return jnp.array([[0.0, z[0]], [0.0, z[1]]], dtype=jnp.float64)
+
+    model = _CorrelatedPriorModel()
+    mask = np.ones((2, 1), dtype=bool)
+    y_obs = np.zeros((2, 1), dtype=float)
+    z_pool = np.array([[0.0, 0.0]], dtype=float)
+
+    monkeypatch.setattr(sciml_diag, "_simulate_ar1_obs", lambda m, z, mk, rng: np.zeros((2, 1), dtype=float))
+    monkeypatch.setattr(
+        sciml_diag,
+        "fit_map_laplace_v2",
+        lambda *a, **kw: SimpleNamespace(converged=True),
+    )
+
+    # Rep 0: exact Astra Ultra counterexample (r_theta[1] = 1.0, r_z[1] = 0.0)
+    # Rep 1: z_samples give r_z[1] = 0.0 (outside 90% CI) while r_theta[1] = 0.5 (inside 90% CI)
+    rep_draws = [
+        (np.array([[-10.0, 1.0], [-9.0, 2.0]], dtype=float), np.array([0.5, 0.5], dtype=float)),
+        (np.array([[-10.0, 1.0], [10.0, 2.0]], dtype=float), np.array([0.5, 0.5], dtype=float)),
+    ]
+    call_idx = {"i": 0}
+
+    def _fake_is(*args, **kwargs):
+        samples, weights = rep_draws[call_idx["i"]]
+        call_idx["i"] += 1
+        return {
+            "samples": samples,
+            "weights": weights,
+            "pareto_k": 0.2,
+            "ess": 200.0,
+            "is_valid": True,
+            "invalid_reasons": [],
+        }
+
+    monkeypatch.setattr(sciml_diag, "laplace_student_t_is", _fake_is)
+    monkeypatch.setattr(
+        sciml_diag,
+        "evaluate_targets_batch",
+        lambda m, zs: np.zeros((len(zs), 2, 2), dtype=float),
+    )
+
+    sbc = sciml_diag.posterior_sbc(
+        model,
+        z_pool,
+        mask,
+        observations_obs=y_obs,
+        n_reps=2,
+        is_draws=2,
+        seed=0,
+    )
+
+    # Rep 0: exact counterexample verification
+    assert sbc["ranks_param"][0][0] == pytest.approx(1.0)
+    assert sbc["ranks_param"][0][1] == pytest.approx(1.0)
+    assert sbc["ranks_z"][0][0] == pytest.approx(1.0)
+    assert sbc["ranks_z"][0][1] == pytest.approx(0.0)
+
+    # Rep 1: theta_2 draws are [-9 + sqrt(0.19) < 0, +9 + 2*sqrt(0.19) > 0] -> r_theta[1] = 0.5 (covered)
+    # while z_2 draws are [1, 2] > 0 -> r_z[1] = 0.0 (uncovered)
+    assert sbc["ranks_param"][1][1] == pytest.approx(0.5)
+    assert sbc["ranks_z"][1][1] == pytest.approx(0.0)
+    assert sbc["param_cov90_by_name"] == {"beta_1": pytest.approx(0.5), "beta_2": pytest.approx(0.5)}
+    assert sbc["z_cov90_by_index"] == {"z_0": pytest.approx(0.5), "z_1": pytest.approx(0.0)}
+    assert sbc["param_cov90_mean"] == pytest.approx(0.5)
+    assert sbc["z_cov90_mean"] == pytest.approx(0.25)
+
+    # Valid-only mirrors physical theta and whitened z keys cleanly
+    vo = sbc["valid_only"]
+    assert vo["n_valid_reps"] == 2
+    assert vo["ranks_param"] == sbc["ranks_param"]
+    assert vo["ranks_z"] == sbc["ranks_z"]
+    assert vo["param_cov90_by_name"] == sbc["param_cov90_by_name"]
+    assert vo["z_cov90_by_index"] == sbc["z_cov90_by_index"]
+
+
+def test_sciml_default_is_draws_budget_is_2048(monkeypatch):
+    import inspect
+
+    from cvtl_v2.sciml import cli as sciml_cli
+    from cvtl_v2.sciml.cli import run_sciml_offline
+    from cvtl_v2.sciml.diagnostics import posterior_sbc, prior_sensitivity_audit
+    from cvtl_v2.sciml.inference import laplace_student_t_is
+
+    assert inspect.signature(run_sciml_offline).parameters["is_draws"].default == 2048
+    assert inspect.signature(laplace_student_t_is).parameters["draws"].default == 2048
+    assert inspect.signature(posterior_sbc).parameters["is_draws"].default == 2048
+    assert inspect.signature(prior_sensitivity_audit).parameters["is_draws"].default == 2048
+
+    captured = {}
+
+    def _fake_run(*args, **kwargs):
+        captured["is_draws"] = kwargs["is_draws"]
+        return {"suitability": {"overall_status": "accepted"}, "windows": []}
+
+    monkeypatch.setattr(sciml_cli, "run_sciml_offline", _fake_run)
+    rc = sciml_cli.main(["j.json", "p.json", "--config", "c.yaml", "--output", "out"])
+    assert rc == 0
+    assert captured["is_draws"] == 2048
