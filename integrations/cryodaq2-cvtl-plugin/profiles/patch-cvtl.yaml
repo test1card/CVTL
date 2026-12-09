@@ -26,7 +26,7 @@ plugins:
           - "--http-url"
           - "http://127.0.0.1:7420"
           - "--interval-ms"
-          - "500"
+          - "200"
         enabled: true
         restart_backoff_ms: 1000
         requires: ["keithley-1"]

@@ -11,8 +11,8 @@ use crate::physics::{
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
-const MAX_BALANCE_RING: usize = 600; // >= 10 min at 1 Hz (covers 60 s and 90 s windows in O(1) RAM)
-const MAX_SLOPE_RING: usize = 360; // >= 6 min at 1 Hz for OLS dT2/dt
+const MAX_BALANCE_RING: usize = 3000; // >= 10 min at 5 Hz (200 ms) covering 60 s and 90 s windows in O(1) RAM
+const MAX_SLOPE_RING: usize = 1800; // >= 6 min at 5 Hz (200 ms) for OLS dT2/dt
 const TEMP_BIN_MIN_K: f64 = 3.0;
 const TEMP_BIN_STEP_K: f64 = 0.5;
 const TEMP_BIN_COUNT: usize = 600; // 3.0..303.0 K in 0.5 K bins -> fixed O(1) array!
@@ -732,11 +732,9 @@ impl CvtlEngine {
         let t2_slope = ols_slope_k_per_min(&self.t2_ring, 60.0);
         let bal60 = self.window_balance(60.0);
         let bal90 = self.window_balance(90.0);
-        let tf_check_asym_mk = match (frame.tf_check_k, frame.tf_mid_k) {
+        let tf_check_asym_mk = match (frame.tf_check_k, fresh_tf_mid) {
             (Some(chk), Some(mid))
-                if chk.is_finite()
-                    && mid.is_finite()
-                    && frame.tf_check_age_s <= self.cfg.max_sensor_age_s =>
+                if chk.is_finite() && frame.tf_check_age_s <= self.cfg.max_sensor_age_s =>
             {
                 Some((chk - mid) * 1000.0)
             }
@@ -3071,6 +3069,36 @@ mod tests {
                 assert!((tel.qc_minus_b_60s_w.unwrap() - 3.0).abs() < 1e-9);
             }
         }
+    }
+
+    #[test]
+    fn stale_tf_mid_yields_none_for_asymmetry_not_false_1000mk() {
+        let mut eng = CvtlEngine::new(CvtlRunConfig::default());
+        let (_, tel_stale) = eng.tick(&SensorFrame {
+            now_s: 1.0,
+            t2_k: Some(20.0),
+            tf_check_k: Some(20.0),
+            tf_check_age_s: 0.2,
+            tf_mid_k: Some(19.0),
+            tf_mid_age_s: 30.0, // strictly stale (> max_sensor_age_s = 15 s)
+            ..Default::default()
+        });
+        assert!(
+            tel_stale.tf_check_asym_mk.is_none(),
+            "stale Tf_mid must yield None for tf_check_asym_mk, got {:?}",
+            tel_stale.tf_check_asym_mk
+        );
+
+        let (_, tel_fresh) = eng.tick(&SensorFrame {
+            now_s: 2.0,
+            t2_k: Some(20.0),
+            tf_check_k: Some(20.2),
+            tf_check_age_s: 0.2,
+            tf_mid_k: Some(20.0),
+            tf_mid_age_s: 0.2,
+            ..Default::default()
+        });
+        assert!((tel_fresh.tf_check_asym_mk.unwrap() - 200.0).abs() < 1e-9);
     }
 
     fn tel_dummy_a(p: f64) -> f64 {
