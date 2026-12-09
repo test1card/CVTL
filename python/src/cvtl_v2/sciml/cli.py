@@ -58,9 +58,11 @@ def run_sciml_offline(
     step_mode: str = "fixed",
     is_draws: int = 2048,
     use_nuts: bool = False,
+    auto_escalate_nuts: bool = False,
     nuts_chains: int = 4,
     nuts_warmup: int = 200,
     nuts_samples: int = 200,
+    unshielded_ambient_k: float | None = None,
 ) -> dict:
     """Run validated offline SciML inference from canonical journal v1 + passport v1 + inference-config v1.
 
@@ -114,6 +116,11 @@ def run_sciml_offline(
     corr_sd = 0.0 if config["noise_model"] == "white" else float(params_cfg.get("corr_sd_k", 0.020))
     white_sd = float(params_cfg.get("white_sd_k", 0.015))
     tau_s = float(params_cfg.get("tau_s", 25.0))
+    eff_unshielded_ambient_k = (
+        float(unshielded_ambient_k)
+        if unshielded_ambient_k is not None
+        else (float(params_cfg["unshielded_ambient_k"]) if "unshielded_ambient_k" in params_cfg else None)
+    )
 
     effective_run_options = {
         "code_version": code_version,
@@ -128,6 +135,7 @@ def run_sciml_offline(
         "white_sd": white_sd,
         "corr_sd": corr_sd,
         "tau_s": tau_s,
+        "unshielded_ambient_k": eff_unshielded_ambient_k,
         "starts": int(starts),
         "lbfgs_maxiter": int(lbfgs_maxiter),
         "newton_steps": int(newton_steps),
@@ -136,6 +144,7 @@ def run_sciml_offline(
         "step_mode": str(step_mode),
         "is_draws": int(is_draws),
         "use_nuts": bool(use_nuts),
+        "auto_escalate_nuts": bool(auto_escalate_nuts),
         "nuts_chains": int(nuts_chains) if use_nuts else None,
         "nuts_warmup": int(nuts_warmup) if use_nuts else None,
         "nuts_samples": int(nuts_samples) if use_nuts else None,
@@ -161,6 +170,7 @@ def run_sciml_offline(
         tau_s=tau_s,
         solver=solver,
         step_mode=step_mode,
+        unshielded_ambient_k=eff_unshielded_ambient_k,
     )
 
     map_res = fit_map_laplace_v2(
@@ -182,8 +192,21 @@ def run_sciml_offline(
         seed=seed + 101,
     )
 
+    is_ess = float(is_res["ess"])
+    escalation_reasons: list[str] = []
+    if not bool(is_res["is_valid"]):
+        escalation_reasons.extend(str(r) for r in is_res.get("invalid_reasons", ()))
+    if not math.isfinite(is_ess) or is_ess < 400.0:
+        escalation_reasons.append(f"ess_below_400({is_ess:.1f})")
+    escalated_to_nuts = bool(not use_nuts and auto_escalate_nuts and len(escalation_reasons) > 0)
+    run_nuts = bool(use_nuts or escalated_to_nuts)
+    if run_nuts:
+        effective_run_options["nuts_chains"] = int(nuts_chains)
+        effective_run_options["nuts_warmup"] = int(nuts_warmup)
+        effective_run_options["nuts_samples"] = int(nuts_samples)
+
     nuts_res = None
-    if use_nuts:
+    if run_nuts:
         nuts_res = sample_preconditioned_nuts(
             model,
             map_res,
@@ -247,7 +270,7 @@ def run_sciml_offline(
 
     suitability = assess_inference_suitability(
         map_res=map_res,
-        is_res=is_res if not use_nuts else None,
+        is_res=None if run_nuts else is_res,
         nuts_res=nuts_res,
         ppc_res=ppc_res,
         adapter_meta=meta,
@@ -259,6 +282,8 @@ def run_sciml_offline(
         "boundary": passport["boundary"],
         "target_quantity": target_qty,
         "sampler": sampler_used,
+        "escalated_to_nuts": escalated_to_nuts,
+        "escalation_reasons": escalation_reasons if escalated_to_nuts else [],
         "command": command_str,
         "effective_run_options": effective_run_options,
         "receipt": receipt,
@@ -272,6 +297,8 @@ def run_sciml_offline(
             "scale_identifiable": bool(meta["scale_identifiable"]),
             "pure_cooldown_zero_power": bool(meta["pure_cooldown_zero_power"]),
             "exact_energy_total_J": float(meta["exact_energy_total_J"]),
+            "screen_mode": meta["screen_mode"],
+            "unshielded_ambient_k": meta["unshielded_ambient_k"],
             "screen_fallback_to_t1": bool(meta["screen_fallback_to_t1"]),
             "t1_fallback_to_t2": bool(meta["t1_fallback_to_t2"]),
         },
@@ -285,6 +312,7 @@ def run_sciml_offline(
         },
         "is_summary": {
             "pareto_k": float(is_res["pareto_k"]),
+            "khat_threshold": float(is_res.get("khat_threshold", is_res["vehtari_khat_limit"])),
             "vehtari_khat_limit": float(is_res["vehtari_khat_limit"]),
             "ess": float(is_res["ess"]),
             "is_valid": bool(is_res["is_valid"]),
@@ -347,9 +375,20 @@ def main(argv: list[str] | None = None) -> int:
         help="Student-t Laplace IS draw count (default 2048; 22D posteriors need >=2048 draws for ESS >= 128)",
     )
     parser.add_argument("--nuts", action="store_true", help="Run preconditioned BlackJAX NUTS after MAP")
+    parser.add_argument(
+        "--auto-escalate-nuts",
+        action="store_true",
+        help="Opt-in: escalate to preconditioned BlackJAX NUTS if Laplace/IS fails is_valid or ess < 400",
+    )
     parser.add_argument("--nuts-chains", type=int, default=4)
     parser.add_argument("--nuts-warmup", type=int, default=200)
     parser.add_argument("--nuts-samples", type=int, default=200)
+    parser.add_argument(
+        "--unshielded-ambient-k",
+        type=float,
+        default=None,
+        help="Explicit ambient radiation temperature [K] (e.g. 300.0) when passport.temperatures.screens is empty",
+    )
     parser.add_argument("--code-version", type=str, default="cvtl-v2-sciml")
     raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
     args = parser.parse_args(raw_argv)
@@ -372,9 +411,11 @@ def main(argv: list[str] | None = None) -> int:
         step_mode=args.step_mode,
         is_draws=args.is_draws,
         use_nuts=args.nuts,
+        auto_escalate_nuts=args.auto_escalate_nuts,
         nuts_chains=args.nuts_chains,
         nuts_warmup=args.nuts_warmup,
         nuts_samples=args.nuts_samples,
+        unshielded_ambient_k=args.unshielded_ambient_k,
     )
     print(
         json.dumps(

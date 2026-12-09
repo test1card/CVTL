@@ -13,6 +13,7 @@ from .inference import (
     fit_map_laplace_v2,
     laplace_student_t_is,
     systematic_resample,
+    vehtari_khat_threshold,
     weighted_quantiles,
 )
 from .model import BayesV2Model, evaluate_targets_batch
@@ -75,6 +76,9 @@ def prior_sensitivity_audit(
             "gradient_norm": fit.gradient_norm,
             "newton_decrement": fit.newton_decrement,
             "pareto_k": is_res["pareto_k"],
+            "khat_threshold": float(
+                is_res.get("khat_threshold", is_res.get("vehtari_khat_limit", vehtari_khat_threshold(is_draws)))
+            ),
             "ess": is_res["ess"],
             "is_valid": is_res["is_valid"],
             "comb_median_W": med.tolist(),
@@ -312,9 +316,23 @@ def posterior_sbc(
     def _batch_theta(zs):
         return jax.vmap(model.theta)(zs)
 
+    def _log_prior_fn(z):
+        if hasattr(model, "log_prior"):
+            return model.log_prior(z)
+        return -0.5 * jnp.sum(z**2)
+
+    @jax.jit
+    def _batch_log_prior(zs):
+        return jax.lax.map(_log_prior_fn, zs)
+
+    @jax.jit
+    def _single_log_prior(z):
+        return _log_prior_fn(z)
+
     ranks_param = []
     ranks_z = []
     ranks_ll = []
+    ranks_lp = []
     cov90_comb_by_rep: list[list[bool]] = []
     widths90_comb_by_rep: list[list[float]] = []
     khats = []
@@ -322,6 +340,7 @@ def posterior_sbc(
     valid_rep_mask: list[bool] = []
     valid_is_reps = 0
     converged = 0
+    sbc_khat_threshold = float(vehtari_khat_threshold(is_draws))
 
     for rep in range(n_reps):
         z_star = np.asarray(z_stars[rep], dtype=float)
@@ -351,19 +370,23 @@ def posterior_sbc(
         if rep_valid:
             valid_is_reps += 1
         valid_rep_mask.append(rep_valid)
+        rep_khat_lim = float(is_res.get("khat_threshold", is_res.get("vehtari_khat_limit", sbc_khat_threshold)))
         replicate_status.append({
             "rep": rep,
             "map_converged": bool(fit.converged),
             "is_valid": rep_valid,
             "invalid_reasons": list(is_res["invalid_reasons"]),
             "pareto_k": float(is_res["pareto_k"]),
+            "khat_threshold": rep_khat_lim,
             "ess": float(is_res["ess"]),
         })
         khats.append(is_res["pareto_k"])
         w = is_res["weights"]
         z_samples = np.asarray(is_res["samples"], dtype=float)
-        theta_star = np.asarray(model.theta(jnp.asarray(z_star, dtype=jnp.float64)), dtype=float)
-        theta_samples = np.asarray(_batch_theta(jnp.asarray(z_samples, dtype=jnp.float64)), dtype=float)
+        z_star_j = jnp.asarray(z_star, dtype=jnp.float64)
+        z_samples_j = jnp.asarray(z_samples, dtype=jnp.float64)
+        theta_star = np.asarray(model.theta(z_star_j), dtype=float)
+        theta_samples = np.asarray(_batch_theta(z_samples_j), dtype=float)
         r_theta = np.array(
             [float(np.sum(w[theta_samples[:, d] < theta_star[d]])) for d in range(model.dimension)],
             dtype=float,
@@ -375,7 +398,7 @@ def posterior_sbc(
         ranks_param.append(r_theta)
         ranks_z.append(r_z)
 
-        t_star = np.asarray(model.targets(jnp.asarray(z_star)), dtype=float)[:, 1]
+        t_star = np.asarray(model.targets(z_star_j), dtype=float)[:, 1]
         t_post = evaluate_targets_batch(model, is_res["samples"])[:, :, 1]
         qs = weighted_quantiles(t_post, w, (0.05, 0.95))
         rep_cov = []
@@ -386,15 +409,19 @@ def posterior_sbc(
         cov90_comb_by_rep.append(rep_cov)
         widths90_comb_by_rep.append(rep_w90)
 
-        # Modrak et al. (2023) joint log-likelihood test quantity
+        # Modrak et al. (2023/2025) scalar test quantities: joint log-likelihood and log-prior
         obs_j = jnp.asarray(y_star, dtype=jnp.float64)
-        ll_star = float(_single_ll(jnp.asarray(z_star, dtype=jnp.float64), obs_j))
-        ll_post = np.asarray(_batch_ll(jnp.asarray(is_res["samples"], dtype=jnp.float64), obs_j), dtype=float)
+        ll_star = float(_single_ll(z_star_j, obs_j))
+        ll_post = np.asarray(_batch_ll(z_samples_j, obs_j), dtype=float)
         ranks_ll.append(float(np.sum(w[ll_post < ll_star])))
+        lp_star = float(_single_log_prior(z_star_j))
+        lp_post = np.asarray(_batch_log_prior(z_samples_j), dtype=float)
+        ranks_lp.append(float(np.sum(w[lp_post < lp_star])))
 
     ranks_param_arr = np.asarray(ranks_param, dtype=float)
     ranks_z_arr = np.asarray(ranks_z, dtype=float)
     ranks_ll_arr = np.asarray(ranks_ll, dtype=float)
+    ranks_lp_arr = np.asarray(ranks_lp, dtype=float)
     cov90_comb = [c for row in cov90_comb_by_rep for c in row]
     widths90_comb = [wv for row in widths90_comb_by_rep for wv in row]
     param_cov90 = np.mean((ranks_param_arr >= 0.05) & (ranks_param_arr <= 0.95), axis=0)
@@ -407,6 +434,7 @@ def posterior_sbc(
         rp_val = ranks_param_arr[valid_idx]
         rz_val = ranks_z_arr[valid_idx]
         rl_val = ranks_ll_arr[valid_idx]
+        rlp_val = ranks_lp_arr[valid_idx]
         cov_val = [c for i in valid_idx for c in cov90_comb_by_rep[i]]
         w90_val = [wv for i in valid_idx for wv in widths90_comb_by_rep[i]]
         pcov_val = np.mean((rp_val >= 0.05) & (rp_val <= 0.95), axis=0)
@@ -431,6 +459,8 @@ def posterior_sbc(
             "ranks_z": rz_val.tolist(),
             "ranks_loglik": rl_val.tolist(),
             "loglik_cov90": float(np.mean((rl_val >= 0.05) & (rl_val <= 0.95))),
+            "ranks_log_prior": rlp_val.tolist(),
+            "log_prior_cov90": float(np.mean((rlp_val >= 0.05) & (rlp_val <= 0.95))),
         }
     else:
         valid_only = {
@@ -449,6 +479,8 @@ def posterior_sbc(
             "ranks_z": [],
             "ranks_loglik": [],
             "loglik_cov90": float("nan"),
+            "ranks_log_prior": [],
+            "log_prior_cov90": float("nan"),
         }
 
     return {
@@ -456,6 +488,7 @@ def posterior_sbc(
         "n_reps": n_reps,
         "map_converged_reps": converged,
         "valid_is_reps": valid_is_reps,
+        "khat_threshold": sbc_khat_threshold,
         "replicate_status": replicate_status,
         "median_pareto_k": float(np.nanmedian(khats)),
         "max_pareto_k": float(np.nanmax(khats)),
@@ -475,6 +508,8 @@ def posterior_sbc(
         "ranks_z": ranks_z_arr.tolist(),
         "ranks_loglik": ranks_ll_arr.tolist(),
         "loglik_cov90": float(np.mean((ranks_ll_arr >= 0.05) & (ranks_ll_arr <= 0.95))),
+        "ranks_log_prior": ranks_lp_arr.tolist(),
+        "log_prior_cov90": float(np.mean((ranks_lp_arr >= 0.05) & (ranks_lp_arr <= 0.95))),
         "valid_only": valid_only,
     }
 
