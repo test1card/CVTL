@@ -96,7 +96,8 @@ export XDG_CACHE_HOME="$root/.local/formal/mathlib/cache"
     Mathlib/MeasureTheory/Measure/Typeclasses/Probability.lean \
     Mathlib/Analysis/Calculus/MeanValue.lean \
     Mathlib/Analysis/Calculus/Deriv/Abs.lean Mathlib/Analysis/ODE/ExistUnique.lean \
-    Mathlib/Topology/MetricSpace/HausdorffDistance.lean
+    Mathlib/Topology/MetricSpace/HausdorffDistance.lean \
+    Mathlib/MeasureTheory/Function/LocallyIntegrable.lean
 )
 bash formal/verify_mathlib.sh
 ```
