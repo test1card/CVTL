@@ -3,7 +3,6 @@
 import argparse
 import io
 import json
-from bisect import bisect_right
 from fractions import Fraction as F
 from pathlib import Path
 
@@ -15,19 +14,16 @@ from audit_readout import (
     pinned,
     read_manifest,
 )
-from check_balance import calorimetry, exact
+from check_balance import exact, inverse_targets, tabular_inverse_error
 
 
 def inverse_readout(readout, knots, cp, mass_kg, fractions):
     """Bound each returned temperature using the exact local enthalpy residual."""
     if readout["schema"] != "bench-b-readout-v1":
         raise ValueError("unexpected readout schema")
-    h = calorimetry(knots, cp)
-    x = list(map(exact, knots))
-    heat = list(map(exact, cp))
+    error_bound = tabular_inverse_error(knots, cp)
     exact_masses = [exact(mass_kg) * exact(v) for v in fractions]
-    rounded = [exact(m) for m in exact_masses]
-    if len(rounded) != 3 or min(rounded) <= 0:
+    if len(exact_masses) != 3 or min(map(exact, exact_masses)) <= 0:
         raise ValueError("unexpected masses")
     limits = {
         "rounded_mass": F(2169, 10**15),
@@ -49,26 +45,8 @@ def inverse_readout(readout, knots, cp, mass_kg, fractions):
         for j in range(3):
             t = exact(float.fromhex(row[j]))
             e = exact(float.fromhex(state[j]))
-            k = min(bisect_right(x, t) - 1, len(x) - 2)
-            if not x[0] <= t <= x[-1]:
-                raise ValueError("displayed temperature outside material domain")
-            lo, hi, shown = h(x[k]), h(x[k + 1]), h(t)
-            cmin = min(heat[k], heat[k + 1])
-            targets = {
-                "rounded_mass": e / rounded[j],
-                "exact_mass": e / exact_masses[j],
-                "rounded_quotient": exact(e / rounded[j]),
-            }
-            for label, target in targets.items():
-                # Displayed exact knot may represent an inverse on either side.
-                local_lo, local_cp = lo, cmin
-                if k > 0 and t == x[k] and target < lo:
-                    local_lo, local_cp = h(x[k - 1]), min(heat[k - 1], heat[k])
-                if not local_lo <= target <= hi:
-                    raise ValueError(
-                        "inverse and displayed temperature in different segments"
-                    )
-                radius = abs(shown - target) / local_cp
+            for label, target in inverse_targets(e, exact_masses[j]).items():
+                radius = error_bound(t, target)
                 if radius > limits[label]:
                     raise ValueError(f"{label} error exceeds gate at {i}/{j}")
                 maxima[label] = max(maxima[label], (radius, i, j))

@@ -24,6 +24,7 @@ fi
 mkdir -p "$cache/runs"
 build=$(mktemp -d "$cache/runs/mathlib.XXXXXXXX")
 "$lean_bin/lean" -DwarningAsError=true -o "$build/MaterialEnthalpy.olean" formal/MaterialEnthalpy.lean
+"$lean_bin/lean" -DwarningAsError=true -o "$build/WindowBalance.olean" formal/WindowBalance.lean
 LEAN_PATH="$build" "$lean_bin/lean" -DwarningAsError=true -o "$build/MaterialTable.olean" formal/MaterialTable.lean
 "$lean_bin/lean" -DwarningAsError=true -R formal/bench_a -o "$build/ExpEnclosure.olean" formal/bench_a/ExpEnclosure.lean
 
@@ -45,6 +46,10 @@ cd -- "$mathlib"
     "${PYTHON_BIN:-python3}" -B "$formal/bench_b/audit_readout.py" \
         "$build/bench-b-rounding.json" --lean "$build/BenchBRoundingEvidence.lean"
     lean -DwarningAsError=true -R "$build" -o "$build/BenchBRoundingEvidence.olean" "$build/BenchBRoundingEvidence.lean"
+    lean -DwarningAsError=true -R "$formal/bench_c" -o "$build/BenchCCoupled.olean" "$formal/bench_c/BenchCCoupled.lean"
+    "${PYTHON_BIN:-python3}" -B "$formal/bench_c/audit_coupled_readout.py" \
+        "$build/bench-c-rounding.json" --lean "$build/BenchCRoundingEvidence.lean"
+    lean -DwarningAsError=true -R "$build" -o "$build/BenchCRoundingEvidence.olean" "$build/BenchCRoundingEvidence.lean"
     for module in RRRClip ColdSpline ColdPanels GlobalJacobian JacobianCells NoiseScale NoiseMoments \
         TargetGauges TargetBudget TargetDesign CoupledTargets NetRemovalMass NetRemovalNonlinear \
         CoupledContactGauge CoupledContactContrast ContactDuration ContactCalibration ContactTube \

@@ -4,7 +4,7 @@ namespace CVTL.BenchBResidual
 
 open Set MeasureTheory
 
-private noncomputable def pulse (l r p : ℝ) : ℝ → ℝ :=
+noncomputable def pulse (l r p : ℝ) : ℝ → ℝ :=
   (Ico l r).indicator (fun _ => p)
 
 /-- Right-continuous held heater. The zero level includes both 0 and 450 s. -/
@@ -17,7 +17,7 @@ noncomputable def heldEnergy (a b : ℝ) : ℝ :=
   9 * overlap a b 12 58 + overlap a b 58 165 +
   5 * overlap a b 165 245 + 4 * overlap a b 245 275
 
-private theorem pulseIntegral {a b : ℝ} (hab : a ≤ b) (l r p : ℝ) :
+theorem pulseIntegral {a b : ℝ} (hab : a ≤ b) (l r p : ℝ) :
     (∫ t in a..b, pulse l r p t) = p * overlap a b l r := by
   rw [intervalIntegral.integral_of_le hab, ← integral_Ico_eq_integral_Ioc]
   unfold pulse overlap

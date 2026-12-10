@@ -21,6 +21,7 @@ from check_rounding import (
     decoded,
     floats,
     real,
+    trace_held_energy,
 )
 
 MANIFEST_SHA = "3144fb11c9ce49bea2ca8fa9d63e72a41b40519c9e3ec3479b11a918a914e109"
@@ -66,23 +67,12 @@ def load_readout(path=READOUT):
     return json.loads(pinned(gzip.decompress(path.read_bytes()), READOUT_SHA))
 
 
-def heater_energy(a, b, trace):
-    # Each min and max selects a finite operand before the subtraction.
-    # Values in the dot are small integers, so its reassociation cannot round.
-    knots = (float("-inf"), *KNOTS[1:], float("inf"))
-    total = 0.0
-    for (left, right), power in zip(pairwise(knots), POWER, strict=True):
-        span = max(0.0, trace.record("sub", min(b, float(right)), max(a, float(left))))
-        product = trace.record("mul", span, float(power))
-        total = trace.record("add", total, product)
-    return total
-
-
 def replay_window(a, b, left, right, changes, window):
     length, heater, heater_ode, background, delta_h, contact, qc, residual = window
     trace = Trace()
     trace.record("sub", b, a, length)
-    if bits(heater_energy(a, b, trace)) != bits(heater):
+    # Values in this dot are small integers, so its reassociation cannot round.
+    if bits(trace_held_energy(a, b, KNOTS, POWER, trace)) != bits(heater):
         raise ValueError("held heater integral differs from window_balance")
     for stop, start, saved in zip(
         right, left, (*changes, heater_ode, background, contact), strict=True

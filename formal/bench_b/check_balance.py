@@ -59,6 +59,35 @@ def calorimetry(knots, capacities):
     return primitive
 
 
+def tabular_inverse_error(knots, capacities):
+    """Translate a local enthalpy residual into kelvins with the endpoint minimum."""
+    h = calorimetry(knots, capacities)
+    x = list(map(exact, knots))
+    cp = list(map(exact, capacities))
+
+    def bound(shown, target):
+        if not x[0] <= shown <= x[-1]:
+            raise ValueError("displayed temperature outside material domain")
+        k = min(bisect_right(x, shown) - 1, len(x) - 2)
+        if k > 0 and shown == x[k] and target < h(x[k]):
+            k -= 1
+        if not h(x[k]) <= target <= h(x[k + 1]):
+            raise ValueError("inverse and displayed temperature in different segments")
+        return abs(h(shown) - target) / min(cp[k], cp[k + 1])
+
+    return bound
+
+
+def inverse_targets(energy, exact_mass):
+    rounded = exact(exact_mass)
+    specific = energy / rounded
+    return {
+        "rounded_mass": specific,
+        "exact_mass": energy / exact_mass,
+        "rounded_quotient": exact(specific),
+    }
+
+
 def check(root, directory):
     manifest = json.loads(pinned(root / "formal/bench_b/inputs.json", MANIFEST_SHA))
     for name, digest in manifest["source_sha256"].items():

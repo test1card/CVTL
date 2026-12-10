@@ -7,6 +7,7 @@ import math
 import operator
 import struct
 from fractions import Fraction as F
+from itertools import pairwise
 from pathlib import Path
 
 from check import ceil_atto, decode_inputs
@@ -83,18 +84,14 @@ class Trace:
         return value
 
 
-def held_energy(a, b, trace):
-    # In the source the min/max select finite ends before subtraction, despite
-    # the infinite outer knots. Only the pulse's lane can contribute to the dot.
+def trace_held_energy(a, b, times, levels, trace):
+    # The source min/max select finite ends before subtraction, despite the
+    # infinite outer knots. Replay the eager CPU dot in left-associated order.
+    knots = (float("-inf"), *times[1:], float("inf"))
     total = 0.0
-    for left, right, power in (
-        (a, min(b, 11.0), 0.0),
-        (max(a, 11.0), min(b, 29.0), 2.0),
-        (max(a, 29.0), min(b, 48.0), 0.0),
-        (max(a, 48.0), b, 0.0),
-    ):
-        span = max(0.0, trace.record("sub", right, left))
-        total = trace.record("add", total, trace.record("mul", span, power))
+    for (left, right), power in zip(pairwise(knots), levels, strict=True):
+        span = max(0.0, trace.record("sub", min(b, float(right)), max(a, float(left))))
+        total = trace.record("add", total, trace.record("mul", span, float(power)))
     return total
 
 
@@ -111,7 +108,7 @@ def window(row, grid_row, states):
     left, right = states[int(a)], states[int(b)]
     trace = Trace()
     trace.record("sub", b, a, length)
-    supplied = held_energy(a, b, trace)
+    supplied = trace_held_energy(a, b, (0, 11, 29, 48), (0, 2, 0, 0), trace)
     if bits(supplied) != bits(heater):
         raise ValueError("held heater integral differs from the returned value")
     for stop, start, saved in zip(right, left, (delta, bg, contact), strict=True):
