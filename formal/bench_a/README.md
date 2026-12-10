@@ -72,7 +72,8 @@ export XDG_CACHE_HOME="$root/.local/formal/mathlib/cache"
     Mathlib/Tactic/FieldSimp.lean Mathlib/Tactic/Linarith.lean Mathlib/Tactic/Ring.lean \
     Mathlib/Analysis/SpecialFunctions/Log/Basic.lean \
     Mathlib/MeasureTheory/Measure/Typeclasses/Probability.lean \
-    Mathlib/Analysis/Calculus/MeanValue.lean
+    Mathlib/Analysis/Calculus/MeanValue.lean \
+    Mathlib/Analysis/Calculus/Deriv/Abs.lean Mathlib/Analysis/ODE/Gronwall.lean
 )
 bash formal/verify_mathlib.sh
 ```

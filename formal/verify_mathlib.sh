@@ -38,10 +38,11 @@ cd -- "$mathlib"
     for module in BenchAReal BenchAODE BenchAWindow; do
         lean -DwarningAsError=true -R "$formal/bench_a" -o "$build/$module.olean" "$formal/bench_a/$module.lean"
     done
-    for module in RRRClip ColdSpline ColdPanels GlobalJacobian JacobianCells NoiseScale NoiseMoments TargetGauges TargetBudget TargetDesign CoupledTargets; do
+    for module in RRRClip ColdSpline ColdPanels GlobalJacobian JacobianCells NoiseScale NoiseMoments TargetGauges TargetBudget TargetDesign CoupledTargets IntervalPower; do
         lean -DwarningAsError=true -R "$formal/identifiability" -o "$build/$module.olean" "$formal/identifiability/$module.lean"
     done
     lean -DwarningAsError=true -R "$formal/virtual_body" -o "$build/VirtualBodyStep.olean" "$formal/virtual_body/Step.lean"
+    lean -DwarningAsError=true -R "$formal/numerics" -o "$build/ThermalStability.olean" "$formal/numerics/ThermalStability.lean"
 ' _ "$build" "$root/formal"
 if [[ -n "$leancert" ]]; then
     "${PYTHON_BIN:-python3}" -B "$root/formal/bench_a/generate_archive_proof.py" \
