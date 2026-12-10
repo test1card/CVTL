@@ -217,6 +217,21 @@ fn register_plugin(
             "code",
             "0=t1_confirmed 1=shelf_t1_only 2=t1_unconfirmed",
         ),
+        (
+            "cvtl_cal_shelves_ordered",
+            "count",
+            "number of ordered ColdConfirm shelves",
+        ),
+        (
+            "cvtl_cal_shelves_completed",
+            "count",
+            "number of completed ColdConfirm shelves",
+        ),
+        (
+            "cvtl_cal_shelves_skipped",
+            "count",
+            "number of skipped ColdConfirm shelves",
+        ),
     ];
     let channels = descriptors
         .into_iter()
@@ -269,17 +284,27 @@ fn handle_core_command(
                 json!({ "cvtl_state": engine.state(), "reason": reason }),
             )
         }
-        ControlOp::Status { .. } => CommandReceipt::new(
-            cmd.rid.clone(),
-            CommandOutcome::Applied,
-            json!({
-                "cvtl_state": engine.state(),
-                "status_reason": engine.status_reason(),
-                "cal_t1_worst_mismatch_k": engine.cal_t1_worst_mismatch_k(),
-                "cal_t1_coverage_status": engine.cal_t1_coverage_status(),
-                "calibration_points": engine.calibration_points(),
-            }),
-        ),
+        ControlOp::Status { .. } => {
+            let eff = engine.effective_config_receipt().cloned();
+            let ordered_shelves_w = eff.as_ref().map(|c| c.cold_confirm_points_w.clone());
+            CommandReceipt::new(
+                cmd.rid.clone(),
+                CommandOutcome::Applied,
+                json!({
+                    "cvtl_state": engine.state(),
+                    "status_reason": engine.status_reason(),
+                    "arm_accepted": engine.arm_accepted(),
+                    "last_arm_error": engine.last_arm_error(),
+                    "effective_config": eff,
+                    "ordered_shelves_w": ordered_shelves_w,
+                    "completed_shelves": engine.calibration_points(),
+                    "skipped_shelves_w": engine.skipped_shelves_w(),
+                    "cal_t1_worst_mismatch_k": engine.cal_t1_worst_mismatch_k(),
+                    "cal_t1_coverage_status": engine.cal_t1_coverage_status(),
+                    "calibration_points": engine.calibration_points(),
+                }),
+            )
+        }
         _ => CommandReceipt::new(
             cmd.rid.clone(),
             CommandOutcome::Denied,
@@ -329,7 +354,7 @@ fn emit_telemetry(
     tel: &CvtlTelemetry,
 ) -> Result<(), IngressError> {
     let ts_utc_us = Utc::now().timestamp_micros();
-    let pairs: [(&str, &str, Option<f64>); 16] = [
+    let pairs: [(&str, &str, Option<f64>); 19] = [
         ("cvtl_state", "code", Some(tel.state.as_code())),
         ("cvtl_t_body_k", "K", tel.t_body_k),
         ("cvtl_q_bridge_w", "W", Some(tel.q_bridge_w)),
@@ -350,6 +375,13 @@ fn emit_telemetry(
             tel.cal_t1_worst_mismatch_k,
         ),
         ("cvtl_cal_t1_status", "code", tel.cal_t1_coverage_status),
+        ("cvtl_cal_shelves_ordered", "count", tel.cal_shelves_ordered),
+        (
+            "cvtl_cal_shelves_completed",
+            "count",
+            tel.cal_shelves_completed,
+        ),
+        ("cvtl_cal_shelves_skipped", "count", tel.cal_shelves_skipped),
     ];
 
     for (channel, unit, maybe_val) in pairs {
@@ -393,6 +425,9 @@ fn read_channel(
     match found {
         Some(m) if m.quality == Quality::Good => match m.value {
             Some(v) if v.is_finite() => {
+                if m.utc_us > now_us.saturating_add(5_000_000) {
+                    return (None, f64::INFINITY, None);
+                }
                 let age_s = ((now_us - m.utc_us).max(0) as f64) / 1_000_000.0;
                 (Some(v), age_s, Some(m.utc_us))
             }
@@ -666,6 +701,33 @@ impl ConfigSnapshotTracker {
     }
 }
 
+fn parse_run_config_from_json(run_val: Value) -> Result<CvtlRunConfig, String> {
+    let obj = run_val
+        .as_object()
+        .ok_or_else(|| "config.cvtl.run must be a JSON object".to_string())?;
+    let cmd = obj
+        .get("command")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "config.cvtl.run missing string 'command'".to_string())?;
+    if cmd == "arm" {
+        for required in [
+            "fixture_profile",
+            "r_branch_a_ohm",
+            "r_branch_b_ohm",
+            "p_max_w",
+            "fixture_masses",
+        ] {
+            if obj.get(required).is_none_or(Value::is_null) {
+                return Err(format!(
+                    "arm payload missing required passport field '{required}'"
+                ));
+            }
+        }
+    }
+    serde_json::from_value::<CvtlRunConfig>(run_val)
+        .map_err(|err| format!("invalid config.cvtl.run payload: {err}"))
+}
+
 fn fetch_cvtl_run_config(http: &CoreClient) -> Option<Option<Value>> {
     let (st, val) = http.get_json("/config").ok()?;
     if st != 200 {
@@ -768,13 +830,13 @@ fn main() -> ExitCode {
 
         // Poll operator config updates (`config.cvtl.run`) for one-button Arm / Stop
         if let Some(run_val) = cfg_tracker.poll_update(fetch_cvtl_run_config(&http)) {
-            match serde_json::from_value::<CvtlRunConfig>(run_val) {
+            match parse_run_config_from_json(run_val) {
                 Ok(new_cfg) => match new_cfg.command.as_str() {
                     "arm" => {
                         if is_heating_state(engine.state()) {
-                            eprintln!(
-                                "cvtl-virtual-load: rejecting re-arm while actively heating; stop first"
-                            );
+                            let msg = "cannot re-arm while actively heating; stop first";
+                            eprintln!("cvtl-virtual-load: rejecting re-arm: {msg}");
+                            engine.note_rejected_arm(msg);
                         } else {
                             // Flush any queued Stop on the previous target before replacing
                             // config so a changed `target_source` never drops its Stop.
@@ -830,9 +892,8 @@ fn main() -> ExitCode {
                     _ => {}
                 },
                 Err(err) => {
-                    let msg = format!("invalid config.cvtl.run payload: {err}");
-                    eprintln!("cvtl-virtual-load: {msg}");
-                    engine.note_rejected_arm(&msg);
+                    eprintln!("cvtl-virtual-load: {err}");
+                    engine.note_rejected_arm(&err);
                 }
             }
         }
@@ -1062,6 +1123,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cryodaq_cvtl_virtual_load::engine::FixtureResistanceProfile;
 
     fn mk_measurement(
         channel: &str,
@@ -1109,8 +1171,12 @@ mod tests {
 
     #[test]
     fn shutdown_policy_allows_clean_armed_stop_and_rearm_without_off_confirmation() {
-        let mut eng = CvtlEngine::new(CvtlRunConfig::default());
-        eng.arm(CvtlRunConfig::default(), Some(4.22)).unwrap();
+        let test_cfg = CvtlRunConfig {
+            fixture_profile: Some(FixtureResistanceProfile::Legacy44_22),
+            ..Default::default()
+        };
+        let mut eng = CvtlEngine::new(test_cfg.clone());
+        eng.arm(test_cfg.clone(), Some(4.22)).unwrap();
         assert_eq!(eng.state(), CvtlState::Armed);
 
         // Core Stop from Armed (e.g. driver-sim without Keithley telemetry) transitions cleanly to Idle
@@ -1132,7 +1198,7 @@ mod tests {
         assert!(!needs_exit_shutdown(CvtlState::Idle, &Some(stop)));
 
         // Re-arm immediately succeeds without waiting for OFF confirmation telemetry
-        eng.arm(CvtlRunConfig::default(), Some(4.22)).unwrap();
+        eng.arm(test_cfg, Some(4.22)).unwrap();
         assert_eq!(eng.state(), CvtlState::Armed);
 
         // Exit shutdown guard triggers for active heating states or pending heating stop
@@ -1335,6 +1401,7 @@ mod tests {
         // 2. Active Running state dispatches Stop on exit and retries transient HTTP errors.
         let mut active_eng = CvtlEngine::new(CvtlRunConfig::default());
         let arm_cfg = CvtlRunConfig {
+            fixture_profile: Some(FixtureResistanceProfile::Legacy44_22),
             grant_id: Some("g-active".into()),
             target_source: "keithley-1".into(),
             ..Default::default()
@@ -1394,5 +1461,94 @@ mod tests {
             parse_poll_interval_ms(&["--interval-ms".into(), "25000".into()]).unwrap(),
             10_000
         );
+    }
+
+    #[test]
+    fn r4_parse_run_config_rejects_bare_arm_and_missing_passport_fields() {
+        assert!(parse_run_config_from_json(json!({ "command": "arm" })).is_err());
+        assert!(parse_run_config_from_json(json!({
+            "command": "arm",
+            "fixture_profile": "new_50_25"
+        }))
+        .is_err());
+        assert!(parse_run_config_from_json(json!({
+            "command": "arm",
+            "fixture_profile": "new_50_25",
+            "r_branch_a_ohm": 50.0,
+            "r_branch_b_ohm": 25.0,
+            "p_max_w": 38.88,
+            "fixture_masses": {
+                "cu_hot_kg": 0.117859,
+                "cu_mid_kg": 0.704568,
+                "cu_tail_kg": 0.152085,
+                "ss304_fasteners_kg": 0.02
+            }
+        }))
+        .is_ok());
+        assert!(parse_run_config_from_json(json!({ "command": "stop" })).is_ok());
+    }
+
+    #[test]
+    fn r4_status_receipt_returns_effective_accepted_config_and_rejected_rearm_error() {
+        let mut eng = CvtlEngine::new(CvtlRunConfig::default());
+        let mut pending = None;
+
+        let arm_cfg = CvtlRunConfig {
+            command: "arm".into(),
+            arm_nonce: Some("nonce-r4".into()),
+            grant_id: Some("grant-r4".into()),
+            fixture_profile: Some(FixtureResistanceProfile::New50_25),
+            r_branch_a_ohm: 50.0,
+            r_branch_b_ohm: 25.0,
+            p_max_w: 38.88,
+            body_heat_w: 2.25,
+            cold_q_finish_w: 5.6,
+            cold_confirm_points_w: vec![5.2, 1.5, 0.0],
+            require_t1_confirmation: true,
+            ..Default::default()
+        };
+        eng.arm(arm_cfg, Some(20.0)).unwrap();
+
+        // Rejected re-arm (k_v=1.0 / 48 W) preserves Armed state and records error
+        let bad_rearm = CvtlRunConfig {
+            command: "arm".into(),
+            fixture_profile: Some(FixtureResistanceProfile::New50_25),
+            r_branch_a_ohm: 50.0,
+            r_branch_b_ohm: 25.0,
+            k_v: 1.0,
+            k_i: 1.0,
+            p_max_w: 48.0,
+            ..Default::default()
+        };
+        assert!(eng.arm(bad_rearm, Some(20.0)).is_err());
+
+        let status_cmd = CoreCommand {
+            rid: "rid-status".into(),
+            target: "cvtl-1".into(),
+            generation: 1,
+            op: ControlOp::Status {
+                related_rid: "rid-arm".into(),
+            },
+        };
+        let receipt = handle_core_command(&mut eng, &mut pending, &status_cmd);
+        assert_eq!(receipt.outcome, CommandOutcome::Applied);
+        let payload = &receipt.readback;
+        assert_eq!(payload["cvtl_state"], json!("armed"));
+        assert_eq!(payload["arm_accepted"], json!(true));
+        assert!(payload["last_arm_error"]
+            .as_str()
+            .is_some_and(|s| s.contains("0.9")));
+        let eff = &payload["effective_config"];
+        assert_eq!(eff["fixture_profile"], json!("new_50_25"));
+        assert_eq!(eff["r_branch_a_ohm"], json!(50.0));
+        assert_eq!(eff["r_branch_b_ohm"], json!(25.0));
+        assert_eq!(eff["p_max_w"], json!(38.88));
+        assert_eq!(eff["body_heat_w"], json!(2.25));
+        assert_eq!(eff["cold_q_finish_w"], json!(5.6));
+        assert_eq!(eff["cold_confirm_points_w"], json!([5.2, 1.5, 0.0]));
+        assert_eq!(eff["require_t1_confirmation"], json!(true));
+        assert_eq!(payload["ordered_shelves_w"], json!([5.2, 1.5, 0.0]));
+        assert_eq!(payload["completed_shelves"], json!([]));
+        assert_eq!(payload["skipped_shelves_w"], json!([]));
     }
 }

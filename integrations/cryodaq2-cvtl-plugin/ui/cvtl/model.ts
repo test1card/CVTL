@@ -31,10 +31,16 @@ export function maxEnvelopePowerW(profile: CvtlFixtureProfile): number {
 }
 
 export interface CvtlStateMeta {
-  code: number;
+  code: number | null;
   label: string;
   tone: 'muted' | 'caution' | 'ok' | 'fault';
 }
+
+export const CVTL_UNKNOWN_STATE: CvtlStateMeta = {
+  code: null,
+  label: 'НЕИЗВЕСТНО · Unknown',
+  tone: 'fault',
+};
 
 export const CVTL_STATE_META: readonly CvtlStateMeta[] = [
   { code: 0, label: 'НЕ ВЗВЕДЁН', tone: 'muted' },
@@ -121,6 +127,10 @@ export interface CvtlLiveSnapshot {
   calT1WorstMismatchK: number | null;
   calT1CoverageStatus: CvtlT1CoverageStatus;
   calT1MismatchWarning: boolean;
+  calShelvesOrdered: number | null;
+  calShelvesCompleted: number | null;
+  calShelvesSkipped: number | null;
+  orderedShelvesW: number[] | null;
   t2K: number | null;
   pMeasTotalW: number | null;
 }
@@ -149,29 +159,46 @@ function readNum(latest: Record<string, Measurement>, ...keys: string[]): number
 }
 
 export function stateMetaForCode(code: number | null): CvtlStateMeta {
-  if (code === null || !Number.isFinite(code)) return CVTL_STATE_META[0]!;
-  const idx = Math.max(0, Math.min(CVTL_STATE_META.length - 1, Math.round(code)));
+  if (code === null || !Number.isFinite(code)) return CVTL_UNKNOWN_STATE;
+  const idx = Math.round(code);
+  if (idx < 0 || idx >= CVTL_STATE_META.length) return CVTL_UNKNOWN_STATE;
   return CVTL_STATE_META[idx]!;
 }
 
-export function readCvtlSnapshot(latest: Record<string, Measurement>): CvtlLiveSnapshot {
+function readOrderedShelvesFromConfig(coreConfig: unknown): number[] | null {
+  if (!coreConfig || typeof coreConfig !== 'object') return null;
+  const cvtl = (coreConfig as Record<string, unknown>).cvtl;
+  if (!cvtl || typeof cvtl !== 'object') return null;
+  const run = (cvtl as Record<string, unknown>).run;
+  if (!run || typeof run !== 'object') return null;
+  const runObj = run as Record<string, unknown>;
+  if (runObj.command !== 'arm') return null;
+  const pts = runObj.cold_confirm_points_w;
+  if (!Array.isArray(pts)) return null;
+  return pts.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+}
+
+export function readCvtlSnapshot(
+  latest: Record<string, Measurement>,
+  coreConfig?: unknown,
+): CvtlLiveSnapshot {
   const stateCode = readNum(latest, 'cvtl_state', 'CVTL_1/cvtl_state');
   const pA = readNum(latest, 'smua_P', 'KEITHLEY_1/smua_P');
   const pB = readNum(latest, 'smub_P', 'KEITHLEY_1/smub_P');
-  const pMeasTotalW =
-    pA !== null && pB !== null ? pA + pB : pA !== null ? pA : pB !== null ? pB : null;
+  // Fail-closed: both branches must be present & good; never display one branch as A+B sum.
+  const pMeasTotalW = pA !== null && pB !== null ? pA + pB : null;
   const calDeltaMw = readNum(latest, 'cvtl_cal_delta_mw', 'CVTL_1/cvtl_cal_delta_mw');
   const calT1MismatchK = readNum(
     latest,
     'cvtl_cal_t1_mismatch_k',
     'CVTL_1/cvtl_cal_t1_mismatch_k',
   );
-  const calT1WorstRaw = readNum(
+  // Fail-closed: never substitute latest mismatch when worst mismatch is missing.
+  const calT1WorstMismatchK = readNum(
     latest,
     'cvtl_cal_t1_worst_mismatch_k',
     'CVTL_1/cvtl_cal_t1_worst_mismatch_k',
   );
-  const calT1WorstMismatchK = calT1WorstRaw ?? calT1MismatchK;
   const calT1StatusCode = readNum(latest, 'cvtl_cal_t1_status', 'CVTL_1/cvtl_cal_t1_status');
   const calT1CoverageStatus: CvtlT1CoverageStatus =
     calT1StatusCode !== null
@@ -183,6 +210,32 @@ export function readCvtlSnapshot(latest: Record<string, Measurement>): CvtlLiveS
       : calDeltaMw !== null && calT1MismatchK === null
         ? 'unconfirmed'
         : 'none';
+  const orderedShelvesW = readOrderedShelvesFromConfig(coreConfig);
+  const calShelvesOrderedRaw = readNum(
+    latest,
+    'cvtl_cal_shelves_ordered',
+    'CVTL_1/cvtl_cal_shelves_ordered',
+  );
+  const calShelvesOrdered =
+    calShelvesOrderedRaw !== null
+      ? Math.max(0, Math.round(calShelvesOrderedRaw))
+      : orderedShelvesW !== null
+        ? orderedShelvesW.length
+        : null;
+  const calShelvesCompletedRaw = readNum(
+    latest,
+    'cvtl_cal_shelves_completed',
+    'CVTL_1/cvtl_cal_shelves_completed',
+  );
+  const calShelvesCompleted =
+    calShelvesCompletedRaw !== null ? Math.max(0, Math.round(calShelvesCompletedRaw)) : null;
+  const calShelvesSkippedRaw = readNum(
+    latest,
+    'cvtl_cal_shelves_skipped',
+    'CVTL_1/cvtl_cal_shelves_skipped',
+  );
+  const calShelvesSkipped =
+    calShelvesSkippedRaw !== null ? Math.max(0, Math.round(calShelvesSkippedRaw)) : null;
 
   return {
     state: stateMetaForCode(stateCode),
@@ -203,6 +256,10 @@ export function readCvtlSnapshot(latest: Record<string, Measurement>): CvtlLiveS
     calT1CoverageStatus,
     calT1MismatchWarning:
       isT1MismatchWarning(calT1WorstMismatchK) || isT1MismatchWarning(calT1MismatchK),
+    calShelvesOrdered,
+    calShelvesCompleted,
+    calShelvesSkipped,
+    orderedShelvesW,
     t2K: readNum(latest, 'T2', 'LS218_1/T2', 'SIM_1/T2'),
     pMeasTotalW,
   };

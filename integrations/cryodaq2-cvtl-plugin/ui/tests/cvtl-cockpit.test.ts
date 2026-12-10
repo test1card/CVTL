@@ -6,7 +6,7 @@ import * as controlApi from '../src/api/control';
 import type { ControlResult, Measurement } from '../src/contract/types';
 import { ChannelRings } from '../src/state/ring';
 import * as store from '../src/state/store';
-import { setLatest } from '../src/state/store';
+import { setConfig, setLatest } from '../src/state/store';
 import { CvtlCockpitTile } from '../src/tiles/cvtl/CvtlCockpitTile';
 import {
   DEFAULT_CVTL_DRAFT,
@@ -40,6 +40,7 @@ describe('cvtl cockpit model', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     setLatest({});
+    setConfig({});
     document.body.innerHTML = '';
   });
 
@@ -459,6 +460,139 @@ describe('cvtl cockpit model', () => {
       });
       expect(host.querySelector('[data-testid="cvtl-t1-coverage-status"]')?.textContent).toContain(
         'T1 не подтверждён',
+      );
+    } finally {
+      dispose();
+    }
+  });
+
+  it('fails closed on missing cvtl_state, missing worst ΔT1, or partial A/B power, and displays ordered/completed/skipped shelves', () => {
+    // 1. Missing cvtl_state -> Unknown (NEVER Idle), missing smub_P or smua_P -> null P_total,
+    //    missing cvtl_cal_t1_worst_mismatch_k -> null (NEVER latest!)
+    const partialSnap = readCvtlSnapshot({
+      cvtl_cal_delta_mw: mkMeas('cvtl_cal_delta_mw', -12.0),
+      cvtl_cal_t1_mismatch_k: mkMeas('cvtl_cal_t1_mismatch_k', 1.0),
+      cvtl_cal_t1_status: mkMeas('cvtl_cal_t1_status', 0),
+      smua_P: mkMeas('smua_P', 4.0),
+    });
+    expect(partialSnap.state.code).toBeNull();
+    expect(partialSnap.state.label).toContain('Unknown');
+    expect(partialSnap.state.label).not.toContain('НЕ ВЗВЕДЁН');
+    expect(partialSnap.pMeasTotalW).toBeNull();
+    expect(partialSnap.calT1WorstMismatchK).toBeNull();
+    expect(partialSnap.calT1MismatchWarning).toBe(false);
+
+    const onlyBSnap = readCvtlSnapshot({
+      smub_P: mkMeas('smub_P', 2.0),
+    });
+    expect(onlyBSnap.pMeasTotalW).toBeNull();
+
+    // Out-of-range cvtl_state also fails closed to Unknown
+    const bogusStateSnap = readCvtlSnapshot({
+      cvtl_state: mkMeas('cvtl_state', 99),
+    });
+    expect(bogusStateSnap.state.code).toBeNull();
+    expect(bogusStateSnap.state.label).toContain('Unknown');
+
+    // 2. Render tile with missing telemetry + ordered/completed/skipped shelves
+    const host = document.createElement('div');
+    document.body.append(host);
+    const dispose = render(
+      () =>
+        createComponent(CvtlCockpitTile, {
+          instance: { k: 'cvtl', x: 0, y: 0, w: 12, h: 12 },
+          config: {},
+        }),
+      host,
+    );
+    try {
+      setLatest({
+        cvtl_cal_delta_mw: mkMeas('cvtl_cal_delta_mw', -12.0),
+        cvtl_cal_t1_mismatch_k: mkMeas('cvtl_cal_t1_mismatch_k', 1.0),
+        cvtl_cal_t1_status: mkMeas('cvtl_cal_t1_status', 0),
+        smua_P: mkMeas('smua_P', 4.0),
+      });
+      expect(host.querySelector('[data-testid="cvtl-state-pill"]')?.textContent).toContain(
+        'Unknown',
+      );
+      expect(
+        host.querySelector('[data-testid="cvtl-t1-worst-mismatch-value"]')?.textContent,
+      ).toContain('Unknown');
+
+      // Show ordered=3, completed=1, skipped=2 distinctly
+      setConfig({
+        cvtl: {
+          run: {
+            command: 'arm',
+            cold_confirm_points_w: [5.2, 1.5, 0],
+          },
+        },
+      } as never);
+      setLatest({
+        cvtl_state: mkMeas('cvtl_state', 4),
+        cvtl_cal_shelves_ordered: mkMeas('cvtl_cal_shelves_ordered', 3),
+        cvtl_cal_shelves_completed: mkMeas('cvtl_cal_shelves_completed', 1),
+        cvtl_cal_shelves_skipped: mkMeas('cvtl_cal_shelves_skipped', 2),
+      });
+      expect(host.querySelector('[data-testid="cvtl-shelves-ordered"]')?.textContent).toContain(
+        'Заказано полок: 3',
+      );
+      expect(host.querySelector('[data-testid="cvtl-shelves-ordered"]')?.textContent).toContain(
+        '5.2, 1.5, 0 Вт',
+      );
+      expect(host.querySelector('[data-testid="cvtl-shelves-completed"]')?.textContent).toContain(
+        'Пройдено: 1',
+      );
+      expect(host.querySelector('[data-testid="cvtl-shelves-skipped"]')?.textContent).toContain(
+        'Пропущено: 2',
+      );
+    } finally {
+      dispose();
+    }
+  });
+
+  it('distinguishes Configure save from plugin Arm confirmation in onArm()', async () => {
+    const mkResult = (outcome: ControlResult['outcome'], code: string): ControlResult => ({
+      schema_version: 1,
+      rid: `rid-${code}`,
+      outcome,
+      code,
+      generation: 1,
+      utc_us: 10_000_000,
+      evidence: {
+        audit_recorded: true,
+        dispatched: true,
+        readback_verified: outcome === 'applied',
+      },
+    });
+    vi.spyOn(store, 'refreshSnapshot').mockResolvedValue();
+    vi.spyOn(controlApi, 'send')
+      .mockResolvedValueOnce({
+        ...mkResult('applied', 'grant_issued'),
+        payload: { grant: { grant_id: 'g-ui-1' } },
+      })
+      .mockResolvedValueOnce(mkResult('applied', 'configured'));
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const dispose = render(
+      () =>
+        createComponent(CvtlCockpitTile, {
+          instance: { k: 'cvtl', x: 0, y: 0, w: 12, h: 12 },
+          config: {},
+        }),
+      host,
+    );
+    try {
+      setLatest({ cvtl_state: mkMeas('cvtl_state', 0) });
+      const armBtn = host.querySelector('[data-testid="cvtl-arm-btn"]') as HTMLButtonElement;
+      armBtn.click();
+      await vi.waitFor(() => {
+        expect(host.querySelector('.cvtl-outcome')?.textContent).toContain('configured');
+      });
+      // Configure returning 'applied' while cvtl_state is still 0 must NOT claim Arm confirmed!
+      expect(host.querySelector('.cvtl-outcome')?.textContent).toContain(
+        'Arm ещё не подтверждён плагином',
       );
     } finally {
       dispose();

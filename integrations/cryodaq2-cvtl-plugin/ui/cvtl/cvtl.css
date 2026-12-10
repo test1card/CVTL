@@ -165,6 +165,13 @@
   color: var(--status-fault);
 }
 
+.cvtl-shelves {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
 .cvtl-config {
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
