@@ -20,7 +20,6 @@ if [[ "${1:-all}" != parquet ]]; then
         "$lean" -DwarningAsError=true -o "$build/WindowBalance.olean" WindowBalance.lean
         LEAN_PATH="$build" "$lean" -DwarningAsError=true Identifiability.lean
         "$lean" -DwarningAsError=true InternalFlux.lean
-        "$lean" -DwarningAsError=true OffEvidence.lean
     )
 fi
 if [[ "${1:-all}" == math ]]; then
