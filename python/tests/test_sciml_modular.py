@@ -734,6 +734,17 @@ def test_posterior_sbc_computes_physical_theta_ranks_not_whitened_z(monkeypatch)
     assert vo["ranks_z"] == sbc["ranks_z"]
     assert vo["param_cov90_by_name"] == sbc["param_cov90_by_name"]
     assert vo["z_cov90_by_index"] == sbc["z_cov90_by_index"]
+    assert sbc["khat_threshold"] == pytest.approx(sciml_diag.vehtari_khat_threshold(2))
+    assert all("khat_threshold" in row for row in sbc["replicate_status"])
+    assert sbc["cdf_diagnostic_meta"]["estimator"] == "importance_weighted_empirical_cdf"
+    assert sbc["cdf_diagnostic_meta"]["conditional_on_valid_is"] is False
+    assert sbc["cdf_diagnostic_meta"]["talts_exact_finite_sample_ranks"] is False
+    assert sbc["weighted_ecdf_log_prior"] == pytest.approx([1.0, 1.0])
+    assert sbc["log_prior_weighted_ecdf_cov90"] == pytest.approx(0.0)
+    assert vo["conditional_on_valid_is"] is True
+    assert vo["cdf_diagnostic_meta"]["conditional_on_valid_is"] is True
+    assert vo["weighted_ecdf_log_prior"] == pytest.approx([1.0, 1.0])
+    assert vo["log_prior_weighted_ecdf_cov90"] == pytest.approx(0.0)
 
 
 def test_sciml_default_is_draws_budget_is_2048(monkeypatch):
@@ -753,9 +764,895 @@ def test_sciml_default_is_draws_budget_is_2048(monkeypatch):
 
     def _fake_run(*args, **kwargs):
         captured["is_draws"] = kwargs["is_draws"]
+        captured["auto_escalate_nuts"] = kwargs["auto_escalate_nuts"]
+        captured["unshielded_ambient_k"] = kwargs["unshielded_ambient_k"]
         return {"suitability": {"overall_status": "accepted"}, "windows": []}
 
     monkeypatch.setattr(sciml_cli, "run_sciml_offline", _fake_run)
     rc = sciml_cli.main(["j.json", "p.json", "--config", "c.yaml", "--output", "out"])
     assert rc == 0
     assert captured["is_draws"] == 2048
+    assert captured["auto_escalate_nuts"] is False
+    assert captured["unshielded_ambient_k"] is None
+
+
+def _make_c1_fixture_files(
+    tmp_path: Path,
+    *,
+    assembly_id: str,
+    screens: list[str],
+    t1_val: float = 45.0,
+) -> tuple[dict, dict, Path, Path, Path]:
+    root = Path(__file__).resolve().parents[2]
+    passport = load_passport(root / "docs/bench/c1-fixture-passport.template.json")
+    masses = {
+        "cu_hot_zone": 0.118,
+        "cu_mid_zone": 0.705,
+        "cu_tail_zone": 0.152,
+        "ss_fasteners": 0.045,
+        "heaters_body": 0.025,
+    }
+    for part in passport["parts"]:
+        part["mass_kg"] = masses[part["id"]]
+    passport["assembly_id"] = assembly_id
+    passport["status"] = "owner_accepted"
+    passport["branches"] = [
+        {
+            "id": "A",
+            "voltage_channel": "U_A",
+            "current_channel": "I_A",
+            "current_sign": 1,
+            "physical_boundary": "heater_sense",
+        }
+    ]
+    passport["temperatures"]["screens"] = list(screens)
+    passport["start_s"], passport["end_s"] = 0.0, 120.0
+
+    ts = np.arange(0.0, 121.0, 20.0)
+    ch_names = ["T1", "T2", "Tf_hot", "Tf_mid", "Tf_tail", *screens]
+    channels = {
+        ch: {"unit": "K", "location": ch, "reconstruction": "linear", "aperture_model": "point", "max_gap_s": 40.0}
+        for ch in ch_names
+    }
+    channels["U_A"] = {"unit": "V", "location": "heater_sense", "reconstruction": "previous", "aperture_model": "point", "max_gap_s": 40.0}
+    channels["I_A"] = {"unit": "A", "location": "heater_sense", "reconstruction": "previous", "aperture_model": "point", "max_gap_s": 40.0}
+    base_vals = [
+        ("T1", t1_val),
+        ("T2", 4.5),
+        ("Tf_hot", 5.5),
+        ("Tf_mid", 5.2),
+        ("Tf_tail", 5.1),
+        ("U_A", 2.0),
+        ("I_A", 0.5),
+        *[(s, 32.0) for s in screens],
+    ]
+    records = [
+        {
+            "channel": ch,
+            "t_s": float(t),
+            "value": float(val),
+            "quality": "good",
+            "aperture_start_s": float(t),
+            "aperture_end_s": float(t),
+            "available_at_s": float(t),
+        }
+        for t in ts
+        for ch, val in base_vals
+    ]
+    journal = {
+        "schema_version": 1,
+        "run_id": f"run-{assembly_id}",
+        "assembly_id": assembly_id,
+        "origin": {"kind": "external"},
+        "snapshot": {"assembly": "C1", "scheme": "s", "calibration": {"aperture": "point"}, "software": "v1", "clock": "s"},
+        "channels": channels,
+        "records": records,
+        "commands": [],
+    }
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    j_path = tmp_path / "journal.json"
+    p_path = tmp_path / "passport.json"
+    j_bytes = json.dumps(journal).encode("utf-8")
+    p_bytes = json.dumps(passport).encode("utf-8")
+    j_path.write_bytes(j_bytes)
+    p_path.write_bytes(p_bytes)
+    cfg = {
+        "schema_version": 1,
+        "target_quantity": "q_c",
+        "model": {
+            "node_count": 4,
+            "boundary_mode": "stage2_boundary",
+            "parameters": {"white_sd_k": 0.015, "corr_sd_k": 0.020, "tau_s": 25.0},
+            "spline_nodes": [4.0, 15.0, 60.0, 300.0],
+        },
+        "noise_model": "ar1",
+        "windows": {"lengths_s": [60.0], "step_s": 60.0},
+        "seed": 11,
+        "holdout_policy": {"exclude_holdout_sections": True, "exclude_c2": True},
+        "journal_ref": {"path": "journal.json", "sha256": hashlib.sha256(j_bytes).hexdigest()},
+        "passport_ref": {"path": "passport.json", "sha256": hashlib.sha256(p_bytes).hexdigest()},
+    }
+    c_path = tmp_path / "inference-config.yaml"
+    c_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    return journal, passport, j_path, p_path, c_path
+
+
+def test_unshielded_ambient_300k_screen_and_legacy_t1_fallback(tmp_path: Path):
+    import jax.numpy as jnp
+
+    from cvtl_v2.sciml.adapter import from_journal_and_passport
+
+    # 1. Explicit unshielded ambient 300 K resolves T_screen = 300.0 K (NOT T1 = 45 K)
+    journal, passport, j_path, p_path, c_path = _make_c1_fixture_files(
+        tmp_path / "unshielded", assembly_id="C1_UNSHIELDED", screens=[], t1_val=45.0
+    )
+    m_300, _, _, meta_300 = from_journal_and_passport(
+        journal,
+        passport,
+        grid_step_s=20.0,
+        window_lengths_s=(60.0,),
+        window_step_s=60.0,
+        unshielded_ambient_k=300.0,
+    )
+    assert np.allclose(m_300.forcing[:, 1], 300.0)
+    assert meta_300["screen_fallback_to_t1"] is False
+    assert meta_300["screen_mode"] == "unshielded_ambient"
+    assert meta_300["unshielded_ambient_k"] == pytest.approx(300.0)
+    run_300 = m_300.forward(jnp.zeros(m_300.dimension))
+    assert bool(run_300.ok)
+    h_300 = np.asarray(run_300.states_j, dtype=float)
+    dh_300 = h_300 - h_300[0]
+    closure_res_w = np.max(np.abs(dh_300[:, :4].sum(axis=1) - dh_300[:, 4] - dh_300[:, 5] + dh_300[:, 6])) / 120.0
+    assert closure_res_w < 1e-6
+
+    # 2. Legacy no-screens fallback without unshielded_ambient_k still uses T1 and flags fallback
+    m_leg, _, _, meta_leg = from_journal_and_passport(
+        journal,
+        passport,
+        grid_step_s=20.0,
+        window_lengths_s=(60.0,),
+        window_step_s=60.0,
+    )
+    assert np.allclose(m_leg.forcing[:, 1], 45.0)
+    assert meta_leg["screen_fallback_to_t1"] is True
+    assert meta_leg["screen_mode"] == "t1_fallback"
+    assert meta_leg["unshielded_ambient_k"] is None
+    run_leg = m_leg.forward(jnp.zeros(m_leg.dimension))
+    assert bool(run_leg.ok)
+    # 300 K ambient boundary adds substantial radiative background energy compared to 45 K T1 fallback
+    bg_energy_300 = float(run_300.states_j[-1, 5])
+    bg_energy_45 = float(run_leg.states_j[-1, 5])
+    assert bg_energy_300 - bg_energy_45 > 80.0
+
+    # 3. Reject conflicting unshielded_ambient_k with declared screens or out-of-range values
+    for bad_ambient in (1.5, 400.0, float("nan")):
+        with pytest.raises(ContractError, match="unshielded_ambient_k"):
+            from_journal_and_passport(journal, passport, unshielded_ambient_k=bad_ambient)
+
+    j_sh, p_sh, _, _, _ = _make_c1_fixture_files(
+        tmp_path / "shielded", assembly_id="C1_SHIELDED", screens=["T_screen_1"], t1_val=45.0
+    )
+    with pytest.raises(ContractError, match="unshielded_ambient_k cannot be set"):
+        from_journal_and_passport(j_sh, p_sh, unshielded_ambient_k=300.0)
+
+    # 4. Offline CLI propagates unshielded_ambient_k into metadata and fails closed on smoke budget
+    rep = run_sciml_offline(
+        j_path,
+        p_path,
+        c_path,
+        output_dir=tmp_path / "out_unshielded",
+        grid_step_s=30.0,
+        starts=1,
+        lbfgs_maxiter=10,
+        newton_steps=0,
+        compute_exact_hessian=False,
+        is_draws=16,
+        unshielded_ambient_k=300.0,
+    )
+    assert rep["adapter_meta"]["screen_mode"] == "unshielded_ambient"
+    assert rep["adapter_meta"]["unshielded_ambient_k"] == pytest.approx(300.0)
+    assert rep["adapter_meta"]["screen_fallback_to_t1"] is False
+    assert rep["adapter_meta"]["eta_min"] == pytest.approx(0.95)
+    assert rep["effective_run_options"]["unshielded_ambient_k"] == pytest.approx(300.0)
+    assert rep["package_versions"]["jax"] is not None
+    # Intentionally tiny smoke-test budget (1 start, 10 L-BFGS steps, 16 IS draws) must fail closed
+    assert rep["suitability"]["overall_status"] == "rejected"
+    assert rep["suitability"]["computational_ok"] is False
+    assert "screen_temperature_fallback_to_t1" not in rep["suitability"]["metrological_reasons"]
+
+
+def test_physical_beta_prior_and_eta_min_defaults(tmp_path: Path):
+    from cvtl_v2.sciml import prior_predictive_check
+    from cvtl_v2.sciml.adapter import from_journal_and_passport
+
+    journal, passport, _, _, _ = _make_c1_fixture_files(
+        tmp_path / "priors", assembly_id="C1_PRIORS", screens=[], t1_val=45.0
+    )
+    model, _, _, meta = from_journal_and_passport(
+        journal,
+        passport,
+        grid_step_s=20.0,
+        window_lengths_s=(60.0,),
+        window_step_s=60.0,
+        unshielded_ambient_k=300.0,
+    )
+    assert model.eta_min == pytest.approx(0.95)
+    assert meta["eta_min"] == pytest.approx(0.95)
+    assert meta["beta_prior_kind"] == "weakly_informative_engineering_gp_log_conductance"
+    assert meta["beta_prior_sd"] == pytest.approx(1.05)
+    assert meta["beta_prior_monotonic_per_draw"] is False
+    assert "does not establish a single universal" in meta["beta_prior_note"]
+
+    k = len(model.knots_k)
+    gc_knots = np.exp(model.theta0[k : 2 * k])
+    assert float(gc_knots[0]) == pytest.approx(0.25, rel=1e-3)
+    assert float(gc_knots[-1] / gc_knots[0]) >= 80.0
+    assert np.all(np.diff(gc_knots) > 0.0)
+
+    ppc = prior_predictive_check(model, draws=16, seed=0)
+    assert ppc["valid_fraction"] >= 0.75
+
+
+def test_vehtari_khat_threshold_and_is_validity_uses_finite_sample_limit(monkeypatch):
+    import math
+
+    import jax.numpy as jnp
+
+    from cvtl_v2.sciml import diagnostics as sciml_diag
+    from cvtl_v2.sciml import inference as sciml_inf
+
+    assert sciml_diag.vehtari_khat_threshold is sciml_inf.vehtari_khat_threshold
+    assert sciml_diag.vehtari_khat_threshold(10) == pytest.approx(0.0)
+    assert sciml_diag.vehtari_khat_threshold(512) == pytest.approx(1.0 - 1.0 / math.log10(512.0), abs=1e-6)
+    assert sciml_diag.vehtari_khat_threshold(2048) == pytest.approx(1.0 - 1.0 / math.log10(2048.0), abs=1e-6)
+    assert sciml_diag.vehtari_khat_threshold(10_000) == pytest.approx(0.7)
+
+    class _DummyModel:
+        dimension = 2
+
+        def log_posterior(self, z, obs, mask, prior_power=1.0):
+            return -0.5 * jnp.sum(z**2)
+
+    fit = sciml_inf.MapLaplaceV2(
+        position=np.zeros(2),
+        covariance=np.eye(2),
+        cholesky=np.eye(2),
+        log_prob=0.0,
+        gradient_norm=0.0,
+        newton_decrement=0.0,
+        converged=True,
+        cond_hessian=1.0,
+        min_hessian_eig=1.0,
+        jitter_used=0.0,
+        hessian_source="test",
+        starts_summary=[],
+        n_distinct_modes=1,
+    )
+    monkeypatch.setattr(
+        sciml_inf,
+        "_psis_khat",
+        lambda lw: (np.full(len(lw), 1.0 / len(lw), dtype=float), 0.66),
+    )
+
+    res_512 = sciml_inf.laplace_student_t_is(
+        _DummyModel(), fit, np.zeros((2, 1)), np.ones((2, 1), dtype=bool), draws=512, seed=0
+    )
+    assert res_512["khat_threshold"] == pytest.approx(sciml_inf.vehtari_khat_threshold(512))
+    assert res_512["is_valid"] is False
+    assert any("pareto_k_exceeds_" in r for r in res_512["invalid_reasons"])
+
+    res_2048 = sciml_inf.laplace_student_t_is(
+        _DummyModel(), fit, np.zeros((2, 1)), np.ones((2, 1), dtype=bool), draws=2048, seed=0
+    )
+    assert res_2048["khat_threshold"] == pytest.approx(sciml_inf.vehtari_khat_threshold(2048))
+    assert res_2048["is_valid"] is True
+
+
+def test_sciml_auto_escalate_nuts_opt_in_and_strict_default(tmp_path: Path, monkeypatch):
+    from cvtl_v2.sciml import cli as sciml_cli
+
+    _, _, j_path, p_path, c_path = _make_c1_fixture_files(
+        tmp_path / "escalate", assembly_id="C1_ESC", screens=["T_screen_1"], t1_val=45.0
+    )
+    fake_map = SimpleNamespace(
+        position=np.zeros(22),
+        cholesky=np.eye(22),
+        converged=True,
+        log_prob=-10.0,
+        gradient_norm=1e-6,
+        newton_decrement=1e-7,
+        min_hessian_eig=2.0,
+        n_distinct_modes=1,
+    )
+    is_state = {"is_valid": True, "ess": 350.0, "reasons": []}
+    nuts_calls = {"count": 0}
+
+    def _fake_is(*args, **kwargs):
+        return {
+            "samples": np.zeros((8, 22)),
+            "weights": np.full(8, 0.125),
+            "pareto_k": 0.42,
+            "khat_threshold": 0.698,
+            "vehtari_khat_limit": 0.698,
+            "ess": is_state["ess"],
+            "is_valid": is_state["is_valid"],
+            "invalid_reasons": list(is_state["reasons"]),
+        }
+
+    def _fake_nuts(*args, **kwargs):
+        nuts_calls["count"] += 1
+        return {
+            "samples_flat": np.zeros((16, 22)),
+            "max_rhat": 1.003,
+            "min_ess_bulk": 520.0,
+            "min_ess_tail": 480.0,
+            "divergences": 0,
+            "min_ebfmi": 0.85,
+            "treedepth_saturated_frac": 0.0,
+            "diagnostic_invalid_coords": [],
+        }
+
+    monkeypatch.setattr(sciml_cli, "fit_map_laplace_v2", lambda *a, **kw: fake_map)
+    monkeypatch.setattr(sciml_cli, "laplace_student_t_is", _fake_is)
+    monkeypatch.setattr(sciml_cli, "sample_preconditioned_nuts", _fake_nuts)
+    monkeypatch.setattr(
+        sciml_cli,
+        "evaluate_targets_batch",
+        lambda m, zs: np.ones((len(zs), len(m.windows_s), 2), dtype=float),
+    )
+    monkeypatch.setattr(
+        sciml_cli,
+        "residual_and_ppc_diagnostics",
+        lambda *a, **kw: {
+            "raw_rmse_K": 0.01,
+            "ppc_rmse_p_value": 0.50,
+            "max_abs_acf_lag1": 0.10,
+            "whitened_innov_sd": 1.0,
+            "eta_posterior": {"q05": 0.8, "median": 1.0, "q95": 1.2},
+        },
+    )
+
+    # 1. Default auto_escalate_nuts=False: low ESS / invalid IS does NOT escalate
+    is_state.update(is_valid=False, ess=90.0, reasons=["ess_below_200.0(90.0)"])
+    rep_default = run_sciml_offline(
+        j_path, p_path, c_path, output_dir=tmp_path / "out_default", grid_step_s=30.0, is_draws=2048
+    )
+    assert nuts_calls["count"] == 0
+    assert rep_default["sampler"] == "laplace_student_t_is"
+    assert rep_default["escalated_to_nuts"] is False
+    assert rep_default["suitability"]["overall_status"] == "rejected"
+    assert rep_default["effective_run_options"]["nuts_settings"] is None
+    assert rep_default["effective_run_options"]["requested_nuts_settings"] is None
+
+    # 2. Opt-in auto_escalate_nuts=True escalates when is_valid=True but ESS < 400
+    is_state.update(is_valid=True, ess=350.0, reasons=[])
+    rep_esc_ess = run_sciml_offline(
+        j_path,
+        p_path,
+        c_path,
+        output_dir=tmp_path / "out_esc_ess",
+        grid_step_s=30.0,
+        is_draws=2048,
+        auto_escalate_nuts=True,
+    )
+    assert nuts_calls["count"] == 1
+    assert rep_esc_ess["sampler"] == "preconditioned_nuts"
+    assert rep_esc_ess["escalated_to_nuts"] is True
+    assert any("ess_below_400" in r for r in rep_esc_ess["escalation_reasons"])
+    assert rep_esc_ess["nuts_summary"] is not None
+    assert rep_esc_ess["is_summary"]["khat_threshold"] == pytest.approx(0.698)
+    assert rep_esc_ess["suitability"]["overall_status"] == "suitable"
+    nuts_cfg = rep_esc_ess["effective_run_options"]["nuts_settings"]
+    assert nuts_cfg == {
+        "chains": 4,
+        "warmup": 200,
+        "samples": 200,
+        "max_depth": 8,
+        "target_accept": 0.85,
+        "prior_power": 1.0,
+        "init_scale": 1.2,
+        "seed": 213,
+        "init_rng_seed": 230,
+        "mass_matrix": "diagonal_laplace_preconditioned",
+        "initial_step_size": 0.6,
+        "adaptation": "blackjax.window_adaptation",
+    }
+    assert rep_esc_ess["nuts_summary"]["effective_settings"] == nuts_cfg
+    assert set(rep_esc_ess["package_versions"]) >= {
+        "python",
+        "platform",
+        "cvtl_v2",
+        "jax",
+        "jaxlib",
+        "diffrax",
+        "equinox",
+        "numpy",
+        "scipy",
+        "blackjax",
+    }
+    assert rep_esc_ess["nuts_summary"]["package_versions"]["jax"] == rep_esc_ess["package_versions"]["jax"]
+
+    # 3. Opt-in auto_escalate_nuts=True does NOT escalate when is_valid=True and ESS >= 400
+    is_state.update(is_valid=True, ess=450.0, reasons=[])
+    rep_no_esc = run_sciml_offline(
+        j_path,
+        p_path,
+        c_path,
+        output_dir=tmp_path / "out_no_esc",
+        grid_step_s=30.0,
+        is_draws=2048,
+        auto_escalate_nuts=True,
+    )
+    assert nuts_calls["count"] == 1
+    assert rep_no_esc["sampler"] == "laplace_student_t_is"
+    assert rep_no_esc["escalated_to_nuts"] is False
+    assert rep_no_esc["effective_run_options"]["nuts_settings"] is None
+    assert rep_no_esc["effective_run_options"]["requested_nuts_settings"] is not None
+    assert rep_no_esc["effective_run_options"]["auto_escalate_ess_threshold"] == pytest.approx(400.0)
+
+    # 4. CLI main() forwards --auto-escalate-nuts
+    is_state.update(is_valid=False, ess=120.0, reasons=["pareto_k_exceeds_0.698(0.750)"])
+    rc = sciml_cli.main(
+        [
+            str(j_path),
+            str(p_path),
+            "--config",
+            str(c_path),
+            "--output",
+            str(tmp_path / "out_cli_esc"),
+            "--auto-escalate-nuts",
+        ]
+    )
+    assert rc == 0
+    assert nuts_calls["count"] == 2
+
+
+def test_posterior_sbc_survives_zero_weight_collapse_one_weight_and_map_failure(monkeypatch):
+    import math
+    import warnings
+
+    import jax.numpy as jnp
+
+    from cvtl_v2.sciml import diagnostics as sciml_diag
+
+    class _AtomModel:
+        dimension = 1
+        parameter_names = ("theta_0",)
+
+        def theta(self, z):
+            return z
+
+        def log_likelihood(self, z, obs, mask):
+            return -0.5 * jnp.sum(z**2)
+
+        def log_prior(self, z, prior_power=1.0):
+            return -0.5 * prior_power * jnp.sum(z**2)
+
+        def targets(self, z):
+            return jnp.array([[0.0, z[0]]], dtype=jnp.float64)
+
+    model = _AtomModel()
+    mask = np.ones((2, 1), dtype=bool)
+    z_pool = np.array([[1.0]], dtype=float)
+
+    monkeypatch.setattr(sciml_diag, "_simulate_ar1_obs", lambda m, z, mk, rng: np.zeros((2, 1), dtype=float))
+    monkeypatch.setattr(
+        sciml_diag,
+        "evaluate_targets_batch",
+        lambda m, zs: np.stack((np.zeros((len(zs), 1)), np.asarray(zs)[:, :1]), axis=-1),
+    )
+
+    # 1. Exact sequence from R4 02 §2: success -> all-zero weights (ESS=0) -> success
+    monkeypatch.setattr(sciml_diag, "fit_map_laplace_v2", lambda *a, **kw: SimpleNamespace(converged=True))
+    seq_draws = [
+        {
+            "samples": np.array([[-2.0], [1.0], [1.0], [2.0]], dtype=float),
+            "weights": np.array([0.25, 0.25, 0.25, 0.25], dtype=float),
+            "pareto_k": 0.1,
+            "ess": 4.0,
+            "is_valid": True,
+            "invalid_reasons": [],
+        },
+        {
+            "samples": np.zeros((4, 1), dtype=float),
+            "weights": np.zeros(4, dtype=float),
+            "pareto_k": float("inf"),
+            "ess": 0.0,
+            "is_valid": False,
+            "invalid_reasons": ["ess_below_1.0(0.0)"],
+        },
+        {
+            "samples": np.array([[0.0], [1.0], [1.0], [3.0]], dtype=float),
+            "weights": np.array([0.25, 0.25, 0.25, 0.25], dtype=float),
+            "pareto_k": 0.2,
+            "ess": 4.0,
+            "is_valid": True,
+            "invalid_reasons": [],
+        },
+    ]
+    idx = {"k": 0}
+
+    def _seq_is(*args, **kwargs):
+        out = seq_draws[idx["k"]]
+        idx["k"] += 1
+        return out
+
+    monkeypatch.setattr(sciml_diag, "laplace_student_t_is", _seq_is)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sbc = sciml_diag.posterior_sbc(
+            model,
+            z_pool,
+            mask,
+            observations_obs=None,
+            n_reps=3,
+            is_draws=4,
+            seed=7,
+        )
+    assert any(
+        "joint posterior p(z | y_obs, y*)" in str(w.message)
+        and "do not guarantee exact discrete Talts rank uniformity" in str(w.message)
+        for w in caught
+    )
+    assert sbc["n_reps"] == 3
+    assert sbc["n_requested_reps"] == 3
+    assert sbc["n_attempted_reps"] == 3
+    assert sbc["n_computable_reps"] == 2
+    assert sbc["valid_is_reps"] == 2
+    assert sbc["denominators"] == {
+        "requested": 3,
+        "attempted": 3,
+        "map_converged": 3,
+        "computable": 2,
+        "valid": 2,
+        "comb_total": 2,
+        "param_total": 2,
+        "z_total": 2,
+        "loglik_total": 2,
+        "log_prior_total": 2,
+    }
+    assert sbc["replicate_status"][1]["computable"] is False
+    assert sbc["replicate_status"][1]["status"] == "collapsed_zero_weights"
+    assert sbc["replicate_status"][1]["failure_reason"] == "collapsed_zero_weights"
+    # Denominator is strictly computable=2 (never 3 with collapsed rep counted as a miss!)
+    assert sbc["comb_hits"] == 2
+    assert sbc["comb_total"] == 2
+    assert sbc["comb_cov90"] == pytest.approx(1.0)
+    assert sbc["param_cov90_mean"] == pytest.approx(1.0)
+    assert sbc["valid_only"]["n_valid_reps"] == 2
+    assert sbc["valid_only"]["n_computable_reps"] == 2
+    assert sbc["valid_only"]["valid_fraction"] == pytest.approx(2.0 / 3.0)
+    assert sbc["valid_only"]["cdf_diagnostic_meta"]["conditional_on_valid_is"] is True
+    assert sbc["cdf_diagnostic_meta"]["conditional_on_valid_is"] is False
+
+    # 2. Mixed failure sequence: MAP exception -> 1 finite weight (khat=NaN, ESS=1) -> all-zero weights (ESS=0)
+    map_idx = {"k": 0}
+
+    def _mixed_map(*args, **kwargs):
+        cur = map_idx["k"]
+        map_idx["k"] += 1
+        if cur == 0:
+            raise ValueError("all MAP starts were infeasible")
+        return SimpleNamespace(converged=True)
+
+    is_idx = {"k": 0}
+    mixed_is_draws = [
+        {
+            "samples": np.array([[1.0], [2.0], [3.0], [4.0]], dtype=float),
+            "weights": np.array([1.0, 0.0, 0.0, 0.0], dtype=float),
+            "pareto_k": float("nan"),
+            "ess": 1.0,
+            "is_valid": False,
+            "invalid_reasons": ["pareto_k_exceeds_0.7(nan)", "ess_below_1.0(1.0)"],
+        },
+        {
+            "samples": np.zeros((4, 1), dtype=float),
+            "weights": np.zeros(4, dtype=float),
+            "pareto_k": float("inf"),
+            "ess": 0.0,
+            "is_valid": False,
+            "invalid_reasons": ["ess_below_1.0(0.0)"],
+        },
+    ]
+
+    def _mixed_is(*args, **kwargs):
+        out = mixed_is_draws[is_idx["k"]]
+        is_idx["k"] += 1
+        return out
+
+    monkeypatch.setattr(sciml_diag, "fit_map_laplace_v2", _mixed_map)
+    monkeypatch.setattr(sciml_diag, "laplace_student_t_is", _mixed_is)
+
+    sbc_mixed = sciml_diag.posterior_sbc(
+        model,
+        z_pool,
+        mask,
+        observations_obs=np.zeros((2, 1), dtype=float),
+        n_reps=3,
+        is_draws=4,
+        seed=9,
+    )
+    assert sbc_mixed["denominators"] == {
+        "requested": 3,
+        "attempted": 3,
+        "map_converged": 2,
+        "computable": 1,
+        "valid": 0,
+        "comb_total": 1,
+        "param_total": 1,
+        "z_total": 1,
+        "loglik_total": 1,
+        "log_prior_total": 1,
+    }
+    assert sbc_mixed["replicate_status"][0]["status"] == "map_failed"
+    assert "map_exception:ValueError" in sbc_mixed["replicate_status"][0]["failure_reason"]
+    assert sbc_mixed["replicate_status"][1]["status"] == "invalid_is"
+    assert sbc_mixed["replicate_status"][1]["computable"] is True
+    assert sbc_mixed["replicate_status"][2]["status"] == "collapsed_zero_weights"
+    assert sbc_mixed["comb_hits"] == 1
+    assert sbc_mixed["comb_total"] == 1
+    # Valid-only has 0 valid reps: coverage MUST remain NaN (never 0 or miss)
+    assert sbc_mixed["valid_only"]["comb_total"] == 0
+    assert math.isnan(sbc_mixed["valid_only"]["comb_cov90"])
+    assert math.isnan(sbc_mixed["valid_only"]["param_cov90_mean"])
+
+    # 3. Exact tie atom ([1, 1, 1, 1]): strict lower ECDF is 0.0 while seeded randomized PIT is in (0, 1)
+    monkeypatch.setattr(sciml_diag, "fit_map_laplace_v2", lambda *a, **kw: SimpleNamespace(converged=True))
+    monkeypatch.setattr(
+        sciml_diag,
+        "laplace_student_t_is",
+        lambda *a, **kw: {
+            "samples": np.ones((4, 1), dtype=float),
+            "weights": np.full(4, 0.25, dtype=float),
+            "pareto_k": 0.0,
+            "ess": 4.0,
+            "is_valid": True,
+            "invalid_reasons": [],
+        },
+    )
+    sbc_ties = sciml_diag.posterior_sbc(
+        model,
+        z_pool,
+        mask,
+        observations_obs=np.zeros((2, 1), dtype=float),
+        n_reps=1,
+        is_draws=4,
+        seed=13,
+    )
+    assert sbc_ties["ranks_param"][0][0] == pytest.approx(0.0)
+    expected_u = float(np.random.default_rng(13 + 50_000).uniform(0.0, 1.0))
+    assert sbc_ties["randomized_pit_param"][0][0] == pytest.approx(expected_u)
+    assert sbc_ties["cdf_diagnostic_meta"]["interval_coverage_definition"] == "closed_weighted_quantile_interval_[q05,q95]"
+    assert sbc_ties["cdf_diagnostic_meta"]["ecdf_coverage_definition"] == "central_lower_ecdf_band_[0.05,0.95]"
+
+
+def test_nuts_actual_seed_spy_prior_power_guard_and_backend_import_error(tmp_path: Path, monkeypatch):
+    import builtins
+    import sys
+    import types
+
+    import jax
+    import jax.numpy as jnp
+
+    from cvtl_v2.sciml import cli as sciml_cli
+    from cvtl_v2.sciml import inference as sciml_inf
+
+    _, _, j_path, p_path, c_path = _make_c1_fixture_files(
+        tmp_path / "nuts_guards", assembly_id="C1_GUARDS", screens=["T_screen_1"], t1_val=45.0
+    )
+    fake_map = SimpleNamespace(
+        position=np.zeros(22),
+        cholesky=np.eye(22),
+        converged=True,
+        log_prob=-10.0,
+        gradient_norm=1e-6,
+        newton_decrement=1e-7,
+        min_hessian_eig=2.0,
+        n_distinct_modes=1,
+    )
+
+    # 1. Non-circular spy verifying base seed=11 -> sampler key seed=213 and init_rng_seed=230
+    monkeypatch.setattr(sciml_cli, "fit_map_laplace_v2", lambda *a, **kw: fake_map)
+    monkeypatch.setattr(
+        sciml_cli,
+        "laplace_student_t_is",
+        lambda *a, **kw: {
+            "samples": np.zeros((8, 22)),
+            "weights": np.full(8, 0.125),
+            "pareto_k": 0.25,
+            "khat_threshold": 0.698,
+            "vehtari_khat_limit": 0.698,
+            "ess": 500.0,
+            "is_valid": True,
+            "invalid_reasons": [],
+        },
+    )
+    monkeypatch.setattr(
+        sciml_cli,
+        "evaluate_targets_batch",
+        lambda m, zs: np.ones((len(zs), len(m.windows_s), 2), dtype=float),
+    )
+    monkeypatch.setattr(
+        sciml_cli,
+        "residual_and_ppc_diagnostics",
+        lambda *a, **kw: {
+            "raw_rmse_K": 0.01,
+            "ppc_rmse_p_value": 0.50,
+            "max_abs_acf_lag1": 0.10,
+            "whitened_innov_sd": 1.0,
+            "eta_posterior": {"q05": 0.8, "median": 1.0, "q95": 1.2},
+        },
+    )
+
+    observed_rng_seeds: list[int] = []
+    observed_jax_seeds: list[int] = []
+    real_jax_key = jax.random.key
+    real_default_rng = np.random.default_rng
+
+    def _spy_jax_key(s, *args, **kwargs):
+        observed_jax_seeds.append(int(s))
+        return real_jax_key(s, *args, **kwargs)
+
+    def _spy_default_rng(s=None, *args, **kwargs):
+        if isinstance(s, (int, np.integer)):
+            observed_rng_seeds.append(int(s))
+        return real_default_rng(s, *args, **kwargs)
+
+    from collections import namedtuple
+
+    FakeState = namedtuple("FakeState", ["position"])
+    FakeInfo = namedtuple("FakeInfo", ["is_divergent", "energy", "acceptance_rate", "num_integration_steps"])
+    fake_blackjax = types.ModuleType("blackjax")
+
+    def _fake_window_adaptation(sampler_cls, log_density_fn, **kwargs):
+        def _run(wkey, u0, num_steps=10):
+            return (FakeState(position=jnp.asarray(u0, dtype=jnp.float64)), {}), ()
+
+        return SimpleNamespace(run=_run)
+
+    def _fake_nuts(log_density_fn, **params):
+        def _step(k, st):
+            info = FakeInfo(
+                is_divergent=jnp.array(False),
+                energy=jnp.array(1.0),
+                acceptance_rate=jnp.array(0.9),
+                num_integration_steps=jnp.array(3),
+            )
+            return FakeState(position=st.position + 0.01), info
+
+        return SimpleNamespace(step=_step)
+
+    fake_blackjax.window_adaptation = _fake_window_adaptation
+    fake_blackjax.nuts = _fake_nuts
+
+    monkeypatch.setitem(sys.modules, "blackjax", fake_blackjax)
+    monkeypatch.setattr(sciml_inf.jax.random, "key", _spy_jax_key)
+    monkeypatch.setattr(sciml_inf.np.random, "default_rng", _spy_default_rng)
+
+    rep_spy = run_sciml_offline(
+        j_path,
+        p_path,
+        c_path,
+        output_dir=tmp_path / "out_spy",
+        grid_step_s=30.0,
+        use_nuts=True,
+        nuts_chains=2,
+        nuts_warmup=4,
+        nuts_samples=6,
+    )
+    assert 213 in observed_jax_seeds
+    assert 230 in observed_rng_seeds
+    assert rep_spy["nuts_summary"]["effective_settings"]["seed"] == 213
+    assert rep_spy["nuts_summary"]["effective_settings"]["init_rng_seed"] == 230
+    assert rep_spy["effective_run_options"]["nuts_settings"]["seed"] == 213
+    assert rep_spy["effective_run_options"]["nuts_settings"]["init_rng_seed"] == 230
+
+    # 2. Enforce nuts_prior_power == 1.0 before writing receipt
+    with pytest.raises(ContractError, match="nuts_prior_power"):
+        run_sciml_offline(
+            j_path,
+            p_path,
+            c_path,
+            output_dir=tmp_path / "out_bad_pow",
+            use_nuts=True,
+            nuts_prior_power=0.82,
+        )
+    assert not (tmp_path / "out_bad_pow" / "receipt.json").exists()
+
+    # 3. Backend ImportError during NUTS writes fail-closed sciml_report.json (never receipt-only!)
+    monkeypatch.delitem(sys.modules, "blackjax", raising=False)
+    real_import = builtins.__import__
+
+    def _no_blackjax_import(name, *args, **kwargs):
+        if name == "blackjax" or name.startswith("blackjax."):
+            raise ImportError("simulated missing optional blackjax backend")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _no_blackjax_import)
+
+    out_imp = tmp_path / "out_imp_err"
+    rc = sciml_cli.main(
+        [
+            str(j_path),
+            str(p_path),
+            "--config",
+            str(c_path),
+            "--output",
+            str(out_imp),
+            "--nuts",
+        ]
+    )
+    assert rc == 2
+    assert (out_imp / "receipt.json").exists()
+    assert (out_imp / "sciml_report.json").exists()
+    rep_err = json.loads((out_imp / "sciml_report.json").read_text(encoding="utf-8"))
+    assert rep_err["suitability"]["overall_status"] == "rejected"
+    assert rep_err["suitability"]["computational_ok"] is False
+    assert any("nuts_backend_failed:ImportError" in r for r in rep_err["suitability"]["computational_reasons"])
+    assert "ImportError" in rep_err["nuts_error"]
+    assert rep_err["omitted_reason"].startswith("nuts_backend_failed:ImportError")
+    assert rep_err["windows"] == []
+    assert rep_err["map_summary"]["converged"] is True
+    assert rep_err["is_summary"]["ess"] == pytest.approx(500.0)
+    assert rep_err["effective_run_options"]["requested_nuts_settings"]["init_rng_seed"] == 230
+
+    # 4. Auto-escalation (is_valid=True, ess=350 < 400) when NUTS fails MUST ALSO reject (never fall back to IS!)
+    monkeypatch.setattr(
+        sciml_cli,
+        "laplace_student_t_is",
+        lambda *a, **kw: {
+            "samples": np.zeros((8, 22)),
+            "weights": np.full(8, 0.125),
+            "pareto_k": 0.25,
+            "khat_threshold": 0.698,
+            "vehtari_khat_limit": 0.698,
+            "ess": 350.0,
+            "is_valid": True,
+            "invalid_reasons": [],
+        },
+    )
+    out_auto_err = tmp_path / "out_auto_imp_err"
+    rc_auto = sciml_cli.main(
+        [
+            str(j_path),
+            str(p_path),
+            "--config",
+            str(c_path),
+            "--output",
+            str(out_auto_err),
+            "--auto-escalate-nuts",
+        ]
+    )
+    assert rc_auto == 2
+    assert (out_auto_err / "receipt.json").exists()
+    assert (out_auto_err / "sciml_report.json").exists()
+    rep_auto_err = json.loads((out_auto_err / "sciml_report.json").read_text(encoding="utf-8"))
+    assert rep_auto_err["escalated_to_nuts"] is True
+    assert rep_auto_err["suitability"]["overall_status"] == "rejected"
+    assert any("nuts_backend_failed:ImportError" in r for r in rep_auto_err["suitability"]["computational_reasons"])
+
+    # 5. Single-read immutable bytes consistency: receipt + validation read each input path once
+    read_counts: dict[Path, int] = {}
+    orig_read_bytes = Path.read_bytes
+
+    def _counting_read_bytes(self: Path) -> bytes:
+        resolved = self.resolve()
+        if resolved in {j_path.resolve(), p_path.resolve(), c_path.resolve()}:
+            read_counts[resolved] = read_counts.get(resolved, 0) + 1
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _counting_read_bytes)
+    run_sciml_offline(
+        j_path,
+        p_path,
+        c_path,
+        output_dir=tmp_path / "out_single_read",
+        grid_step_s=30.0,
+        is_draws=2048,
+    )
+    assert read_counts == {
+        j_path.resolve(): 1,
+        p_path.resolve(): 1,
+        c_path.resolve(): 1,
+    }

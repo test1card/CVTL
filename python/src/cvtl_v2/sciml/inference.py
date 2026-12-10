@@ -535,7 +535,7 @@ def laplace_student_t_is(
     seed: int = 0,
     prior_power: float = 1.0,
     extra_observations: tuple[np.ndarray, np.ndarray] | None = None,
-    khat_limit: float = 0.7,
+    khat_limit: float | None = None,
     min_ess: float | None = None,
     fail_on_invalid: bool = False,
 ) -> dict:
@@ -544,7 +544,7 @@ def laplace_student_t_is(
     Defaults to ``draws=2048`` because 22D Student-t Laplace IS typically has weight concentration
     ``CV_w^2 ~ 3`` and needs ``>= 2048`` draws to reliably pass the strict fail-closed ESS gate
     (``min(200.0, 0.25 * draws)``, i.e. ``>= 128.0`` at 512 draws and ``>= 200.0`` at 2048 draws)
-    and Vehtari's sample-size-adjusted ``khat`` threshold.
+    and Vehtari's (2024) finite-sample Pareto-k threshold ``min(0.7, 1 - 1/log10(draws))``.
     """
     rng = np.random.default_rng(seed)
     d = model.dimension
@@ -595,13 +595,18 @@ def laplace_student_t_is(
     ess = float(1.0 / np.sum(weights**2)) if np.sum(weights) > 0 else 0.0
 
     # Fail-closed IS validity gate (Vehtari et al. 2024): refuse collapsed or unconverged IS!
+    if khat_limit is not None and not math.isfinite(float(khat_limit)):
+        raise ValueError("khat_limit must be finite when provided")
+    if min_ess is not None and not math.isfinite(float(min_ess)):
+        raise ValueError("min_ess must be finite when provided")
     ess_req = float(min(200.0, 0.25 * draws)) if min_ess is None else float(min_ess)
     vehtari_lim = vehtari_khat_threshold(draws)
+    eff_khat_limit = vehtari_lim if khat_limit is None else float(khat_limit)
     invalid_reasons: list[str] = []
     if not fit.converged:
         invalid_reasons.append(f"map_not_converged(nd={fit.newton_decrement:.4g})")
-    if not np.isfinite(khat) or khat > khat_limit:
-        invalid_reasons.append(f"pareto_k_exceeds_{khat_limit}({khat:.3f})")
+    if not np.isfinite(khat) or khat > eff_khat_limit:
+        invalid_reasons.append(f"pareto_k_exceeds_{eff_khat_limit:.4g}({khat:.3f})")
     if not np.isfinite(ess) or ess < ess_req:
         invalid_reasons.append(f"ess_below_{ess_req:.1f}({ess:.1f})")
     is_valid = len(invalid_reasons) == 0
@@ -615,7 +620,8 @@ def laplace_student_t_is(
         "valid_draws": int(np.sum(np.isfinite(log_p))),
         "ess": ess,
         "pareto_k": khat,
-        "khat_limit_used": khat_limit,
+        "khat_threshold": float(eff_khat_limit),
+        "khat_limit_used": float(eff_khat_limit),
         "vehtari_khat_limit": round(vehtari_lim, 4),
         "passes_vehtari_sample_khat_limit": bool(np.isfinite(khat) and khat <= vehtari_lim),
         "df": df,
@@ -760,9 +766,11 @@ def sample_preconditioned_nuts(
         _, out = jax.lax.scan(body, state, jax.random.split(skey, draws))
         return out
 
-    key = jax.random.key(seed)
+    nuts_seed = int(seed)
+    init_rng_seed = nuts_seed + 17
+    key = jax.random.key(nuts_seed)
     chain_keys = jax.random.split(key, chains)
-    rng = np.random.default_rng(seed + 17)
+    rng = np.random.default_rng(init_rng_seed)
     u_samples, divs, energies, accs, steps = [], [], [], [], []
     for c in range(chains):
         # Overdispersed feasible initial state with graceful shrink if ODE hits wall
@@ -818,4 +826,18 @@ def sample_preconditioned_nuts(
         "mean_accept": float(np.mean(acc_arr)),
         "mean_leapfrog_steps": float(np.mean(stp_arr)),
         "treedepth_saturated_frac": treedepth_sat_frac,
+        "effective_settings": {
+            "chains": int(chains),
+            "warmup": int(warmup),
+            "samples": int(draws),
+            "max_depth": int(max_depth),
+            "target_accept": float(target_accept),
+            "prior_power": float(p_pow),
+            "init_scale": float(init_scale),
+            "seed": nuts_seed,
+            "init_rng_seed": init_rng_seed,
+            "mass_matrix": "diagonal_laplace_preconditioned",
+            "initial_step_size": 0.6,
+            "adaptation": "blackjax.window_adaptation",
+        },
     }

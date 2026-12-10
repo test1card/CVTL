@@ -1,6 +1,6 @@
 # Modular SciML Package (`python/src/cvtl_v2/sciml/`)
 
-`cvtl_v2.sciml` is the offline Bayesian thermal-flux estimator for CVTL v2, refactored into a strict acyclic DAG of modules ([`ADR 0017`](../../../../docs/adr/0017-sciml-modular-architecture.md), [`ADR 0019`](../../../../docs/adr/0019-sciml-solver-convergence.md)). `cvtl_v2.bayes_v2` remains a thin backwards-compatible facade.
+`cvtl_v2.sciml` is the offline Bayesian thermal-flux estimator for CVTL v2, refactored into a strict acyclic DAG of modules ([`ADR 0017`](../../../../docs/adr/0017-sciml-modular-architecture.md), [`ADR 0019`](../../../../docs/adr/0019-sciml-solver-convergence.md), [`ADR 0020`](../../../../docs/adr/0020-sciml-physical-conductance-prior.md)). `cvtl_v2.bayes_v2` remains a thin backwards-compatible facade.
 
 `BayesV2Model` solves the **object-side inverse problem** (`target_quantity == "q_c"`, `boundary_mode == "stage2_boundary"`, `node_count == 4`) with prescribed Stage-2 boundary temperature `T2(t)` and estimates both `q_c` and the measurable combination `q_c − B_obj` over requested windows.
 

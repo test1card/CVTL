@@ -725,9 +725,12 @@ class BayesV2Model:
 
         return jax.lax.cond(valid, eval_ll, lambda _: jnp.asarray(-jnp.inf, dtype=jnp.float64), None)
 
+    def log_prior(self, z, prior_power: float = 1.0):
+        return -0.5 * prior_power * jnp.sum(z**2)
+
     def log_posterior(self, z, observations, mask, prior_power: float = 1.0):
         ll = self.log_likelihood(z, observations, mask)
-        return ll - 0.5 * prior_power * jnp.sum(z**2)
+        return ll + self.log_prior(z, prior_power)
 
     def gn_jacobian(self, z, mask):
         """Forward-mode JVP of whitened innovations wrt z + exact analytical Fisher row for ln_eta."""

@@ -272,7 +272,7 @@ def from_journal_and_passport(
     fit_eta: bool = True,
     fit_rrr: bool = True,
     alpha_sd: float = 0.05,
-    beta_sd: float = 0.90,
+    beta_sd: float = 1.05,
     gp_kernel: str = "matern32",
     gp_length_scale_lnt: float = 1.5,
     topology: str = "auto",
@@ -284,6 +284,7 @@ def from_journal_and_passport(
     step_mode: str = "fixed",
     allow_default_material_models: bool = False,
     allow_boundary_fallback: bool = False,
+    unshielded_ambient_k: float | None = None,
 ) -> tuple[BayesV2Model, np.ndarray, np.ndarray, dict]:
     """Build a BayesV2Model directly from public journal v1 + passport v1 (C1 or 4-node schema).
 
@@ -293,6 +294,17 @@ def from_journal_and_passport(
     Uses exact NIST SS304 specific heat for fasteners (no Cu mass proxy, fail-closed on unknown
     fastener mass or unrecognized passport parts), honors channel reconstruction modes, and
     preserves exact sensor timestamps without nearest-neighbor phase lag.
+
+    Screen boundary resolution:
+    - When ``passport["temperatures"]["screens"]`` is non-empty, uses the declared screen channel
+      (or falls back to ``T1`` only if ``allow_boundary_fallback=True``, flagging
+      ``screen_fallback_to_t1=True``). Setting ``unshielded_ambient_k`` simultaneously raises
+      ``ContractError``.
+    - When ``screens`` is empty (``[]``) and ``unshielded_ambient_k`` is given (e.g. ``300.0`` K
+      for an unshielded MLI stand without a Stage-1 shield), sets ``T_screen = unshielded_ambient_k``
+      explicitly with ``screen_fallback_to_t1=False`` and ``screen_mode="unshielded_ambient"``.
+    - Otherwise (legacy no-screens fallback), falls back to ``T1`` with ``screen_fallback_to_t1=True``
+      and ``delta_T_screen_K`` prior SD ``25.0`` K.
     """
     validate_journal(journal)
     validate_passport(passport)
@@ -437,10 +449,27 @@ def from_journal_and_passport(
         raise ContractError(f"insufficient T2 data on channel {tmap['T2']}")
     t1_t, t1_y = _channel_series(journal, tmap["T1"])
     scr_list = tmap.get("screens", [])
-    screen_fallback_to_t1 = not bool(scr_list)
-    if scr_list:
+    ambient_screen_k: float | None = None
+    if unshielded_ambient_k is not None:
+        ambient_screen_k = float(unshielded_ambient_k)
+        if not math.isfinite(ambient_screen_k) or ambient_screen_k < 2.2 or ambient_screen_k > 330.0:
+            raise ContractError(
+                f"unshielded_ambient_k must be finite in [2.2, 330.0] K, got {unshielded_ambient_k!r}"
+            )
+        if scr_list:
+            raise ContractError(
+                "unshielded_ambient_k cannot be set when passport.temperatures.screens is non-empty"
+            )
+        screen_fallback_to_t1 = False
+        screen_mode = "unshielded_ambient"
+        scr_t, scr_y = np.empty(0, dtype=float), np.empty(0, dtype=float)
+    elif scr_list:
+        screen_fallback_to_t1 = False
+        screen_mode = "screen_channel"
         scr_t, scr_y = _channel_series(journal, scr_list[0])
     else:
+        screen_fallback_to_t1 = True
+        screen_mode = "t1_fallback"
         scr_t, scr_y = t1_t, t1_y
 
     # Collect electrical branches with declared reconstruction mode
@@ -491,8 +520,9 @@ def from_journal_and_passport(
             if not allow_boundary_fallback:
                 raise
             screen_fallback_to_t1 = True
+            screen_mode = "t1_fallback"
             scr_t, scr_y = t1_t, t1_y
-    else:
+    elif ambient_screen_k is None:
         scr_t, scr_y = t1_t, t1_y
 
     # Build grid + windows
@@ -528,7 +558,12 @@ def from_journal_and_passport(
 
     t2_g = _resample_forcing_antialiased(times, t2_t, t2_y)
     t1_g = t2_g.copy() if t1_fallback_to_t2 else _resample_forcing_antialiased(times, t1_t, t1_y)
-    tscr_g = t1_g.copy() if screen_fallback_to_t1 else _resample_forcing_antialiased(times, scr_t, scr_y)
+    if ambient_screen_k is not None:
+        tscr_g = np.full_like(times, ambient_screen_k)
+    elif screen_fallback_to_t1:
+        tscr_g = t1_g.copy()
+    else:
+        tscr_g = _resample_forcing_antialiased(times, scr_t, scr_y)
 
     # Exact energy-conserving right-held interval power on [times[j], times[j+1]):
     # include times as exact integration knots so cubic E_cum(t) on linear channels is NEVER linearly approximated!
@@ -595,10 +630,21 @@ def from_journal_and_passport(
     b0_prior = 0.0 if bg_unknown or bg.get("constant_W") is None else float(bg["constant_W"])
     resolved_corr = (0.5 if len(sensor_nodes) >= 2 else 0.0) if channel_corr is None else float(channel_corr)
 
+    # Weakly-informative engineering GP prior on nodal log-conductances beta = ln(G_c / 1 W/K)
+    # at knots_k (not four power-law exponents, and per-draw monotonicity is not enforced).
+    # Anchoring 0.25 W/K at 4 K with log-T slope 1.10 spans ~0.25..28.9 W/K over 4..300 K
+    # (marginal 95% intervals ~[0.032, 1.96] W/K at 4 K and ~[3.69, 226] W/K at 300 K with
+    # beta_sd=1.05), reflecting unknown contact area, preload, and surface finish rather than
+    # claiming a single universal 4..300 K power law (Dhuley 2019 covers 4.2-12 K; Han et al. 2023
+    # covers 10-70 K; Gmelin et al. 1999 gives area-normalized h; Siddappa & Tariq 2023 shows
+    # non-monotonic behavior across 50-300 K).
+    ln_knots = np.log(np.asarray(knots_k, dtype=float))
+    beta_prior = (math.log(0.25) + 1.10 * (ln_knots - math.log(4.0))).tolist()
+
     theta0 = np.array(
         [
             *([0.0] * k),
-            *np.linspace(0.5, 2.5, k).tolist(),
+            *beta_prior,
             math.log(3.5),
             math.log(1.0) if fit_rrr else math.log(0.45),
             math.log(2.0e-3),
@@ -614,13 +660,19 @@ def from_journal_and_passport(
         ],
         dtype=float,
     )
+    if ambient_screen_k is not None:
+        screen_offset_sd = 5.0
+    elif screen_fallback_to_t1:
+        screen_offset_sd = 25.0
+    else:
+        screen_offset_sd = 0.50
     other_sds = [
         0.55,
         0.30 if fit_rrr else 0.35,
         1.20,
         1.40,
         0.50 if bg_unknown else 0.02,
-        25.0 if screen_fallback_to_t1 else 0.50,
+        screen_offset_sd,
         0.50,
         0.05,
         0.005,
@@ -678,7 +730,20 @@ def from_journal_and_passport(
         "ss304_mass_by_node": ss_masses,
         "rad_fractions": list(rad_fractions),
         "channel_corr": resolved_corr,
+        "knots_k": [float(x) for x in knots_k],
+        "beta_prior_kind": "weakly_informative_engineering_gp_log_conductance",
+        "beta_prior_center_log_w_k": [float(x) for x in beta_prior],
+        "beta_prior_center_w_k": [float(math.exp(x)) for x in beta_prior],
+        "beta_prior_sd": float(beta_sd),
+        "beta_prior_monotonic_per_draw": False,
+        "beta_prior_note": (
+            "Engineering nodal log-conductance GP prior (0.25 W/K at 4 K, log-T slope 1.10); "
+            "literature (Dhuley 2019 4.2-12 K, Han 2023 10-70 K, Gmelin 1999 area-scaled h, "
+            "Siddappa & Tariq 2023 non-monotonic 50-300 K) does not establish a single universal 4-300 K power law."
+        ),
         "eta_min": eta_min,
+        "screen_mode": screen_mode,
+        "unshielded_ambient_k": ambient_screen_k,
         "screen_fallback_to_t1": screen_fallback_to_t1,
         "t1_fallback_to_t2": t1_fallback_to_t2,
         "allow_default_material_models": allow_default_material_models,

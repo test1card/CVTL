@@ -240,15 +240,13 @@ def _encode_json(data) -> str:
     return json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
 
 
-def build_receipt(
+def prepare_receipt_inputs(
     journal_path: str | Path,
     passport_path: str | Path,
     config_path: str | Path,
     code_version: str,
-    *,
-    output_dir: str | Path | None = None,
-) -> dict:
-    """Bind the exact validated input bytes; optionally create output_dir/receipt.json."""
+) -> tuple[dict, dict, dict, dict]:
+    """Read, validate, and hash a single immutable copy of journal, passport, and config."""
     if not isinstance(code_version, str) or not code_version.strip():
         raise ContractError("code_version must be a nonempty string")
     paths = {
@@ -278,11 +276,34 @@ def build_receipt(
             "schema_version": data["schema_version"],
             "sha256": hashlib.sha256(raw[kind]).hexdigest(),
         }
+    return journal, passport, config, receipt
+
+
+def write_receipt(receipt: dict, output_dir: str | Path) -> None:
+    """Persist receipt.json exclusively without overwriting an existing receipt."""
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    with (output / "receipt.json").open("x", encoding="utf-8") as stream:
+        stream.write(_encode_json(receipt))
+
+
+def build_receipt(
+    journal_path: str | Path,
+    passport_path: str | Path,
+    config_path: str | Path,
+    code_version: str,
+    *,
+    output_dir: str | Path | None = None,
+) -> dict:
+    """Bind the exact validated input bytes; optionally create output_dir/receipt.json."""
+    _, _, _, receipt = prepare_receipt_inputs(
+        journal_path,
+        passport_path,
+        config_path,
+        code_version,
+    )
     if output_dir is not None:
-        output = Path(output_dir)
-        output.mkdir(parents=True, exist_ok=True)
-        with (output / "receipt.json").open("x", encoding="utf-8") as stream:
-            stream.write(_encode_json(receipt))
+        write_receipt(receipt, output_dir)
     return receipt
 
 

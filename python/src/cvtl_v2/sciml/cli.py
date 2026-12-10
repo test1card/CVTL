@@ -3,20 +3,22 @@
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import json
 import math
+import platform
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 
 import numpy as np
 
+from .. import __version__ as _CVTL_V2_VERSION
 from ..contracts import (
     ContractError,
-    build_receipt,
-    load_inference_config,
-    load_journal,
-    load_passport,
+    prepare_receipt_inputs,
+    write_receipt,
 )
 from .adapter import from_journal_and_passport
 from .diagnostics import assess_inference_suitability, residual_and_ppc_diagnostics
@@ -27,6 +29,46 @@ from .inference import (
     weighted_quantiles,
 )
 from .model import evaluate_targets_batch
+
+
+def _resolve_git_sha() -> str | None:
+    repo_root = Path(__file__).resolve().parents[3]
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    sha = proc.stdout.strip()
+    return sha if proc.returncode == 0 and sha else None
+
+
+def _collect_package_versions() -> dict[str, str | None]:
+    versions: dict[str, str | None] = {
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "git_sha": _resolve_git_sha(),
+    }
+    for key, dist_name in (
+        ("cvtl_v2", "cvtl-v2"),
+        ("jax", "jax"),
+        ("jaxlib", "jaxlib"),
+        ("diffrax", "diffrax"),
+        ("equinox", "equinox"),
+        ("numpy", "numpy"),
+        ("scipy", "scipy"),
+        ("blackjax", "blackjax"),
+    ):
+        try:
+            versions[key] = importlib.metadata.version(dist_name)
+        except importlib.metadata.PackageNotFoundError:
+            versions[key] = _CVTL_V2_VERSION if key == "cvtl_v2" else None
+    return versions
 
 
 def _json_safe(obj):
@@ -58,9 +100,15 @@ def run_sciml_offline(
     step_mode: str = "fixed",
     is_draws: int = 2048,
     use_nuts: bool = False,
+    auto_escalate_nuts: bool = False,
     nuts_chains: int = 4,
     nuts_warmup: int = 200,
     nuts_samples: int = 200,
+    nuts_max_depth: int = 8,
+    nuts_target_accept: float = 0.85,
+    nuts_init_scale: float = 1.2,
+    nuts_prior_power: float = 1.0,
+    unshielded_ambient_k: float | None = None,
 ) -> dict:
     """Run validated offline SciML inference from canonical journal v1 + passport v1 + inference-config v1.
 
@@ -73,9 +121,12 @@ def run_sciml_offline(
     fail-closed ``ESS >= 128`` (and ``min(200, 0.25 * draws)``) validity gate without weakening
     the threshold.
     """
-    journal = load_journal(journal_path)
-    passport = load_passport(passport_path)
-    config = load_inference_config(config_path)
+    journal, passport, config, receipt = prepare_receipt_inputs(
+        journal_path,
+        passport_path,
+        config_path,
+        code_version,
+    )
 
     target_qty = config["target_quantity"]
     model_cfg = config["model"]
@@ -90,16 +141,15 @@ def run_sciml_offline(
         raise ContractError(
             f"BayesV2Model supports model.node_count == 4 only; got node_count={node_count!r}"
         )
+    if not math.isfinite(float(nuts_prior_power)) or float(nuts_prior_power) != 1.0:
+        raise ContractError(
+            "nuts_prior_power must equal 1.0 so NUTS samples the exact same posterior target as MAP/IS; "
+            f"got nuts_prior_power={nuts_prior_power!r}"
+        )
 
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
-    receipt = build_receipt(
-        journal_path,
-        passport_path,
-        config_path,
-        code_version,
-        output_dir=out_path,
-    )
+    write_receipt(receipt, out_path)
 
     seed = int(config["seed"])
     win_cfg = config["windows"]
@@ -114,9 +164,36 @@ def run_sciml_offline(
     corr_sd = 0.0 if config["noise_model"] == "white" else float(params_cfg.get("corr_sd_k", 0.020))
     white_sd = float(params_cfg.get("white_sd_k", 0.015))
     tau_s = float(params_cfg.get("tau_s", 25.0))
+    eff_unshielded_ambient_k = (
+        float(unshielded_ambient_k)
+        if unshielded_ambient_k is not None
+        else (float(params_cfg["unshielded_ambient_k"]) if "unshielded_ambient_k" in params_cfg else None)
+    )
 
+    package_versions = _collect_package_versions()
+    nuts_seed = int(seed + 202)
+    nuts_init_rng_seed = int(nuts_seed + 17)
+    configured_nuts_settings = (
+        {
+            "chains": int(nuts_chains),
+            "warmup": int(nuts_warmup),
+            "samples": int(nuts_samples),
+            "max_depth": int(nuts_max_depth),
+            "target_accept": float(nuts_target_accept),
+            "prior_power": float(nuts_prior_power),
+            "init_scale": float(nuts_init_scale),
+            "seed": nuts_seed,
+            "init_rng_seed": nuts_init_rng_seed,
+            "mass_matrix": "diagonal_laplace_preconditioned",
+            "initial_step_size": 0.6,
+            "adaptation": "blackjax.window_adaptation",
+        }
+        if (use_nuts or auto_escalate_nuts)
+        else None
+    )
     effective_run_options = {
         "code_version": code_version,
+        "git_sha": package_versions["git_sha"],
         "node_count": node_count,
         "seed": seed,
         "start_s": start_s,
@@ -128,6 +205,7 @@ def run_sciml_offline(
         "white_sd": white_sd,
         "corr_sd": corr_sd,
         "tau_s": tau_s,
+        "unshielded_ambient_k": eff_unshielded_ambient_k,
         "starts": int(starts),
         "lbfgs_maxiter": int(lbfgs_maxiter),
         "newton_steps": int(newton_steps),
@@ -136,9 +214,14 @@ def run_sciml_offline(
         "step_mode": str(step_mode),
         "is_draws": int(is_draws),
         "use_nuts": bool(use_nuts),
+        "auto_escalate_nuts": bool(auto_escalate_nuts),
+        "auto_escalate_ess_threshold": 400.0 if auto_escalate_nuts else None,
+        "nuts_prior_power": float(nuts_prior_power),
         "nuts_chains": int(nuts_chains) if use_nuts else None,
         "nuts_warmup": int(nuts_warmup) if use_nuts else None,
         "nuts_samples": int(nuts_samples) if use_nuts else None,
+        "requested_nuts_settings": configured_nuts_settings,
+        "nuts_settings": dict(configured_nuts_settings) if (use_nuts and configured_nuts_settings is not None) else None,
     }
     if command is None:
         command_str = "python_api:cvtl_v2.sciml.run_sciml_offline"
@@ -161,7 +244,11 @@ def run_sciml_offline(
         tau_s=tau_s,
         solver=solver,
         step_mode=step_mode,
+        unshielded_ambient_k=eff_unshielded_ambient_k,
     )
+    effective_run_options["eta_min"] = float(meta["eta_min"])
+    effective_run_options["beta_sd"] = float(meta["beta_prior_sd"])
+    effective_run_options["beta_prior_center_log_w_k"] = list(meta["beta_prior_center_log_w_k"])
 
     map_res = fit_map_laplace_v2(
         model,
@@ -182,21 +269,49 @@ def run_sciml_offline(
         seed=seed + 101,
     )
 
+    is_ess = float(is_res["ess"])
+    escalation_reasons: list[str] = []
+    if not bool(is_res["is_valid"]):
+        escalation_reasons.extend(str(r) for r in is_res.get("invalid_reasons", ()))
+    if not math.isfinite(is_ess) or is_ess < 400.0:
+        escalation_reasons.append(f"ess_below_400({is_ess:.1f})")
+    escalated_to_nuts = bool(not use_nuts and auto_escalate_nuts and len(escalation_reasons) > 0)
+    run_nuts = bool(use_nuts or escalated_to_nuts)
+    if run_nuts:
+        effective_run_options["nuts_chains"] = int(nuts_chains)
+        effective_run_options["nuts_warmup"] = int(nuts_warmup)
+        effective_run_options["nuts_samples"] = int(nuts_samples)
+        effective_run_options["nuts_settings"] = dict(configured_nuts_settings or {})
+
     nuts_res = None
-    if use_nuts:
-        nuts_res = sample_preconditioned_nuts(
-            model,
-            map_res,
-            y_obs,
-            mask,
-            chains=nuts_chains,
-            warmup=nuts_warmup,
-            draws=nuts_samples,
-            seed=seed + 202,
-        )
-        draws_z = np.asarray(nuts_res["samples_flat"], dtype=float)
-        draw_w = np.full(len(draws_z), 1.0 / len(draws_z), dtype=float) if len(draws_z) else np.empty(0, dtype=float)
-        sampler_used = "preconditioned_nuts"
+    nuts_error: str | None = None
+    if run_nuts:
+        try:
+            nuts_res = sample_preconditioned_nuts(
+                model,
+                map_res,
+                y_obs,
+                mask,
+                chains=nuts_chains,
+                warmup=nuts_warmup,
+                draws=nuts_samples,
+                max_depth=nuts_max_depth,
+                target_accept=nuts_target_accept,
+                prior_power=float(nuts_prior_power),
+                init_scale=nuts_init_scale,
+                seed=nuts_seed,
+            )
+            draws_z = np.asarray(nuts_res["samples_flat"], dtype=float)
+            draw_w = np.full(len(draws_z), 1.0 / len(draws_z), dtype=float) if len(draws_z) else np.empty(0, dtype=float)
+            sampler_used = "preconditioned_nuts"
+            actual_nuts_settings = nuts_res.get("effective_settings")
+            if isinstance(actual_nuts_settings, dict):
+                effective_run_options["nuts_settings"] = dict(actual_nuts_settings)
+        except (ImportError, RuntimeError, ValueError, TypeError, ArithmeticError, LookupError) as exc:
+            nuts_error = f"{type(exc).__name__}: {exc}"
+            draws_z = np.empty((0, model.dimension), dtype=float)
+            draw_w = np.empty(0, dtype=float)
+            sampler_used = "preconditioned_nuts_failed"
     else:
         draws_z = np.asarray(is_res["samples"], dtype=float)
         draw_w = np.asarray(is_res["weights"], dtype=float)
@@ -243,14 +358,19 @@ def run_sciml_offline(
             )
     else:
         ppc_res = None
-        omitted_reason = "collapsed_posterior_zero_weights"
+        omitted_reason = (
+            f"nuts_backend_failed:{nuts_error}"
+            if nuts_error is not None
+            else "collapsed_posterior_zero_weights"
+        )
 
     suitability = assess_inference_suitability(
         map_res=map_res,
-        is_res=is_res if not use_nuts else None,
+        is_res=None if run_nuts else is_res,
         nuts_res=nuts_res,
         ppc_res=ppc_res,
         adapter_meta=meta,
+        nuts_error=nuts_error,
     )
 
     report = {
@@ -259,8 +379,12 @@ def run_sciml_offline(
         "boundary": passport["boundary"],
         "target_quantity": target_qty,
         "sampler": sampler_used,
+        "escalated_to_nuts": escalated_to_nuts,
+        "escalation_reasons": escalation_reasons if escalated_to_nuts else [],
+        "nuts_error": nuts_error,
         "command": command_str,
         "effective_run_options": effective_run_options,
+        "package_versions": package_versions,
         "receipt": receipt,
         "omitted_reason": omitted_reason,
         "adapter_meta": {
@@ -272,6 +396,14 @@ def run_sciml_offline(
             "scale_identifiable": bool(meta["scale_identifiable"]),
             "pure_cooldown_zero_power": bool(meta["pure_cooldown_zero_power"]),
             "exact_energy_total_J": float(meta["exact_energy_total_J"]),
+            "eta_min": float(meta["eta_min"]),
+            "beta_prior_kind": meta["beta_prior_kind"],
+            "beta_prior_center_log_w_k": list(meta["beta_prior_center_log_w_k"]),
+            "beta_prior_sd": float(meta["beta_prior_sd"]),
+            "beta_prior_monotonic_per_draw": bool(meta["beta_prior_monotonic_per_draw"]),
+            "beta_prior_note": meta["beta_prior_note"],
+            "screen_mode": meta["screen_mode"],
+            "unshielded_ambient_k": meta["unshielded_ambient_k"],
             "screen_fallback_to_t1": bool(meta["screen_fallback_to_t1"]),
             "t1_fallback_to_t2": bool(meta["t1_fallback_to_t2"]),
         },
@@ -285,6 +417,7 @@ def run_sciml_offline(
         },
         "is_summary": {
             "pareto_k": float(is_res["pareto_k"]),
+            "khat_threshold": float(is_res.get("khat_threshold", is_res["vehtari_khat_limit"])),
             "vehtari_khat_limit": float(is_res["vehtari_khat_limit"]),
             "ess": float(is_res["ess"]),
             "is_valid": bool(is_res["is_valid"]),
@@ -301,6 +434,16 @@ def run_sciml_offline(
                 "min_ebfmi": float(nuts_res["min_ebfmi"]),
                 "treedepth_saturated_frac": float(nuts_res["treedepth_saturated_frac"]),
                 "diagnostic_invalid_coords": list(nuts_res.get("diagnostic_invalid_coords", ())),
+                "effective_settings": dict(effective_run_options["nuts_settings"] or {}),
+                "package_versions": {
+                    "python": package_versions["python"],
+                    "cvtl_v2": package_versions["cvtl_v2"],
+                    "jax": package_versions["jax"],
+                    "jaxlib": package_versions["jaxlib"],
+                    "diffrax": package_versions["diffrax"],
+                    "equinox": package_versions["equinox"],
+                    "blackjax": package_versions["blackjax"],
+                },
             }
         ),
         "ppc_summary": (
@@ -347,9 +490,23 @@ def main(argv: list[str] | None = None) -> int:
         help="Student-t Laplace IS draw count (default 2048; 22D posteriors need >=2048 draws for ESS >= 128)",
     )
     parser.add_argument("--nuts", action="store_true", help="Run preconditioned BlackJAX NUTS after MAP")
+    parser.add_argument(
+        "--auto-escalate-nuts",
+        action="store_true",
+        help="Opt-in: escalate to preconditioned BlackJAX NUTS if Laplace/IS fails is_valid or ess < 400",
+    )
     parser.add_argument("--nuts-chains", type=int, default=4)
     parser.add_argument("--nuts-warmup", type=int, default=200)
     parser.add_argument("--nuts-samples", type=int, default=200)
+    parser.add_argument("--nuts-max-depth", type=int, default=8)
+    parser.add_argument("--nuts-target-accept", type=float, default=0.85)
+    parser.add_argument("--nuts-init-scale", type=float, default=1.2)
+    parser.add_argument(
+        "--unshielded-ambient-k",
+        type=float,
+        default=None,
+        help="Explicit ambient radiation temperature [K] (e.g. 300.0) when passport.temperatures.screens is empty",
+    )
     parser.add_argument("--code-version", type=str, default="cvtl-v2-sciml")
     raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
     args = parser.parse_args(raw_argv)
@@ -372,9 +529,14 @@ def main(argv: list[str] | None = None) -> int:
         step_mode=args.step_mode,
         is_draws=args.is_draws,
         use_nuts=args.nuts,
+        auto_escalate_nuts=args.auto_escalate_nuts,
         nuts_chains=args.nuts_chains,
         nuts_warmup=args.nuts_warmup,
         nuts_samples=args.nuts_samples,
+        nuts_max_depth=args.nuts_max_depth,
+        nuts_target_accept=args.nuts_target_accept,
+        nuts_init_scale=args.nuts_init_scale,
+        unshielded_ambient_k=args.unshielded_ambient_k,
     )
     print(
         json.dumps(
