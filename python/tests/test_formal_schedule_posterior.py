@@ -169,6 +169,18 @@ def test_form07_fixture_and_adapter_reproduce_in_standard_pytest(tmp_path):
         assert F(target["uniform_quantile_shift_upper_W"]) < F(15, 10**12)
         lo, hi = map(F, target["conditional_q95_raw_minus_event_W"])
         assert -F(30, 10**6) < lo <= 0 <= hi < F(30, 10**6)
+    thermal = json.loads(run("forward/certify.py", fixture_path, reference_path))
+    assert thermal["conductance_cells"] == 161
+    assert len(thermal["results"]) == 2
+    for result in thermal["results"]:
+        low, high = map(F, result["temperature_K"])
+        assert F("7.95") < low <= high < F("8.2")
+        assert F(result["defect_and_join_J"]) < F(4, 10**9)
+        assert len(result["cells"]) == 16
+        assert F(result["cells"][-1]["end_s"]) == 30
+        assert max(map(F, result["smooth_temperature_error_K"])) < F(1529, 10**9)
+        assert max(map(F, result["smooth_power_error_W"].values())) < F(328, 10**9)
+
     reference["retained_prediction_K"][0][0][0] += 1e-6
     reference_path.write_text(json.dumps(reference))
     with pytest.raises(subprocess.CalledProcessError) as failure:

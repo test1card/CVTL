@@ -337,34 +337,38 @@ def certify(case, cells, forward=None):
     }
 
 
+def read_fixture(path):
+    content = path.read_bytes()
+    if hashlib.sha256(content).hexdigest() != FIXTURE_SHA256:
+        raise ValueError("expected the frozen FORM-07 fixture archive")
+    return json.loads(content)
+
+
+def read_forward_archive(path):
+    data = path.read_bytes()
+    archive = json.loads(data)
+    forward = {
+        key: archive[key]
+        for key in ("common_G_W_K", "retained_prediction_K", "target_W", "target_order")
+    }
+    payload = json.dumps(
+        forward, sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
+    if hashlib.sha256(payload.encode()).hexdigest() != FORWARD_DATA_SHA256:
+        raise ValueError("expected the frozen thermal forward arrays")
+    return forward, hashlib.sha256(data).hexdigest()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture_archive", type=Path)
     parser.add_argument("--cells-per-segment", type=int)
     parser.add_argument("--forward-archive", type=Path)
     args = parser.parse_args()
-    content = args.fixture_archive.read_bytes()
-    if hashlib.sha256(content).hexdigest() != FIXTURE_SHA256:
-        raise ValueError("expected the frozen FORM-07 fixture archive")
-    fixture = json.loads(content)
+    fixture = read_fixture(args.fixture_archive)
     forward = None
     if args.forward_archive is not None:
-        data = args.forward_archive.read_bytes()
-        archive = json.loads(data)
-        forward = {
-            key: archive[key]
-            for key in (
-                "common_G_W_K",
-                "retained_prediction_K",
-                "target_W",
-                "target_order",
-            )
-        }
-        payload = json.dumps(
-            forward, sort_keys=True, separators=(",", ":"), allow_nan=False
-        )
-        if hashlib.sha256(payload.encode()).hexdigest() != FORWARD_DATA_SHA256:
-            raise ValueError("expected the frozen thermal forward arrays")
+        forward, forward_digest = read_forward_archive(args.forward_archive)
     cells = (
         args.cells_per_segment
         if args.cells_per_segment is not None
@@ -377,7 +381,7 @@ if __name__ == "__main__":
     if forward is not None:
         result.update(
             forward_data_sha256=FORWARD_DATA_SHA256,
-            forward_archive_sha256=hashlib.sha256(data).hexdigest(),
+            forward_archive_sha256=forward_digest,
             conductance_knots=len(forward["common_G_W_K"]),
         )
     print(json.dumps(result, indent=2, sort_keys=True, default=str))
