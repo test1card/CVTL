@@ -6,23 +6,38 @@ cache="$PWD/.local/formal"
 export XDG_CACHE_HOME="$cache/cache"
 lean="${LEAN_BIN:-$cache/toolchain/lean/bin/lean}"
 anneal="${ANNEAL_BIN:-$cache/cli/bin/cargo-anneal}"
+suite=${1:-all}
 
-case "${1:-all}" in
-    all|math|parquet) ;;
-    *) printf 'Usage: %s [all|math|parquet]\n' "$0" >&2; exit 2 ;;
+case "$suite" in
+    all|math|bench-a|branch-index|parquet) ;;
+    *) printf 'Usage: %s [all|math|bench-a|branch-index|parquet]\n' "$0" >&2; exit 2 ;;
 esac
 
-if [[ "${1:-all}" != parquet ]]; then
+if [[ "$suite" == all || "$suite" == math ]]; then
     (
         cd formal
         mkdir -p "$cache/runs"
         build=$(mktemp -d "$cache/runs/lean.XXXXXXXX")
         "$lean" -DwarningAsError=true -o "$build/WindowBalance.olean" WindowBalance.lean
         LEAN_PATH="$build" "$lean" -DwarningAsError=true Identifiability.lean
+        LEAN_PATH="$build" "$lean" -DwarningAsError=true Residual.lean
         "$lean" -DwarningAsError=true InternalFlux.lean
+        "$lean" -DwarningAsError=true MaterialEnthalpy.lean
+        "$lean" -DwarningAsError=true CurrentPermit.lean
+        "$lean" -DwarningAsError=true bench_a/ExpEnclosure.lean
     )
 fi
-if [[ "${1:-all}" == math ]]; then
+if [[ "$suite" == all || "$suite" == bench-a ]]; then
+    mkdir -p "$cache/runs"
+    bench_run=$(mktemp -d "$cache/runs/bench-a.XXXXXXXX")
+    "${PYTHON_BIN:-python3}" formal/bench_a/check.py formal/bench_a/window-inputs.json \
+        "$bench_run/certificates.json"
+    printf 'Bench A evidence directory: %s\n' "$bench_run"
+fi
+if [[ "$suite" == all || "$suite" == branch-index ]]; then
+    bash formal/branch_index/verify.sh
+fi
+if [[ "$suite" != all && "$suite" != parquet ]]; then
     exit 0
 fi
 
