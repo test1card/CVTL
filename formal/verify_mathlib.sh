@@ -45,7 +45,7 @@ cd -- "$mathlib"
     for module in ThermalStability WeightedStability ComponentStability; do
         lean -DwarningAsError=true -R "$formal/numerics" -o "$build/$module.olean" "$formal/numerics/$module.lean"
     done
-    for module in OUOrder OUEquivalence OUEvent; do
+    for module in OUOrder OUEquivalence OUEvent OUBlock OUFinite OUStationary OUStream OUSchedule; do
         lean -DwarningAsError=true -R "$formal/inference" -o "$build/$module.olean" "$formal/inference/$module.lean"
     done
 ' _ "$build" "$root/formal"
