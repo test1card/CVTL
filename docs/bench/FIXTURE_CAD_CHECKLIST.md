@@ -175,7 +175,7 @@
 ```bash
 R=/Applications/FreeCAD.app/Contents/Resources
 D=.local/output/cad-fem-prototype/cad
-STEP='/Users/vladimir/Downloads/сборка голова нагрузка.stp'
+STEP='<path/to/сборка голова нагрузка.stp>'
 export PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 export PYTHONPATH="$R/lib:$R/Ext:$R/Mod"
 "$R/bin/python" "$D/verify_cad.py" "$STEP" "$D" "$D/verification-rerun.json"
