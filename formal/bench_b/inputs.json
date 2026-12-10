@@ -1,0 +1,27 @@
+{
+  "source_sha256": {
+    "formal/bench_c/defect.py": "c45a7d694c30915ab6682494527ae893ca4a3f666908f0f2a50b955c72eb844a",
+    "python/tests/test_scipy_oracle.py": "d868dea2427aa9dc09473b8647c613d55d57617e628ac57d253a969f5c79ab07",
+    "python/tests/conftest.py": "2aa01553611bb608cc504b24f6487467c955b422e63259779f7a5cd1dced68ba",
+    "data/materials/nist.csv": "8fc2db9ac619476918fc8ac51fc9ca201763f64d7350da0e20d6b35c61757801",
+    "python/src/cvtl_v2/materials.py": "851e27c9ee93599942fc9a22d9fcac80f60ab1c19c22927eaf68a57508173406",
+    "python/src/cvtl_v2/thermal.py": "7efbd19abe4f5e7498b2079c5ef197edaad93564205b5eccefa462fdd8bd5a2e",
+    "python/src/cvtl_v2/balance.py": "c34ca2ab04063f22f30f4a1b8a91129606193b1253c80908fa9cd65800a2d242",
+    "python/src/cvtl_v2/__init__.py": "371fb3b2339bd522e5961925ced71c2556cd551fdd60d8309eb22aa9b998eb9f"
+  },
+  "versions": {
+    "python": "3.12.14",
+    "jax": "0.12.1",
+    "diffrax": "0.7.2",
+    "numpy": "2.5.5",
+    "scipy": "1.18.1"
+  },
+  "archive_sha256": {
+    "candidate.npz": "6b8692959f152893a394bea00ac067bc3d56d8e28517dced573910685727e7d7",
+    "material.npz": "9d4ed59a34800074b0662ba619cbf0cc752ad0b746a72ed3a2335b6bbbcb73bb",
+    "reconstruction.npz": "b630dda19caa12d095881148bdd9354d44b20e0ad6cc621efa3bfa32a2e63f3b"
+  },
+  "radau_steps": 70390,
+  "windows": 234,
+  "temperature_times": 451
+}

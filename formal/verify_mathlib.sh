@@ -42,9 +42,10 @@ cd -- "$mathlib"
         lean -DwarningAsError=true -R "$formal/identifiability" -o "$build/$module.olean" "$formal/identifiability/$module.lean"
     done
     lean -DwarningAsError=true -R "$formal/virtual_body" -o "$build/VirtualBodyStep.olean" "$formal/virtual_body/Step.lean"
-    for module in ThermalStability WeightedStability; do
+    for module in ThermalStability WeightedStability ComponentStability; do
         lean -DwarningAsError=true -R "$formal/numerics" -o "$build/$module.olean" "$formal/numerics/$module.lean"
     done
+    lean -DwarningAsError=true -R "$formal/inference" -o "$build/OUOrder.olean" "$formal/inference/OUOrder.lean"
 ' _ "$build" "$root/formal"
 if [[ -n "$leancert" ]]; then
     "${PYTHON_BIN:-python3}" -B "$root/formal/bench_a/generate_archive_proof.py" \
