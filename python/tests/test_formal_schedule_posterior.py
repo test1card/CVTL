@@ -102,6 +102,50 @@ def test_form07_fixture_and_adapter_reproduce_in_standard_pytest(tmp_path):
     for row in report["control"]["targets"].values():
         assert row["q05_W"]["raw"] == row["q05_W"]["event"]
         assert row["q95_W"]["raw"] == row["q95_W"]["event"]
+    continuous = json.loads(run("certify_continuous_posterior.py", fixture_path))
+    stress, control = continuous["stress"], continuous["control"]
+    tv_lower, tv_upper = map(F, stress["marginal_G_total_variation"])
+    assert F(2, 100) < tv_lower <= tv_upper < F(25, 1000)
+    assert F(control["uniform_target_cdf_difference_upper"]) < F(1, 10**9)
+    assert all(
+        F(t["uniform_quantile_shift_upper_W"]) < F(11, 10**12)
+        for t in control["targets"].values()
+    )
+    for case in (stress, control):
+        assert all(
+            F(bound) < F(21, 10**21)
+            for bound in case["guard_tail_upper_by_schedule"].values()
+        )
+        for target in case["targets"].values():
+            assert all(
+                F(error) < F(1, 10**21)
+                for error in target["quantile_shift_from_eta_guard_upper_W"].values()
+            )
+    assert len(stress["targets"]) == 6
+    for row in stress["targets"].values():
+        assert F(row["above_threshold_event_minus_raw"][1]) < 0
+        assert F(row["q95_W"]["event"][1]) < F(row["q95_W"]["raw"][0])
+
+    reference_path = tmp_path / "continuous-forward.json"
+    run("reproduce_continuous_posterior.py", reference_path)
+    reference = json.loads(reference_path.read_text())
+    assert reference["distinct_forward_inputs"] == 324
+    assert reference["failed_forwards"] == 0
+    assert reference["offgrid_prediction_error_K"] < 1e-7
+    assert reference["offgrid_target_error_W"] < 1e-8
+    for label, (minimum, maximum) in {
+        "continuous_gamma": (100e-6, 150e-6),
+        "continuous_three_eta": (350e-6, 410e-6),
+        "discrete_three_eta": (3.8e-3, 4.2e-3),
+    }.items():
+        raw = reference["factorial"]["stress"][label]["raw"]
+        event = reference["factorial"]["stress"][label]["event"]
+        for r, e in zip(raw, event, strict=True):
+            assert all(
+                minimum < a - b < maximum for a, b in zip(r[-1], e[-1], strict=True)
+            )
+    no_shift = reference["factorial"]["stress"]["discrete_gamma"]
+    assert [r[-1] for r in no_shift["raw"]] == [r[-1] for r in no_shift["event"]]
     audit = json.loads(run("reproduce_schedule_masks.py"))
     assert all(c["shifted"] == 0 for c in audit["nominal_journal"]["channels"])
     assert sum(c["shifted"] for c in audit["perturbed_clock_journal"]["channels"]) == 1
