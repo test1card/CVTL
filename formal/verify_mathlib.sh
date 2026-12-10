@@ -44,7 +44,8 @@ cd -- "$mathlib"
         ContactSlope ContactSource ContactFieldIVP ContactPhysicalIVP ContactUnique ContactCPU \
         ContactMeanDiameter ContactFixtureLaws ContactFinite ThermalWindow ContactWidth IntervalEuler \
         NetRemovalFeatures NetRemovalDesign ReferenceAnchors ReferenceWindow IntervalPower \
-        ContactAperture ContactFiniteAperture WindowTiming WindowTimingSharp WindowTimingReference ReferencePrior; do
+        ContactAperture ContactFiniteAperture WindowTiming WindowTimingSharp WindowTimingReference ReferencePrior \
+        ContactRepeats SimultaneousTargets MenuDuration; do
         lean -DwarningAsError=true -R "$formal/identifiability" -o "$build/$module.olean" "$formal/identifiability/$module.lean"
     done
     lean -DwarningAsError=true -R "$formal/virtual_body" -o "$build/VirtualBodyStep.olean" "$formal/virtual_body/Step.lean"
