@@ -472,8 +472,32 @@ pub fn max_2604b_branch_power_w(resistance_ohm: f64, k_v: f64, k_i: f64) -> f64 
 /// (explicit `Stop`) so one branch is never silently skipped while still holding a prior setpoint.
 pub const MIN_BRANCH_DRIVE_W: f64 = 1e-6;
 
-/// Split total requested heater power across Branch A (e.g. 2x22=44 Ohm) and Branch B (1x22=22 Ohm)
-/// at equal cartridge current `I_A = I_B`, clamped strictly inside Keithley 2604B DC envelope.
+/// Maximum total A+B power (W) deliverable at equal cartridge current `I_A = I_B`
+/// inside the Keithley 2604B continuous DC envelope scaled by `k_v`, `k_i`.
+pub fn max_ab_equal_current_power_w(r_a_ohm: f64, r_b_ohm: f64, k_v: f64, k_i: f64) -> f64 {
+    if !r_a_ohm.is_finite()
+        || r_a_ohm <= 0.0
+        || !r_b_ohm.is_finite()
+        || r_b_ohm <= 0.0
+        || !k_v.is_finite()
+        || k_v <= 0.0
+        || k_v > 1.0
+        || !k_i.is_finite()
+        || k_i <= 0.0
+        || k_i > 1.0
+    {
+        return 0.0;
+    }
+    let p_a_max = max_2604b_branch_power_w(r_a_ohm, k_v, k_i);
+    let p_b_max = max_2604b_branch_power_w(r_b_ohm, k_v, k_i);
+    let frac_a = r_a_ohm / (r_a_ohm + r_b_ohm);
+    let frac_b = r_b_ohm / (r_a_ohm + r_b_ohm);
+    (p_a_max / frac_a).min(p_b_max / frac_b)
+}
+
+/// Split total requested heater power across Branch A (e.g. 2x22=44 Ohm or 2x25=50 Ohm) and
+/// Branch B (1x22=22 Ohm or 1x25=25 Ohm) at equal cartridge current `I_A = I_B`, clamped strictly
+/// inside Keithley 2604B DC envelope.
 /// Enforces joint A/B semantics: returns `(0.0, 0.0)` whenever either branch is `<= MIN_BRANCH_DRIVE_W`.
 pub fn allocate_ab_equal_current(
     p_total_req_w: f64,
@@ -482,21 +506,15 @@ pub fn allocate_ab_equal_current(
     k_v: f64,
     k_i: f64,
 ) -> (f64, f64) {
-    if !p_total_req_w.is_finite()
-        || p_total_req_w <= 0.0
-        || !r_a_ohm.is_finite()
-        || r_a_ohm <= 0.0
-        || !r_b_ohm.is_finite()
-        || r_b_ohm <= 0.0
-    {
+    if !p_total_req_w.is_finite() || p_total_req_w <= 0.0 {
         return (0.0, 0.0);
     }
-    let p_a_max = max_2604b_branch_power_w(r_a_ohm, k_v, k_i);
-    let p_b_max = max_2604b_branch_power_w(r_b_ohm, k_v, k_i);
+    let p_max_eq = max_ab_equal_current_power_w(r_a_ohm, r_b_ohm, k_v, k_i);
+    if p_max_eq <= 0.0 {
+        return (0.0, 0.0);
+    }
     let frac_a = r_a_ohm / (r_a_ohm + r_b_ohm);
     let frac_b = r_b_ohm / (r_a_ohm + r_b_ohm);
-    // Equal-current max total power limited by whichever branch hits its DC envelope first
-    let p_max_eq = (p_a_max / frac_a).min(p_b_max / frac_b);
     let p_clamped = p_total_req_w.min(p_max_eq).max(0.0);
     let p_a = p_clamped * frac_a;
     let p_b = p_clamped * frac_b;
@@ -799,5 +817,30 @@ mod tests {
         let q_rev = vb.step_bounded(25.0, 1.0, 0.0, 22.0);
         assert!(q_rev.abs() < 1e-9, "q_rev={q_rev}");
         assert!((vb.enthalpy_j() - h1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn keithley_2604b_equal_current_allocation_for_50_25_ohm_fixture() {
+        // 50 Ohm + 25 Ohm (2:1) with k_v=k_i=0.9:
+        // Branch A: 40*0.9=36 V -> I_max=36/50=0.72 A -> P_A_max=25.92 W
+        // Branch B: 1*0.9=0.9 A -> P_B_max=20.25 W; equal-current limit at I=0.72 A -> P_B=12.96 W -> total 38.88 W!
+        let max_safe = max_ab_equal_current_power_w(50.0, 25.0, 0.9, 0.9);
+        assert!((max_safe - 38.88).abs() < 1e-9, "max_safe={max_safe}");
+        let (pa, pb) = allocate_ab_equal_current(30.0, 50.0, 25.0, 0.9, 0.9);
+        assert!((pa - 20.0).abs() < 1e-9);
+        assert!((pb - 10.0).abs() < 1e-9);
+        assert!((pa / 50.0 - pb / 25.0).abs() < 1e-9);
+
+        // Requesting 48 W under 0.9 margin must clamp strictly to 38.88 W (25.92 + 12.96), never bypass margin!
+        let (pa_hi, pb_hi) = allocate_ab_equal_current(48.0, 50.0, 25.0, 0.9, 0.9);
+        assert!((pa_hi - 25.92).abs() < 1e-9);
+        assert!((pb_hi - 12.96).abs() < 1e-9);
+
+        // Unmargined 40 V / 1 A raw corner (k_v=k_i=1.0) hits exactly 32 W + 16 W = 48 W.
+        let max_raw = max_ab_equal_current_power_w(50.0, 25.0, 1.0, 1.0);
+        assert!((max_raw - 48.0).abs() < 1e-9, "max_raw={max_raw}");
+        let (pa_raw, pb_raw) = allocate_ab_equal_current(60.0, 50.0, 25.0, 1.0, 1.0);
+        assert!((pa_raw - 32.0).abs() < 1e-9);
+        assert!((pb_raw - 16.0).abs() < 1e-9);
     }
 }

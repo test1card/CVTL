@@ -12,6 +12,7 @@ import {
   DEFAULT_CVTL_DRAFT,
   buildDynamicCurveFromRings,
   isT1MismatchWarning,
+  maxEnvelopePowerW,
   parseColdConfirmPoints,
   readCvtlSnapshot,
   validateAndBuildArmConfig,
@@ -338,6 +339,127 @@ describe('cvtl cockpit model', () => {
       expect(outcome2?.classList.contains('is-fault')).toBe(false);
       expect(outcome2?.textContent).toContain('проверяет оператор');
       expect(sendSpy).toHaveBeenCalledTimes(6);
+    } finally {
+      dispose();
+    }
+  });
+
+  it('supports 44/22 and 50/25 Ohm fixture profiles with safe 0.9 envelope caps and round-trips ColdConfirm/masses', () => {
+    expect(maxEnvelopePowerW('legacy_44_22')).toBe(44);
+    expect(maxEnvelopePowerW('new_50_25')).toBeCloseTo(38.88, 6);
+
+    const legacyOk = validateAndBuildArmConfig(
+      {
+        ...DEFAULT_CVTL_DRAFT,
+        fixtureProfile: 'legacy_44_22',
+        pMaxW: '44',
+        bodyHeatW: '44',
+        enableColdConfirm: true,
+        coldConfirmCsv: '5.2, 1.5, 0',
+        coldQFinishW: '5.6',
+      },
+      'grant-legacy',
+    );
+    expect(legacyOk.ok).toBe(true);
+    if (legacyOk.ok) {
+      expect(legacyOk.payload.r_branch_a_ohm).toBe(44);
+      expect(legacyOk.payload.r_branch_b_ohm).toBe(22);
+      expect(legacyOk.payload.cold_q_finish_w).toBeCloseTo(5.6, 6);
+      expect(legacyOk.payload.require_t1_confirmation).toBe(true);
+      expect(legacyOk.payload.fixture_masses).toEqual({
+        cu_hot_kg: 0.117859,
+        cu_mid_kg: 0.704568,
+        cu_tail_kg: 0.152085,
+        ss304_fasteners_kg: 0.02,
+      });
+    }
+
+    const new50Ok = validateAndBuildArmConfig(
+      {
+        ...DEFAULT_CVTL_DRAFT,
+        fixtureProfile: 'new_50_25',
+        pMaxW: '38.88',
+        bodyHeatW: '38.88',
+      },
+      'grant-50',
+    );
+    expect(new50Ok.ok).toBe(true);
+    if (new50Ok.ok) {
+      expect(new50Ok.payload.r_branch_a_ohm).toBe(50);
+      expect(new50Ok.payload.r_branch_b_ohm).toBe(25);
+      expect(new50Ok.payload.p_max_w).toBeCloseTo(38.88, 6);
+    }
+
+    // 50/25 Ohm must reject 39 W, 44 W, and 48 W when 0.9 margin is active
+    for (const badP of ['39', '44', '48']) {
+      expect(
+        validateAndBuildArmConfig(
+          { ...DEFAULT_CVTL_DRAFT, fixtureProfile: 'new_50_25', pMaxW: badP },
+          'grant-50',
+        ).ok,
+      ).toBe(false);
+      expect(
+        validateAndBuildArmConfig(
+          { ...DEFAULT_CVTL_DRAFT, fixtureProfile: 'new_50_25', bodyHeatW: badP },
+          'grant-50',
+        ).ok,
+      ).toBe(false);
+    }
+
+    // Bottom cover installed without updating cu_tail_kg must be rejected
+    expect(
+      validateAndBuildArmConfig(
+        { ...DEFAULT_CVTL_DRAFT, bottomCoverInstalled: true },
+        'grant-cover',
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateAndBuildArmConfig(
+        {
+          ...DEFAULT_CVTL_DRAFT,
+          bottomCoverInstalled: true,
+          fixtureMassCuTailKg: '0.213485',
+        },
+        'grant-cover',
+      ).ok,
+    ).toBe(true);
+  });
+
+  it('exposes worst |ΔT1| (never masked by later +1 K shelf) and T1 coverage status in CvtlCockpitTile', () => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    const dispose = render(
+      () =>
+        createComponent(CvtlCockpitTile, {
+          instance: { k: 'cvtl', x: 0, y: 0, w: 12, h: 12 },
+          config: {},
+        }),
+      host,
+    );
+    try {
+      // Earlier +3.0 K shelf must keep warning visible even when latest shelf is +1.0 K
+      setLatest({
+        cvtl_cal_delta_mw: mkMeas('cvtl_cal_delta_mw', -12.0),
+        cvtl_cal_t1_mismatch_k: mkMeas('cvtl_cal_t1_mismatch_k', 1.0),
+        cvtl_cal_t1_worst_mismatch_k: mkMeas('cvtl_cal_t1_worst_mismatch_k', 3.0),
+        cvtl_cal_t1_status: mkMeas('cvtl_cal_t1_status', 0),
+      });
+      expect(host.querySelector('[data-testid="cvtl-t1-mismatch-warning"]')).not.toBeNull();
+      expect(
+        host.querySelector('[data-testid="cvtl-t1-worst-mismatch-value"]')?.textContent,
+      ).toContain('3.00');
+      expect(host.querySelector('[data-testid="cvtl-t1-coverage-status"]')?.textContent).toContain(
+        'T1 подтверждён (2 ступени)',
+      );
+
+      // Unconfirmed T1 shelf (status = 2) renders explicit warning badge
+      setLatest({
+        cvtl_cal_delta_mw: mkMeas('cvtl_cal_delta_mw', -5.0),
+        cvtl_cal_t1_status: mkMeas('cvtl_cal_t1_status', 2),
+      });
+      expect(host.querySelector('[data-testid="cvtl-t1-coverage-status"]')?.textContent).toContain(
+        'T1 не подтверждён',
+      );
     } finally {
       dispose();
     }

@@ -205,7 +205,17 @@ fn register_plugin(
         (
             "cvtl_cal_t1_mismatch_k",
             "K",
-            "dynamic vs shelf Stage-1 T1 mismatch",
+            "dynamic vs shelf Stage-1 T1 mismatch (latest shelf)",
+        ),
+        (
+            "cvtl_cal_t1_worst_mismatch_k",
+            "K",
+            "worst dynamic vs shelf Stage-1 T1 mismatch across shelves",
+        ),
+        (
+            "cvtl_cal_t1_status",
+            "code",
+            "0=t1_confirmed 1=shelf_t1_only 2=t1_unconfirmed",
         ),
     ];
     let channels = descriptors
@@ -265,6 +275,8 @@ fn handle_core_command(
             json!({
                 "cvtl_state": engine.state(),
                 "status_reason": engine.status_reason(),
+                "cal_t1_worst_mismatch_k": engine.cal_t1_worst_mismatch_k(),
+                "cal_t1_coverage_status": engine.cal_t1_coverage_status(),
                 "calibration_points": engine.calibration_points(),
             }),
         ),
@@ -317,7 +329,7 @@ fn emit_telemetry(
     tel: &CvtlTelemetry,
 ) -> Result<(), IngressError> {
     let ts_utc_us = Utc::now().timestamp_micros();
-    let pairs: [(&str, &str, Option<f64>); 14] = [
+    let pairs: [(&str, &str, Option<f64>); 16] = [
         ("cvtl_state", "code", Some(tel.state.as_code())),
         ("cvtl_t_body_k", "K", tel.t_body_k),
         ("cvtl_q_bridge_w", "W", Some(tel.q_bridge_w)),
@@ -332,6 +344,12 @@ fn emit_telemetry(
         ("cvtl_tf_check_asym_mk", "mK", tel.tf_check_asym_mk),
         ("cvtl_cal_delta_mw", "mW", tel.cal_delta_mw),
         ("cvtl_cal_t1_mismatch_k", "K", tel.cal_t1_mismatch_k),
+        (
+            "cvtl_cal_t1_worst_mismatch_k",
+            "K",
+            tel.cal_t1_worst_mismatch_k,
+        ),
+        ("cvtl_cal_t1_status", "code", tel.cal_t1_coverage_status),
     ];
 
     for (channel, unit, maybe_val) in pairs {
@@ -750,8 +768,8 @@ fn main() -> ExitCode {
 
         // Poll operator config updates (`config.cvtl.run`) for one-button Arm / Stop
         if let Some(run_val) = cfg_tracker.poll_update(fetch_cvtl_run_config(&http)) {
-            if let Ok(new_cfg) = serde_json::from_value::<CvtlRunConfig>(run_val) {
-                match new_cfg.command.as_str() {
+            match serde_json::from_value::<CvtlRunConfig>(run_val) {
+                Ok(new_cfg) => match new_cfg.command.as_str() {
                     "arm" => {
                         if is_heating_state(engine.state()) {
                             eprintln!(
@@ -791,6 +809,7 @@ fn main() -> ExitCode {
                                 let (t2, _, _) = read_channel(&latest, &new_cfg.t2_channel, now_us);
                                 if let Err(err) = engine.arm(new_cfg, t2) {
                                     eprintln!("cvtl-virtual-load: arm rejected: {err}");
+                                    engine.note_rejected_arm(&err);
                                 }
                             }
                         }
@@ -809,22 +828,27 @@ fn main() -> ExitCode {
                         );
                     }
                     _ => {}
+                },
+                Err(err) => {
+                    let msg = format!("invalid config.cvtl.run payload: {err}");
+                    eprintln!("cvtl-virtual-load: {msg}");
+                    engine.note_rejected_arm(&msg);
                 }
             }
         }
 
         let cfg_snap = engine.config().clone();
         let (t2_k, t2_age_s, t2_utc_us) = read_channel(&latest, &cfg_snap.t2_channel, now_us);
-        let (t1_k, t1_age_s, _) = read_channel(&latest, &cfg_snap.t1_channel, now_us);
+        let (t1_k, t1_age_s, t1_utc_us) = read_channel(&latest, &cfg_snap.t1_channel, now_us);
         let (tf_hot_k, tf_hot_age_s, _) = read_channel(&latest, &cfg_snap.tf_hot_channel, now_us);
         let (tf_mid_k, tf_mid_age_s, _) = read_channel(&latest, &cfg_snap.tf_mid_channel, now_us);
         let (tf_tail_k, tf_tail_age_s, _) =
             read_channel(&latest, &cfg_snap.tf_tail_channel, now_us);
         let (tf_check_k, tf_check_age_s, _) =
             read_channel(&latest, &cfg_snap.tf_check_channel, now_us);
-        let (p_meas_a_w, p_meas_a_age_s, _) =
+        let (p_meas_a_w, p_meas_a_age_s, p_meas_a_utc_us) =
             read_channel(&latest, &cfg_snap.power_a_channel, now_us);
-        let (p_meas_b_w, p_meas_b_age_s, _) =
+        let (p_meas_b_w, p_meas_b_age_s, p_meas_b_utc_us) =
             read_channel(&latest, &cfg_snap.power_b_channel, now_us);
 
         // Fail-closed: transport/parse failure reading `/alarms` counts as latched fault!
@@ -868,6 +892,7 @@ fn main() -> ExitCode {
             t2_utc_us,
             t1_k,
             t1_age_s,
+            t1_utc_us,
             tf_hot_k,
             tf_hot_age_s,
             tf_mid_k,
@@ -878,8 +903,10 @@ fn main() -> ExitCode {
             tf_check_age_s,
             p_meas_a_w,
             p_meas_a_age_s,
+            p_meas_a_utc_us,
             p_meas_b_w,
             p_meas_b_age_s,
+            p_meas_b_utc_us,
             source_fault_latched,
             grant_valid,
         };
