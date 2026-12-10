@@ -65,4 +65,44 @@ theorem row_sum {ι : Type*} [Fintype ι] [DecidableEq ι] (A : ι → ι → �
       Finset.sum_le_sum (fun j hj => off j (Finset.ne_of_mem_erase hj))
     _ = _ := by simp
 
+/-- The budget for one pair depends on the difference of the assigned shifts.
+    Taking a common origin permits reusing the one-sided coalescing bound. -/
+theorem covariance_shift_difference (s t d e v τ : ℝ) (hv : 0 ≤ v) (ht : 0 < τ) :
+    |v * Real.exp (-|s-t| / τ) - v * Real.exp (-|(s-d)-(t-e)| / τ)| ≤
+      v * (|d-e| / τ) := by
+  let m := min d e
+  have bounds (x y : ℝ) : x - min x y ∈ Set.Icc 0 |x-y| := by
+    rcases le_total x y with h | h
+    · rw [min_eq_left h, sub_self]
+      exact ⟨le_rfl, abs_nonneg _⟩
+    · rw [min_eq_right h, abs_of_nonneg (sub_nonneg.mpr h)]
+      exact ⟨sub_nonneg.mpr h, le_rfl⟩
+  have hd : d-m ∈ Set.Icc 0 |d-e| := bounds d e
+  have he : e-m ∈ Set.Icc 0 |d-e| := by
+    simpa only [m, min_comm e d, abs_sub_comm e d] using bounds e d
+  have h := (covariance_change (s-m) (t-m) (d-m) (e-m) |d-e| v τ hd he hv ht).trans
+    (linear_envelope v |d-e| τ hv)
+  convert h using 1
+  ring_nf
+
+/-- On one chronological channel the row budget detects a real change exactly:
+    a pair has identical OU covariances iff its time shifts agree. -/
+theorem covariance_eq_iff_shift_eq (s t d e v τ : ℝ) (hv : 0 < v) (ht : 0 < τ)
+    (hr : s ≤ t) (ha : s-d ≤ t-e) :
+    v * Real.exp (-|s-t| / τ) = v * Real.exp (-|(s-d)-(t-e)| / τ) ↔ d = e := by
+  rw [mul_right_inj' hv.ne', Real.exp_injective.eq_iff, div_left_inj' ht.ne',
+    abs_of_nonpos (sub_nonpos.mpr hr), abs_of_nonpos (sub_nonpos.mpr ha)]
+  constructor <;> intro h <;> linarith
+
+/-- `ι` indexes precisely the retained observations of one independent channel.
+    A constant shift gives zero regardless of the number of retained data. -/
+theorem covariance_row_budget {ι : Type*} [Fintype ι] (t d : ι → ℝ) (v τ : ℝ)
+    (hv : 0 ≤ v) (ht : 0 < τ) (i : ι) :
+    ∑ j, |v * Real.exp (-|t i-t j| / τ) -
+      v * Real.exp (-|(t i-d i)-(t j-d j)| / τ)| ≤ (v/τ) * ∑ j, |d i-d j| := by
+  rw [Finset.mul_sum]
+  apply Finset.sum_le_sum
+  intro j _
+  exact (covariance_shift_difference _ _ _ _ _ _ hv ht).trans_eq (by ring)
+
 end CVTL.Inference.OUSchedule

@@ -54,7 +54,7 @@ cd -- "$mathlib"
     done
     lean -DwarningAsError=true -R "$formal/rust" -o "$build/CommandReal.olean" "$formal/rust/CommandReal.lean"
     lean -DwarningAsError=true -R "$formal/identifiability" -o "$build/ContactMemory.olean" "$formal/identifiability/ContactMemory.lean"
-    for module in OUOrder OUEquivalence OUEvent OUBlock OUFinite OUStationary OUStream OUSchedule ContactContrastVariance; do
+    for module in OUOrder OUEquivalence OUEvent OUBlock OUFinite OUStationary OUStream OUSchedule ContactContrastVariance PosteriorOdds PosteriorTargets; do
         lean -DwarningAsError=true -R "$formal/inference" -o "$build/$module.olean" "$formal/inference/$module.lean"
     done
 ' _ "$build" "$root/formal"
