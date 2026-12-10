@@ -250,6 +250,20 @@ def residual_and_ppc_diagnostics(
         "eta_posterior": eta_summary,
     }
 
+def _ecdf_and_randomized_pit(
+    values: np.ndarray,
+    target: float,
+    weights: np.ndarray,
+    pit_rng: np.random.Generator,
+) -> tuple[float, float]:
+    """Compute strict lower ECDF ``sum(w[v < target])`` and seeded randomized PIT under ties."""
+    less = float(np.sum(weights[values < target]))
+    tie_mass = float(np.sum(weights[values == target]))
+    u_tie = float(pit_rng.uniform(0.0, 1.0))
+    pit = less + u_tie * tie_mass if tie_mass > 0.0 else less
+    return less, min(max(pit, 0.0), 1.0)
+
+
 def posterior_sbc(
     model: BayesV2Model,
     posterior_z_draws: np.ndarray,
@@ -277,26 +291,38 @@ def posterior_sbc(
       evaluated over a finite Student-t Laplace IS pool, NOT exact finite-sample Talts et al.
       (2018) discrete integer ranks on ``{0, ..., L}`` (unequal IS weights are not exchangeable
       exact posterior draws, and strict ``<`` yields the lower CDF under ties).
+    - ``randomized_pit_*`` adds seeded uniform tie-breaking ``u * sum_s w_s * 1[f(z_s) = f(z*)]``
+      using ``seed + 50000 + rep`` so point masses can be checked separately from strict lower CDFs.
+    - ``comb_cov90`` checks closed weighted quantile interval coverage ``q05 <= target <= q95``,
+      distinct from central ECDF band coverage ``0.05 <= F <= 0.95``.
     - ``weighted_ecdf_log_prior`` evaluates ``model.log_prior(z)`` as a scalar test quantity
       in the whitened Gaussian ``z`` measure (omitting normalization constants and physical
       transform Jacobians ``-log|det A|`` or ``-log x``).
     - Physical parameter ECDFs (``ranks_param``, ``param_cov90_mean``, ``param_cov90_by_name``)
       are computed in physical coordinates ``theta = model.theta(z)`` because non-diagonal GP
       prior Cholesky factors ``L`` do not preserve marginal quantiles.
+    - Non-computable replicates (e.g. MAP exceptions or collapsed all-zero IS weights) are recorded
+      in ``replicate_status`` with explicit denominators and are never treated as coverage misses.
     - ``valid_only`` is conditional on IS passing the PSIS/ESS validity gate; calibration claims
-      must always report all replicates via ``n_valid_reps / n_total_reps``.
+      must always report all replicates via ``denominators``.
     Defaults to ``is_draws=2048`` so 22D Student-t Laplace IS clears the strict ``ESS >= 128`` gate.
     """
+    if n_reps < 0:
+        raise ValueError(f"n_reps must be non-negative, got {n_reps}")
     rng = np.random.default_rng(seed)
     z_pool = np.asarray(posterior_z_draws, dtype=float)
-    if posterior_weights is not None:
+    if n_reps == 0:
+        z_stars = np.empty((0, z_pool.shape[1] if z_pool.ndim == 2 else model.dimension), dtype=float)
+    elif posterior_weights is not None:
         z_stars = systematic_resample(z_pool, np.asarray(posterior_weights, dtype=float), n_reps, rng)
     else:
         idx_pick = rng.choice(len(z_pool), size=n_reps, replace=len(z_pool) < n_reps)
         z_stars = z_pool[idx_pick]
     if observations_obs is None:
         warnings.warn(
-            "posterior_sbc called without observations_obs; conditioning on y_obs is required for exact Sailynoja (2025) rank uniformity",
+            "posterior_sbc called without observations_obs; conditioning on y_obs is required to target "
+            "the Sailynoja (2025) joint posterior p(z | y_obs, y*), though finite-sample Student-t IS "
+            "weights still do not guarantee exact discrete Talts rank uniformity",
             UserWarning,
             stacklevel=2,
         )
@@ -344,74 +370,224 @@ def posterior_sbc(
     ranks_z = []
     ranks_ll = []
     ecdf_lp = []
+    pit_param = []
+    pit_z = []
+    pit_ll = []
+    pit_lp = []
     cov90_comb_by_rep: list[list[bool]] = []
     widths90_comb_by_rep: list[list[float]] = []
-    khats = []
+    khats: list[float] = []
     replicate_status: list[dict] = []
-    valid_rep_mask: list[bool] = []
+    computable_valid_mask: list[bool] = []
+    attempted_reps = 0
+    computable_reps = 0
     valid_is_reps = 0
     converged = 0
     sbc_khat_threshold = float(vehtari_khat_threshold(is_draws))
 
     for rep in range(n_reps):
+        attempted_reps += 1
+        pit_rng = np.random.default_rng(seed + 50_000 + rep)
         z_star = np.asarray(z_stars[rep], dtype=float)
-        y_star = _simulate_ar1_obs(model, z_star, mask_np, rng)
-        fit = fit_map_laplace_v2(
-            model,
-            y_star,
-            mask_np,
-            seed=seed + rep,
-            starts=starts,
-            lbfgs_maxiter=lbfgs_maxiter,
-            newton_steps=newton_steps,
-            extra_observations=extra_obs,
-        )
-        if fit.converged:
-            converged += 1
-        is_res = laplace_student_t_is(
-            model,
-            fit,
-            y_star,
-            mask_np,
-            draws=is_draws,
-            seed=seed + 1000 + rep,
-            extra_observations=extra_obs,
-        )
-        rep_valid = bool(is_res["is_valid"])
-        if rep_valid:
-            valid_is_reps += 1
-        valid_rep_mask.append(rep_valid)
-        rep_khat_lim = float(is_res.get("khat_threshold", is_res.get("vehtari_khat_limit", sbc_khat_threshold)))
-        replicate_status.append({
-            "rep": rep,
-            "map_converged": bool(fit.converged),
-            "is_valid": rep_valid,
-            "invalid_reasons": list(is_res["invalid_reasons"]),
-            "pareto_k": float(is_res["pareto_k"]),
-            "khat_threshold": rep_khat_lim,
-            "ess": float(is_res["ess"]),
-        })
-        khats.append(is_res["pareto_k"])
-        w = is_res["weights"]
-        z_samples = np.asarray(is_res["samples"], dtype=float)
-        z_star_j = jnp.asarray(z_star, dtype=jnp.float64)
-        z_samples_j = jnp.asarray(z_samples, dtype=jnp.float64)
-        theta_star = np.asarray(model.theta(z_star_j), dtype=float)
-        theta_samples = np.asarray(_batch_theta(z_samples_j), dtype=float)
-        r_theta = np.array(
-            [float(np.sum(w[theta_samples[:, d] < theta_star[d]])) for d in range(model.dimension)],
-            dtype=float,
-        )
-        r_z = np.array(
-            [float(np.sum(w[z_samples[:, d] < z_star[d]])) for d in range(model.dimension)],
-            dtype=float,
-        )
-        ranks_param.append(r_theta)
-        ranks_z.append(r_z)
 
-        t_star = np.asarray(model.targets(z_star_j), dtype=float)[:, 1]
-        t_post = evaluate_targets_batch(model, is_res["samples"])[:, :, 1]
-        qs = weighted_quantiles(t_post, w, (0.05, 0.95))
+        try:
+            y_star = _simulate_ar1_obs(model, z_star, mask_np, rng)
+        except (RuntimeError, ValueError, TypeError, ArithmeticError, LookupError) as exc:
+            reason = f"simulation_exception:{type(exc).__name__}:{exc}"
+            khats.append(float("nan"))
+            replicate_status.append({
+                "rep": rep,
+                "status": "simulation_failed",
+                "attempted": True,
+                "computable": False,
+                "failure_reason": reason,
+                "map_converged": False,
+                "is_valid": False,
+                "invalid_reasons": [reason],
+                "pareto_k": float("nan"),
+                "khat_threshold": sbc_khat_threshold,
+                "ess": 0.0,
+                "n_positive_weights": 0,
+                "weight_sum": 0.0,
+            })
+            continue
+
+        try:
+            fit = fit_map_laplace_v2(
+                model,
+                y_star,
+                mask_np,
+                seed=seed + rep,
+                starts=starts,
+                lbfgs_maxiter=lbfgs_maxiter,
+                newton_steps=newton_steps,
+                extra_observations=extra_obs,
+            )
+        except (RuntimeError, ValueError, TypeError, ArithmeticError, LookupError) as exc:
+            reason = f"map_exception:{type(exc).__name__}:{exc}"
+            khats.append(float("nan"))
+            replicate_status.append({
+                "rep": rep,
+                "status": "map_failed",
+                "attempted": True,
+                "computable": False,
+                "failure_reason": reason,
+                "map_converged": False,
+                "is_valid": False,
+                "invalid_reasons": [reason],
+                "pareto_k": float("nan"),
+                "khat_threshold": sbc_khat_threshold,
+                "ess": 0.0,
+                "n_positive_weights": 0,
+                "weight_sum": 0.0,
+            })
+            continue
+
+        map_conv = bool(fit.converged)
+        if map_conv:
+            converged += 1
+
+        try:
+            is_res = laplace_student_t_is(
+                model,
+                fit,
+                y_star,
+                mask_np,
+                draws=is_draws,
+                seed=seed + 1000 + rep,
+                extra_observations=extra_obs,
+            )
+        except (RuntimeError, ValueError, TypeError, ArithmeticError, LookupError) as exc:
+            reason = f"is_exception:{type(exc).__name__}:{exc}"
+            khats.append(float("nan"))
+            replicate_status.append({
+                "rep": rep,
+                "status": "is_failed",
+                "attempted": True,
+                "computable": False,
+                "failure_reason": reason,
+                "map_converged": map_conv,
+                "is_valid": False,
+                "invalid_reasons": [reason],
+                "pareto_k": float("nan"),
+                "khat_threshold": sbc_khat_threshold,
+                "ess": 0.0,
+                "n_positive_weights": 0,
+                "weight_sum": 0.0,
+            })
+            continue
+
+        rep_valid = bool(is_res["is_valid"])
+        rep_khat = float(is_res["pareto_k"])
+        rep_ess = float(is_res["ess"])
+        rep_khat_lim = float(is_res.get("khat_threshold", is_res.get("vehtari_khat_limit", sbc_khat_threshold)))
+        rep_invalid_reasons = [str(r) for r in is_res.get("invalid_reasons", ())]
+        khats.append(rep_khat)
+
+        w_raw = np.asarray(is_res["weights"], dtype=float)
+        z_samples = np.asarray(is_res["samples"], dtype=float)
+        pos_mask = np.isfinite(w_raw) & (w_raw > 0.0)
+        n_pos_weights = int(np.sum(pos_mask))
+        w_sum = float(np.sum(w_raw[pos_mask])) if n_pos_weights > 0 else 0.0
+        weights_ok = bool(
+            z_samples.ndim == 2
+            and z_samples.shape[0] > 0
+            and w_raw.ndim == 1
+            and w_raw.shape[0] == z_samples.shape[0]
+            and np.all(np.isfinite(w_raw))
+            and np.all(w_raw >= 0.0)
+            and n_pos_weights > 0
+            and math.isfinite(w_sum)
+            and w_sum > 0.0
+            and np.all(np.isfinite(z_samples[pos_mask]))
+        )
+        if not weights_ok:
+            collapse_reason = "collapsed_zero_weights" if n_pos_weights == 0 or w_sum <= 0.0 else "invalid_weights"
+            if collapse_reason not in rep_invalid_reasons:
+                rep_invalid_reasons.append(collapse_reason)
+            replicate_status.append({
+                "rep": rep,
+                "status": collapse_reason,
+                "attempted": True,
+                "computable": False,
+                "failure_reason": collapse_reason,
+                "map_converged": map_conv,
+                "is_valid": False,
+                "invalid_reasons": rep_invalid_reasons,
+                "pareto_k": rep_khat,
+                "khat_threshold": rep_khat_lim,
+                "ess": rep_ess,
+                "n_positive_weights": n_pos_weights,
+                "weight_sum": w_sum,
+            })
+            continue
+
+        w = w_raw / w_sum
+        try:
+            z_star_j = jnp.asarray(z_star, dtype=jnp.float64)
+            z_samples_j = jnp.asarray(z_samples, dtype=jnp.float64)
+            theta_star = np.asarray(model.theta(z_star_j), dtype=float)
+            theta_samples = np.asarray(_batch_theta(z_samples_j), dtype=float)
+            t_star = np.asarray(model.targets(z_star_j), dtype=float)[:, 1]
+            t_post = np.asarray(evaluate_targets_batch(model, z_samples), dtype=float)[:, :, 1]
+            if not (
+                np.all(np.isfinite(theta_star))
+                and np.all(np.isfinite(theta_samples[pos_mask]))
+                and np.all(np.isfinite(t_star))
+                and np.all(np.isfinite(t_post[pos_mask]))
+            ):
+                raise ValueError("non-finite target or parameter values on positive-weight draws")
+            qs = weighted_quantiles(t_post, w, (0.05, 0.95))
+
+            obs_j = jnp.asarray(y_star, dtype=jnp.float64)
+            ll_star = float(_single_ll(z_star_j, obs_j))
+            ll_post = np.asarray(_batch_ll(z_samples_j, obs_j), dtype=float)
+            lp_star = float(_single_log_prior(z_star_j))
+            lp_post = np.asarray(_batch_log_prior(z_samples_j), dtype=float)
+            if not (
+                math.isfinite(ll_star)
+                and np.all(np.isfinite(ll_post[pos_mask]))
+                and math.isfinite(lp_star)
+                and np.all(np.isfinite(lp_post[pos_mask]))
+            ):
+                raise ValueError("non-finite log-likelihood or log-prior values on positive-weight draws")
+        except (RuntimeError, ValueError, TypeError, ArithmeticError, LookupError) as exc:
+            reason = f"target_evaluation_failed:{type(exc).__name__}:{exc}"
+            if reason not in rep_invalid_reasons:
+                rep_invalid_reasons.append(reason)
+            replicate_status.append({
+                "rep": rep,
+                "status": "target_evaluation_failed",
+                "attempted": True,
+                "computable": False,
+                "failure_reason": reason,
+                "map_converged": map_conv,
+                "is_valid": False,
+                "invalid_reasons": rep_invalid_reasons,
+                "pareto_k": rep_khat,
+                "khat_threshold": rep_khat_lim,
+                "ess": rep_ess,
+                "n_positive_weights": n_pos_weights,
+                "weight_sum": w_sum,
+            })
+            continue
+
+        r_theta_vals = []
+        pit_theta_vals = []
+        r_z_vals = []
+        pit_z_vals = []
+        for d in range(model.dimension):
+            lt_t, pt_t = _ecdf_and_randomized_pit(theta_samples[:, d], float(theta_star[d]), w, pit_rng)
+            r_theta_vals.append(lt_t)
+            pit_theta_vals.append(pt_t)
+            lt_z, pt_z = _ecdf_and_randomized_pit(z_samples[:, d], float(z_star[d]), w, pit_rng)
+            r_z_vals.append(lt_z)
+            pit_z_vals.append(pt_z)
+        ranks_param.append(np.array(r_theta_vals, dtype=float))
+        pit_param.append(np.array(pit_theta_vals, dtype=float))
+        ranks_z.append(np.array(r_z_vals, dtype=float))
+        pit_z.append(np.array(pit_z_vals, dtype=float))
+
         rep_cov = []
         rep_w90 = []
         for m in range(t_star.size):
@@ -420,118 +596,185 @@ def posterior_sbc(
         cov90_comb_by_rep.append(rep_cov)
         widths90_comb_by_rep.append(rep_w90)
 
-        # Importance-weighted empirical CDFs for scalar test quantities (joint log-likelihood and
-        # whitened-z log-prior). Not exact finite-sample Talts discrete ranks (unequal IS weights
-        # break exchangeability, and strict `<` yields lower CDF on ties).
-        obs_j = jnp.asarray(y_star, dtype=jnp.float64)
-        ll_star = float(_single_ll(z_star_j, obs_j))
-        ll_post = np.asarray(_batch_ll(z_samples_j, obs_j), dtype=float)
-        ranks_ll.append(float(np.sum(w[ll_post < ll_star])))
-        lp_star = float(_single_log_prior(z_star_j))
-        lp_post = np.asarray(_batch_log_prior(z_samples_j), dtype=float)
-        ecdf_lp.append(float(np.sum(w[lp_post < lp_star])))
+        # Importance-weighted empirical CDFs (and seeded randomized PIT under ties) for scalar
+        # test quantities (joint log-likelihood and whitened-z log-prior).
+        lt_ll, pt_ll = _ecdf_and_randomized_pit(ll_post, ll_star, w, pit_rng)
+        ranks_ll.append(lt_ll)
+        pit_ll.append(pt_ll)
+        lt_lp, pt_lp = _ecdf_and_randomized_pit(lp_post, lp_star, w, pit_rng)
+        ecdf_lp.append(lt_lp)
+        pit_lp.append(pt_lp)
 
-    ranks_param_arr = np.asarray(ranks_param, dtype=float)
-    ranks_z_arr = np.asarray(ranks_z, dtype=float)
-    ranks_ll_arr = np.asarray(ranks_ll, dtype=float)
-    ecdf_lp_arr = np.asarray(ecdf_lp, dtype=float)
-    cov90_comb = [c for row in cov90_comb_by_rep for c in row]
-    widths90_comb = [wv for row in widths90_comb_by_rep for wv in row]
-    param_cov90 = np.mean((ranks_param_arr >= 0.05) & (ranks_param_arr <= 0.95), axis=0)
-    z_cov90 = np.mean((ranks_z_arr >= 0.05) & (ranks_z_arr <= 0.95), axis=0)
+        computable_reps += 1
+        if rep_valid:
+            valid_is_reps += 1
+        computable_valid_mask.append(rep_valid)
+        replicate_status.append({
+            "rep": rep,
+            "status": "valid" if rep_valid else "invalid_is",
+            "attempted": True,
+            "computable": True,
+            "failure_reason": None if rep_valid else ("; ".join(rep_invalid_reasons) or "invalid_is"),
+            "map_converged": map_conv,
+            "is_valid": rep_valid,
+            "invalid_reasons": rep_invalid_reasons,
+            "pareto_k": rep_khat,
+            "khat_threshold": rep_khat_lim,
+            "ess": rep_ess,
+            "n_positive_weights": n_pos_weights,
+            "weight_sum": w_sum,
+        })
+
     z_names = tuple(f"z_{idx}" for idx in range(model.dimension))
+    cdf_meta_base = {
+        "estimator": "importance_weighted_empirical_cdf",
+        "conditional_on_valid_is": False,
+        "talts_exact_finite_sample_ranks": False,
+        "tie_handling": "strict_inequality_lower_cdf",
+        "randomized_pit_tie_handling": "uniform_tie_break_seeded",
+        "randomized_pit_seed_offset": 50_000,
+        "interval_coverage_definition": "closed_weighted_quantile_interval_[q05,q95]",
+        "ecdf_coverage_definition": "central_lower_ecdf_band_[0.05,0.95]",
+        "log_prior_measure": "whitened_z_prior_without_physical_jacobian",
+        "joint_conditioning_target": "p(z|y_obs,y_star)" if extra_obs is not None else "p(z|y_star)_unconditioned",
+    }
 
-    # Separate valid-only aggregation (strictly IS-valid replicates, never conflated with unconditional denominator)
-    valid_idx = [i for i, ok in enumerate(valid_rep_mask) if ok]
-    if valid_idx:
-        rp_val = ranks_param_arr[valid_idx]
-        rz_val = ranks_z_arr[valid_idx]
-        rl_val = ranks_ll_arr[valid_idx]
-        elp_val = ecdf_lp_arr[valid_idx]
-        cov_val = [c for i in valid_idx for c in cov90_comb_by_rep[i]]
-        w90_val = [wv for i in valid_idx for wv in widths90_comb_by_rep[i]]
-        pcov_val = np.mean((rp_val >= 0.05) & (rp_val <= 0.95), axis=0)
-        zcov_val = np.mean((rz_val >= 0.05) & (rz_val <= 0.95), axis=0)
-        valid_only = {
-            "conditional_on_valid_is": True,
-            "n_valid_reps": len(valid_idx),
-            "n_total_reps": n_reps,
-            "valid_fraction": float(len(valid_idx) / n_reps),
-            "comb_cov90": float(np.mean(cov_val)),
-            "comb_hits": int(sum(cov_val)),
-            "comb_total": len(cov_val),
-            "comb_mean_width90_W": float(np.mean(w90_val)),
-            "param_cov90_mean": float(np.mean(pcov_val)),
+    def _summarize_subset(indices: list[int], *, conditional_on_valid_is: bool) -> dict:
+        subset_meta = {**cdf_meta_base, "conditional_on_valid_is": conditional_on_valid_is}
+        if not indices:
+            return {
+                "cdf_diagnostic_meta": subset_meta,
+                "comb_cov90": float("nan"),
+                "comb_hits": 0,
+                "comb_total": 0,
+                "comb_mean_width90_W": float("nan"),
+                "param_cov90_mean": float("nan"),
+                "param_cov90_by_name": {name: float("nan") for name in model.parameter_names},
+                "ranks_param": [],
+                "randomized_pit_param": [],
+                "param_pit_cov90_mean": float("nan"),
+                "param_pit_cov90_by_name": {name: float("nan") for name in model.parameter_names},
+                "z_cov90_mean": float("nan"),
+                "z_cov90_by_index": {name: float("nan") for name in z_names},
+                "ranks_z": [],
+                "randomized_pit_z": [],
+                "z_pit_cov90_mean": float("nan"),
+                "z_pit_cov90_by_index": {name: float("nan") for name in z_names},
+                "ranks_loglik": [],
+                "randomized_pit_loglik": [],
+                "loglik_cov90": float("nan"),
+                "loglik_pit_cov90": float("nan"),
+                "weighted_ecdf_log_prior": [],
+                "randomized_pit_log_prior": [],
+                "log_prior_weighted_ecdf_cov90": float("nan"),
+                "log_prior_pit_cov90": float("nan"),
+            }
+        rp_arr = np.asarray([ranks_param[i] for i in indices], dtype=float)
+        rz_arr = np.asarray([ranks_z[i] for i in indices], dtype=float)
+        rl_arr = np.asarray([ranks_ll[i] for i in indices], dtype=float)
+        elp_arr = np.asarray([ecdf_lp[i] for i in indices], dtype=float)
+        pp_arr = np.asarray([pit_param[i] for i in indices], dtype=float)
+        pz_arr = np.asarray([pit_z[i] for i in indices], dtype=float)
+        pl_arr = np.asarray([pit_ll[i] for i in indices], dtype=float)
+        plp_arr = np.asarray([pit_lp[i] for i in indices], dtype=float)
+        cov_list = [c for i in indices for c in cov90_comb_by_rep[i]]
+        w90_list = [wv for i in indices for wv in widths90_comb_by_rep[i]]
+        p_cov = np.mean((rp_arr >= 0.05) & (rp_arr <= 0.95), axis=0)
+        z_cov = np.mean((rz_arr >= 0.05) & (rz_arr <= 0.95), axis=0)
+        pp_cov = np.mean((pp_arr >= 0.05) & (pp_arr <= 0.95), axis=0)
+        pz_cov = np.mean((pz_arr >= 0.05) & (pz_arr <= 0.95), axis=0)
+        return {
+            "cdf_diagnostic_meta": subset_meta,
+            "comb_cov90": float(np.mean(cov_list)) if cov_list else float("nan"),
+            "comb_hits": int(sum(cov_list)),
+            "comb_total": len(cov_list),
+            "comb_mean_width90_W": float(np.mean(w90_list)) if w90_list else float("nan"),
+            "param_cov90_mean": float(np.mean(p_cov)),
             "param_cov90_by_name": {
-                name: float(val) for name, val in zip(model.parameter_names, pcov_val, strict=True)
+                name: float(val) for name, val in zip(model.parameter_names, p_cov, strict=True)
             },
-            "ranks_param": rp_val.tolist(),
-            "z_cov90_mean": float(np.mean(zcov_val)),
+            "ranks_param": rp_arr.tolist(),
+            "randomized_pit_param": pp_arr.tolist(),
+            "param_pit_cov90_mean": float(np.mean(pp_cov)),
+            "param_pit_cov90_by_name": {
+                name: float(val) for name, val in zip(model.parameter_names, pp_cov, strict=True)
+            },
+            "z_cov90_mean": float(np.mean(z_cov)),
             "z_cov90_by_index": {
-                name: float(val) for name, val in zip(z_names, zcov_val, strict=True)
+                name: float(val) for name, val in zip(z_names, z_cov, strict=True)
             },
-            "ranks_z": rz_val.tolist(),
-            "ranks_loglik": rl_val.tolist(),
-            "loglik_cov90": float(np.mean((rl_val >= 0.05) & (rl_val <= 0.95))),
-            "weighted_ecdf_log_prior": elp_val.tolist(),
-            "log_prior_weighted_ecdf_cov90": float(np.mean((elp_val >= 0.05) & (elp_val <= 0.95))),
+            "ranks_z": rz_arr.tolist(),
+            "randomized_pit_z": pz_arr.tolist(),
+            "z_pit_cov90_mean": float(np.mean(pz_cov)),
+            "z_pit_cov90_by_index": {
+                name: float(val) for name, val in zip(z_names, pz_cov, strict=True)
+            },
+            "ranks_loglik": rl_arr.tolist(),
+            "randomized_pit_loglik": pl_arr.tolist(),
+            "loglik_cov90": float(np.mean((rl_arr >= 0.05) & (rl_arr <= 0.95))),
+            "loglik_pit_cov90": float(np.mean((pl_arr >= 0.05) & (pl_arr <= 0.95))),
+            "weighted_ecdf_log_prior": elp_arr.tolist(),
+            "randomized_pit_log_prior": plp_arr.tolist(),
+            "log_prior_weighted_ecdf_cov90": float(np.mean((elp_arr >= 0.05) & (elp_arr <= 0.95))),
+            "log_prior_pit_cov90": float(np.mean((plp_arr >= 0.05) & (plp_arr <= 0.95))),
         }
-    else:
-        valid_only = {
-            "conditional_on_valid_is": True,
-            "n_valid_reps": 0,
-            "n_total_reps": n_reps,
-            "valid_fraction": 0.0,
-            "comb_cov90": float("nan"),
-            "comb_hits": 0,
-            "comb_total": 0,
-            "comb_mean_width90_W": float("nan"),
-            "param_cov90_mean": float("nan"),
-            "param_cov90_by_name": {name: float("nan") for name in model.parameter_names},
-            "ranks_param": [],
-            "z_cov90_mean": float("nan"),
-            "z_cov90_by_index": {name: float("nan") for name in z_names},
-            "ranks_z": [],
-            "ranks_loglik": [],
-            "loglik_cov90": float("nan"),
-            "weighted_ecdf_log_prior": [],
-            "log_prior_weighted_ecdf_cov90": float("nan"),
-        }
+
+    all_computable_idx = list(range(computable_reps))
+    valid_idx = [i for i, ok in enumerate(computable_valid_mask) if ok]
+    all_summary = _summarize_subset(all_computable_idx, conditional_on_valid_is=False)
+    valid_summary = _summarize_subset(valid_idx, conditional_on_valid_is=True)
+    valid_only = {
+        "conditional_on_valid_is": True,
+        "n_valid_reps": len(valid_idx),
+        "n_computable_reps": computable_reps,
+        "n_total_reps": n_reps,
+        "valid_fraction": float(len(valid_idx) / n_reps) if n_reps > 0 else float("nan"),
+        "valid_fraction_of_computable": float(len(valid_idx) / computable_reps) if computable_reps > 0 else float("nan"),
+        "denominators": {
+            "requested": n_reps,
+            "attempted": attempted_reps,
+            "computable": computable_reps,
+            "valid": len(valid_idx),
+            "comb_total": valid_summary["comb_total"],
+            "param_total": len(valid_idx),
+            "z_total": len(valid_idx),
+            "loglik_total": len(valid_idx),
+            "log_prior_total": len(valid_idx),
+        },
+        **valid_summary,
+    }
+
+    khats_arr = np.asarray(khats, dtype=float)
+    has_non_nan_khat = bool(khats_arr.size > 0 and np.any(~np.isnan(khats_arr)))
+    median_khat = float(np.nanmedian(khats_arr)) if has_non_nan_khat else float("nan")
+    max_khat = float(np.nanmax(khats_arr)) if has_non_nan_khat else float("nan")
+    denominators = {
+        "requested": n_reps,
+        "attempted": attempted_reps,
+        "map_converged": converged,
+        "computable": computable_reps,
+        "valid": valid_is_reps,
+        "comb_total": all_summary["comb_total"],
+        "param_total": computable_reps,
+        "z_total": computable_reps,
+        "loglik_total": computable_reps,
+        "log_prior_total": computable_reps,
+    }
 
     return {
         "mode": "exact_posterior_sbc_sailynoja2025" if extra_obs is not None else "unconditioned_warning_missing_y_obs",
-        "cdf_diagnostic_meta": {
-            "estimator": "importance_weighted_empirical_cdf",
-            "talts_exact_finite_sample_ranks": False,
-            "tie_handling": "strict_inequality_lower_cdf",
-            "log_prior_measure": "whitened_z_prior_without_physical_jacobian",
-            "joint_conditioning_target": "p(z|y_obs,y_star)" if extra_obs is not None else "p(z|y_star)_unconditioned",
-        },
         "n_reps": n_reps,
+        "n_requested_reps": n_reps,
+        "n_attempted_reps": attempted_reps,
+        "n_computable_reps": computable_reps,
         "map_converged_reps": converged,
         "valid_is_reps": valid_is_reps,
+        "denominators": denominators,
         "khat_threshold": sbc_khat_threshold,
         "replicate_status": replicate_status,
-        "median_pareto_k": float(np.nanmedian(khats)),
-        "max_pareto_k": float(np.nanmax(khats)),
-        "comb_cov90": float(np.mean(cov90_comb)),
-        "comb_hits": int(sum(cov90_comb)),
-        "comb_total": len(cov90_comb),
-        "comb_mean_width90_W": float(np.mean(widths90_comb)),
-        "param_cov90_mean": float(np.mean(param_cov90)),
-        "param_cov90_by_name": {
-            name: float(val) for name, val in zip(model.parameter_names, param_cov90, strict=True)
-        },
-        "ranks_param": ranks_param_arr.tolist(),
-        "z_cov90_mean": float(np.mean(z_cov90)),
-        "z_cov90_by_index": {
-            name: float(val) for name, val in zip(z_names, z_cov90, strict=True)
-        },
-        "ranks_z": ranks_z_arr.tolist(),
-        "ranks_loglik": ranks_ll_arr.tolist(),
-        "loglik_cov90": float(np.mean((ranks_ll_arr >= 0.05) & (ranks_ll_arr <= 0.95))),
-        "weighted_ecdf_log_prior": ecdf_lp_arr.tolist(),
-        "log_prior_weighted_ecdf_cov90": float(np.mean((ecdf_lp_arr >= 0.05) & (ecdf_lp_arr <= 0.95))),
+        "median_pareto_k": median_khat,
+        "max_pareto_k": max_khat,
+        **all_summary,
         "valid_only": valid_only,
     }
 
@@ -584,6 +827,7 @@ def assess_inference_suitability(
     nuts_res: dict | None = None,
     ppc_res: dict | None = None,
     adapter_meta: dict | None = None,
+    nuts_error: str | None = None,
     profile: str = "strict",
     rhat_max_limit: float | None = None,
     ess_min_limit: float | None = None,
@@ -692,7 +936,10 @@ def assess_inference_suitability(
         elif min_ebfmi < eff_ebfmi_limit:
             comp_reasons.append(f"nuts_ebfmi_below_limit:{min_ebfmi:.3f}")
 
-    if is_res is None and nuts_res is None:
+    if nuts_error is not None:
+        comp_reasons.append(f"nuts_backend_failed:{nuts_error}")
+
+    if is_res is None and nuts_res is None and nuts_error is None:
         comp_reasons.append("no_posterior_sampler_result")
 
     if adapter_meta is None:

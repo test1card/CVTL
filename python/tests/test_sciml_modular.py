@@ -737,10 +737,12 @@ def test_posterior_sbc_computes_physical_theta_ranks_not_whitened_z(monkeypatch)
     assert sbc["khat_threshold"] == pytest.approx(sciml_diag.vehtari_khat_threshold(2))
     assert all("khat_threshold" in row for row in sbc["replicate_status"])
     assert sbc["cdf_diagnostic_meta"]["estimator"] == "importance_weighted_empirical_cdf"
+    assert sbc["cdf_diagnostic_meta"]["conditional_on_valid_is"] is False
     assert sbc["cdf_diagnostic_meta"]["talts_exact_finite_sample_ranks"] is False
     assert sbc["weighted_ecdf_log_prior"] == pytest.approx([1.0, 1.0])
     assert sbc["log_prior_weighted_ecdf_cov90"] == pytest.approx(0.0)
     assert vo["conditional_on_valid_is"] is True
+    assert vo["cdf_diagnostic_meta"]["conditional_on_valid_is"] is True
     assert vo["weighted_ecdf_log_prior"] == pytest.approx([1.0, 1.0])
     assert vo["log_prior_weighted_ecdf_cov90"] == pytest.approx(0.0)
 
@@ -1150,7 +1152,7 @@ def test_sciml_auto_escalate_nuts_opt_in_and_strict_default(tmp_path: Path, monk
         "prior_power": 1.0,
         "init_scale": 1.2,
         "seed": 213,
-        "init_rng_seed": 28,
+        "init_rng_seed": 230,
         "mass_matrix": "diagonal_laplace_preconditioned",
         "initial_step_size": 0.6,
         "adaptation": "blackjax.window_adaptation",
@@ -1204,3 +1206,453 @@ def test_sciml_auto_escalate_nuts_opt_in_and_strict_default(tmp_path: Path, monk
     assert rc == 0
     assert nuts_calls["count"] == 2
 
+
+def test_posterior_sbc_survives_zero_weight_collapse_one_weight_and_map_failure(monkeypatch):
+    import math
+    import warnings
+
+    import jax.numpy as jnp
+
+    from cvtl_v2.sciml import diagnostics as sciml_diag
+
+    class _AtomModel:
+        dimension = 1
+        parameter_names = ("theta_0",)
+
+        def theta(self, z):
+            return z
+
+        def log_likelihood(self, z, obs, mask):
+            return -0.5 * jnp.sum(z**2)
+
+        def log_prior(self, z, prior_power=1.0):
+            return -0.5 * prior_power * jnp.sum(z**2)
+
+        def targets(self, z):
+            return jnp.array([[0.0, z[0]]], dtype=jnp.float64)
+
+    model = _AtomModel()
+    mask = np.ones((2, 1), dtype=bool)
+    z_pool = np.array([[1.0]], dtype=float)
+
+    monkeypatch.setattr(sciml_diag, "_simulate_ar1_obs", lambda m, z, mk, rng: np.zeros((2, 1), dtype=float))
+    monkeypatch.setattr(
+        sciml_diag,
+        "evaluate_targets_batch",
+        lambda m, zs: np.stack((np.zeros((len(zs), 1)), np.asarray(zs)[:, :1]), axis=-1),
+    )
+
+    # 1. Exact sequence from R4 02 §2: success -> all-zero weights (ESS=0) -> success
+    monkeypatch.setattr(sciml_diag, "fit_map_laplace_v2", lambda *a, **kw: SimpleNamespace(converged=True))
+    seq_draws = [
+        {
+            "samples": np.array([[-2.0], [1.0], [1.0], [2.0]], dtype=float),
+            "weights": np.array([0.25, 0.25, 0.25, 0.25], dtype=float),
+            "pareto_k": 0.1,
+            "ess": 4.0,
+            "is_valid": True,
+            "invalid_reasons": [],
+        },
+        {
+            "samples": np.zeros((4, 1), dtype=float),
+            "weights": np.zeros(4, dtype=float),
+            "pareto_k": float("inf"),
+            "ess": 0.0,
+            "is_valid": False,
+            "invalid_reasons": ["ess_below_1.0(0.0)"],
+        },
+        {
+            "samples": np.array([[0.0], [1.0], [1.0], [3.0]], dtype=float),
+            "weights": np.array([0.25, 0.25, 0.25, 0.25], dtype=float),
+            "pareto_k": 0.2,
+            "ess": 4.0,
+            "is_valid": True,
+            "invalid_reasons": [],
+        },
+    ]
+    idx = {"k": 0}
+
+    def _seq_is(*args, **kwargs):
+        out = seq_draws[idx["k"]]
+        idx["k"] += 1
+        return out
+
+    monkeypatch.setattr(sciml_diag, "laplace_student_t_is", _seq_is)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sbc = sciml_diag.posterior_sbc(
+            model,
+            z_pool,
+            mask,
+            observations_obs=None,
+            n_reps=3,
+            is_draws=4,
+            seed=7,
+        )
+    assert any(
+        "joint posterior p(z | y_obs, y*)" in str(w.message)
+        and "do not guarantee exact discrete Talts rank uniformity" in str(w.message)
+        for w in caught
+    )
+    assert sbc["n_reps"] == 3
+    assert sbc["n_requested_reps"] == 3
+    assert sbc["n_attempted_reps"] == 3
+    assert sbc["n_computable_reps"] == 2
+    assert sbc["valid_is_reps"] == 2
+    assert sbc["denominators"] == {
+        "requested": 3,
+        "attempted": 3,
+        "map_converged": 3,
+        "computable": 2,
+        "valid": 2,
+        "comb_total": 2,
+        "param_total": 2,
+        "z_total": 2,
+        "loglik_total": 2,
+        "log_prior_total": 2,
+    }
+    assert sbc["replicate_status"][1]["computable"] is False
+    assert sbc["replicate_status"][1]["status"] == "collapsed_zero_weights"
+    assert sbc["replicate_status"][1]["failure_reason"] == "collapsed_zero_weights"
+    # Denominator is strictly computable=2 (never 3 with collapsed rep counted as a miss!)
+    assert sbc["comb_hits"] == 2
+    assert sbc["comb_total"] == 2
+    assert sbc["comb_cov90"] == pytest.approx(1.0)
+    assert sbc["param_cov90_mean"] == pytest.approx(1.0)
+    assert sbc["valid_only"]["n_valid_reps"] == 2
+    assert sbc["valid_only"]["n_computable_reps"] == 2
+    assert sbc["valid_only"]["valid_fraction"] == pytest.approx(2.0 / 3.0)
+    assert sbc["valid_only"]["cdf_diagnostic_meta"]["conditional_on_valid_is"] is True
+    assert sbc["cdf_diagnostic_meta"]["conditional_on_valid_is"] is False
+
+    # 2. Mixed failure sequence: MAP exception -> 1 finite weight (khat=NaN, ESS=1) -> all-zero weights (ESS=0)
+    map_idx = {"k": 0}
+
+    def _mixed_map(*args, **kwargs):
+        cur = map_idx["k"]
+        map_idx["k"] += 1
+        if cur == 0:
+            raise ValueError("all MAP starts were infeasible")
+        return SimpleNamespace(converged=True)
+
+    is_idx = {"k": 0}
+    mixed_is_draws = [
+        {
+            "samples": np.array([[1.0], [2.0], [3.0], [4.0]], dtype=float),
+            "weights": np.array([1.0, 0.0, 0.0, 0.0], dtype=float),
+            "pareto_k": float("nan"),
+            "ess": 1.0,
+            "is_valid": False,
+            "invalid_reasons": ["pareto_k_exceeds_0.7(nan)", "ess_below_1.0(1.0)"],
+        },
+        {
+            "samples": np.zeros((4, 1), dtype=float),
+            "weights": np.zeros(4, dtype=float),
+            "pareto_k": float("inf"),
+            "ess": 0.0,
+            "is_valid": False,
+            "invalid_reasons": ["ess_below_1.0(0.0)"],
+        },
+    ]
+
+    def _mixed_is(*args, **kwargs):
+        out = mixed_is_draws[is_idx["k"]]
+        is_idx["k"] += 1
+        return out
+
+    monkeypatch.setattr(sciml_diag, "fit_map_laplace_v2", _mixed_map)
+    monkeypatch.setattr(sciml_diag, "laplace_student_t_is", _mixed_is)
+
+    sbc_mixed = sciml_diag.posterior_sbc(
+        model,
+        z_pool,
+        mask,
+        observations_obs=np.zeros((2, 1), dtype=float),
+        n_reps=3,
+        is_draws=4,
+        seed=9,
+    )
+    assert sbc_mixed["denominators"] == {
+        "requested": 3,
+        "attempted": 3,
+        "map_converged": 2,
+        "computable": 1,
+        "valid": 0,
+        "comb_total": 1,
+        "param_total": 1,
+        "z_total": 1,
+        "loglik_total": 1,
+        "log_prior_total": 1,
+    }
+    assert sbc_mixed["replicate_status"][0]["status"] == "map_failed"
+    assert "map_exception:ValueError" in sbc_mixed["replicate_status"][0]["failure_reason"]
+    assert sbc_mixed["replicate_status"][1]["status"] == "invalid_is"
+    assert sbc_mixed["replicate_status"][1]["computable"] is True
+    assert sbc_mixed["replicate_status"][2]["status"] == "collapsed_zero_weights"
+    assert sbc_mixed["comb_hits"] == 1
+    assert sbc_mixed["comb_total"] == 1
+    # Valid-only has 0 valid reps: coverage MUST remain NaN (never 0 or miss)
+    assert sbc_mixed["valid_only"]["comb_total"] == 0
+    assert math.isnan(sbc_mixed["valid_only"]["comb_cov90"])
+    assert math.isnan(sbc_mixed["valid_only"]["param_cov90_mean"])
+
+    # 3. Exact tie atom ([1, 1, 1, 1]): strict lower ECDF is 0.0 while seeded randomized PIT is in (0, 1)
+    monkeypatch.setattr(sciml_diag, "fit_map_laplace_v2", lambda *a, **kw: SimpleNamespace(converged=True))
+    monkeypatch.setattr(
+        sciml_diag,
+        "laplace_student_t_is",
+        lambda *a, **kw: {
+            "samples": np.ones((4, 1), dtype=float),
+            "weights": np.full(4, 0.25, dtype=float),
+            "pareto_k": 0.0,
+            "ess": 4.0,
+            "is_valid": True,
+            "invalid_reasons": [],
+        },
+    )
+    sbc_ties = sciml_diag.posterior_sbc(
+        model,
+        z_pool,
+        mask,
+        observations_obs=np.zeros((2, 1), dtype=float),
+        n_reps=1,
+        is_draws=4,
+        seed=13,
+    )
+    assert sbc_ties["ranks_param"][0][0] == pytest.approx(0.0)
+    expected_u = float(np.random.default_rng(13 + 50_000).uniform(0.0, 1.0))
+    assert sbc_ties["randomized_pit_param"][0][0] == pytest.approx(expected_u)
+    assert sbc_ties["cdf_diagnostic_meta"]["interval_coverage_definition"] == "closed_weighted_quantile_interval_[q05,q95]"
+    assert sbc_ties["cdf_diagnostic_meta"]["ecdf_coverage_definition"] == "central_lower_ecdf_band_[0.05,0.95]"
+
+
+def test_nuts_actual_seed_spy_prior_power_guard_and_backend_import_error(tmp_path: Path, monkeypatch):
+    import builtins
+    import sys
+    import types
+
+    import jax
+    import jax.numpy as jnp
+
+    from cvtl_v2.sciml import cli as sciml_cli
+    from cvtl_v2.sciml import inference as sciml_inf
+
+    _, _, j_path, p_path, c_path = _make_c1_fixture_files(
+        tmp_path / "nuts_guards", assembly_id="C1_GUARDS", screens=["T_screen_1"], t1_val=45.0
+    )
+    fake_map = SimpleNamespace(
+        position=np.zeros(22),
+        cholesky=np.eye(22),
+        converged=True,
+        log_prob=-10.0,
+        gradient_norm=1e-6,
+        newton_decrement=1e-7,
+        min_hessian_eig=2.0,
+        n_distinct_modes=1,
+    )
+
+    # 1. Non-circular spy verifying base seed=11 -> sampler key seed=213 and init_rng_seed=230
+    monkeypatch.setattr(sciml_cli, "fit_map_laplace_v2", lambda *a, **kw: fake_map)
+    monkeypatch.setattr(
+        sciml_cli,
+        "laplace_student_t_is",
+        lambda *a, **kw: {
+            "samples": np.zeros((8, 22)),
+            "weights": np.full(8, 0.125),
+            "pareto_k": 0.25,
+            "khat_threshold": 0.698,
+            "vehtari_khat_limit": 0.698,
+            "ess": 500.0,
+            "is_valid": True,
+            "invalid_reasons": [],
+        },
+    )
+    monkeypatch.setattr(
+        sciml_cli,
+        "evaluate_targets_batch",
+        lambda m, zs: np.ones((len(zs), len(m.windows_s), 2), dtype=float),
+    )
+    monkeypatch.setattr(
+        sciml_cli,
+        "residual_and_ppc_diagnostics",
+        lambda *a, **kw: {
+            "raw_rmse_K": 0.01,
+            "ppc_rmse_p_value": 0.50,
+            "max_abs_acf_lag1": 0.10,
+            "whitened_innov_sd": 1.0,
+            "eta_posterior": {"q05": 0.8, "median": 1.0, "q95": 1.2},
+        },
+    )
+
+    observed_rng_seeds: list[int] = []
+    observed_jax_seeds: list[int] = []
+    real_jax_key = jax.random.key
+    real_default_rng = np.random.default_rng
+
+    def _spy_jax_key(s, *args, **kwargs):
+        observed_jax_seeds.append(int(s))
+        return real_jax_key(s, *args, **kwargs)
+
+    def _spy_default_rng(s=None, *args, **kwargs):
+        if isinstance(s, (int, np.integer)):
+            observed_rng_seeds.append(int(s))
+        return real_default_rng(s, *args, **kwargs)
+
+    from collections import namedtuple
+
+    FakeState = namedtuple("FakeState", ["position"])
+    FakeInfo = namedtuple("FakeInfo", ["is_divergent", "energy", "acceptance_rate", "num_integration_steps"])
+    fake_blackjax = types.ModuleType("blackjax")
+
+    def _fake_window_adaptation(sampler_cls, log_density_fn, **kwargs):
+        def _run(wkey, u0, num_steps=10):
+            return (FakeState(position=jnp.asarray(u0, dtype=jnp.float64)), {}), ()
+
+        return SimpleNamespace(run=_run)
+
+    def _fake_nuts(log_density_fn, **params):
+        def _step(k, st):
+            info = FakeInfo(
+                is_divergent=jnp.array(False),
+                energy=jnp.array(1.0),
+                acceptance_rate=jnp.array(0.9),
+                num_integration_steps=jnp.array(3),
+            )
+            return FakeState(position=st.position + 0.01), info
+
+        return SimpleNamespace(step=_step)
+
+    fake_blackjax.window_adaptation = _fake_window_adaptation
+    fake_blackjax.nuts = _fake_nuts
+
+    monkeypatch.setitem(sys.modules, "blackjax", fake_blackjax)
+    monkeypatch.setattr(sciml_inf.jax.random, "key", _spy_jax_key)
+    monkeypatch.setattr(sciml_inf.np.random, "default_rng", _spy_default_rng)
+
+    rep_spy = run_sciml_offline(
+        j_path,
+        p_path,
+        c_path,
+        output_dir=tmp_path / "out_spy",
+        grid_step_s=30.0,
+        use_nuts=True,
+        nuts_chains=2,
+        nuts_warmup=4,
+        nuts_samples=6,
+    )
+    assert 213 in observed_jax_seeds
+    assert 230 in observed_rng_seeds
+    assert rep_spy["nuts_summary"]["effective_settings"]["seed"] == 213
+    assert rep_spy["nuts_summary"]["effective_settings"]["init_rng_seed"] == 230
+    assert rep_spy["effective_run_options"]["nuts_settings"]["seed"] == 213
+    assert rep_spy["effective_run_options"]["nuts_settings"]["init_rng_seed"] == 230
+
+    # 2. Enforce nuts_prior_power == 1.0 before writing receipt
+    with pytest.raises(ContractError, match="nuts_prior_power"):
+        run_sciml_offline(
+            j_path,
+            p_path,
+            c_path,
+            output_dir=tmp_path / "out_bad_pow",
+            use_nuts=True,
+            nuts_prior_power=0.82,
+        )
+    assert not (tmp_path / "out_bad_pow" / "receipt.json").exists()
+
+    # 3. Backend ImportError during NUTS writes fail-closed sciml_report.json (never receipt-only!)
+    monkeypatch.delitem(sys.modules, "blackjax", raising=False)
+    real_import = builtins.__import__
+
+    def _no_blackjax_import(name, *args, **kwargs):
+        if name == "blackjax" or name.startswith("blackjax."):
+            raise ImportError("simulated missing optional blackjax backend")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _no_blackjax_import)
+
+    out_imp = tmp_path / "out_imp_err"
+    rc = sciml_cli.main(
+        [
+            str(j_path),
+            str(p_path),
+            "--config",
+            str(c_path),
+            "--output",
+            str(out_imp),
+            "--nuts",
+        ]
+    )
+    assert rc == 2
+    assert (out_imp / "receipt.json").exists()
+    assert (out_imp / "sciml_report.json").exists()
+    rep_err = json.loads((out_imp / "sciml_report.json").read_text(encoding="utf-8"))
+    assert rep_err["suitability"]["overall_status"] == "rejected"
+    assert rep_err["suitability"]["computational_ok"] is False
+    assert any("nuts_backend_failed:ImportError" in r for r in rep_err["suitability"]["computational_reasons"])
+    assert "ImportError" in rep_err["nuts_error"]
+    assert rep_err["omitted_reason"].startswith("nuts_backend_failed:ImportError")
+    assert rep_err["windows"] == []
+    assert rep_err["map_summary"]["converged"] is True
+    assert rep_err["is_summary"]["ess"] == pytest.approx(500.0)
+    assert rep_err["effective_run_options"]["requested_nuts_settings"]["init_rng_seed"] == 230
+
+    # 4. Auto-escalation (is_valid=True, ess=350 < 400) when NUTS fails MUST ALSO reject (never fall back to IS!)
+    monkeypatch.setattr(
+        sciml_cli,
+        "laplace_student_t_is",
+        lambda *a, **kw: {
+            "samples": np.zeros((8, 22)),
+            "weights": np.full(8, 0.125),
+            "pareto_k": 0.25,
+            "khat_threshold": 0.698,
+            "vehtari_khat_limit": 0.698,
+            "ess": 350.0,
+            "is_valid": True,
+            "invalid_reasons": [],
+        },
+    )
+    out_auto_err = tmp_path / "out_auto_imp_err"
+    rc_auto = sciml_cli.main(
+        [
+            str(j_path),
+            str(p_path),
+            "--config",
+            str(c_path),
+            "--output",
+            str(out_auto_err),
+            "--auto-escalate-nuts",
+        ]
+    )
+    assert rc_auto == 2
+    assert (out_auto_err / "receipt.json").exists()
+    assert (out_auto_err / "sciml_report.json").exists()
+    rep_auto_err = json.loads((out_auto_err / "sciml_report.json").read_text(encoding="utf-8"))
+    assert rep_auto_err["escalated_to_nuts"] is True
+    assert rep_auto_err["suitability"]["overall_status"] == "rejected"
+    assert any("nuts_backend_failed:ImportError" in r for r in rep_auto_err["suitability"]["computational_reasons"])
+
+    # 5. Single-read immutable bytes consistency: receipt + validation read each input path once
+    read_counts: dict[Path, int] = {}
+    orig_read_bytes = Path.read_bytes
+
+    def _counting_read_bytes(self: Path) -> bytes:
+        resolved = self.resolve()
+        if resolved in {j_path.resolve(), p_path.resolve(), c_path.resolve()}:
+            read_counts[resolved] = read_counts.get(resolved, 0) + 1
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _counting_read_bytes)
+    run_sciml_offline(
+        j_path,
+        p_path,
+        c_path,
+        output_dir=tmp_path / "out_single_read",
+        grid_step_s=30.0,
+        is_draws=2048,
+    )
+    assert read_counts == {
+        j_path.resolve(): 1,
+        p_path.resolve(): 1,
+        c_path.resolve(): 1,
+    }

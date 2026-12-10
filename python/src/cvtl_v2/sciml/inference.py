@@ -595,6 +595,10 @@ def laplace_student_t_is(
     ess = float(1.0 / np.sum(weights**2)) if np.sum(weights) > 0 else 0.0
 
     # Fail-closed IS validity gate (Vehtari et al. 2024): refuse collapsed or unconverged IS!
+    if khat_limit is not None and not math.isfinite(float(khat_limit)):
+        raise ValueError("khat_limit must be finite when provided")
+    if min_ess is not None and not math.isfinite(float(min_ess)):
+        raise ValueError("min_ess must be finite when provided")
     ess_req = float(min(200.0, 0.25 * draws)) if min_ess is None else float(min_ess)
     vehtari_lim = vehtari_khat_threshold(draws)
     eff_khat_limit = vehtari_lim if khat_limit is None else float(khat_limit)
@@ -762,9 +766,11 @@ def sample_preconditioned_nuts(
         _, out = jax.lax.scan(body, state, jax.random.split(skey, draws))
         return out
 
-    key = jax.random.key(seed)
+    nuts_seed = int(seed)
+    init_rng_seed = nuts_seed + 17
+    key = jax.random.key(nuts_seed)
     chain_keys = jax.random.split(key, chains)
-    rng = np.random.default_rng(seed + 17)
+    rng = np.random.default_rng(init_rng_seed)
     u_samples, divs, energies, accs, steps = [], [], [], [], []
     for c in range(chains):
         # Overdispersed feasible initial state with graceful shrink if ODE hits wall
@@ -820,4 +826,18 @@ def sample_preconditioned_nuts(
         "mean_accept": float(np.mean(acc_arr)),
         "mean_leapfrog_steps": float(np.mean(stp_arr)),
         "treedepth_saturated_frac": treedepth_sat_frac,
+        "effective_settings": {
+            "chains": int(chains),
+            "warmup": int(warmup),
+            "samples": int(draws),
+            "max_depth": int(max_depth),
+            "target_accept": float(target_accept),
+            "prior_power": float(p_pow),
+            "init_scale": float(init_scale),
+            "seed": nuts_seed,
+            "init_rng_seed": init_rng_seed,
+            "mass_matrix": "diagonal_laplace_preconditioned",
+            "initial_step_size": 0.6,
+            "adaptation": "blackjax.window_adaptation",
+        },
     }
