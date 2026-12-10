@@ -38,7 +38,7 @@ cd -- "$mathlib"
     for module in BenchAReal BenchAODE BenchAWindow; do
         lean -DwarningAsError=true -R "$formal/bench_a" -o "$build/$module.olean" "$formal/bench_a/$module.lean"
     done
-    for module in RRRClip ColdSpline ColdPanels GlobalJacobian JacobianCells NoiseScale NoiseMoments TargetGauges TargetBudget TargetDesign CoupledTargets NetRemovalMass NetRemovalNonlinear IntervalPower; do
+    for module in RRRClip ColdSpline ColdPanels GlobalJacobian JacobianCells NoiseScale NoiseMoments TargetGauges TargetBudget TargetDesign CoupledTargets NetRemovalMass NetRemovalNonlinear CoupledContactGauge CoupledContactContrast IntervalPower; do
         lean -DwarningAsError=true -R "$formal/identifiability" -o "$build/$module.olean" "$formal/identifiability/$module.lean"
     done
     lean -DwarningAsError=true -R "$formal/virtual_body" -o "$build/VirtualBodyStep.olean" "$formal/virtual_body/Step.lean"
@@ -52,6 +52,8 @@ cd -- "$mathlib"
 if [[ -n "$leancert" ]]; then
     "${PYTHON_BIN:-python3}" -B "$root/formal/bench_a/generate_archive_proof.py" \
         "$root/formal/bench_a/window-inputs.json" "$build/BenchAFrozenArchive.lean"
+    "${PYTHON_BIN:-python3}" -B "$root/formal/bench_a/generate_grid.py" \
+        "$root/formal/bench_a/window-inputs.json" "$root/formal/bench_a/grid.json" "$build/BenchAGrid.lean"
     cd -- "$leancert"
     "$lean_bin/lake" env bash -e -c '
         build=$1
@@ -61,6 +63,10 @@ if [[ -n "$leancert" ]]; then
             lean -DwarningAsError=true -R "$bench" -o "$build/$module.olean" "$bench/$module.lean"
         done
         lean -DwarningAsError=true -R "$build" -o "$build/BenchAFrozenArchive.olean" "$build/BenchAFrozenArchive.lean"
+        if ! lean -DwarningAsError=true -R "$build" -o "$build/BenchAGrid.olean" "$build/BenchAGrid.lean" > "$build/BenchAGrid.log"; then
+            cat "$build/BenchAGrid.log" >&2
+            exit 1
+        fi
     ' _ "$build" "$root/formal/bench_a"
 fi
 printf 'Lean Mathlib evidence directory: %s\n' "$build"
