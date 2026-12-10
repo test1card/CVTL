@@ -69,7 +69,8 @@ cd -- "$mathlib"
         lean -DwarningAsError=true -R "$formal/holdout" -o "$build/$module.olean" "$formal/holdout/$module.lean"
     done
     lean -DwarningAsError=true -R "$formal/identifiability" -o "$build/ContactMemory.olean" "$formal/identifiability/ContactMemory.lean"
-    for module in OUOrder OUEquivalence OUEvent OUBlock OUFinite OUStationary OUStream OUSchedule ContactContrastVariance PosteriorOdds PosteriorTargets OUPrecision OUContinuousBounds; do
+    for module in OUOrder OUEquivalence OUEvent OUBlock OUFinite OUStationary OUStream OUSchedule ContactContrastVariance PosteriorOdds PosteriorTargets OUPrecision OUContinuousBounds \
+        OUPrecisionGeometry OUMidpoint OUQuantileTransport OUReadoutTransport; do
         lean -DwarningAsError=true -R "$formal/inference" -o "$build/$module.olean" "$formal/inference/$module.lean"
     done
 ' _ "$build" "$root/formal"

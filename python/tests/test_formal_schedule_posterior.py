@@ -146,6 +146,40 @@ def test_form07_fixture_and_adapter_reproduce_in_standard_pytest(tmp_path):
             )
     no_shift = reference["factorial"]["stress"]["discrete_gamma"]
     assert [r[-1] for r in no_shift["raw"]] == [r[-1] for r in no_shift["event"]]
+    refined = json.loads(
+        run(
+            "certify_continuous_posterior.py",
+            fixture_path,
+            "--forward-archive",
+            reference_path,
+        )
+    )
+    assert refined["conductance_knots"] == 162
+    for target in refined["stress"]["targets"].values():
+        lo, hi = map(F, target["q95_raw_minus_event_W"])
+        assert F(119, 10**6) < lo <= hi < F(128, 10**6)
+        assert hi - lo < F(12, 10**9)
+        lo, hi = map(F, target["conditional_q95_raw_minus_event_W"])
+        assert F(80, 10**6) < lo <= hi < F(169, 10**6)
+    transfer = refined["stress"]["conditional_transfer"]
+    assert F(transfer["assumed_uniform_temperature_error_K"]) == F(2, 10**6)
+    assert F(transfer["assumed_uniform_target_error_W"]) == F(1, 10**6)
+    assert F(transfer["marginal_event_probability_error_upper"]) < F(125, 10**5)
+    for target in refined["control"]["targets"].values():
+        assert F(target["uniform_quantile_shift_upper_W"]) < F(15, 10**12)
+        lo, hi = map(F, target["conditional_q95_raw_minus_event_W"])
+        assert -F(30, 10**6) < lo <= 0 <= hi < F(30, 10**6)
+    reference["retained_prediction_K"][0][0][0] += 1e-6
+    reference_path.write_text(json.dumps(reference))
+    with pytest.raises(subprocess.CalledProcessError) as failure:
+        run(
+            "certify_continuous_posterior.py",
+            fixture_path,
+            "--forward-archive",
+            reference_path,
+        )
+    assert "expected the frozen thermal forward arrays" in failure.value.stderr
+
     audit = json.loads(run("reproduce_schedule_masks.py"))
     assert all(c["shifted"] == 0 for c in audit["nominal_journal"]["channels"])
     assert sum(c["shifted"] for c in audit["perturbed_clock_journal"]["channels"]) == 1
