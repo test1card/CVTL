@@ -33,6 +33,11 @@ from .inference import (
     verify_gradient_ad_vs_fd,
     weighted_quantiles,
 )
+from .loo_pit import (
+    ou_conditional_loo_pit,
+    psis_loo_pit,
+    two_stage_cut_feedback_summary,
+)
 from .model import BayesV2Model, build_gp_prior_cholesky, evaluate_targets_batch
 from .observation import (
     _build_obs_event_schedule,
@@ -85,13 +90,16 @@ __all__ = [
     "fit_map_laplace_v2",
     "from_journal_and_passport",
     "laplace_student_t_is",
+    "ou_conditional_loo_pit",
     "posterior_sbc",
     "prior_predictive_check",
     "prior_sensitivity_audit",
+    "psis_loo_pit",
     "residual_and_ppc_diagnostics",
     "run_sciml_offline",
     "sample_preconditioned_nuts",
     "systematic_resample",
+    "two_stage_cut_feedback_summary",
     "vehtari_khat_threshold",
     "verify_gradient_ad_vs_fd",
     "weighted_quantiles",

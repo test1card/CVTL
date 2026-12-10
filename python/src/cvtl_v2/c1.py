@@ -28,12 +28,63 @@ from ._c1_tabular import adapt_tabular_to_journal
 from .contracts import _decode, _validate_journal, load_journal, load_passport
 
 __all__ = [
+    "PLATEAUS_CSV_COLUMNS",
+    "PLATEAUS_CSV_SCHEMA_VERSION",
     "adapt_cryodaq_v1_to_journal",
     "adapt_tabular_to_journal",
     "detect_stationary_plateaus",
     "run_c1_pipeline",
 ]
 ROOT = Path(__file__).resolve().parents[3]
+PLATEAUS_CSV_SCHEMA_VERSION = 2
+PLATEAUS_CSV_COLUMNS = (
+    "plateau_id",
+    "source",
+    "direction",
+    "start_s",
+    "end_s",
+    "duration_s",
+    "T2_mean_K",
+    "T2_sd_K",
+    "T2_u_combined_K",
+    "T1_mean_K",
+    "Tf_hot_mean_K",
+    "Tf_mid_mean_K",
+    "Tf_tail_mean_K",
+    "delta_T_cu_K",
+    "P_heater_mean_W",
+    "P_heater_sd_W",
+    "P_heater_u_combined_W",
+    "P_heater_ptp_W",
+    "P_vac_mean_Pa",
+    "P_vac_max_Pa",
+    "dH_residual_mW",
+    "dH_status",
+    "qc_window_mean_W",
+    "screens_mean_K",
+    "status",
+    "rejection_reasons",
+    "t2_slope_k_min",
+    "t1_slope_k_min",
+    "t2_range_k",
+    "T2_max_local_slope_K_min",
+    "T1_max_local_slope_K_min",
+    "T1_local_slope_satisfied_s",
+    "mean_power_w",
+    "mean_t2_k",
+    "aperture_limitations",
+    "policy_relaxations",
+    "T2_regime_tags",
+    "T2_regime_tags_gating",
+    "T2_regime_tags_scope",
+    "stage_anticorrelation_status",
+    "stage_anticorrelation_outcome",
+    "stage_anticorrelation_detected",
+    "stage_anticorrelation_event_count",
+    "stage_anticorrelation_gating",
+    "stage_anticorrelation_scope",
+    "stage_anticorrelation",
+)
 
 
 def _dump(path, value):
@@ -41,13 +92,17 @@ def _dump(path, value):
                     encoding="utf-8")
 
 
-def _csv(path, rows, empty_columns):
-    fields = list(dict.fromkeys(k for row in rows for k in row)) or empty_columns
+def _csv(path, rows, columns, *, fixed_columns=False):
+    fields = list(columns) if fixed_columns else (list(dict.fromkeys(k for row in rows for k in row)) or list(columns))
     with path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields, lineterminator="\n")
         writer.writeheader()
-        writer.writerows({k: json.dumps(v, ensure_ascii=False, sort_keys=True) if isinstance(v, (dict, list)) else v
-                          for k, v in row.items()} for row in rows)
+        for row in rows:
+            projected = {}
+            for k in fields:
+                v = row.get(k)
+                projected[k] = json.dumps(v, ensure_ascii=False, sort_keys=True) if isinstance(v, (dict, list)) else v
+            writer.writerow(projected)
 
 
 def _sha(path):
@@ -393,10 +448,17 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
                 "t1_max_local_slope_k_min": r.get("T1_max_local_slope_K_min"),
                 "rejection_reasons": list(r.get("rejection_reasons", ())),
                 "policy_relaxations": list(r.get("policy_relaxations", ())),
+                "T2_regime_tags": r.get("T2_regime_tags"),
+                "T2_regime_tags_gating": bool(r.get("T2_regime_tags_gating", False)),
+                "T2_regime_tags_scope": r.get("T2_regime_tags_scope", "non_admission_diagnostic_tag_only"),
+                "stage_anticorrelation": r.get("stage_anticorrelation"),
             }
             for r in rows
         ]
-        summary = {"schema_version": 1, "origin": origin, "run_id": journal["run_id"],
+        summary = {"schema_version": 2,
+                   "plateaus_csv_schema_version": PLATEAUS_CSV_SCHEMA_VERSION,
+                   "plateaus_csv_columns": list(PLATEAUS_CSV_COLUMNS),
+                   "origin": origin, "run_id": journal["run_id"],
                    "conditions": conditions, "record_count": len(journal["records"]),
                    "non_good_records": sum(x["quality"] != "good" for x in journal["records"]),
                    "clock_anomalies": journal["snapshot"].get("clock_anomalies"),
@@ -422,16 +484,11 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
                    "off_a": "Unknown", "off_b": "Unknown",
                    "independent_accuracy": "not_confirmed"}
         _dump(stage / "c1-summary.json", summary)
-        _csv(stage / "plateaus.csv", rows, ["plateau_id", "direction", "start_s", "end_s", "duration_s",
-             "T2_mean_K", "T2_sd_K", "T1_mean_K", "Tf_hot_mean_K", "Tf_mid_mean_K", "Tf_tail_mean_K",
-             "delta_T_cu_K", "P_heater_mean_W", "P_heater_sd_W", "P_vac_mean_Pa", "P_vac_max_Pa",
-             "dH_residual_mW", "dH_status",
-             "qc_window_mean_W", "screens_mean_K", "status", "rejection_reasons",
-             "t2_slope_k_min", "t1_slope_k_min", "t2_range_k", "mean_power_w", "mean_t2_k",
-             "aperture_limitations", "policy_relaxations"])
-        _csv(stage / "fixture_diagnostics.csv", gradients, ["t_s", "hot_minus_tail_K", "check_minus_mid_K"])
+        _csv(stage / "plateaus.csv", rows, PLATEAUS_CSV_COLUMNS, fixed_columns=True)
+        _csv(stage / "fixture_diagnostics.csv", gradients, ["t_s", "hot_minus_tail_K", "check_minus_mid_K"],
+             fixed_columns=True)
         _csv(stage / "transition.csv", transition, ["window_id", "a_s", "b_s", "T2_mean_K", "status",
-             "value_W", "lower_W", "upper_W", "sensor_combination_W"])
+             "value_W", "lower_W", "upper_W", "sensor_combination_W"], fixed_columns=True)
         _outcomes(stage / "c1_three_outcomes.md", summary)
         plot_stationary_capacity(stage / "stationary_cooling_capacity", rows, history,
                                  origin=origin, conditions=conditions, limitations=limitations)

@@ -26,6 +26,7 @@ from .physics import (
     _GL8_X,
     _T_EXT_MAX,
     _T_EXT_MIN,
+    _ZERO_POWER_NOISE_TOL_W,
     _cp_nist_smooth,
     _cp_ss304_smooth,
     _enthalpy_ops,
@@ -325,6 +326,11 @@ class BayesV2Model:
             raise ValueError("times_s must be strictly increasing with >= 2 points")
         if self.forcing.shape != (len(self.times_s), 4) or not np.isfinite(self.forcing).all():
             raise ValueError("forcing must be finite (N, 4): [T2, T_screen, T_intercept, P_h]")
+        if np.any(self.forcing[:, 3] < -_ZERO_POWER_NOISE_TOL_W):
+            raise ValueError(
+                "forcing heater power must be >= -0.5 mW ADC zero-offset tolerance "
+                "(negative dissipative heater power rejected fail-closed)"
+            )
         if self.assembly.shape != (6,) or np.any(self.assembly <= 0):
             raise ValueError("assembly_si must be 6 positive floats: [m_top, m_mid, m_bot, C_heater, A/L_1, A/L_2]")
         if self.initial_k.shape != (4,) or np.any((self.initial_k < 2.2) | (self.initial_k > 325.0)):
@@ -561,9 +567,10 @@ class BayesV2Model:
             bg_nodes = rad_nodes + mli_nodes
             rad_tot = jnp.sum(bg_nodes)
             wire = gwire * (intercept - th)
-            # Optional cold-lead Joule heating (0.5 * I^2 * R_cold_lead = fraction * P_heater)
+            # Optional cold-lead Joule heating (0.5 * I^2 * R_cold_lead = fraction * max(P_heater, 0))
             # injected onto cu_hot and tracked in cumulative background channel E_B for exact conservation.
-            q_lead = cold_lead_frac * power
+            # Clamping sub-0.5 mW ADC zero-offset noise at 0 prevents negative Joule heating.
+            q_lead = cold_lead_frac * jnp.maximum(power, 0.0)
             if is_t_branch:
                 # Real C1 CAD T-branch topology: heater -> cu_hot -> cu_mid <-> T2, cu_tail is dead-end stub off cu_mid
                 return jnp.stack(

@@ -285,6 +285,10 @@ def from_journal_and_passport(
     allow_default_material_models: bool = False,
     allow_boundary_fallback: bool = False,
     unshielded_ambient_k: float | None = None,
+    cold_lead_loss_fraction: float = 0.0,
+    r_cold_lead_ohm: float = 0.0,
+    r_heater_ohm: float | None = None,
+    g_mli_w_per_k: float = 0.0,
 ) -> tuple[BayesV2Model, np.ndarray, np.ndarray, dict]:
     """Build a BayesV2Model directly from public journal v1 + passport v1 (C1 or 4-node schema).
 
@@ -717,6 +721,10 @@ def from_journal_and_passport(
         obs_times_s=obs_times_s,
         solver=solver,
         step_mode=step_mode,
+        cold_lead_loss_fraction=cold_lead_loss_fraction,
+        r_cold_lead_ohm=r_cold_lead_ohm,
+        r_heater_ohm=r_heater_ohm,
+        g_mli_w_per_k=g_mli_w_per_k,
     )
     has_watt_excitation = bool(np.max(power_g) >= 0.01)
     n_usable_obs = int(np.sum(mask))
@@ -746,6 +754,11 @@ def from_journal_and_passport(
         "unshielded_ambient_k": ambient_screen_k,
         "screen_fallback_to_t1": screen_fallback_to_t1,
         "t1_fallback_to_t2": t1_fallback_to_t2,
+        "cold_lead_loss_fraction": float(model.cold_lead_loss_fraction),
+        "r_cold_lead_ohm": float(model.r_cold_lead_ohm),
+        "r_heater_ohm": model.r_heater_ohm,
+        "effective_cold_lead_fraction": float(model.effective_cold_lead_fraction),
+        "g_mli_w_per_k": float(model.g_mli_w_per_k),
         "allow_default_material_models": allow_default_material_models,
         "pure_cooldown_zero_power": pure_cooldown_zero_power,
         "has_watt_excitation": has_watt_excitation,

@@ -4,11 +4,34 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
+import jax.numpy as jnp
 import numpy as np
 from scipy.stats import cauchy, kstest
 
 from .inference import _psis_khat, vehtari_khat_threshold, weighted_quantiles
+
+if TYPE_CHECKING:
+    from .model import BayesV2Model
+
+
+def _resolve_rng(
+    seed: int | np.random.SeedSequence | np.random.Generator | None,
+) -> tuple[np.random.Generator, int | None, str]:
+    """Resolve an independent per-call RNG without reusing a fixed default seed across replicates."""
+    if seed is None:
+        eff_seed = int(np.random.SeedSequence().generate_state(1, dtype=np.uint64)[0] & np.uint64((1 << 53) - 1))
+        return np.random.default_rng(eff_seed), eff_seed, "generated_entropy"
+    if isinstance(seed, np.random.Generator):
+        return seed, None, "caller_generator"
+    if isinstance(seed, np.random.SeedSequence):
+        eff_seed = int(seed.generate_state(1, dtype=np.uint64)[0] & np.uint64((1 << 53) - 1))
+        return np.random.default_rng(seed), eff_seed, "caller_seed_sequence"
+    if isinstance(seed, (int, np.integer)) and not isinstance(seed, bool):
+        eff_seed = int(seed)
+        return np.random.default_rng(eff_seed), eff_seed, "caller_int"
+    raise TypeError(f"seed must be None, int, SeedSequence, or Generator; got {type(seed).__name__}")
 
 
 def _cauchy_combination_p(p_values: np.ndarray) -> tuple[float, float]:
@@ -35,26 +58,30 @@ def psis_loo_pit(
     *,
     khat_draws: np.ndarray | None = None,
     mask: np.ndarray | None = None,
-    seed: int = 0,
+    seed: int | np.random.SeedSequence | np.random.Generator | None = None,
     likelihood_structure: str = "pointwise_conditional",
+    conditional_params: tuple[np.ndarray, np.ndarray] | None = None,
     require_reliable: bool = True,
 ) -> dict:
     """Compute finite-S calibrated PSIS-LOO-PIT values and dependent calibration checks.
 
     Important validity contract on ``log_lik_draws`` and ``y_rep_draws``:
-    - ``log_lik_draws`` MUST contain pointwise conditionally independent log-likelihoods
-      ``log p(y_i | theta_s)`` OR exact conditional leave-one-out log-likelihoods
-      ``log p(y_i | y_valid\\i, theta_s) = log p(y_valid | theta_s) - log p(y_valid\\i | theta_s)``
-      paired with conditional predictive draws ``y_rep_draws[..., i] ~ p(y_i | y_valid\\i, theta_s)``.
+    - ``likelihood_structure="pointwise_conditional"``: ``log_lik_draws`` MUST contain pointwise
+      conditionally independent log-likelihoods ``log p(y_i | theta_s)`` paired with
+      ``y_rep_draws[..., i] ~ p(y_i | theta_s)``.
+    - ``likelihood_structure="conditional_loo"``: requires explicit
+      ``conditional_params=(cond_mean, cond_sd)`` of the exact conditional LOO law
+      ``p(y_i | y_valid\\i, theta_s)`` (or use :func:`ou_conditional_loo_pit` for correlated
+      ``BayesV2Model`` OU+white likelihoods). Verifies both ``log_lik_draws`` and ``y_rep_draws``
+      against that exact conditional law so marginal/forward-filter/unfactored-joint mismatches
+      fail closed.
     - Unfactored joint OU log-likelihoods (e.g., broadcasting ``BayesV2Model.log_likelihood``),
       univariate marginal densities, or sequential forward-filter innovations
-      ``log p(y_i | y_{<i}, theta_s)`` are NOT valid LOO inputs under correlated noise.
+      ``log p(y_i | y_{<i}, theta_s)`` are rejected fail-closed.
 
-    Uses effective-sample-size rank smoothing ``(S_eff * lt + (S_eff * eq + 1) * V_i) / (S_eff + 1)``
-    so finite-``S`` empirical ranks remain calibrated ``Uniform(0, 1)`` under the null without
-    spurious ``p=0`` / ``p=1`` Cauchy combination spikes. Gates aggregate p-values to ``None``
-    when Pareto-k reliability fails (unless ``require_reliable=False``) and preserves
-    computed vs. external ``khat`` diagnostics separately.
+    When ``seed=None`` (default), derives a fresh per-call entropy seed so repeated replicate
+    calls never reuse a fixed tie-breaking vector ``V``, and records ``seed`` and
+    ``seed_source`` in the returned dictionary.
     """
     if likelihood_structure not in {"pointwise_conditional", "conditional_loo"}:
         raise ValueError(
@@ -103,14 +130,56 @@ def psis_loo_pit(
     n_obs = obs_flat.size
     if (
         n_obs >= 2
+        and float(np.ptp(obs_flat)) > 1e-9
         and float(np.ptp(ll_flat[:, 0])) > 1e-9
         and np.allclose(ll_flat, ll_flat[:, :1], atol=1e-12, rtol=1e-12)
     ):
         raise ValueError(
-                "log_lik_draws appears to be a broadcasted joint/draw-level log-likelihood "
-                "(identical across all unmasked observations); PSIS-LOO-PIT requires pointwise "
-                "conditionally independent or conditional-LOO observation log-likelihoods"
+            "log_lik_draws appears to be a broadcasted joint/draw-level log-likelihood "
+            "(identical across distinct unmasked observations); PSIS-LOO-PIT requires pointwise "
+            "conditionally independent or conditional-LOO observation log-likelihoods"
+        )
+
+    conditional_law_verified = False
+    if likelihood_structure == "conditional_loo":
+        if conditional_params is None:
+            raise ValueError(
+                "likelihood_structure='conditional_loo' requires explicit conditional_params="
+                "(cond_mean, cond_sd) from the exact conditional LOO law p(y_i | y_valid\\i, theta_s) "
+                "(or use ou_conditional_loo_pit)"
             )
+        if not isinstance(conditional_params, tuple) or len(conditional_params) != 2:
+            raise ValueError("conditional_params must be a (cond_mean, cond_sd) 2-tuple")
+        cm_arr = np.asarray(conditional_params[0], dtype=float)
+        cs_arr = np.asarray(conditional_params[1], dtype=float)
+        if cm_arr.shape != y_rep_arr.shape or cs_arr.shape != y_rep_arr.shape:
+            raise ValueError(
+                f"conditional_params arrays must match y_rep_draws shape {y_rep_arr.shape}; "
+                f"got {cm_arr.shape} and {cs_arr.shape}"
+            )
+        cm_flat = cm_arr[:, mask_arr]
+        cs_flat = cs_arr[:, mask_arr]
+        if not np.all(np.isfinite(cm_flat)) or not np.all(np.isfinite(cs_flat)) or np.any(cs_flat <= 0.0):
+            raise ValueError("conditional_params must be finite with strictly positive cond_sd at unmasked entries")
+        expected_ll = -0.5 * np.log(2.0 * math.pi * (cs_flat**2)) - 0.5 * ((obs_flat[None, :] - cm_flat) / cs_flat) ** 2
+        if not np.allclose(ll_flat, expected_ll, atol=1e-5, rtol=1e-5):
+            raise ValueError(
+                "log_lik_draws does not match conditional_params exact Gaussian conditional LOO density "
+                "(rejecting mismatched joint/marginal/forward-filter log_lik_draws)"
+            )
+        z_rep = (rep_flat - cm_flat) / cs_flat
+        m_total = int(z_rep.size)
+        if m_total >= 16:
+            z_mean = float(np.mean(z_rep))
+            z_var = float(np.var(z_rep, ddof=1))
+            se_mean = 1.0 / math.sqrt(m_total)
+            se_var = math.sqrt(2.0 / max(m_total - 1, 1))
+            if abs(z_mean) > max(0.35, 6.0 * se_mean) or abs(z_var - 1.0) > max(0.45, 6.0 * se_var):
+                raise ValueError(
+                    "y_rep_draws are inconsistent with conditional_params (cond_mean, cond_sd) "
+                    f"(standardized mean={z_mean:.3f}, var={z_var:.3f}; rejecting marginal/forward-filter mismatch)"
+                )
+        conditional_law_verified = True
 
     khat_limit = vehtari_khat_threshold(n_draws)
     extra_khat_meta: dict = {}
@@ -137,7 +206,7 @@ def psis_loo_pit(
                 f"khat_draws shape {kd.shape} incompatible with y_obs shape {y_obs_arr.shape} or n_draws={n_draws}"
             )
 
-    rng = np.random.default_rng(seed)
+    rng, effective_seed, seed_source = _resolve_rng(seed)
     u_tie_full = rng.uniform(0.0, 1.0, size=y_obs_arr.shape)
     u_tie = u_tie_full[mask_arr]
     pit_flat = np.empty(n_obs, dtype=float)
@@ -192,7 +261,10 @@ def psis_loo_pit(
         "n_draws": n_draws,
         "n_valid_obs": int(n_obs),
         "n_missing_obs": int(np.sum(~mask_arr)),
+        "seed": effective_seed,
+        "seed_source": seed_source,
         "likelihood_structure": likelihood_structure,
+        "conditional_law_verified": conditional_law_verified,
         "pit_values": pit_full,
         "pit_flat": pit_flat,
         "pareto_k": khat_full,
@@ -278,6 +350,133 @@ def psis_loo_pit(
             out["channel_cauchy_combination_p"] = None
 
     return out
+
+
+def ou_conditional_loo_pit(
+    model: BayesV2Model,
+    z_draws: np.ndarray,
+    observations: np.ndarray,
+    mask: np.ndarray,
+    *,
+    khat_draws: np.ndarray | None = None,
+    seed: int | np.random.SeedSequence | np.random.Generator | None = None,
+    require_reliable: bool = True,
+) -> dict:
+    """Compute exact conditional LOO-PIT for correlated OU + white ``BayesV2Model`` observations.
+
+    For each draw ``z_s``, constructs the exact Gaussian joint covariance ``Sigma(theta_s)`` across
+    all unmasked ``(time, channel)`` observations (honoring ``obs_times_s``, ``channel_corr``,
+    and ``_obs_event_schedule`` white-noise event grouping), computes exact leave-one-out
+    conditional parameters ``(mu_{i|-i}, sigma_{i|-i})`` from ``P = Sigma^{-1}``, evaluates
+    exact conditional LOO log-likelihoods ``log p(y_i | y_valid\\i, theta_s)``, draws replicates
+    from that exact same conditional Gaussian law, and delegates to :func:`psis_loo_pit`.
+    """
+    z_arr = np.asarray(z_draws, dtype=float)
+    obs_arr = np.asarray(observations, dtype=float)
+    mask_arr = np.asarray(mask, dtype=bool)
+    if z_arr.ndim != 2 or z_arr.shape[1] != model.dimension:
+        raise ValueError(f"z_draws must have shape (n_draws, {model.dimension}), got {z_arr.shape}")
+    if obs_arr.shape != mask_arr.shape or obs_arr.ndim != 2:
+        raise ValueError("observations and mask must be 2D arrays with identical shape")
+    if not np.any(mask_arr):
+        raise ValueError("mask must select at least one observation")
+    if not np.all(np.isfinite(obs_arr[mask_arr])):
+        raise ValueError("observations must be finite at all unmasked entries")
+
+    n_draws = int(z_arr.shape[0])
+    if n_draws < 2:
+        raise ValueError("at least 2 posterior draws are required for PSIS-LOO-PIT")
+
+    rng, effective_seed, seed_source = _resolve_rng(seed)
+
+    # Map each unmasked (row, col) entry to its physical timestamp and simultaneous event group id.
+    valid_rc = np.argwhere(mask_arr)
+    m_obs = int(valid_rc.shape[0])
+    if model._obs_event_schedule is not None:
+        ev_t, ev_rows, ev_valid = model._obs_event_schedule
+        rc_to_event: dict[tuple[int, int], tuple[float, int]] = {}
+        for e_idx in range(len(ev_t)):
+            for c_idx in range(ev_valid.shape[1]):
+                if ev_valid[e_idx, c_idx]:
+                    rc_to_event[(int(ev_rows[e_idx, c_idx]), c_idx)] = (float(ev_t[e_idx]), e_idx)
+        t_flat = np.empty(m_obs, dtype=float)
+        ev_flat = np.empty(m_obs, dtype=int)
+        c_flat = np.empty(m_obs, dtype=int)
+        for idx, (r_i, c_i) in enumerate(valid_rc):
+            t_v, e_v = rc_to_event[(int(r_i), int(c_i))]
+            t_flat[idx] = t_v
+            ev_flat[idx] = e_v
+            c_flat[idx] = int(c_i)
+    else:
+        t_flat = model.times_s[valid_rc[:, 0]]
+        ev_flat = valid_rc[:, 0].astype(int)
+        c_flat = valid_rc[:, 1].astype(int)
+
+    rho = float(model.channel_corr)
+    n_ch = int(obs_arr.shape[1])
+    same_chan = c_flat[:, None] == c_flat[None, :]
+    same_event = ev_flat[:, None] == ev_flat[None, :]
+    dt_mat = np.abs(t_flat[:, None] - t_flat[None, :])
+    if rho > 0.0 and n_ch > 1:
+        chan_cov = np.where(same_chan, 1.0, rho)
+        white_struct = np.where(same_event, chan_cov, 0.0)
+    else:
+        chan_cov = same_chan.astype(float)
+        white_struct = (same_event & same_chan).astype(float)
+
+    y_valid = obs_arr[mask_arr]
+    eye_m = np.eye(m_obs, dtype=float)
+    y_rep_full = np.full((n_draws, *obs_arr.shape), np.nan, dtype=float)
+    ll_full = np.full((n_draws, *obs_arr.shape), np.nan, dtype=float)
+    cm_full = np.full((n_draws, *obs_arr.shape), np.nan, dtype=float)
+    cs_full = np.full((n_draws, *obs_arr.shape), np.nan, dtype=float)
+
+    for s_idx in range(n_draws):
+        z_j = jnp.asarray(z_arr[s_idx], dtype=jnp.float64)
+        theta_j = model.theta(z_j)
+        run = model._simulate(theta_j)
+        if not bool(run.ok):
+            raise ValueError(f"forward solve failed at draw index {s_idx}; cannot form conditional OU LOO-PIT")
+        pred = np.asarray(model._predict(run, theta_j), dtype=float)
+        if not np.all(np.isfinite(pred[mask_arr])):
+            raise ValueError(f"non-finite model predictions at draw index {s_idx}")
+        sw, sc, tau = map(float, model.noise_params(theta_j))
+        sigma = (sc**2) * chan_cov * np.exp(-dt_mat / tau) + (sw**2) * white_struct
+        sigma = 0.5 * (sigma + sigma.T)
+        chol = np.linalg.cholesky(sigma)
+        prec = np.linalg.solve(chol.T, np.linalg.solve(chol, eye_m))
+        diag_p = np.diag(prec)
+        if np.any(diag_p <= 0.0) or not np.all(np.isfinite(diag_p)):
+            raise ValueError(f"singular conditional precision matrix at draw index {s_idx}")
+        var_loo = 1.0 / diag_p
+        sd_loo = np.sqrt(var_loo)
+        resid_s = y_valid - pred[mask_arr]
+        mu_loo = y_valid - (prec @ resid_s) * var_loo
+        ll_loo = -0.5 * np.log(2.0 * math.pi * var_loo) - 0.5 * ((y_valid - mu_loo) ** 2) / var_loo
+        rep_loo = mu_loo + sd_loo * rng.normal(0.0, 1.0, size=m_obs)
+
+        y_rep_full[s_idx, mask_arr] = rep_loo
+        ll_full[s_idx, mask_arr] = ll_loo
+        cm_full[s_idx, mask_arr] = mu_loo
+        cs_full[s_idx, mask_arr] = sd_loo
+
+    # Pass an independent sub-seed derived from rng so tie-breaking is uncorrelated with replicate draws
+    pit_seed = int(rng.integers(0, (1 << 53) - 1))
+    res = psis_loo_pit(
+        obs_arr,
+        y_rep_full,
+        ll_full,
+        khat_draws=khat_draws,
+        mask=mask_arr,
+        seed=pit_seed,
+        likelihood_structure="conditional_loo",
+        conditional_params=(cm_full, cs_full),
+        require_reliable=require_reliable,
+    )
+    res["seed"] = effective_seed
+    res["seed_source"] = seed_source
+    res["pit_tie_seed"] = pit_seed
+    return res
 
 
 def two_stage_cut_feedback_summary(
