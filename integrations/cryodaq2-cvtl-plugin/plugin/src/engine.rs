@@ -336,6 +336,16 @@ struct BalanceSample {
     t1_gap_epoch: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PendingBalanceSample {
+    t_s: f64,
+    h_c1_j: f64,
+    t2_cum_ks: f64,
+    t1_cum_ks: f64,
+    gap_epoch: u64,
+    t1_gap_epoch: u64,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct TempBin {
     count: u32,
@@ -405,14 +415,19 @@ pub struct CvtlEngine {
     monotone_p_ceiling_w: f64,
     e_a_cum_j: f64,
     e_a_t_s: f64,
+    e_a_origin: Option<(i64, f64)>,
+    e_a_knots: VecDeque<(f64, f64)>,
     e_b_cum_j: f64,
     e_b_t_s: f64,
+    e_b_origin: Option<(i64, f64)>,
+    e_b_knots: VecDeque<(f64, f64)>,
     t2_cum_ks: f64,
     t1_cum_ks: f64,
     balance_gap_epoch: u64,
     power_epoch: u64,
     t1_gap_epoch: u64,
     last_fixture_coverage: Option<(bool, bool)>,
+    pending_balance: VecDeque<PendingBalanceSample>,
     balance_ring: VecDeque<BalanceSample>,
     t2_ring: VecDeque<(f64, f64)>,
     t1_ring: VecDeque<(f64, f64)>,
@@ -423,7 +438,9 @@ pub struct CvtlEngine {
     confirm_t1_start_epoch: Option<u64>,
     confirm_power_epoch: Option<u64>,
     confirm_e_a_start_j: Option<f64>,
+    confirm_e_a_start_t_s: Option<f64>,
     confirm_e_b_start_j: Option<f64>,
+    confirm_e_b_start_t_s: Option<f64>,
     confirm_t2_sum_k: f64,
     confirm_t2_count: u32,
     confirm_t1_sum_k: f64,
@@ -460,14 +477,19 @@ impl CvtlEngine {
             monotone_p_ceiling_w: p_max,
             e_a_cum_j: 0.0,
             e_a_t_s: 0.0,
+            e_a_origin: None,
+            e_a_knots: VecDeque::with_capacity(64),
             e_b_cum_j: 0.0,
             e_b_t_s: 0.0,
+            e_b_origin: None,
+            e_b_knots: VecDeque::with_capacity(64),
             t2_cum_ks: 0.0,
             t1_cum_ks: 0.0,
             balance_gap_epoch: 0,
             power_epoch: 0,
             t1_gap_epoch: 0,
             last_fixture_coverage: None,
+            pending_balance: VecDeque::with_capacity(64),
             balance_ring: VecDeque::with_capacity(MAX_BALANCE_RING),
             t2_ring: VecDeque::with_capacity(MAX_SLOPE_RING),
             t1_ring: VecDeque::with_capacity(MAX_SLOPE_RING),
@@ -478,7 +500,9 @@ impl CvtlEngine {
             confirm_t1_start_epoch: None,
             confirm_power_epoch: None,
             confirm_e_a_start_j: None,
+            confirm_e_a_start_t_s: None,
             confirm_e_b_start_j: None,
+            confirm_e_b_start_t_s: None,
             confirm_t2_sum_k: 0.0,
             confirm_t2_count: 0,
             confirm_t1_sum_k: 0.0,
@@ -489,13 +513,127 @@ impl CvtlEngine {
         }
     }
 
-    fn power_energy_at_now(&self, now_s: f64, pa: f64, pb: f64, max_power_dt_s: f64) -> (f64, f64) {
-        let tail_a_s = (now_s - self.e_a_t_s).clamp(0.0, max_power_dt_s);
-        let tail_b_s = (now_s - self.e_b_t_s).clamp(0.0, max_power_dt_s);
-        (
-            self.e_a_cum_j + self.last_power_a_w.unwrap_or(pa) * tail_a_s,
-            self.e_b_cum_j + self.last_power_b_w.unwrap_or(pb) * tail_b_s,
-        )
+    fn push_energy_knot(knots: &mut VecDeque<(f64, f64)>, t_s: f64, e_cum_j: f64) {
+        if let Some(&(last_t, _)) = knots.back() {
+            if t_s < last_t - 1e-12 {
+                knots.clear();
+            } else if (t_s - last_t).abs() <= 1e-12 {
+                if let Some(back) = knots.back_mut() {
+                    *back = (t_s, e_cum_j);
+                }
+                return;
+            }
+        }
+        if knots.len() >= MAX_BALANCE_RING {
+            knots.pop_front();
+        }
+        knots.push_back((t_s, e_cum_j));
+    }
+
+    fn eval_confirmed_energy(knots: &VecDeque<(f64, f64)>, t_s: f64) -> Option<f64> {
+        let &(t_last, e_last) = knots.back()?;
+        if t_s > t_last + 1e-9 {
+            return None;
+        }
+        let &(t_first, e_first) = knots.front()?;
+        if t_s < t_first - 1e-9 {
+            return None;
+        }
+        if t_s <= t_first {
+            return Some(e_first);
+        }
+        if t_s >= t_last {
+            return Some(e_last);
+        }
+        let mut prev = (t_first, e_first);
+        for &(t1, e1) in knots.iter().skip(1) {
+            if t1 >= t_s - 1e-12 {
+                let dt = t1 - prev.0;
+                if dt <= 1e-12 {
+                    return Some(e1);
+                }
+                let alpha = ((t_s - prev.0) / dt).clamp(0.0, 1.0);
+                return Some(prev.1 + alpha * (e1 - prev.1));
+            }
+            prev = (t1, e1);
+        }
+        Some(e_last)
+    }
+
+    fn prune_energy_knots(knots: &mut VecDeque<(f64, f64)>, keep_from_s: Option<f64>) {
+        match keep_from_s {
+            Some(t_min) => {
+                while knots.len() >= 2 && knots[1].0 <= t_min + 1e-9 {
+                    knots.pop_front();
+                }
+            }
+            None => {
+                while knots.len() > 1 {
+                    knots.pop_front();
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn init_power_integrator_state(
+        &mut self,
+        t_a_s: f64,
+        t_b_s: f64,
+        utc_a: Option<i64>,
+        utc_b: Option<i64>,
+        pa: f64,
+        pb: f64,
+        now_s: f64,
+    ) {
+        self.e_a_t_s = t_a_s;
+        self.e_b_t_s = t_b_s;
+        self.e_a_origin = utc_a.map(|u| (u, t_a_s));
+        self.e_b_origin = utc_b.map(|u| (u, t_b_s));
+        self.last_power_sample_s = Some(now_s);
+        self.last_power_fresh_a_s = Some(now_s);
+        self.last_power_fresh_b_s = Some(now_s);
+        self.last_power_a_utc_us = utc_a;
+        self.last_power_b_utc_us = utc_b;
+        self.last_power_a_w = Some(pa);
+        self.last_power_b_w = Some(pb);
+        self.e_a_knots.clear();
+        self.e_b_knots.clear();
+        Self::push_energy_knot(&mut self.e_a_knots, t_a_s, self.e_a_cum_j);
+        Self::push_energy_knot(&mut self.e_b_knots, t_b_s, self.e_b_cum_j);
+    }
+
+    fn flush_pending_balance(&mut self) {
+        while let Some(front) = self.pending_balance.front().copied() {
+            let (Some(ea), Some(eb)) = (
+                Self::eval_confirmed_energy(&self.e_a_knots, front.t_s),
+                Self::eval_confirmed_energy(&self.e_b_knots, front.t_s),
+            ) else {
+                break;
+            };
+            self.pending_balance.pop_front();
+            if self.balance_ring.len() >= MAX_BALANCE_RING {
+                self.balance_ring.pop_front();
+            }
+            self.balance_ring.push_back(BalanceSample {
+                t_s: front.t_s,
+                h_c1_j: front.h_c1_j,
+                e_a_cum_j: ea,
+                e_b_cum_j: eb,
+                t2_cum_ks: front.t2_cum_ks,
+                t1_cum_ks: front.t1_cum_ks,
+                gap_epoch: front.gap_epoch,
+                t1_gap_epoch: front.t1_gap_epoch,
+            });
+            if self.state == CvtlState::Running {
+                if let Some((_, qc60, t2_win_mean, t1_win_mean)) = self.window_balance(60.0) {
+                    self.record_dynamic_bin(t2_win_mean, qc60, t1_win_mean);
+                }
+            }
+        }
+        let keep_from = self.pending_balance.front().map(|p| p.t_s);
+        Self::prune_energy_knots(&mut self.e_a_knots, keep_from);
+        Self::prune_energy_knots(&mut self.e_b_knots, keep_from);
     }
 
     fn reset_power_integrator(&mut self) {
@@ -507,6 +645,11 @@ impl CvtlEngine {
         self.last_power_b_utc_us = None;
         self.last_power_a_w = None;
         self.last_power_b_w = None;
+        self.e_a_origin = None;
+        self.e_b_origin = None;
+        self.e_a_knots.clear();
+        self.e_b_knots.clear();
+        self.pending_balance.clear();
     }
 
     fn make_virtual_body(&self, initial_temp_k: f64) -> VirtualBody {
@@ -829,7 +972,9 @@ impl CvtlEngine {
         self.confirm_t1_start_epoch = None;
         self.confirm_power_epoch = None;
         self.confirm_e_a_start_j = None;
+        self.confirm_e_a_start_t_s = None;
         self.confirm_e_b_start_j = None;
+        self.confirm_e_b_start_t_s = None;
         self.confirm_t2_sum_k = 0.0;
         self.confirm_t2_count = 0;
         self.confirm_t1_sum_k = 0.0;
@@ -1140,7 +1285,6 @@ impl CvtlEngine {
             self.last_t1_fresh_s = None;
             self.t1_ring.clear();
         }
-        let mut balance_sample_pushed = false;
         let mut power_cadence_ok = false;
         let max_power_dt_s = MAX_POWER_SAMPLE_INTERVAL_S.min(max_balance_dt_s);
         if let (false, false, false, Some(pa), Some(pb), Some(t2), Some(tf_mid)) = (
@@ -1186,28 +1330,28 @@ impl CvtlEngine {
                         self.reset_power_integrator();
                         power_cadence_ok = false;
                         if !ab_skew_bad && !age_bad {
-                            self.e_a_t_s = frame.now_s - frame.p_meas_a_age_s.max(0.0);
-                            self.e_b_t_s = frame.now_s - frame.p_meas_b_age_s.max(0.0);
-                            self.last_power_sample_s = Some(frame.now_s);
-                            self.last_power_fresh_a_s = Some(frame.now_s);
-                            self.last_power_fresh_b_s = Some(frame.now_s);
-                            self.last_power_a_utc_us = Some(ua);
-                            self.last_power_b_utc_us = Some(ub);
-                            self.last_power_a_w = Some(pa);
-                            self.last_power_b_w = Some(pb);
+                            self.init_power_integrator_state(
+                                frame.now_s - frame.p_meas_a_age_s.max(0.0),
+                                frame.now_s - frame.p_meas_b_age_s.max(0.0),
+                                Some(ua),
+                                Some(ub),
+                                pa,
+                                pb,
+                                frame.now_s,
+                            );
                         }
                     } else if self.last_power_a_utc_us.is_none()
                         || self.last_power_b_utc_us.is_none()
                     {
-                        self.e_a_t_s = frame.now_s - frame.p_meas_a_age_s.max(0.0);
-                        self.e_b_t_s = frame.now_s - frame.p_meas_b_age_s.max(0.0);
-                        self.last_power_sample_s = Some(frame.now_s);
-                        self.last_power_fresh_a_s = Some(frame.now_s);
-                        self.last_power_fresh_b_s = Some(frame.now_s);
-                        self.last_power_a_utc_us = Some(ua);
-                        self.last_power_b_utc_us = Some(ub);
-                        self.last_power_a_w = Some(pa);
-                        self.last_power_b_w = Some(pb);
+                        self.init_power_integrator_state(
+                            frame.now_s - frame.p_meas_a_age_s.max(0.0),
+                            frame.now_s - frame.p_meas_b_age_s.max(0.0),
+                            Some(ua),
+                            Some(ub),
+                            pa,
+                            pb,
+                            frame.now_s,
+                        );
                     } else {
                         let prev_ua = self.last_power_a_utc_us.unwrap();
                         let prev_ub = self.last_power_b_utc_us.unwrap();
@@ -1231,29 +1375,45 @@ impl CvtlEngine {
                             self.last_balance_sample_s = None;
                             self.reset_power_integrator();
                             power_cadence_ok = false;
-                            self.e_a_t_s = frame.now_s - frame.p_meas_a_age_s.max(0.0);
-                            self.e_b_t_s = frame.now_s - frame.p_meas_b_age_s.max(0.0);
-                            self.last_power_sample_s = Some(frame.now_s);
-                            self.last_power_fresh_a_s = Some(frame.now_s);
-                            self.last_power_fresh_b_s = Some(frame.now_s);
-                            self.last_power_a_utc_us = Some(ua);
-                            self.last_power_b_utc_us = Some(ub);
-                            self.last_power_a_w = Some(pa);
-                            self.last_power_b_w = Some(pb);
+                            self.init_power_integrator_state(
+                                frame.now_s - frame.p_meas_a_age_s.max(0.0),
+                                frame.now_s - frame.p_meas_b_age_s.max(0.0),
+                                Some(ua),
+                                Some(ub),
+                                pa,
+                                pb,
+                                frame.now_s,
+                            );
                         } else {
                             if ua > prev_ua {
                                 self.e_a_cum_j += self.last_power_a_w.unwrap_or(pa) * dt_a;
-                                self.e_a_t_s += dt_a;
+                                self.e_a_t_s = match self.e_a_origin {
+                                    Some((u0, t0)) => t0 + ((ua - u0) as f64) / 1_000_000.0,
+                                    None => self.e_a_t_s + dt_a,
+                                };
                                 self.last_power_a_utc_us = Some(ua);
                                 self.last_power_a_w = Some(pa);
                                 self.last_power_fresh_a_s = Some(frame.now_s);
+                                Self::push_energy_knot(
+                                    &mut self.e_a_knots,
+                                    self.e_a_t_s,
+                                    self.e_a_cum_j,
+                                );
                             }
                             if ub > prev_ub {
                                 self.e_b_cum_j += self.last_power_b_w.unwrap_or(pb) * dt_b;
-                                self.e_b_t_s += dt_b;
+                                self.e_b_t_s = match self.e_b_origin {
+                                    Some((u0, t0)) => t0 + ((ub - u0) as f64) / 1_000_000.0,
+                                    None => self.e_b_t_s + dt_b,
+                                };
                                 self.last_power_b_utc_us = Some(ub);
                                 self.last_power_b_w = Some(pb);
                                 self.last_power_fresh_b_s = Some(frame.now_s);
+                                Self::push_energy_knot(
+                                    &mut self.e_b_knots,
+                                    self.e_b_t_s,
+                                    self.e_b_cum_j,
+                                );
                             }
                             self.last_power_sample_s = Some(frame.now_s);
                         }
@@ -1273,13 +1433,15 @@ impl CvtlEngine {
                         self.reset_power_integrator();
                         power_cadence_ok = false;
                         if !age_bad {
-                            self.e_a_t_s = frame.now_s;
-                            self.e_b_t_s = frame.now_s;
-                            self.last_power_sample_s = Some(frame.now_s);
-                            self.last_power_fresh_a_s = Some(frame.now_s);
-                            self.last_power_fresh_b_s = Some(frame.now_s);
-                            self.last_power_a_w = Some(pa);
-                            self.last_power_b_w = Some(pb);
+                            self.init_power_integrator_state(
+                                frame.now_s,
+                                frame.now_s,
+                                None,
+                                None,
+                                pa,
+                                pb,
+                                frame.now_s,
+                            );
                         }
                     } else if let Some(prev) = self.last_power_sample_s {
                         let dt_pow = (frame.now_s - prev).max(0.0);
@@ -1288,6 +1450,16 @@ impl CvtlEngine {
                             self.e_b_cum_j += self.last_power_b_w.unwrap_or(pb) * dt_pow;
                             self.e_a_t_s += dt_pow;
                             self.e_b_t_s += dt_pow;
+                            Self::push_energy_knot(
+                                &mut self.e_a_knots,
+                                self.e_a_t_s,
+                                self.e_a_cum_j,
+                            );
+                            Self::push_energy_knot(
+                                &mut self.e_b_knots,
+                                self.e_b_t_s,
+                                self.e_b_cum_j,
+                            );
                         }
                         self.last_power_sample_s = Some(frame.now_s);
                         self.last_power_fresh_a_s = Some(frame.now_s);
@@ -1295,13 +1467,15 @@ impl CvtlEngine {
                         self.last_power_a_w = Some(pa);
                         self.last_power_b_w = Some(pb);
                     } else {
-                        self.e_a_t_s = frame.now_s;
-                        self.e_b_t_s = frame.now_s;
-                        self.last_power_sample_s = Some(frame.now_s);
-                        self.last_power_fresh_a_s = Some(frame.now_s);
-                        self.last_power_fresh_b_s = Some(frame.now_s);
-                        self.last_power_a_w = Some(pa);
-                        self.last_power_b_w = Some(pb);
+                        self.init_power_integrator_state(
+                            frame.now_s,
+                            frame.now_s,
+                            None,
+                            None,
+                            pa,
+                            pb,
+                            frame.now_s,
+                        );
                     }
                 }
             }
@@ -1313,6 +1487,7 @@ impl CvtlEngine {
                     .unwrap_or(0.0);
                 let dt_bal = if dt_bal_raw > max_balance_dt_s {
                     self.balance_gap_epoch = self.balance_gap_epoch.saturating_add(1);
+                    self.pending_balance.clear();
                     0.0
                 } else {
                     dt_bal_raw.clamp(0.0, MAX_BALANCE_DT_S)
@@ -1344,22 +1519,20 @@ impl CvtlEngine {
                     .cfg
                     .fixture_masses
                     .enthalpy_j(fresh_tf_hot, tf_mid, fresh_tf_tail);
-                let (e_a_at_sample, e_b_at_sample) =
-                    self.power_energy_at_now(frame.now_s, pa, pb, max_power_dt_s);
-                if self.balance_ring.len() >= MAX_BALANCE_RING {
-                    self.balance_ring.pop_front();
+                if self.pending_balance.len() >= MAX_BALANCE_RING {
+                    self.pending_balance.pop_front();
                 }
-                self.balance_ring.push_back(BalanceSample {
+                self.pending_balance.push_back(PendingBalanceSample {
                     t_s: frame.now_s,
                     h_c1_j: h_j,
-                    e_a_cum_j: e_a_at_sample,
-                    e_b_cum_j: e_b_at_sample,
                     t2_cum_ks: self.t2_cum_ks,
                     t1_cum_ks: self.t1_cum_ks,
                     gap_epoch: self.balance_gap_epoch,
                     t1_gap_epoch: self.t1_gap_epoch,
                 });
-                balance_sample_pushed = true;
+            }
+            if power_cadence_ok {
+                self.flush_pending_balance();
             }
         } else {
             self.balance_gap_epoch = self.balance_gap_epoch.saturating_add(1);
@@ -1556,13 +1729,7 @@ impl CvtlEngine {
                         };
                     }
 
-                    // Record non-stationary dynamic curve bin q_c - B_obj and WINDOW-MEAN T1 against
-                    // WINDOW-MEAN T2 ONLY when a fresh unique balance window was produced (no hold-time weighting!).
-                    if balance_sample_pushed {
-                        if let Some((_, qc60, t2_win_mean, t1_win_mean)) = bal60 {
-                            self.record_dynamic_bin(t2_win_mean, qc60, t1_win_mean);
-                        }
-                    }
+                    // Dynamic bins were already recorded per finalized BalanceSample in flush_pending_balance().
 
                     // Transition at cold end with HARD monotone ceiling (ZERO upward reversal!)
                     let first_reachable_idx = self
@@ -1711,19 +1878,15 @@ impl CvtlEngine {
                         && t1_steady
                         && fixture_steady;
                     if stable {
-                        let (e_a_now_j, e_b_now_j) = match (fresh_pa, fresh_pb) {
-                            (Some(pa), Some(pb)) => {
-                                self.power_energy_at_now(frame.now_s, pa, pb, max_power_dt_s)
-                            }
-                            _ => (self.e_a_cum_j, self.e_b_cum_j),
-                        };
                         let since = *self.confirm_stable_since_s.get_or_insert(frame.now_s);
                         let t1_start_epoch =
                             *self.confirm_t1_start_epoch.get_or_insert(self.t1_gap_epoch);
                         let power_start_epoch =
                             *self.confirm_power_epoch.get_or_insert(self.power_epoch);
-                        let e_a_start_j = *self.confirm_e_a_start_j.get_or_insert(e_a_now_j);
-                        let e_b_start_j = *self.confirm_e_b_start_j.get_or_insert(e_b_now_j);
+                        let e_a_start_j = *self.confirm_e_a_start_j.get_or_insert(self.e_a_cum_j);
+                        let e_a_start_t_s = *self.confirm_e_a_start_t_s.get_or_insert(self.e_a_t_s);
+                        let e_b_start_j = *self.confirm_e_b_start_j.get_or_insert(self.e_b_cum_j);
+                        let e_b_start_t_s = *self.confirm_e_b_start_t_s.get_or_insert(self.e_b_t_s);
                         // Accept shelf ONLY from actual measured power on BOTH branches (never substitute p_cmd!),
                         // integrated continuously across all power ticks independently of T2 arrivals,
                         // and dwell-averaged T2/T1 deduplicated by each channel's own source timestamp.
@@ -1748,20 +1911,22 @@ impl CvtlEngine {
                             && t1_fresh_at_completion
                             && self.confirm_t1_count > 0
                             && self.t1_gap_epoch == t1_start_epoch;
-                        let dt_dwell = frame.now_s - since;
+                        let dt_p_a = self.e_a_t_s - e_a_start_t_s;
+                        let dt_p_b = self.e_b_t_s - e_b_start_t_s;
                         let power_dwell_valid = power_cadence_ok
                             && self.power_epoch == power_start_epoch
-                            && dt_dwell > 0.0;
+                            && dt_p_a > 0.0
+                            && dt_p_b > 0.0;
                         if is_fresh_t2_poll
-                            && dt_dwell >= self.cfg.confirm_dwell_s
+                            && frame.now_s - since >= self.cfg.confirm_dwell_s
                             && self.confirm_t2_count > 0
                             && power_dwell_valid
                             && (!self.cfg.require_t1_confirmation || t1_dwell_proven)
                         {
                             let t2_shelf = self.confirm_t2_sum_k / f64::from(self.confirm_t2_count);
-                            let p_shelf =
-                                ((e_a_now_j - e_a_start_j) + (e_b_now_j - e_b_start_j)) / dt_dwell;
-                            let p_shelf = p_shelf.max(0.0);
+                            let p_shelf_a = (self.e_a_cum_j - e_a_start_j) / dt_p_a;
+                            let p_shelf_b = (self.e_b_cum_j - e_b_start_j) / dt_p_b;
+                            let p_shelf = (p_shelf_a + p_shelf_b).max(0.0);
                             let q_dyn = self.dynamic_qc_at_t2(t2_shelf);
                             let delta_mw = q_dyn.map(|qd| (qd - p_shelf) * 1000.0);
                             let t1_dyn_k = self.dynamic_t1_at_t2(t2_shelf);
@@ -5740,6 +5905,79 @@ mod tests {
         assert!(
             qc.abs() < 1e-9,
             "5 Hz temp + 1 Hz power 58..59 s pulse stored in fixture must yield qc_minus_b == 0.0 W, got {qc}"
+        );
+    }
+
+    #[test]
+    fn window_balance_5hz_temp_delayed_400ms_power_59s_step_returns_zero_qc() {
+        // Exact Codex P2 counterexample:
+        // 5 Hz temperatures/fixture (0..60 s), 5 Hz A/B power delivered 400 ms late (age=0.4 s),
+        // and a 3 W step at t_conv = 59.0 s stored 100% in H_C1 must give qc_minus_b_60s_w == 0.0 W
+        // (NEVER -0.6993 mW from unrevised predicted energies!).
+        let mut cfg = test_run_cfg();
+        cfg.cold_confirm_points_w.clear();
+        let masses = cfg.fixture_masses;
+        let mut eng = CvtlEngine::new(cfg.clone());
+        eng.arm(cfg, Some(20.0)).unwrap();
+
+        let h0_j = masses.enthalpy_j(Some(20.0), 20.0, Some(20.0));
+        let solve_tf_for_enthalpy = |target_h_j: f64| -> f64 {
+            let mut lo = 15.0_f64;
+            let mut hi = 30.0_f64;
+            for _ in 0..80 {
+                let mid = 0.5 * (lo + hi);
+                if masses.enthalpy_j(Some(mid), mid, Some(mid)) < target_h_j {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            0.5 * (lo + hi)
+        };
+
+        let mut qc_at_60 = None;
+        let mut qc_at_60_4 = None;
+        for i in 0..=302_i64 {
+            let now_s = (i as f64) / 5.0;
+            let t2_utc_us = 1_000_000 + i * 200_000;
+            let p_conv_s = ((i - 2) as f64) / 5.0;
+            let p_utc_us = 1_000_000 + (i - 2) * 200_000;
+            let p_tot = if p_conv_s >= 59.0 - 1e-9 { 3.0 } else { 0.0 };
+            let e_stored_j = 3.0 * (now_s - 59.0).max(0.0);
+            let tf_k = solve_tf_for_enthalpy(h0_j + e_stored_j);
+            let (_, tel) = eng.tick(&SensorFrame {
+                now_s,
+                t2_k: Some(20.0),
+                t2_utc_us: Some(t2_utc_us),
+                tf_hot_k: Some(tf_k),
+                tf_mid_k: Some(tf_k),
+                tf_tail_k: Some(tf_k),
+                p_meas_a_w: Some(tel_dummy_a(p_tot)),
+                p_meas_a_age_s: 0.4,
+                p_meas_a_utc_us: Some(p_utc_us),
+                p_meas_b_w: Some(tel_dummy_b(p_tot)),
+                p_meas_b_age_s: 0.4,
+                p_meas_b_utc_us: Some(p_utc_us),
+                grant_valid: true,
+                ..Default::default()
+            });
+            if i == 300 {
+                qc_at_60 = tel.qc_minus_b_60s_w;
+            }
+            if i == 302 {
+                qc_at_60_4 = tel.qc_minus_b_60s_w;
+            }
+        }
+
+        let qc60 = qc_at_60.expect("60 s qc_minus_b must be present at t=60.0 s");
+        let qc60_4 = qc_at_60_4.expect("60 s qc_minus_b must be present at t=60.4 s");
+        assert!(
+            qc60.abs() < 1e-9,
+            "5 Hz temp + 400 ms delayed 5 Hz power 59 s step stored in fixture must yield qc==0 at 60 s, got {qc60}"
+        );
+        assert!(
+            qc60_4.abs() < 1e-9,
+            "5 Hz temp + 400 ms delayed 5 Hz power 59 s step stored in fixture must yield qc==0 at 60.4 s, got {qc60_4}"
         );
     }
 }
