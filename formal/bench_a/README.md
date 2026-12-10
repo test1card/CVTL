@@ -21,7 +21,11 @@
 
 В Lean теорема `objectResidualBound` переводит четыре ошибки энергий, ошибку числителя и ошибку деления в границу невязки при положительной использованной длительности и точном объектном балансе. В стандартной библиотеке `checkerBounds` ограничивает предел сумм при явной предпосылке о сходимости. Опциональная теорема Mathlib `ratCheckerBounds_realExp` снимает эту предпосылку для экспоненты. Для любого рационального `0 ≤ x < 2` она доказывает, что точные рациональные границы после 24 итераций заключают между собой вещественное `exp(−x)`. Доказательство связывает рекуррентные значения с рядом по факториалам и переносит результат с вещественных чисел на рациональные. [Граница невязки](../Residual.lean) · [Огибающая ряда](ExpEnclosure.lean) · [Связь с вещественной экспонентой](BenchAReal.lean)
 
-Для одного участка постоянной мощности при `C > 0` и `G > 0` теоремы `initialValue` и `segmentODE` проверяют начальную температуру и дифференциальное уравнение для приведённого выше решения. `segmentUnique` доказывает единственность значения на конце участка при непрерывности температуры на замкнутом отрезке и выполнении ОДУ внутри него. Это допускает скачки мощности в граничные моменты. `contactIntegral` по формуле Ньютона — Лейбница доказывает выражение для энергии контакта на участке. Последовательное соединение трёх участков, распространение рациональных интервалов и проверку 26 строк выполняет Python. [Температура и контактная энергия участка](BenchAODE.lean)
+Для одного участка постоянной мощности при `C > 0` и `G > 0` теоремы `initialValue` и `segmentODE` проверяют начальную температуру и дифференциальное уравнение для приведённого выше решения. `segmentUnique` доказывает единственность значения на конце участка при непрерывности температуры на замкнутом отрезке и выполнении ОДУ внутри него. Это допускает скачки мощности в граничные моменты. `contactIntegral` по формуле Ньютона — Лейбница доказывает выражение для энергии контакта на участке. [Температура и контактная энергия участка](BenchAODE.lean)
+
+Теорема `evaluateSolution` соединяет произвольное конечное число участков с неотрицательными длительностями, переносит конечную температуру на начало следующего участка и отождествляет сумму контактных энергий с интегралом потока. Теорема `windowFromPrefixes` доказывает нулевую невязку при вычитании двух накопленных бюджетов с общего начала.
+
+Для полного профиля Bench A теорема `benchA_anyWindow` выводит баланс из одной траектории для любого вещественного окна `0 ≤ a ≤ b ≤ 48`. Оба префикса получаются отсечением участков в точках `a` и `b`. Вклад нагревателя равен `2·max(0, min(b,29)−max(a,11))` Дж. В частности, на окне [26, 32] с нагреватель передаёт 6 Дж до выключения, а фон добавляет `6·B` Дж. Численный отчёт по 26 строкам, привязку к значениям binary64, выполнение интервальных операций и округление границ проверяет Python. [Баланс составного окна](BenchAWindow.lean)
 
 ## Воспроизведение
 
@@ -44,7 +48,7 @@ LEAN_PATH="$out" "$lean" -DwarningAsError=true -R formal formal/Residual.lean
 "$lean" -DwarningAsError=true -R formal/bench_a formal/bench_a/ExpEnclosure.lean
 ```
 
-### Опциональная проверка экспоненты и решения ОДУ
+### Опциональная проверка экспоненты, решения ОДУ и оконного баланса
 
 Проверенная версия — официальный Lean 4.35.0 с Lake и Mathlib v4.35.0, ревизия `56a005855ea17e0b0958f73ec801ae140b0a1679`. Команды используют локальную распаковку официального релиза Lean в `.local/formal/mathlib/lean` и checkout Mathlib в `.local/formal/mathlib/mathlib4`. Первая загрузка кеша Mathlib требует доступа к сети. Из корня репозитория выполните:
 
@@ -52,14 +56,19 @@ LEAN_PATH="$out" "$lean" -DwarningAsError=true -R formal formal/Residual.lean
 root=$PWD
 export PATH="$root/.local/formal/mathlib/lean/bin:$PATH"
 export XDG_CACHE_HOME="$root/.local/formal/mathlib/cache"
-out="$root/.local/formal/bench_a/mathlib"
-mkdir -p "$out"
-cd "$root/.local/formal/mathlib/mathlib4"
-test "$(git rev-parse HEAD)" = 56a005855ea17e0b0958f73ec801ae140b0a1679
-lake exe cache get Mathlib/Analysis/SpecialFunctions/Exponential.lean \
-  Mathlib/Analysis/SpecialFunctions/ExpDeriv.lean \
-  Mathlib/MeasureTheory/Integral/IntervalIntegral/FundThmCalculus.lean
-lean -DwarningAsError=true -R "$root/formal/bench_a" -o "$out/ExpEnclosure.olean" "$root/formal/bench_a/ExpEnclosure.lean"
-lake env bash -c 'export LEAN_PATH="$1:$LEAN_PATH"; lean -DwarningAsError=true -R "$2" -o "$1/BenchAReal.olean" "$2/BenchAReal.lean"' _ "$out" "$root/formal/bench_a"
-lake env lean -DwarningAsError=true -R "$root/formal/bench_a" -o "$out/BenchAODE.olean" "$root/formal/bench_a/BenchAODE.lean"
+(
+  cd "$root/.local/formal/mathlib/mathlib4"
+  test "$(git rev-parse HEAD)" = 56a005855ea17e0b0958f73ec801ae140b0a1679
+  lake exe cache get Mathlib/Analysis/SpecialFunctions/Exponential.lean \
+    Mathlib/Analysis/SpecialFunctions/ExpDeriv.lean \
+    Mathlib/MeasureTheory/Integral/IntervalIntegral/FundThmCalculus.lean \
+    Mathlib/Topology/Order/IntermediateValue.lean \
+    Mathlib/Topology/Algebra/Ring/Real.lean \
+    Mathlib/Analysis/Real/Sqrt.lean \
+    Mathlib/Tactic/FieldSimp.lean Mathlib/Tactic/Linarith.lean Mathlib/Tactic/Ring.lean \
+    Mathlib/Analysis/SpecialFunctions/Log/Basic.lean \
+    Mathlib/MeasureTheory/Measure/Typeclasses/Probability.lean \
+    Mathlib/Analysis/Calculus/MeanValue.lean
+)
+bash formal/verify_mathlib.sh
 ```

@@ -22,9 +22,13 @@ if [[ "$suite" == all || "$suite" == math ]]; then
         LEAN_PATH="$build" "$lean" -DwarningAsError=true Identifiability.lean
         LEAN_PATH="$build" "$lean" -DwarningAsError=true Residual.lean
         "$lean" -DwarningAsError=true InternalFlux.lean
-        "$lean" -DwarningAsError=true MaterialEnthalpy.lean
+        "$lean" -DwarningAsError=true -o "$build/MaterialEnthalpy.olean" MaterialEnthalpy.lean
+        LEAN_PATH="$build" "$lean" -DwarningAsError=true MaterialTable.lean
         "$lean" -DwarningAsError=true CurrentPermit.lean
+        "$lean" -DwarningAsError=true Generation.lean
         "$lean" -DwarningAsError=true bench_a/ExpEnclosure.lean
+        "$lean" -DwarningAsError=true holdout/ChannelProjection.lean
+        "$lean" -DwarningAsError=true identifiability/OffsetGauge.lean
     )
 fi
 if [[ "$suite" == all || "$suite" == bench-a ]]; then
