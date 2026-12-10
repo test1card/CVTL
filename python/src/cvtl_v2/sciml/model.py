@@ -563,35 +563,40 @@ class BayesV2Model:
             rad_nodes = rad_f_j * eps_a * SIGMA * (screen - t_rad) * (screen + t_rad) * (
                 screen**2 + t_rad**2
             )
-            mli_nodes = rad_f_j * g_mli * (screen - temp[1:])
-            bg_nodes = rad_nodes + mli_nodes
+            bg_nodes = rad_nodes + rad_f_j * g_mli * (screen - temp[1:]) if g_mli > 0.0 else rad_nodes
             rad_tot = jnp.sum(bg_nodes)
             wire = gwire * (intercept - th)
             # Optional cold-lead Joule heating (0.5 * I^2 * R_cold_lead = fraction * max(P_heater, 0))
             # injected onto cu_hot and tracked in cumulative background channel E_B for exact conservation.
-            # Clamping sub-0.5 mW ADC zero-offset noise at 0 prevents negative Joule heating.
-            q_lead = cold_lead_frac * jnp.maximum(power, 0.0)
+            # Statically skipped when cold_lead_frac == 0.0 so the default JAX graph is unchanged.
+            if cold_lead_frac > 0.0:
+                q_lead = cold_lead_frac * jnp.maximum(power, 0.0)
+                cu_hot_in = bg_nodes[0] + q_lead
+                bg_rate = rad_tot + wire + q_lead + b0
+            else:
+                cu_hot_in = bg_nodes[0]
+                bg_rate = rad_tot + wire + b0
             if is_t_branch:
                 # Real C1 CAD T-branch topology: heater -> cu_hot -> cu_mid <-> T2, cu_tail is dead-end stub off cu_mid
                 return jnp.stack(
                     (
                         power + wire - ht,
-                        ht + bg_nodes[0] + q_lead - tm,
+                        ht + cu_hot_in - tm,
                         tm + bg_nodes[1] - mb + b0 - qc,
                         mb + bg_nodes[2],
                         power,
-                        rad_tot + wire + q_lead + b0,
+                        bg_rate,
                         qc,
                     )
                 )
             return jnp.stack(
                 (
                     power + wire - ht,
-                    ht + bg_nodes[0] + q_lead - tm,
+                    ht + cu_hot_in - tm,
                     tm + bg_nodes[1] - mb,
                     mb + bg_nodes[2] + b0 - qc,
                     power,
-                    rad_tot + wire + q_lead + b0,
+                    bg_rate,
                     qc,
                 )
             )
