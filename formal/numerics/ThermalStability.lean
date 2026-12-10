@@ -54,6 +54,18 @@ private lemma abs_rightDerivative {f : ℝ → ℝ} {d t : ℝ}
   · rw [selector_pos pos]
     exact (hasDerivAt_abs_pos pos).comp_hasDerivWithinAt t hd
 
+/-- A supporting sign for the right derivative of an absolute error,
+    including at a zero of the error. -/
+theorem exists_abs_rightDerivative {f : ℝ → ℝ} {d t : ℝ}
+    (hd : HasDerivWithinAt f d (Ici t) t) :
+    ∃ s : ℝ, |s| ≤ 1 ∧ s * f t = |f t| ∧
+      HasDerivWithinAt (fun u => |f u|) (s * d) (Ici t) t := by
+  refine ⟨selector (f t) d, selector_bounds _ _, ?_, abs_rightDerivative hd⟩
+  rcases lt_trichotomy (f t) 0 with neg | zero | pos
+  · simp [selector_neg neg, abs_of_neg neg]
+  · simp [zero]
+  · simp [selector_pos pos, abs_of_pos pos]
+
 variable {ι κ : Type*} [Fintype ι] [Fintype κ] [DecidableEq ι]
 
 structure Network (ι κ : Type*) where
@@ -105,39 +117,41 @@ private lemma dissipative (n : Network ι κ) (x y v : ι → ℝ)
     (send : ∀ e, Monotone (n.fromPotential e))
     (receive : ∀ e, Monotone (n.toPotential e))
     (loss : ∀ i, Antitone (n.exterior i)) :
-    (∑ i, selector (x i - y i) (v i) * (n.rhs x i - n.rhs y i)) ≤ 0 := by
+    (∑ i, selector (x i - y i) (v i) * (n.rhs x i - n.rhs y i)) ≤
+      -(∑ i, |n.exterior i (x i) - n.exterior i (y i)|) := by
   rw [pairing]
-  apply add_nonpos
-  · apply Finset.sum_nonpos
-    intro i _
+  have exterior (i : ι) : selector (x i - y i) (v i) * (n.exterior i (x i) - n.exterior i (y i)) =
+      -|n.exterior i (x i) - n.exterior i (y i)| := by
     rcases lt_trichotomy (x i) (y i) with lt | eq | gt
-    · rw [selector_neg (sub_neg.mpr lt)]
-      nlinarith only [loss i lt.le]
+    · rw [selector_neg (sub_neg.mpr lt), abs_of_nonneg (sub_nonneg.mpr (loss i lt.le))]
+      ring
     · simp [eq]
-    · rw [selector_pos (sub_pos.mpr gt), one_mul]
-      exact sub_nonpos.mpr (loss i gt.le)
-  · apply Finset.sum_nonpos
-    intro e _
-    let i := n.fromNode e
-    let j := n.toNode e
-    let si := selector (x i - y i) (v i)
-    let sj := selector (x j - y j) (v j)
-    change (sj - si) *
-      ((n.fromPotential e (x i) - n.toPotential e (x j)) -
-        (n.fromPotential e (y i) - n.toPotential e (y j))) ≤ 0
-    rcases lt_trichotomy si sj with lt | eq | gt
-    · obtain ⟨le_i, le_j⟩ := ordered_selectors lt
-      exact mul_nonpos_of_nonneg_of_nonpos (sub_nonneg.mpr lt.le) (by
-        linarith only [send e (sub_nonpos.mp le_i), receive e (sub_nonneg.mp le_j)])
-    · simp [eq]
-    · obtain ⟨le_j, le_i⟩ := ordered_selectors gt
-      exact mul_nonpos_of_nonpos_of_nonneg (sub_nonpos.mpr gt.le) (by
-        linarith only [send e (sub_nonneg.mp le_i), receive e (sub_nonpos.mp le_j)])
+    · rw [selector_pos (sub_pos.mpr gt), one_mul, abs_of_nonpos (sub_nonpos.mpr (loss i gt.le)), neg_neg]
+  simp_rw [exterior, Finset.sum_neg_distrib]
+  apply add_le_of_nonpos_right
+  apply Finset.sum_nonpos
+  intro e _
+  let i := n.fromNode e
+  let j := n.toNode e
+  let si := selector (x i - y i) (v i)
+  let sj := selector (x j - y j) (v j)
+  change (sj - si) *
+    ((n.fromPotential e (x i) - n.toPotential e (x j)) -
+      (n.fromPotential e (y i) - n.toPotential e (y j))) ≤ 0
+  rcases lt_trichotomy si sj with lt | eq | gt
+  · obtain ⟨le_i, le_j⟩ := ordered_selectors lt
+    exact mul_nonpos_of_nonneg_of_nonpos (sub_nonneg.mpr lt.le) (by
+      linarith only [send e (sub_nonpos.mp le_i), receive e (sub_nonneg.mp le_j)])
+  · simp [eq]
+  · obtain ⟨le_j, le_i⟩ := ordered_selectors gt
+    exact mul_nonpos_of_nonpos_of_nonneg (sub_nonpos.mpr gt.le) (by
+      linarith only [send e (sub_nonneg.mp le_i), receive e (sub_nonpos.mp le_j)])
 
-/-- The exact thermal trajectory and the reconstruction are continuous on
-    this segment. The supplied defect bound is in total watts in the L1 norm;
-    the resulting separation of the enthalpy vectors is in joules. -/
-theorem reconstructionError (model : ℝ → Network ι κ) (x y r : ℝ → ι → ℝ)
+/-- A dissipative exterior controls accumulated errors in its rates as well
+    as state error. A continuously accumulated rate below the sum of absolute
+    exterior discrepancies may be charged against the same defect budget. -/
+theorem reconstructionWithLoss (model : ℝ → Network ι κ) (x y r : ℝ → ι → ℝ)
+    (lossIntegral lossDerivative : ℝ → ℝ)
     {a b initial defect : ℝ}
     (send : ∀ t e, Monotone ((model t).fromPotential e))
     (receive : ∀ t e, Monotone ((model t).toPotential e))
@@ -148,18 +162,26 @@ theorem reconstructionError (model : ℝ → Network ι κ) (x y r : ℝ → ι 
       HasDerivWithinAt (fun u => x u i) ((model t).rhs (x t) i) (Ici t) t)
     (y_deriv : ∀ t ∈ Ico a b, ∀ i,
       HasDerivWithinAt (fun u => y u i) ((model t).rhs (y t) i + r t i) (Ici t) t)
+    (loss_cont : ContinuousOn lossIntegral (Icc a b))
+    (loss_deriv : ∀ t ∈ Ico a b, HasDerivWithinAt lossIntegral (lossDerivative t) (Ici t) t)
+    (loss_bound : ∀ t ∈ Ico a b, lossDerivative t ≤
+      ∑ i, |(model t).exterior i (x t i) - (model t).exterior i (y t i)|)
+    (loss_start : lossIntegral a ≤ 0)
     (initial_bound : (∑ i, |x a i - y a i|) ≤ initial)
     (defect_bound : ∀ t ∈ Ico a b, (∑ i, |r t i|) ≤ defect) :
-    ∀ t ∈ Icc a b, (∑ i, |x t i - y t i|) ≤ initial + defect * (t - a) := by
+    ∀ t ∈ Icc a b, (∑ i, |x t i - y t i|) + lossIntegral t ≤ initial + defect * (t - a) := by
   let v t i := (model t).rhs (x t) i - ((model t).rhs (y t) i + r t i)
   let error t := ∑ i, |x t i - y t i|
   let rightDerivative t := ∑ i, selector (x t i - y t i) (v t i) * v t i
-  have cont : ContinuousOn error (Icc a b) :=
+  have errorCont : ContinuousOn error (Icc a b) :=
     continuousOn_finsetSum _ (fun i _ => ((x_cont i).sub (y_cont i)).abs)
   have right (t : ℝ) (ht : t ∈ Ico a b) :
-      HasDerivWithinAt error (rightDerivative t) (Ici t) t :=
-    HasDerivWithinAt.fun_sum (fun i _ => abs_rightDerivative ((x_deriv t ht i).sub (y_deriv t ht i)))
-  have bound (t : ℝ) (ht : t ∈ Ico a b) : rightDerivative t ≤ 0 * error t + defect := by
+      HasDerivWithinAt (fun u => error u + lossIntegral u) (rightDerivative t + lossDerivative t) (Ici t) t := by
+    have errDerivative : HasDerivWithinAt error (rightDerivative t) (Ici t) t :=
+      HasDerivWithinAt.fun_sum (fun i _ => abs_rightDerivative ((x_deriv t ht i).sub (y_deriv t ht i)))
+    exact errDerivative.add (loss_deriv t ht)
+  have bound (t : ℝ) (ht : t ∈ Ico a b) :
+      rightDerivative t + lossDerivative t ≤ 0 * (error t + lossIntegral t) + defect := by
     have separation : ∀ i, v t i = (model t).rhs (x t) i - (model t).rhs (y t) i - r t i :=
       fun i => by dsimp [v]; ring
     have errorTerm (i : ι) : selector (x t i - y t i) (v t i) * -(r t i) ≤ |r t i| := by
@@ -177,10 +199,34 @@ theorem reconstructionError (model : ℝ → Network ι κ) (x y r : ℝ → ι 
     simp_rw [rewrite_i, Finset.sum_add_distrib]
     have dissipates := dissipative (model t) (x t) (y t) (v t) (send t) (receive t) (loss t)
     have remainder := (Finset.sum_le_sum (fun i _ => errorTerm i)).trans (defect_bound t ht)
-    linarith
-  have comparison := le_gronwallBound_of_liminf_deriv_right_le cont
-    (fun t ht _ hr => (right t ht).liminf_right_slope_le hr) initial_bound bound
-  simpa only [gronwallBound_K0, error] using comparison
+    linarith only [dissipates, remainder, loss_bound t ht]
+  have start : error a + lossIntegral a ≤ initial := by
+    exact (add_le_add initial_bound loss_start).trans_eq (add_zero _)
+  have comparison := le_gronwallBound_of_liminf_deriv_right_le (errorCont.add loss_cont)
+    (fun t ht _ hr => (right t ht).liminf_right_slope_le hr) start bound
+  simpa only [gronwallBound_K0, error, Pi.add_apply] using comparison
+
+/-- In the absence of a separately accumulated loss, this reduces to the
+    defect bound on separation of enthalpy trajectories. -/
+theorem reconstructionError (model : ℝ → Network ι κ) (x y r : ℝ → ι → ℝ)
+    {a b initial defect : ℝ}
+    (send : ∀ t e, Monotone ((model t).fromPotential e))
+    (receive : ∀ t e, Monotone ((model t).toPotential e))
+    (loss : ∀ t i, Antitone ((model t).exterior i))
+    (x_cont : ∀ i, ContinuousOn (fun t => x t i) (Icc a b))
+    (y_cont : ∀ i, ContinuousOn (fun t => y t i) (Icc a b))
+    (x_deriv : ∀ t ∈ Ico a b, ∀ i,
+      HasDerivWithinAt (fun u => x u i) ((model t).rhs (x t) i) (Ici t) t)
+    (y_deriv : ∀ t ∈ Ico a b, ∀ i,
+      HasDerivWithinAt (fun u => y u i) ((model t).rhs (y t) i + r t i) (Ici t) t)
+    (initial_bound : (∑ i, |x a i - y a i|) ≤ initial)
+    (defect_bound : ∀ t ∈ Ico a b, (∑ i, |r t i|) ≤ defect) :
+    ∀ t ∈ Icc a b, (∑ i, |x t i - y t i|) ≤ initial + defect * (t - a) := by
+  have bound := reconstructionWithLoss model x y r (fun _ => 0) (fun _ => 0)
+    send receive loss x_cont y_cont x_deriv y_deriv continuousOn_const
+    (fun t _ => (hasDerivAt_const t (0 : ℝ)).hasDerivWithinAt)
+    (fun t _ => Finset.sum_nonneg fun _ _ => abs_nonneg _) le_rfl initial_bound defect_bound
+  simpa only [add_zero] using bound
 
 /-- Local bounds along consecutive segments add. A mismatch between two
     reconstructions at a shared endpoint is charged to that segment's jump. -/
@@ -243,6 +289,70 @@ theorem supportFromMargin {lo hi x y : ι → ℝ} {error : ℝ}
     (fun j (_ : j ∈ Finset.univ) => abs_nonneg _) (Finset.mem_univ i)
   obtain ⟨left, right⟩ := abs_le.mp (single.trans gap)
   exact ⟨by linarith only [left, (margin i).1], by linarith only [right, (margin i).2]⟩
+
+/-- A solution starting on or below a face stays below it when its
+    right derivative is nonpositive on and beyond that face. -/
+theorem staysBelow {x dx : ℝ → ℝ} {a b hi : ℝ}
+    (cont : ContinuousOn x (Icc a b))
+    (derivative : ∀ t ∈ Ico a b, HasDerivWithinAt x (dx t) (Ici t) t)
+    (initial : x a ≤ hi)
+    (inward : ∀ t ∈ Ico a b, hi ≤ x t → dx t ≤ 0) :
+    ∀ t ∈ Icc a b, x t ≤ hi := by
+  let excess t := (|x t - hi| + (x t - hi)) / 2
+  let rate t := (selector (x t - hi) (dx t) * dx t + dx t) / 2
+  have diffCont : ContinuousOn (fun t => x t - hi) (Icc a b) := cont.sub continuousOn_const
+  have excessCont : ContinuousOn excess (Icc a b) :=
+    (diffCont.abs.add diffCont).div_const 2
+  have derivExcess (t : ℝ) (ht : t ∈ Ico a b) : HasDerivWithinAt excess (rate t) (Ici t) t := by
+    have diffDerivative := (derivative t ht).sub_const hi
+    exact ((abs_rightDerivative diffDerivative).add diffDerivative).div_const 2
+  have initiallyZero : excess a ≤ 0 := by
+    simp [excess, abs_of_nonpos (sub_nonpos.mpr initial)]
+  have rateBound (t : ℝ) (ht : t ∈ Ico a b) : rate t ≤ 0 * excess t + 0 := by
+    dsimp [rate]
+    rw [zero_mul, add_zero, show selector (x t - hi) (dx t) * dx t + dx t =
+      (selector (x t - hi) (dx t) + 1) * dx t by ring]
+    by_cases under : x t < hi
+    · rw [selector_neg (sub_neg.mpr under)]
+      norm_num
+    · have h : 0 ≤ selector (x t - hi) (dx t) + 1 := by
+        linarith only [(abs_le.mp (selector_bounds (x t - hi) (dx t))).1]
+      exact div_nonpos_of_nonpos_of_nonneg
+        (mul_nonpos_of_nonneg_of_nonpos h (inward t ht (le_of_not_gt under))) (by norm_num)
+  have bound := le_gronwallBound_of_liminf_deriv_right_le excessCont
+    (fun t ht _ h => (derivExcess t ht).liminf_right_slope_le h) initiallyZero rateBound
+  intro t ht
+  have h : excess t ≤ 0 := by simpa [gronwallBound_K0] using bound t ht
+  dsimp [excess] at h
+  linarith only [h, le_abs_self (x t - hi)]
+
+omit [Fintype ι] in
+/-- Inward-facing fluxes of the clipped IVP certify support even when the
+    initial enthalpy is exactly at a boundary of the material table. -/
+theorem Network.rectangularInvariant (model : ℝ → Network ι κ) (x : ℝ → ι → ℝ)
+    {lo hi : ι → ℝ} {a b : ℝ} (ordered : ∀ i, lo i ≤ hi i)
+    (cont : ∀ i, ContinuousOn (fun t => x t i) (Icc a b))
+    (derivative : ∀ t ∈ Ico a b, ∀ i,
+      HasDerivWithinAt (fun u => x u i) (((model t).clipped lo hi ordered).rhs (x t) i) (Ici t) t)
+    (initial : ∀ i, x a i ∈ Icc (lo i) (hi i))
+    (upper : ∀ t ∈ Ico a b, ∀ y, (∀ i, y i ∈ Icc (lo i) (hi i)) →
+      ∀ i, y i = hi i → (model t).rhs y i ≤ 0)
+    (lower : ∀ t ∈ Ico a b, ∀ y, (∀ i, y i ∈ Icc (lo i) (hi i)) →
+      ∀ i, y i = lo i → 0 ≤ (model t).rhs y i) :
+    ∀ t ∈ Icc a b, ∀ i, x t i ∈ Icc (lo i) (hi i) := by
+  let project t i := (projIcc (lo i) (hi i) (ordered i) (x t i) : ℝ)
+  have supported (t : ℝ) (i : ι) : project t i ∈ Icc (lo i) (hi i) := Subtype.property _
+  intro t ht i
+  have upperBound := staysBelow (cont i) (fun u hu => derivative u hu i) (initial i).2
+    (fun u hu high => upper u hu (project u) (supported u) i (by
+      dsimp [project]
+      rw [projIcc_of_right_le _ high]))
+  have lowerBound := staysBelow (cont i).neg (fun u hu => (derivative u hu i).neg)
+    (neg_le_neg (initial i).1)
+    (fun u hu low => neg_nonpos.mpr (lower u hu (project u) (supported u) i (by
+      dsimp [project]
+      rw [projIcc_of_le_left _ (neg_le_neg_iff.mp low)])))
+  exact ⟨neg_le_neg_iff.mp (lowerBound t ht), upperBound t ht⟩
 
 /-- A contact law linear in mean temperature is separable in the two endpoint
     temperatures. This includes the contact law used by Bench C. -/
