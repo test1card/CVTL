@@ -60,6 +60,8 @@ JAX_PLATFORMS=cpu "$py" -O formal/inference/reproduce_schedule_masks.py > "$outp
 bash formal/verify_mathlib.sh
 ```
 
+Тот же сценарий, включая отдельные проверки binary64, множителя $\eta^{-n}$ и сокращения определителей, входит в штатный тестовый набор. Из корня его можно запустить командой `"$py" -m pytest python/tests/test_formal_schedule_posterior.py`. [Регрессионные тесты](../../python/tests/test_formal_schedule_posterior.py)
+
 Проверенный CPU-прогон использовал Python 3.12.14, JAX 0.12.1, NumPy 2.5.5, SciPy 1.18.1 и Diffrax 0.7.2. Прогон записывает версии и SHA-256 исходных модулей. Рациональная проверка сверяет хэши и сохраняет дроби для каждого события и квантиля. Файлы вычисляются локально.
 
 | Выход | SHA-256 |

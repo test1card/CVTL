@@ -1,0 +1,110 @@
+"""Regression checks for the exact-rational FORM-07 certificate and its inputs."""
+
+import json
+import os
+import subprocess
+import sys
+from fractions import Fraction as F
+from itertools import product
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+INFERENCE = ROOT / "formal/inference"
+
+
+@pytest.fixture
+def certificate(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT))
+    from formal.inference import certify_schedule_posterior
+
+    return certify_schedule_posterior
+
+
+def test_innovations_enclose_binary64_inputs_and_reject_reversed_times(certificate):
+    residual = F.from_float(0.1)
+    enclosed = certificate.half_quadratic(
+        [F(0)], [residual], [F(0)], F(1), F(1), F(0), F(1)
+    )
+    assert enclosed.lo <= residual**2 / 2 <= enclosed.hi
+    assert not enclosed.lo <= F("0.1") ** 2 / 2 <= enclosed.hi
+    with pytest.raises(ValueError, match="negative decay exponent"):
+        certificate.half_quadratic(
+            [F(1), F(0)], [F(0), F(0)], [F(0), F(0)], F(1), F(1), F(1), F(1)
+        )
+
+
+def test_fixed_determinants_cancel_but_eta_to_the_negative_count_remains(certificate):
+    etas = (0.5, 1.0, 2.0)
+    hypotheses = [
+        {
+            "G_W_K": g,
+            "eta": eta,
+            "prediction_K": [0.0] * 3,
+            "targets_W": {"q_c": eta / 1024},
+        }
+        for g, eta in product((1.0, 2.0, 3.0), etas)
+    ]
+    dt = 2.0**-31
+    raw = [1.0 + dt, 1.0 + 2 * dt, 2.0]
+    experiment = {
+        "hypotheses": hypotheses,
+        "raw_times_s": raw,
+        "event_times_s": [1.0, raw[1], raw[2]],
+        "raw_times_by_slot_s": [[0.0, 0.0], *[[t, 1.0] for t in raw]],
+        "mask": [[False, False], *[[True, False]] * 3],
+        "retained_observations_K": [0.0] * 3,
+        "base_white_sd_K": 0.5,
+        "base_corr_sd_K": 0.5,
+        "tau_s": dt,
+    }
+    # The different calendars give different covariance determinants but zero
+    # residual quadratic in both cases. The six retained observations give
+    # relative eta weights 64 : 1 : 1/64 independently of G.
+    exact = [F(x, 3 * 4161) for x in (4096, 64, 1)] * 3
+    approximate = list(map(float, exact))
+    report = certificate.certify(
+        {
+            "experiments": [experiment, experiment],
+            "target_posteriors": [{"q_c": {"threshold_W": 0.5 / 1024}}] * 2,
+            "weights": {"public": approximate, "event": approximate},
+        }
+    )
+    assert report["total_variation"] == [0, 0]
+    assert report["uniform_event_probability_error_upper"] == 0
+    target = report["targets"]["1:q_c"]
+    for mode in ("raw", "event"):
+        assert target["above_threshold"][mode] == [F(65, 4161)] * 2
+        assert target["q95_W"][mode] == (F(1, 2048), F(1, 2048))
+
+
+def test_form07_fixture_and_adapter_reproduce_in_standard_pytest(tmp_path):
+    env = {**os.environ, "JAX_PLATFORMS": "cpu"}
+
+    def run(script, *args):
+        return subprocess.run(
+            [sys.executable, "-O", str(INFERENCE / script), *map(str, args)],
+            cwd=ROOT,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+
+    fixture_path = tmp_path / "fixture.json"
+    run("reproduce_posterior_fixture.py", fixture_path)
+    report = json.loads(run("certify_schedule_posterior.py", fixture_path))
+    for row in report["stress"]["targets"].values():
+        assert F(row["above_threshold"]["raw"][0]) > F(1, 20)
+        assert F(row["above_threshold"]["event"][1]) < F(1, 20)
+        assert F(row["q95_W"]["raw"][0]) - F(row["q95_W"]["event"][1]) > F(3, 1000)
+    for row in report["control"]["targets"].values():
+        assert row["q05_W"]["raw"] == row["q05_W"]["event"]
+        assert row["q95_W"]["raw"] == row["q95_W"]["event"]
+    audit = json.loads(run("reproduce_schedule_masks.py"))
+    assert all(c["shifted"] == 0 for c in audit["nominal_journal"]["channels"])
+    assert sum(c["shifted"] for c in audit["perturbed_clock_journal"]["channels"]) == 1
+    assert F(audit["direct_hidden_anchor"][0]["max_shift_s"]) == F(
+        56295, 70368744177664
+    )
