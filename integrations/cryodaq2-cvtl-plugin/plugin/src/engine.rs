@@ -1234,12 +1234,18 @@ impl CvtlEngine {
                         let prev_ub = self.last_power_b_utc_us.unwrap();
                         let dt_a = ((ua - prev_ua) as f64) / 1_000_000.0;
                         let dt_b = ((ub - prev_ub) as f64) / 1_000_000.0;
-                        let silence_a = self
-                            .last_power_fresh_a_s
-                            .is_some_and(|s| (frame.now_s - s) > max_power_dt_s);
-                        let silence_b = self
-                            .last_power_fresh_b_s
-                            .is_some_and(|s| (frame.now_s - s) > max_power_dt_s);
+                        // For advancing timestamps (ua > prev_ua), validate continuity via source
+                        // conversion interval (dt <= max_power_dt_s) and sample age (checked above).
+                        // Reserve arrival-silence detection for unchanged timestamps so ordinary
+                        // delivery jitter on 1 Hz power polled at 5 Hz never triggers false gaps.
+                        let silence_a = ua == prev_ua
+                            && self
+                                .last_power_fresh_a_s
+                                .is_some_and(|s| (frame.now_s - s) > max_power_dt_s);
+                        let silence_b = ub == prev_ub
+                            && self
+                                .last_power_fresh_b_s
+                                .is_some_and(|s| (frame.now_s - s) > max_power_dt_s);
                         if dt_a > max_power_dt_s || dt_b > max_power_dt_s || silence_a || silence_b
                         {
                             self.balance_gap_epoch = self.balance_gap_epoch.saturating_add(1);
@@ -5519,5 +5525,168 @@ mod tests {
             "5 Hz power oscillation exceeding 5% between 2 s T2 arrivals must prevent premature shelf completion"
         );
         assert!(unaligned_eng.calibration_points().is_empty());
+    }
+
+    #[test]
+    fn power_1hz_with_200ms_polling_and_delivery_jitter_keeps_balance_and_completes_shelf() {
+        // Exact Codex P2 scenario:
+        // 1 Hz power conversions (t_conv = 0 s, 1 s, 2 s, ...) polled at 200 ms with ordinary
+        // 0.2 s delivery jitter: t_conv = 0 s arrives at 0.0 s (age 0.0 s), t_conv = 1 s arrives
+        // at 1.2 s (age 0.2 s), and subsequent 1 Hz conversions keep 0.2 s jitter.
+        // Source cadence is continuous (dt = 1.0 s <= 1.05 s), so balance windows must stay valid
+        // and ColdConfirm must complete cleanly; only a genuine stall (dt == 0 for > 1.05 s) fails closed.
+        let cfg = CvtlRunConfig {
+            body_mass_kg: 0.5,
+            body_heat_w: 6.0,
+            bridge: BridgeModel::Constant {
+                conductance_w_per_k: 2.0,
+            },
+            t_engage_k: 35.0,
+            cold_entry_k: 12.0,
+            cold_q_finish_w: 7.0,
+            cold_confirm_points_w: vec![5.2],
+            confirm_dwell_s: 20.0,
+            confirm_slope_limit_k_per_min: 0.05,
+            confirm_t1_slope_limit_k_per_min: 0.02,
+            confirm_dh_dt_limit_w: 0.02,
+            require_t1_confirmation: true,
+            ..test_run_cfg()
+        };
+        let mut eng = CvtlEngine::new(cfg.clone());
+        eng.arm(cfg.clone(), Some(22.0)).unwrap();
+
+        // Cooldown at 1 Hz into ColdConfirm with steady T2 = 8.0 K, T1 = 35.0 K
+        let mut t_s = 0.0_f64;
+        let mut last_utc_s = 0_i64;
+        for step in 0..200_i64 {
+            t_s = step as f64;
+            last_utc_s = 1 + step;
+            let utc_us = last_utc_s * 1_000_000;
+            let temp = (22.0 - 0.15 * t_s).max(8.0);
+            let p_sim = if temp > 8.05 { 6.5 } else { 5.2 };
+            eng.tick(&SensorFrame {
+                now_s: t_s,
+                t2_k: Some(temp),
+                t2_utc_us: Some(utc_us),
+                t1_k: Some(35.0),
+                t1_utc_us: Some(utc_us),
+                tf_hot_k: Some(temp),
+                tf_mid_k: Some(temp),
+                tf_tail_k: Some(temp),
+                p_meas_a_w: Some(tel_dummy_a(p_sim)),
+                p_meas_a_utc_us: Some(utc_us),
+                p_meas_b_w: Some(tel_dummy_b(p_sim)),
+                p_meas_b_utc_us: Some(utc_us),
+                grant_valid: true,
+                ..Default::default()
+            });
+            if eng.state() == CvtlState::ColdConfirm {
+                break;
+            }
+        }
+        assert_eq!(eng.state(), CvtlState::ColdConfirm);
+
+        // Now switch to 200 ms polling (k = 1..=300) with 1 Hz power conversions delivered with jitter:
+        // conv_offset_s = 0 was observed at t_s (age 0.0 s), conv_offset_s >= 1 arrives at conv_offset_s + 0.2 s
+        // (so t_conv=1 arrives at 1.2 s with age=0.2 s, t_conv=2 arrives at 2.2 s with age=0.2 s, etc.).
+        let t_base = t_s;
+        let mut bal_valid_count = 0_usize;
+        for k in 1..=300_i64 {
+            let now_s = t_base + (k as f64) * 0.2;
+            let elapsed_ticks = k; // 5 ticks = 1.0 s
+                                   // Latest published 1 Hz conversion with 1-tick (0.2 s) delivery delay for >= 1 s:
+            let p_conv_offset_s = if elapsed_ticks < 6 {
+                0_i64
+            } else {
+                (elapsed_ticks - 1) / 5
+            };
+            let p_utc_us = (last_utc_s + p_conv_offset_s) * 1_000_000;
+            let p_age_s = now_s - (t_base + p_conv_offset_s as f64);
+            let t2_utc_us = (last_utc_s + (elapsed_ticks / 5)) * 1_000_000;
+            let t2_age_s = ((elapsed_ticks % 5) as f64) * 0.2;
+            let (_, tel) = eng.tick(&SensorFrame {
+                now_s,
+                t2_k: Some(8.0),
+                t2_age_s,
+                t2_utc_us: Some(t2_utc_us),
+                t1_k: Some(35.0),
+                t1_utc_us: Some(t2_utc_us),
+                tf_hot_k: Some(8.0),
+                tf_mid_k: Some(8.0),
+                tf_tail_k: Some(8.0),
+                p_meas_a_w: Some(tel_dummy_a(5.2)),
+                p_meas_a_age_s: p_age_s,
+                p_meas_a_utc_us: Some(p_utc_us),
+                p_meas_b_w: Some(tel_dummy_b(5.2)),
+                p_meas_b_age_s: p_age_s,
+                p_meas_b_utc_us: Some(p_utc_us),
+                grant_valid: true,
+                ..Default::default()
+            });
+            assert!(
+                tel.qc_minus_b_60s_w.is_some(),
+                "1 Hz power with 0.2 s jitter at k={k} (now={now_s:.1}, age={p_age_s:.1}) must NOT drop balance window"
+            );
+            bal_valid_count += 1;
+            if eng.state() == CvtlState::Done {
+                break;
+            }
+        }
+        assert!(bal_valid_count >= 100);
+        assert_eq!(
+            eng.state(),
+            CvtlState::Done,
+            "1 Hz power with 0.2 s delivery jitter must complete ColdConfirm cleanly"
+        );
+        assert_eq!(eng.calibration_points().len(), 1);
+        assert!((eng.calibration_points()[0].p_shelf_w - 5.2).abs() < 1e-6);
+
+        // Negative control: genuine stall (power UTC stays frozen for > 1.05 s) MUST fail closed!
+        let mut stall_cfg = cfg;
+        stall_cfg.cold_confirm_points_w.clear();
+        let mut stall_eng = CvtlEngine::new(stall_cfg.clone());
+        stall_eng.arm(stall_cfg, Some(20.0)).unwrap();
+        for k in 0..=305_i64 {
+            let now_s = (k as f64) * 0.2;
+            let utc_us = 1_000_000 + (k / 5) * 1_000_000;
+            stall_eng.tick(&SensorFrame {
+                now_s,
+                t2_k: Some(20.0),
+                t2_utc_us: Some(utc_us),
+                tf_mid_k: Some(20.0),
+                p_meas_a_w: Some(tel_dummy_a(3.0)),
+                p_meas_a_utc_us: Some(utc_us),
+                p_meas_b_w: Some(tel_dummy_b(3.0)),
+                p_meas_b_utc_us: Some(utc_us),
+                grant_valid: true,
+                ..Default::default()
+            });
+        }
+        // Freeze p_meas_a_utc_us at the last conversion while advancing now_s past 1.05 s
+        let frozen_p_utc = 1_000_000 + 61 * 1_000_000;
+        let mut stalled_qc = Some(0.0);
+        for extra in 1..=7_i64 {
+            let now_s = 61.0 + (extra as f64) * 0.2;
+            let t2_utc = 1_000_000 + (61 + extra / 5) * 1_000_000;
+            let (_, tel) = stall_eng.tick(&SensorFrame {
+                now_s,
+                t2_k: Some(20.0),
+                t2_utc_us: Some(t2_utc),
+                tf_mid_k: Some(20.0),
+                p_meas_a_w: Some(tel_dummy_a(3.0)),
+                p_meas_a_age_s: 0.0,
+                p_meas_a_utc_us: Some(frozen_p_utc),
+                p_meas_b_w: Some(tel_dummy_b(3.0)),
+                p_meas_b_age_s: 0.0,
+                p_meas_b_utc_us: Some(t2_utc),
+                grant_valid: true,
+                ..Default::default()
+            });
+            stalled_qc = tel.qc_minus_b_60s_w;
+        }
+        assert!(
+            stalled_qc.is_none(),
+            "frozen power UTC for 1.4 s (> 1.05 s) must fail closed to None, got {stalled_qc:?}"
+        );
     }
 }
