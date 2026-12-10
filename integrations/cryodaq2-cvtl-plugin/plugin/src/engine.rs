@@ -412,6 +412,7 @@ pub struct CvtlEngine {
     t2_cum_ks: f64,
     t1_cum_ks: f64,
     balance_gap_epoch: u64,
+    power_epoch: u64,
     t1_gap_epoch: u64,
     last_fixture_coverage: Option<(bool, bool)>,
     balance_ring: VecDeque<BalanceSample>,
@@ -422,8 +423,11 @@ pub struct CvtlEngine {
     confirm_zero_stop_sent: bool,
     confirm_stable_since_s: Option<f64>,
     confirm_t1_start_epoch: Option<u64>,
-    confirm_p_meas_sum_w: f64,
-    confirm_p_meas_count: u32,
+    confirm_power_epoch: Option<u64>,
+    confirm_e_a_start_j: Option<f64>,
+    confirm_e_a_start_t_s: Option<f64>,
+    confirm_e_b_start_j: Option<f64>,
+    confirm_e_b_start_t_s: Option<f64>,
     confirm_t2_sum_k: f64,
     confirm_t2_count: u32,
     confirm_t1_sum_k: f64,
@@ -465,6 +469,7 @@ impl CvtlEngine {
             t2_cum_ks: 0.0,
             t1_cum_ks: 0.0,
             balance_gap_epoch: 0,
+            power_epoch: 0,
             t1_gap_epoch: 0,
             last_fixture_coverage: None,
             balance_ring: VecDeque::with_capacity(MAX_BALANCE_RING),
@@ -475,8 +480,11 @@ impl CvtlEngine {
             confirm_zero_stop_sent: false,
             confirm_stable_since_s: None,
             confirm_t1_start_epoch: None,
-            confirm_p_meas_sum_w: 0.0,
-            confirm_p_meas_count: 0,
+            confirm_power_epoch: None,
+            confirm_e_a_start_j: None,
+            confirm_e_a_start_t_s: None,
+            confirm_e_b_start_j: None,
+            confirm_e_b_start_t_s: None,
             confirm_t2_sum_k: 0.0,
             confirm_t2_count: 0,
             confirm_t1_sum_k: 0.0,
@@ -488,6 +496,7 @@ impl CvtlEngine {
     }
 
     fn reset_power_integrator(&mut self) {
+        self.power_epoch = self.power_epoch.saturating_add(1);
         self.last_power_sample_s = None;
         self.last_power_fresh_a_s = None;
         self.last_power_fresh_b_s = None;
@@ -815,8 +824,11 @@ impl CvtlEngine {
     fn reset_confirm_accumulators(&mut self) {
         self.confirm_stable_since_s = None;
         self.confirm_t1_start_epoch = None;
-        self.confirm_p_meas_sum_w = 0.0;
-        self.confirm_p_meas_count = 0;
+        self.confirm_power_epoch = None;
+        self.confirm_e_a_start_j = None;
+        self.confirm_e_a_start_t_s = None;
+        self.confirm_e_b_start_j = None;
+        self.confirm_e_b_start_t_s = None;
         self.confirm_t2_sum_k = 0.0;
         self.confirm_t2_count = 0;
         self.confirm_t1_sum_k = 0.0;
@@ -952,50 +964,92 @@ impl CvtlEngine {
         if last.gap_epoch != self.balance_gap_epoch || first.gap_epoch != last.gap_epoch {
             return None;
         }
+        #[derive(Default)]
+        struct EdgeSums {
+            h: f64,
+            t: f64,
+            ea: f64,
+            ta: f64,
+            eb: f64,
+            tb: f64,
+            n: usize,
+        }
+        impl EdgeSums {
+            fn push(&mut self, s: &BalanceSample) {
+                self.h += s.h_c1_j;
+                self.t += s.t_s;
+                self.ea += s.e_a_cum_j;
+                self.ta += s.e_a_t_s;
+                self.eb += s.e_b_cum_j;
+                self.tb += s.e_b_t_s;
+                self.n += 1;
+            }
+            fn from_sample(s: &BalanceSample) -> EdgePoint {
+                EdgePoint {
+                    h: s.h_c1_j,
+                    t: s.t_s,
+                    ea: s.e_a_cum_j,
+                    ta: s.e_a_t_s,
+                    eb: s.e_b_cum_j,
+                    tb: s.e_b_t_s,
+                }
+            }
+            fn mean(&self) -> EdgePoint {
+                let n = self.n as f64;
+                EdgePoint {
+                    h: self.h / n,
+                    t: self.t / n,
+                    ea: self.ea / n,
+                    ta: self.ta / n,
+                    eb: self.eb / n,
+                    tb: self.tb / n,
+                }
+            }
+        }
+        struct EdgePoint {
+            h: f64,
+            t: f64,
+            ea: f64,
+            ta: f64,
+            eb: f64,
+            tb: f64,
+        }
+
         let win_len = self.balance_ring.len() - first_idx;
-        let (h_start_mean, t_start_mean, h_end_mean, t_end_mean) = if win_len >= 6 && dt >= 12.0 {
+        let (start_pt, end_pt) = if win_len >= 6 && dt >= 12.0 {
             // Short 3.0 s edge averages suppress 1.0-1.2 Hz GM thermal ripple in bal15/bal60
             // while remaining exact for linear enthalpy ramps when divided by (t_end_mean - t_start_mean).
+            // Apply the exact same edge-set averaging to e_a_cum_j, e_b_cum_j, and their timestamps
+            // so transient power steps near a window edge preserve energy balance identically.
             let start_cutoff = first.t_s + BALANCE_EDGE_AVG_S - 1e-6;
             let end_cutoff = last.t_s - BALANCE_EDGE_AVG_S + 1e-6;
-            let mut s_sum_h = 0.0;
-            let mut s_sum_t = 0.0;
-            let mut s_n = 0_usize;
-            let mut e_sum_h = 0.0;
-            let mut e_sum_t = 0.0;
-            let mut e_n = 0_usize;
+            let mut s_edge = EdgeSums::default();
+            let mut e_edge = EdgeSums::default();
             for s in self.balance_ring.iter().skip(first_idx) {
                 if s.t_s < start_cutoff {
-                    s_sum_h += s.h_c1_j;
-                    s_sum_t += s.t_s;
-                    s_n += 1;
+                    s_edge.push(s);
                 }
                 if s.t_s > end_cutoff {
-                    e_sum_h += s.h_c1_j;
-                    e_sum_t += s.t_s;
-                    e_n += 1;
+                    e_edge.push(s);
                 }
             }
-            if s_n > 0 && e_n > 0 {
-                (
-                    s_sum_h / (s_n as f64),
-                    s_sum_t / (s_n as f64),
-                    e_sum_h / (e_n as f64),
-                    e_sum_t / (e_n as f64),
-                )
+            if s_edge.n > 0 && e_edge.n > 0 {
+                (s_edge.mean(), e_edge.mean())
             } else {
-                (first.h_c1_j, first.t_s, last.h_c1_j, last.t_s)
+                (EdgeSums::from_sample(first), EdgeSums::from_sample(last))
             }
         } else {
-            (first.h_c1_j, first.t_s, last.h_c1_j, last.t_s)
+            (EdgeSums::from_sample(first), EdgeSums::from_sample(last))
         };
-        let span = t_end_mean - t_start_mean;
-        if span <= 1.0 {
+        let span = end_pt.t - start_pt.t;
+        let span_a = end_pt.ta - start_pt.ta;
+        let span_b = end_pt.tb - start_pt.tb;
+        if span <= 1.0 || span_a <= 1.0 || span_b <= 1.0 {
             return None;
         }
-        let dh_dt = (h_end_mean - h_start_mean) / span;
-        let p_avg_a = (last.e_a_cum_j - first.e_a_cum_j) / dt_a;
-        let p_avg_b = (last.e_b_cum_j - first.e_b_cum_j) / dt_b;
+        let dh_dt = (end_pt.h - start_pt.h) / span;
+        let p_avg_a = (end_pt.ea - start_pt.ea) / span_a;
+        let p_avg_b = (end_pt.eb - start_pt.eb) / span_b;
         let p_avg = (p_avg_a + p_avg_b).max(0.0);
         let t2_mean = (last.t2_cum_ks - first.t2_cum_ks) / dt;
         let t1_mean =
@@ -1108,6 +1162,7 @@ impl CvtlEngine {
             self.t1_ring.clear();
         }
         let mut balance_sample_pushed = false;
+        let mut power_cadence_ok = false;
         if let (false, false, false, Some(pa), Some(pb), Some(t2), Some(tf_mid)) = (
             tick_gap,
             tf_hot_stale,
@@ -1134,7 +1189,7 @@ impl CvtlEngine {
             // balance windows whenever cadence > MAX_POWER_SAMPLE_INTERVAL_S, UTC rolls back,
             // or A/B epochs mismatch.
             let max_power_dt_s = MAX_POWER_SAMPLE_INTERVAL_S.min(max_balance_dt_s);
-            let mut power_cadence_ok = true;
+            power_cadence_ok = true;
             let poll_dt_bad = self
                 .last_power_sample_s
                 .is_some_and(|prev| (frame.now_s - prev) > max_power_dt_s);
@@ -1644,9 +1699,11 @@ impl CvtlEngine {
                         (self.p_cmd_w - target_allocated_p).abs()
                             <= 1e-3_f64.max(0.02 * target_allocated_p)
                     };
-                    let meas_settled = p_meas_both.is_some_and(|pm| {
-                        (pm - target_allocated_p).abs() <= 0.02_f64.max(0.05 * target_allocated_p)
-                    });
+                    let meas_settled = power_cadence_ok
+                        && p_meas_both.is_some_and(|pm| {
+                            (pm - target_allocated_p).abs()
+                                <= 0.02_f64.max(0.05 * target_allocated_p)
+                        });
                     let t1_ols_ok = fresh_t1.is_some()
                         && t1_slope
                             .is_some_and(|s| s.abs() <= self.cfg.confirm_t1_slope_limit_k_per_min);
@@ -1672,15 +1729,16 @@ impl CvtlEngine {
                         let since = *self.confirm_stable_since_s.get_or_insert(frame.now_s);
                         let t1_start_epoch =
                             *self.confirm_t1_start_epoch.get_or_insert(self.t1_gap_epoch);
-                        // Accept shelf ONLY from actual measured power on BOTH branches (never substitute p_cmd!)
-                        // and dwell-averaged T2 matching p_shelf and t1_shelf_k (not instantaneous ripple!).
-                        // Deduplicate repeated /latest polls by each channel's own source timestamp.
+                        let power_start_epoch =
+                            *self.confirm_power_epoch.get_or_insert(self.power_epoch);
+                        let e_a_start_j = *self.confirm_e_a_start_j.get_or_insert(self.e_a_cum_j);
+                        let e_a_start_t_s = *self.confirm_e_a_start_t_s.get_or_insert(self.e_a_t_s);
+                        let e_b_start_j = *self.confirm_e_b_start_j.get_or_insert(self.e_b_cum_j);
+                        let e_b_start_t_s = *self.confirm_e_b_start_t_s.get_or_insert(self.e_b_t_s);
+                        // Accept shelf ONLY from actual measured power on BOTH branches (never substitute p_cmd!),
+                        // integrated continuously across all power ticks independently of T2 arrivals,
+                        // and dwell-averaged T2/T1 deduplicated by each channel's own source timestamp.
                         if is_fresh_t2_poll {
-                            if let Some(pm) = p_meas_both {
-                                self.confirm_p_meas_sum_w += pm;
-                                self.confirm_p_meas_count =
-                                    self.confirm_p_meas_count.saturating_add(1);
-                            }
                             if let Some(t2) = fresh_t2 {
                                 self.confirm_t2_sum_k += t2;
                                 self.confirm_t2_count = self.confirm_t2_count.saturating_add(1);
@@ -1701,15 +1759,22 @@ impl CvtlEngine {
                             && t1_fresh_at_completion
                             && self.confirm_t1_count > 0
                             && self.t1_gap_epoch == t1_start_epoch;
+                        let dt_p_a = self.e_a_t_s - e_a_start_t_s;
+                        let dt_p_b = self.e_b_t_s - e_b_start_t_s;
+                        let power_dwell_valid = power_cadence_ok
+                            && self.power_epoch == power_start_epoch
+                            && dt_p_a > 0.0
+                            && dt_p_b > 0.0;
                         if is_fresh_t2_poll
                             && frame.now_s - since >= self.cfg.confirm_dwell_s
                             && self.confirm_t2_count > 0
-                            && self.confirm_p_meas_count > 0
+                            && power_dwell_valid
                             && (!self.cfg.require_t1_confirmation || t1_dwell_proven)
                         {
                             let t2_shelf = self.confirm_t2_sum_k / f64::from(self.confirm_t2_count);
-                            let p_shelf =
-                                self.confirm_p_meas_sum_w / f64::from(self.confirm_p_meas_count);
+                            let p_shelf_a = (self.e_a_cum_j - e_a_start_j) / dt_p_a;
+                            let p_shelf_b = (self.e_b_cum_j - e_b_start_j) / dt_p_b;
+                            let p_shelf = (p_shelf_a + p_shelf_b).max(0.0);
                             let q_dyn = self.dynamic_qc_at_t2(t2_shelf);
                             let delta_mw = q_dyn.map(|qd| (qd - p_shelf) * 1000.0);
                             let t1_dyn_k = self.dynamic_t1_at_t2(t2_shelf);
@@ -4239,10 +4304,16 @@ mod tests {
                 });
                 last_qc = tel.qc_minus_b_60s_w;
             }
-            let e_60s_j = 60.0 * last_qc.expect("60 s balance must exist at t=60 s");
+            let span = if slot == 1 { 57.2 } else { 58.0 };
+            let total_e_j = eng.e_a_cum_j + eng.e_b_cum_j;
             assert!(
-                (e_60s_j - 2.4).abs() < 1e-9,
-                "slot={slot}: expected 2.4 J integrated pulse, got {e_60s_j}"
+                (total_e_j - 2.4).abs() < 1e-9,
+                "slot={slot}: expected 2.4 J cumulative electrical energy, got {total_e_j}"
+            );
+            let e_win_j = span * last_qc.expect("60 s balance must exist at t=60 s");
+            assert!(
+                (e_win_j - 2.4).abs() < 1e-9,
+                "slot={slot}: expected 2.4 J over {span} s edge-averaged span, got {e_win_j}"
             );
         }
 
@@ -4276,10 +4347,15 @@ mod tests {
             });
             step_qc = tel.qc_minus_b_60s_w;
         }
-        let step_j = 60.0 * step_qc.unwrap();
+        let step_total_j = step_eng.e_a_cum_j + step_eng.e_b_cum_j;
+        assert!(
+            (step_total_j - 0.6).abs() < 1e-9,
+            "sparse T2 with 0.2 s 3 W step must integrate 0.6 J (not 6.0 J), got {step_total_j}"
+        );
+        let step_j = 58.0 * step_qc.unwrap();
         assert!(
             (step_j - 0.6).abs() < 1e-9,
-            "sparse T2 with 0.2 s 3 W step must integrate 0.6 J (not 6.0 J), got {step_j}"
+            "sparse T2 58.0 s edge-averaged balance must recover 0.6 J, got {step_j}"
         );
     }
 
@@ -5093,10 +5169,19 @@ mod tests {
             });
             fast_qc = tel.qc_minus_b_60s_w;
         }
-        let e_fast_j = 60.0 * fast_qc.expect("5 Hz power polling must produce valid 60 s balance");
+        let total_fast_j = fast_eng.e_a_cum_j + fast_eng.e_b_cum_j;
         assert!(
-            (e_fast_j - 174.3).abs() < 1e-9,
-            "0->3 W step at 1.9 s with 5 Hz polling must yield exact 174.3 J, got {e_fast_j}"
+            (total_fast_j - 174.3).abs() < 1e-9,
+            "0->3 W step at 1.9 s with 5 Hz polling must integrate exact 174.3 J, got {total_fast_j}"
+        );
+        // With 3 s edge averaging on both H and E over [0, 60] sampled at 2 s T2 intervals:
+        // start edge [0, 2] has e=(0, 0), t_a=(0, 1.9) -> mean_ea=0, mean_ta=0.95;
+        // end edge [58, 60] has e=(168.3, 174.3), t_a=(58, 60) -> mean_ea=171.3, mean_ta=59.0.
+        let expected_edge_qc = 171.3 / (59.0 - 0.95);
+        let actual_fast_qc = fast_qc.expect("5 Hz power polling must produce valid 60 s balance");
+        assert!(
+            (actual_fast_qc - expected_edge_qc).abs() < 1e-9,
+            "expected edge-averaged qc={expected_edge_qc}, got {actual_fast_qc}"
         );
 
         // 2. Same 0 -> 3 W step with 2 s polling (i = 0, 10, 20, ..., 300):
@@ -5161,10 +5246,16 @@ mod tests {
                 });
                 last_qc = tel.qc_minus_b_60s_w;
             }
-            let e_pulse = 60.0 * last_qc.unwrap();
+            let span = if slot == 1 { 57.2 } else { 58.0 };
+            let total_pulse_j = pulse_eng.e_a_cum_j + pulse_eng.e_b_cum_j;
+            assert!(
+                (total_pulse_j - 2.4).abs() < 1e-9,
+                "slot={slot} with explicit UTCs must integrate exact 2.4 J, got {total_pulse_j}"
+            );
+            let e_pulse = span * last_qc.unwrap();
             assert!(
                 (e_pulse - 2.4).abs() < 1e-9,
-                "slot={slot} with explicit UTCs must yield exact 2.4 J, got {e_pulse}"
+                "slot={slot} with explicit UTCs must yield exact 2.4 J over {span} s span, got {e_pulse}"
             );
         }
 
@@ -5249,5 +5340,184 @@ mod tests {
     }
     fn tel_dummy_b(p: f64) -> f64 {
         p * (22.0 / 66.0)
+    }
+
+    #[test]
+    fn window_balance_edge_step_59s_stored_in_fixture_returns_zero_qc() {
+        // Exact Codex Finding 1 counterexample:
+        // Fresh 5 Hz samples over 0..=60 s, 3 W step at 59 s whose energy is 100% stored
+        // in the fixture (ΔH = 3 J, zero outgoing heat) must give qc_minus_b_60s_w == 0.0 W.
+        let mut cfg = test_run_cfg();
+        cfg.cold_confirm_points_w.clear();
+        let masses = cfg.fixture_masses;
+        let mut eng = CvtlEngine::new(cfg.clone());
+        eng.arm(cfg, Some(20.0)).unwrap();
+
+        let h0_j = masses.enthalpy_j(Some(20.0), 20.0, Some(20.0));
+        let solve_tf_for_enthalpy = |target_h_j: f64| -> f64 {
+            let mut lo = 15.0_f64;
+            let mut hi = 30.0_f64;
+            for _ in 0..80 {
+                let mid = 0.5 * (lo + hi);
+                if masses.enthalpy_j(Some(mid), mid, Some(mid)) < target_h_j {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            0.5 * (lo + hi)
+        };
+
+        let mut last_tel = None;
+        for i in 0..=300_i64 {
+            let now_s = (i as f64) / 5.0;
+            let utc_us = 1_000_000 + i * 200_000;
+            let p_tot = if now_s >= 59.0 - 1e-9 { 3.0 } else { 0.0 };
+            let e_stored_j = 3.0 * (now_s - 59.0).max(0.0);
+            let tf_k = solve_tf_for_enthalpy(h0_j + e_stored_j);
+            let (_, tel) = eng.tick(&SensorFrame {
+                now_s,
+                t2_k: Some(20.0),
+                t2_utc_us: Some(utc_us),
+                tf_hot_k: Some(tf_k),
+                tf_mid_k: Some(tf_k),
+                tf_tail_k: Some(tf_k),
+                p_meas_a_w: Some(tel_dummy_a(p_tot)),
+                p_meas_a_utc_us: Some(utc_us),
+                p_meas_b_w: Some(tel_dummy_b(p_tot)),
+                p_meas_b_utc_us: Some(utc_us),
+                grant_valid: true,
+                ..Default::default()
+            });
+            last_tel = Some(tel);
+        }
+
+        let tel = last_tel.unwrap();
+        let dh_dt = tel.dh_dt_60s_w.expect("60 s dH/dt must be present");
+        let qc = tel
+            .qc_minus_b_60s_w
+            .expect("60 s qc_minus_b must be present");
+        assert!(
+            (dh_dt - 0.6 / 57.2).abs() < 1e-9,
+            "expected edge-averaged dH/dt = 0.6/57.2 W during 59 s step, got {dh_dt}"
+        );
+        assert!(
+            qc.abs() < 1e-9,
+            "100% fixture-stored 3 W step at 59 s must yield qc_minus_b == 0.0 W, got {qc}"
+        );
+    }
+
+    #[test]
+    fn cold_confirm_shelf_power_averages_5hz_ripple_independently_of_2s_t2() {
+        // Exact Codex Finding 2 counterexample:
+        // Fresh 5 Hz power measurements `5.2 + 0.1*cos(2πt)` W with unique T2 conversions every 2 s
+        // and constant fixture temperatures must average to p_shelf_w = 5.200 ± 1e-3 W (NOT 5.3 W!).
+        let make_cfg = || CvtlRunConfig {
+            body_mass_kg: 0.5,
+            body_heat_w: 6.0,
+            bridge: BridgeModel::Constant {
+                conductance_w_per_k: 2.0,
+            },
+            t_engage_k: 35.0,
+            cold_entry_k: 12.0,
+            cold_q_finish_w: 7.0,
+            cold_confirm_points_w: vec![5.2],
+            confirm_dwell_s: 40.0,
+            confirm_slope_limit_k_per_min: 0.05,
+            confirm_t1_slope_limit_k_per_min: 0.02,
+            confirm_dh_dt_limit_w: 0.02,
+            require_t1_confirmation: true,
+            ..test_run_cfg()
+        };
+
+        let run_replay = |ripple_fn: fn(f64) -> f64, max_steps: i64| -> CvtlEngine {
+            let cfg = make_cfg();
+            let mut eng = CvtlEngine::new(cfg.clone());
+            eng.arm(cfg, Some(22.0)).unwrap();
+
+            // Cool down at 1 Hz into ColdConfirm with steady T2=8.0 K, T1=35.0 K
+            let mut t_s = 0.0_f64;
+            for step in 0..200_i64 {
+                t_s = step as f64;
+                let utc_us = 1_000_000 + step * 1_000_000;
+                let temp = (22.0 - 0.15 * t_s).max(8.0);
+                let p_sim = if temp > 8.05 { 6.5 } else { 5.2 };
+                eng.tick(&SensorFrame {
+                    now_s: t_s,
+                    t2_k: Some(temp),
+                    t2_utc_us: Some(utc_us),
+                    t1_k: Some(35.0),
+                    t1_utc_us: Some(utc_us),
+                    tf_hot_k: Some(temp),
+                    tf_mid_k: Some(temp),
+                    tf_tail_k: Some(temp),
+                    p_meas_a_w: Some(tel_dummy_a(p_sim)),
+                    p_meas_a_utc_us: Some(utc_us),
+                    p_meas_b_w: Some(tel_dummy_b(p_sim)),
+                    p_meas_b_utc_us: Some(utc_us),
+                    grant_valid: true,
+                    ..Default::default()
+                });
+                if eng.state() == CvtlState::ColdConfirm {
+                    break;
+                }
+            }
+            assert_eq!(eng.state(), CvtlState::ColdConfirm);
+
+            // Replay at 5 Hz power (0.2 s) and 0.5 Hz unique T2 conversions (every 2.0 s).
+            let t_base = t_s;
+            let slot = 10_i64;
+            for k in 1..=max_steps {
+                let now_s = t_base + (k as f64) * 0.2;
+                let p_utc_us = 1_000_000 + (now_s * 1_000_000.0).round() as i64;
+                let t2_slot = (k / slot) * slot;
+                let t2_s = t_base + (t2_slot as f64) * 0.2;
+                let t2_utc_us = 1_000_000 + (t2_s * 1_000_000.0).round() as i64;
+                let t2_age_s = ((k % slot) as f64) * 0.2;
+                let p_tot = 5.2 + ripple_fn(now_s);
+                eng.tick(&SensorFrame {
+                    now_s,
+                    t2_k: Some(8.0),
+                    t2_age_s,
+                    t2_utc_us: Some(t2_utc_us),
+                    t1_k: Some(35.0),
+                    t1_utc_us: Some(p_utc_us),
+                    tf_hot_k: Some(8.0),
+                    tf_mid_k: Some(8.0),
+                    tf_tail_k: Some(8.0),
+                    p_meas_a_w: Some(tel_dummy_a(p_tot)),
+                    p_meas_a_utc_us: Some(p_utc_us),
+                    p_meas_b_w: Some(tel_dummy_b(p_tot)),
+                    p_meas_b_utc_us: Some(p_utc_us),
+                    grant_valid: true,
+                    ..Default::default()
+                });
+                if eng.state() == CvtlState::Done {
+                    break;
+                }
+            }
+            eng
+        };
+
+        // Case A: 5.2 + 0.1*cos(2πt) W -> T2-aligned sampling would read 5.300 W; continuous power
+        // accumulation must yield 5.200 ± 1e-3 W.
+        let eng = run_replay(|t| 0.1 * (2.0 * std::f64::consts::PI * t).cos(), 400);
+        assert_eq!(eng.state(), CvtlState::Done);
+        assert_eq!(eng.calibration_points().len(), 1);
+        let p_shelf_w = eng.calibration_points()[0].p_shelf_w;
+        assert!(
+            (p_shelf_w - 5.2).abs() < 1e-3,
+            "5 Hz power 5.2 + 0.1*cos(2πt) with 2 s T2 must yield p_shelf_w = 5.200 ± 1e-3 W, got {p_shelf_w}"
+        );
+
+        // Case B: 5.2 + 0.35*sin(2πt) W -> zero at every 2 s T2 tick, but >5% tolerance (0.26 W) at
+        // intervening 5 Hz power samples -> meas_settled must catch it and never complete shelf!
+        let unaligned_eng = run_replay(|t| 0.35 * (2.0 * std::f64::consts::PI * t).sin(), 250);
+        assert_eq!(
+            unaligned_eng.state(),
+            CvtlState::ColdConfirm,
+            "5 Hz power oscillation exceeding 5% between 2 s T2 arrivals must prevent premature shelf completion"
+        );
+        assert!(unaligned_eng.calibration_points().is_empty());
     }
 }
