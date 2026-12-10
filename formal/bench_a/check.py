@@ -121,14 +121,7 @@ def certify(rows, conductance, background):
     return report
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("inputs", type=Path, help="binary64 JSON produced by freeze.py")
-    parser.add_argument(
-        "output", type=Path, help="path for the per-window certificates"
-    )
-    args = parser.parse_args()
-    raw = args.inputs.read_bytes()
+def decode_inputs(raw):
     data = json.loads(raw)
     if data["columns"] != [
         "a",
@@ -152,9 +145,18 @@ def main():
         Fraction.from_float(0.2),
     ):
         raise ValueError("unexpected physical parameters")
-    windows = certify(
-        [list(map(binary64, row)) for row in data["rows"]], conductance, background
+    return [list(map(binary64, row)) for row in data["rows"]], conductance, background
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("inputs", type=Path, help="binary64 JSON produced by freeze.py")
+    parser.add_argument(
+        "output", type=Path, help="path for the per-window certificates"
     )
+    args = parser.parse_args()
+    raw = args.inputs.read_bytes()
+    windows = certify(*decode_inputs(raw))
     report = {
         "inputs_sha256": hashlib.sha256(raw).hexdigest(),
         "energy_columns": ["heater", "background", "deltaH", "contact", "numerator"],

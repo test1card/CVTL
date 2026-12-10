@@ -38,16 +38,23 @@ cd -- "$mathlib"
     for module in BenchAReal BenchAODE BenchAWindow; do
         lean -DwarningAsError=true -R "$formal/bench_a" -o "$build/$module.olean" "$formal/bench_a/$module.lean"
     done
-    for module in RRRClip ColdSpline ColdPanels GlobalJacobian JacobianCells NoiseScale NoiseMoments TargetGauges TargetBudget; do
+    for module in RRRClip ColdSpline ColdPanels GlobalJacobian JacobianCells NoiseScale NoiseMoments TargetGauges TargetBudget TargetDesign CoupledTargets; do
         lean -DwarningAsError=true -R "$formal/identifiability" -o "$build/$module.olean" "$formal/identifiability/$module.lean"
     done
     lean -DwarningAsError=true -R "$formal/virtual_body" -o "$build/VirtualBodyStep.olean" "$formal/virtual_body/Step.lean"
 ' _ "$build" "$root/formal"
 if [[ -n "$leancert" ]]; then
+    "${PYTHON_BIN:-python3}" -B "$root/formal/bench_a/generate_archive_proof.py" \
+        "$root/formal/bench_a/window-inputs.json" "$build/BenchAFrozenArchive.lean"
     cd -- "$leancert"
     "$lean_bin/lake" env bash -e -c '
-        export LEAN_PATH="$1:${LEAN_PATH:-}"
-        lean -DwarningAsError=true -R "$2" -o "$1/BenchAEndpoint.olean" "$2/BenchAEndpoint.lean"
+        build=$1
+        bench=$2
+        export LEAN_PATH="$build:${LEAN_PATH:-}"
+        for module in BenchAEndpoint BenchAArchive; do
+            lean -DwarningAsError=true -R "$bench" -o "$build/$module.olean" "$bench/$module.lean"
+        done
+        lean -DwarningAsError=true -R "$build" -o "$build/BenchAFrozenArchive.olean" "$build/BenchAFrozenArchive.lean"
     ' _ "$build" "$root/formal/bench_a"
 fi
 printf 'Lean Mathlib evidence directory: %s\n' "$build"

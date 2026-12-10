@@ -159,7 +159,8 @@ private theorem truncateLast {f : ℝ → ℝ} {a : ℝ} {seg : Segment} {rest :
 noncomputable def benchProfile : List Segment :=
   [⟨11,0,by norm_num⟩, ⟨18,2,by norm_num⟩, ⟨19,0,by norm_num⟩]
 
-private noncomputable def prefixAt (t : ℝ) (ht : 0 ≤ t) : List Segment :=
+/-- Analytic profile clipped at a time in the frozen Bench A trajectory. -/
+noncomputable def prefixAt (t : ℝ) (ht : 0 ≤ t) : List Segment :=
   if first : t ≤ 11 then [⟨t,0,ht⟩]
   else if second : t ≤ 29 then [⟨11,0,by norm_num⟩, ⟨t-11,2,by linarith⟩]
   else [⟨11,0,by norm_num⟩, ⟨18,2,by norm_num⟩, ⟨t-29,0,by linarith⟩]
@@ -194,6 +195,15 @@ private theorem heaterOverlap {a b : ℝ} (hab : a ≤ b) :
     heaterTo b - heaterTo a = 2 * max 0 (min b 29 - max a 11) := by
   simp only [heaterTo, min_def, max_def]
   split_ifs <;> linarith
+
+/-- Every saved time in Bench A has the analytic temperature of the clipped profile. -/
+theorem benchA_temperatureAt {conductance background : ℝ} (hg : 0 < conductance)
+    {f : ℝ → ℝ} (profile : Follows 15 10 conductance background f 0 benchProfile)
+    {t : ℝ} (start : 0 ≤ t) (stop : t ≤ 48) :
+    (evaluate 15 10 conductance background (f 0) (prefixAt t start)).finalTemperature = f t := by
+  obtain ⟨law, ending, _, _⟩ := prefixFacts start stop profile
+  have evaluated := evaluateSolution (by norm_num) hg f 0 (prefixAt t start) law
+  simpa only [ending] using evaluated.1
 
 /-- Every window inside the single complete profile, including truncated segments
 at either end. The heater contribution is its exact overlap with the on interval. -/
