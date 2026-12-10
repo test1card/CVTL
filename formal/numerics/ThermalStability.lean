@@ -1,6 +1,7 @@
 import Mathlib.Analysis.Calculus.Deriv.Abs
 import Mathlib.Analysis.ODE.Gronwall
 import Mathlib.MeasureTheory.Integral.IntervalIntegral.Basic
+import Mathlib.Order.Interval.Set.ProjIcc
 import Mathlib.Tactic.Linarith
 import Mathlib.Tactic.Ring
 
@@ -191,6 +192,57 @@ theorem accumulateSegments (error jump duration defect : ℕ → ℝ)
   | succ n ih =>
     rw [Finset.sum_range_succ]
     linarith only [step n, ih]
+
+/-- Extend the thermal field by projecting each enthalpy coordinate onto
+    its material support. These are mathematical extensions of the potentials. -/
+noncomputable def Network.clipped (n : Network ι κ) (lo hi : ι → ℝ)
+    (ordered : ∀ i, lo i ≤ hi i) : Network ι κ where
+  fromNode := n.fromNode
+  toNode := n.toNode
+  fromPotential e x := n.fromPotential e
+    (projIcc (lo (n.fromNode e)) (hi (n.fromNode e)) (ordered (n.fromNode e)) x)
+  toPotential e x := n.toPotential e
+    (projIcc (lo (n.toNode e)) (hi (n.toNode e)) (ordered (n.toNode e)) x)
+  exterior i x := n.exterior i (projIcc (lo i) (hi i) (ordered i) x)
+
+omit [Fintype ι] in
+theorem Network.clippedAgreement (n : Network ι κ) {lo hi x : ι → ℝ}
+    (ordered : ∀ i, lo i ≤ hi i) (supported : ∀ i, x i ∈ Icc (lo i) (hi i)) :
+    (n.clipped lo hi ordered).rhs x = n.rhs x := by
+  funext i
+  unfold Network.rhs Network.transfer
+  simp [Network.clipped, Network.incidence, projIcc_of_mem _ (supported _)]
+  rfl
+
+omit [Fintype ι] [Fintype κ] [DecidableEq ι] in
+theorem Network.clippedMonotonicity (n : Network ι κ) {lo hi : ι → ℝ}
+    (ordered : ∀ i, lo i ≤ hi i)
+    (send : ∀ e, MonotoneOn (n.fromPotential e) (Icc (lo (n.fromNode e)) (hi (n.fromNode e))))
+    (receive : ∀ e, MonotoneOn (n.toPotential e) (Icc (lo (n.toNode e)) (hi (n.toNode e))))
+    (loss : ∀ i, AntitoneOn (n.exterior i) (Icc (lo i) (hi i))) :
+    let m := n.clipped lo hi ordered
+    (∀ e, Monotone (m.fromPotential e)) ∧ (∀ e, Monotone (m.toPotential e)) ∧
+      ∀ i, Antitone (m.exterior i) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro e a b le
+    exact send e (Subtype.property _) (Subtype.property _) (monotone_projIcc (ordered _) le)
+  · intro e a b le
+    exact receive e (Subtype.property _) (Subtype.property _) (monotone_projIcc (ordered _) le)
+  · intro i a b le
+    exact loss i (Subtype.property _) (Subtype.property _) (monotone_projIcc (ordered _) le)
+
+omit [DecidableEq ι] in
+/-- An L1 error envelope smaller than the enthalpy margin certifies support
+    coordinate by coordinate for a trajectory of the extended system. -/
+theorem supportFromMargin {lo hi x y : ι → ℝ} {error : ℝ}
+    (gap : (∑ i, |x i - y i|) ≤ error)
+    (margin : ∀ i, lo i + error ≤ y i ∧ y i + error ≤ hi i) :
+    ∀ i, x i ∈ Icc (lo i) (hi i) := by
+  intro i
+  have single := Finset.single_le_sum (f := fun j => |x j - y j|)
+    (fun j (_ : j ∈ Finset.univ) => abs_nonneg _) (Finset.mem_univ i)
+  obtain ⟨left, right⟩ := abs_le.mp (single.trans gap)
+  exact ⟨by linarith only [left, (margin i).1], by linarith only [right, (margin i).2]⟩
 
 /-- A contact law linear in mean temperature is separable in the two endpoint
     temperatures. This includes the contact law used by Bench C. -/
