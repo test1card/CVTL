@@ -165,9 +165,11 @@ private structure MenuInput where
 
 private def Variant.withRisk (v : Variant) : Except String (Option Row) := do
   let some r := v.scoreRisk | return some v.row
-  unless 0 ≤ r.bias ∧ r.bias < r.margin ∧ 0 < r.alpha ∧ r.alpha ≤ 1 ∧
+  unless 0 ≤ r.bias ∧ 0 ≤ r.margin ∧ 0 ≤ r.alpha ∧ r.alpha ≤ 1 ∧
       0 ≤ r.reducibleVariance ∧ 0 ≤ r.commonVariance do
     throw s!"invalid score risk budget in row {v.row.id}"
+  if r.margin ≤ r.bias then
+    return none
   let room := r.alpha*(r.margin-r.bias)^2-r.commonVariance
   return (varianceFloor r.reducibleVariance room).map fun n =>
     {v.row with lowerBounds := n :: v.row.lowerBounds}
