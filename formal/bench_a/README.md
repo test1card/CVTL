@@ -27,6 +27,8 @@
 
 Для полного профиля Bench A теорема `benchA_anyWindow` выводит баланс из одной траектории для любого вещественного окна `0 ≤ a ≤ b ≤ 48`. Оба префикса получаются отсечением участков в точках `a` и `b`. Вклад нагревателя равен `2·max(0, min(b,29)−max(a,11))` Дж. В частности, на окне [26, 32] с нагреватель передаёт 6 Дж до выключения, а фон добавляет `6·B` Дж. Численный отчёт по 26 строкам, привязку к значениям binary64, выполнение интервальных операций и округление границ проверяет Python. [Баланс составного окна](BenchAWindow.lean)
 
+Для полного окна [0, 48] с [BenchAEndpoint](BenchAEndpoint.lean) использует тот же аналитический профиль и точные диадические значения из архива. LeanCert в режиме проверки ядром заключает конечную температуру между **16,41159812886537 и 16,41159812886539 К**. Отдельно Lean выводит, что расхождения сохранённых изменения энтальпии и контактной энергии с этим решением каждое меньше **1,1 нДж**. Для среднего контактного потока это меньше **2,30·10⁻¹¹ Вт** на данном окне. Граница относится к сравнению конкретных сохранённых значений с аналитической моделью.
+
 ## Воспроизведение
 
 Из корня репозитория в окружении Python 3.12 с зависимостями из `python/uv.lock` выполните команды ниже. Для проверки одного архивного файла через `check.py` достаточно стандартной библиотеки Python. Команды сохраняют производные материалы в `.local/formal/bench_a`.
@@ -34,7 +36,7 @@
 ```bash
 out=.local/formal/bench_a
 py=.local/formal/pyenv/bin/python
-lean=.local/formal/toolchain/lean/bin/lean
+lean=.local/formal/mathlib/lean/bin/lean
 mkdir -p "$out"
 export PYTHONDONTWRITEBYTECODE=1 JAX_PLATFORMS=cpu
 "$py" formal/bench_a/freeze.py "$out/replay.json"
@@ -72,3 +74,5 @@ export XDG_CACHE_HOME="$root/.local/formal/mathlib/cache"
 )
 bash formal/verify_mathlib.sh
 ```
+
+Для дополнительной проверки [BenchAEndpoint](BenchAEndpoint.lean) подготовьте отдельный checkout LeanCert на коммите `44b323a0d6af00211d5013f6e021432db032087c` с тем же Lean 4.35.0. В этом checkout выполните `lake build LeanCert.Tactic`, затем из корня CVTL запустите `LEANCERT_ROOT=/абсолютный/путь/к/leancert bash formal/verify_mathlib.sh`.

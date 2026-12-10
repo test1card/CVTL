@@ -7,6 +7,14 @@ cache="$root/.local/formal"
 mathlib="${MATHLIB_ROOT:-$cache/mathlib/mathlib4}"
 lean_bin="${MATHLIB_LEAN_BIN:-$cache/mathlib/lean/bin}"
 export PATH="$lean_bin:$PATH"
+leancert="${LEANCERT_ROOT:-}"
+if [[ -n "$leancert" ]]; then
+    leancert=$(realpath -- "$leancert")
+    if [[ $(git -C "$leancert" rev-parse HEAD) != 44b323a0d6af00211d5013f6e021432db032087c ]]; then
+        printf 'Expected LeanCert 44b323a at %s\n' "$leancert" >&2
+        exit 2
+    fi
+fi
 
 if [[ $(git -C "$mathlib" rev-parse HEAD) != 56a005855ea17e0b0958f73ec801ae140b0a1679 ]]; then
     printf 'Expected Mathlib v4.35.0 at %s\n' "$mathlib" >&2
@@ -30,8 +38,16 @@ cd -- "$mathlib"
     for module in BenchAReal BenchAODE BenchAWindow; do
         lean -DwarningAsError=true -R "$formal/bench_a" -o "$build/$module.olean" "$formal/bench_a/$module.lean"
     done
-    for module in RRRClip ColdSpline ColdPanels GlobalJacobian JacobianCells NoiseScale NoiseMoments; do
+    for module in RRRClip ColdSpline ColdPanels GlobalJacobian JacobianCells NoiseScale NoiseMoments TargetGauges TargetBudget; do
         lean -DwarningAsError=true -R "$formal/identifiability" -o "$build/$module.olean" "$formal/identifiability/$module.lean"
     done
+    lean -DwarningAsError=true -R "$formal/virtual_body" -o "$build/VirtualBodyStep.olean" "$formal/virtual_body/Step.lean"
 ' _ "$build" "$root/formal"
+if [[ -n "$leancert" ]]; then
+    cd -- "$leancert"
+    "$lean_bin/lake" env bash -e -c '
+        export LEAN_PATH="$1:${LEAN_PATH:-}"
+        lean -DwarningAsError=true -R "$2" -o "$1/BenchAEndpoint.olean" "$2/BenchAEndpoint.lean"
+    ' _ "$build" "$root/formal/bench_a"
+fi
 printf 'Lean Mathlib evidence directory: %s\n' "$build"
