@@ -189,39 +189,24 @@ def decode_lemma(value):
     return f"d_{word(value)}"
 
 
-def lean_certificate(windows, steps, states, inversion, inverse_steps):
-    lines = [
-        "import BenchABinary64",
-        "import BenchAResidual",
-        "",
-        "set_option exponentiation.threshold 2100",
-        "namespace CVTL.BenchARounding",
-        "open BenchABinary64 CVTL.BenchAResidual",
-        "",
-    ]
+def append_operations(lines, name, group):
+    lines.extend(
+        [
+            f"def {name} : List (Op × Nat × Nat × Nat) := [",
+            ",\n".join(
+                f"  (.{op}, 0x{a:016x}, 0x{b:016x}, 0x{c:016x})"
+                for op, a, b, c in group
+            ),
+            "]",
+            f"theorem {name}_checked :",
+            f"    {name}.all (fun (op, a, b, c) => opOK op a b c) = true := by decide",
+            "",
+        ]
+    )
 
-    def operations(name, group):
-        lines.extend(
-            [
-                f"def {name} : List (Op × Nat × Nat × Nat) := [",
-                ",\n".join(
-                    f"  (.{op}, 0x{a:016x}, 0x{b:016x}, 0x{c:016x})"
-                    for op, a, b, c in group
-                ),
-                "]",
-                f"theorem {name}_checked :",
-                f"    {name}.all (fun (op, a, b, c) => opOK op a b c) = true := by decide",
-                "",
-            ]
-        )
 
-    ends = sorted({t for row in windows for t in row["window_s"]})
-    values = {F(value) for t in ends for value in states[t]}
-    for row in windows:
-        values.update((row["object_residual_W"], row["contact_W"]))
-    for _, observed, h, _ in inversion:
-        values.update((observed, h))
-    for value in sorted(values):
+def append_decodings(lines, values):
+    for value in sorted(set(map(F, values))):
         lines.extend(
             [
                 f"theorem {decode_lemma(value)} : {decoded(value)} = {real(value)} :=",
@@ -233,6 +218,26 @@ def lean_certificate(windows, steps, states, inversion, inverse_steps):
         )
     lines.append("")
 
+
+def lean_certificate(windows, steps, states, inversion, inverse_steps):
+    lines = [
+        "import BenchABinary64",
+        "import BenchAResidual",
+        "",
+        "set_option exponentiation.threshold 2100",
+        "namespace CVTL.BenchARounding",
+        "open BenchABinary64 CVTL.BenchAResidual",
+        "",
+    ]
+
+    ends = sorted({t for row in windows for t in row["window_s"]})
+    values = {F(value) for t in ends for value in states[t]}
+    for row in windows:
+        values.update((row["object_residual_W"], row["contact_W"]))
+    for _, observed, h, _ in inversion:
+        values.update((observed, h))
+    append_decodings(lines, values)
+
     for t in ends:
         h, b, c = map(decoded, states[t])
         lines.append(f"noncomputable def s{t} : Saved := ⟨{h}, {b}, {c}⟩")
@@ -240,7 +245,7 @@ def lean_certificate(windows, steps, states, inversion, inverse_steps):
     for row, group in zip(windows, steps, strict=True):
         a, b = row["window_s"]
         name = f"w{a}_{b}"
-        operations(name, group)
+        append_operations(lines, name, group)
         numerator = f"(savedNumerator {a} {b} s{a} s{b})"
         report = decoded(row["object_residual_W"])
         qc = decoded(row["contact_W"])
@@ -272,7 +277,7 @@ def lean_certificate(windows, steps, states, inversion, inverse_steps):
             ]
         )
     for i, (t, observed, h, _) in enumerate(inversion):
-        operations(f"t{t}", [inverse_steps[i]])
+        append_operations(lines, f"t{t}", [inverse_steps[i]])
         lines.extend(
             [
                 f"theorem t{t}_error : |{decoded(observed)} - {decoded(h)} / 10| ≤ (1422 : ℝ) / 10^18 := by",

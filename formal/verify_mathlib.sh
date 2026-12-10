@@ -41,6 +41,10 @@ cd -- "$mathlib"
     "${PYTHON_BIN:-python3}" -B "$formal/bench_a/check_rounding.py" \
         "$build/bench-a-rounding.json" --lean "$build/BenchARoundingEvidence.lean"
     lean -DwarningAsError=true -R "$build" -o "$build/BenchARoundingEvidence.olean" "$build/BenchARoundingEvidence.lean"
+    lean -DwarningAsError=true -R "$formal/bench_b" -o "$build/BenchBResidual.olean" "$formal/bench_b/BenchBResidual.lean"
+    "${PYTHON_BIN:-python3}" -B "$formal/bench_b/audit_readout.py" \
+        "$build/bench-b-rounding.json" --lean "$build/BenchBRoundingEvidence.lean"
+    lean -DwarningAsError=true -R "$build" -o "$build/BenchBRoundingEvidence.olean" "$build/BenchBRoundingEvidence.lean"
     for module in RRRClip ColdSpline ColdPanels GlobalJacobian JacobianCells NoiseScale NoiseMoments \
         TargetGauges TargetBudget TargetDesign CoupledTargets NetRemovalMass NetRemovalNonlinear \
         CoupledContactGauge CoupledContactContrast ContactDuration ContactCalibration ContactTube \

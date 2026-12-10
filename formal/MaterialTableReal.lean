@@ -35,7 +35,7 @@ theorem continuousAtKnot (l r : Row ℝ) (t₀ h₀ a : ℝ) :
   · rintro _ rfl
     simp [ne_of_gt l.positiveWidth, h]
 
-private theorem rowPreimage (r : Row ℝ) (t₀ h₀ a e : ℝ)
+theorem rowPreimage (r : Row ℝ) (t₀ h₀ a e : ℝ)
     (lo : h₀ ≤ e) (hi : e ≤ h h₀ r.width a r.rightCp 1) :
     ∃ t, OnSegment r t₀ h₀ a t e := by
   let f := h h₀ r.width a r.rightCp
@@ -63,6 +63,39 @@ theorem fullRangeInverse (rs : List (Row ℝ)) (t₀ h₀ a e : ℝ) (aPos : 0 <
     (lo : h₀ ≤ e) (hi : e ≤ finalEnergy rs h₀ a) : ∃! t, Graph rs t₀ h₀ a t e := by
   obtain ⟨t, ht⟩ := tablePreimage rs t₀ h₀ a e lo hi
   exact ⟨t, ht, fun _ hs => inverseUnique aPos hs ht⟩
+
+/-- On one cell the minimum endpoint heat capacity converts a specific
+enthalpy residual into a bound in kelvins. Both values can be endpoints. -/
+theorem rowInverseError {r : Row ℝ} {t₀ h₀ a shown ideal es ei : ℝ}
+    (ha : 0 < a) (p : OnSegment r t₀ h₀ a shown es) (q : OnSegment r t₀ h₀ a ideal ei) :
+    |shown - ideal| ≤ |es - ei| / min a r.rightCp := by
+  have ordered (u v : ℝ) (u0 : 0 ≤ u) (uv : u ≤ v) (v1 : v ≤ 1) :
+      |(t₀ + r.width * v) - (t₀ + r.width * u)| ≤
+        |h h₀ r.width a r.rightCp v - h h₀ r.width a r.rightCp u| / min a r.rightCp := by
+    have cpPos : 0 < min a r.rightCp := lt_min ha r.positiveCp
+    have inc := (boundedIncrement (F := ℝ) h₀ r.positiveWidth u0 uv v1
+      (min_le_left a r.rightCp) (min_le_right a r.rightCp)
+      (le_max_left a r.rightCp) (le_max_right a r.rightCp)).1
+    have dt : 0 ≤ r.width * (v-u) :=
+      mul_nonneg r.positiveWidth.le (sub_nonneg.mpr uv)
+    rw [show (t₀+r.width*v)-(t₀+r.width*u) = r.width*(v-u) by ring, abs_of_nonneg dt]
+    rw [abs_of_nonneg ((mul_nonneg dt cpPos.le).trans inc), le_div_iff₀ cpPos]
+    exact inc
+  obtain ⟨u, u0, u1, rfl, rfl⟩ := p
+  obtain ⟨v, v0, v1, rfl, rfl⟩ := q
+  rcases le_total u v with uv | vu
+  · rw [abs_sub_comm (t₀ + r.width * u), abs_sub_comm (h h₀ r.width a r.rightCp u)]
+    exact ordered u v u0 uv v1
+  · exact ordered v u v0 vu u1
+
+/-- Check the target against both cell prefixes, then propagate the displayed
+temperature's enthalpy residual through the exact inverse on that cell. -/
+theorem rowReadoutBound {r : Row ℝ} {t₀ h₀ a shown es ei : ℝ}
+    (ha : 0 < a) (p : OnSegment r t₀ h₀ a shown es)
+    (lo : h₀ ≤ ei) (hi : ei ≤ h h₀ r.width a r.rightCp 1) :
+    ∃ ideal, OnSegment r t₀ h₀ a ideal ei ∧ |shown - ideal| ≤ |es - ei| / min a r.rightCp := by
+  obtain ⟨ideal, q⟩ := rowPreimage r t₀ h₀ a ei lo hi
+  exact ⟨ideal, q, rowInverseError ha p q⟩
 
 end
 end CVTL.MaterialTable
