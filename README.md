@@ -69,7 +69,7 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory ui/dist/svelte-uplot
 
 ## Documentation & Repository Map
 
-- **Operator handbook (Russian):** [`docs/OPERATOR_GUIDE_CVTL.md`](docs/OPERATOR_GUIDE_CVTL.md) — pre-flight checklist, parameter guide, `Idle → Armed → Running → ColdConfirm → Done / Fault` state machine, all 16 `CVTL_1/*` live channels, warning badges, stop rules, and troubleshooting.
+- **Operator handbook (Russian):** [`docs/OPERATOR_GUIDE_CVTL.md`](docs/OPERATOR_GUIDE_CVTL.md) — pre-flight checklist, parameter guide, `Idle → Armed → Running → ColdConfirm → Done / Fault` state machine, all 19 `CVTL_1/*` live channels, warning badges, stop rules, and troubleshooting.
 - **System architecture (v2):** [`docs/ARCHITECTURE_V2.md`](docs/ARCHITECTURE_V2.md) — end-to-end data flow across live CryoDAQ2 capture, `journal v1`/`passport v1`, C1 balance, and SciML inference, plus planned 2-stage extension points.
 - **Rust workspace guide:** [`crates/README.md`](crates/README.md) — crate map, dependency graph, and strict review/protection gates for `cvtl-safety`, `cvtl-instruments`, `cvtl-envelope`, `cvtl-store`, and `cvtl-control`.
 - **CryoDAQ2 plugin architecture:** [`integrations/cryodaq2-cvtl-plugin/ARCHITECTURE.md`](integrations/cryodaq2-cvtl-plugin/ARCHITECTURE.md) — internal structure of `physics.rs`, `engine.rs`, `main.rs`, and `ui/cvtl/`.

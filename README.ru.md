@@ -69,7 +69,7 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory ui/dist/svelte-uplot
 
 ## Карта документации и репозитория
 
-- **Руководство оператора стенда:** [`docs/OPERATOR_GUIDE_CVTL.md`](docs/OPERATOR_GUIDE_CVTL.md) — предпусковой чеклист, физический смысл параметров, автомат состояний `Idle → Armed → Running → ColdConfirm → Done / Fault`, расшифровка всех 16 живых каналов `CVTL_1/*`, предупреждения, правила останова и разбор типовых сбоев.
+- **Руководство оператора стенда:** [`docs/OPERATOR_GUIDE_CVTL.md`](docs/OPERATOR_GUIDE_CVTL.md) — предпусковой чеклист, физический смысл параметров, автомат состояний `Idle → Armed → Running → ColdConfirm → Done / Fault`, расшифровка всех 19 живых каналов `CVTL_1/*`, предупреждения, правила останова и разбор типовых сбоев.
 - **Архитектура системы v2:** [`docs/ARCHITECTURE_V2.md`](docs/ARCHITECTURE_V2.md) — сквозной поток данных от живого прогона в CryoDAQ2 до C1 и SciML, а также точки расширения под 2-ступенчатые измерения.
 - **Архитектура Rust-workspace:** [`crates/README.md`](crates/README.md) — карта 12 крейтов, границы ответственности и правила обязательного ревью защищённых крейтов (`cvtl-safety`, `cvtl-instruments`, `cvtl-envelope`, `cvtl-store`, `cvtl-control`).
 - **Архитектура плагина CryoDAQ2:** [`integrations/cryodaq2-cvtl-plugin/ARCHITECTURE.md`](integrations/cryodaq2-cvtl-plugin/ARCHITECTURE.md) — внутреннее устройство `physics.rs`, `engine.rs`, `main.rs` и `ui/cvtl/`.
