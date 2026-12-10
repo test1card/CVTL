@@ -43,8 +43,8 @@ npm --prefix ui run test:operator
 
 ## Снимки
 
-- [Сценарий и прогноз](m7/scenario.png)
-- [Проверка перед запуском](m7/preflight.png)
-- [Ход опыта](m7/live.png)
-- [Разбор двух прогонов](m7/replay.png)
-- [Оборудование и тёмная тема](m7/settings.png)
+- [Сценарий и прогноз](../m7/scenario.png)
+- [Проверка перед запуском](../m7/preflight.png)
+- [Ход опыта](../m7/live.png)
+- [Разбор двух прогонов](../m7/replay.png)
+- [Оборудование и тёмная тема](../m7/settings.png)
