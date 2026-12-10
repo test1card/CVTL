@@ -30,7 +30,7 @@ cd -- "$mathlib"
     for module in BenchAReal BenchAODE BenchAWindow; do
         lean -DwarningAsError=true -R "$formal/bench_a" -o "$build/$module.olean" "$formal/bench_a/$module.lean"
     done
-    for module in RRRClip ColdSpline ColdPanels GlobalJacobian; do
+    for module in RRRClip ColdSpline ColdPanels GlobalJacobian JacobianCells NoiseScale NoiseMoments; do
         lean -DwarningAsError=true -R "$formal/identifiability" -o "$build/$module.olean" "$formal/identifiability/$module.lean"
     done
 ' _ "$build" "$root/formal"
