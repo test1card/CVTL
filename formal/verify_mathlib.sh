@@ -38,13 +38,14 @@ cd -- "$mathlib"
     for module in BenchAReal BenchAODE BenchAWindow; do
         lean -DwarningAsError=true -R "$formal/bench_a" -o "$build/$module.olean" "$formal/bench_a/$module.lean"
     done
-    for module in RRRClip ColdSpline ColdPanels GlobalJacobian JacobianCells NoiseScale NoiseMoments TargetGauges TargetBudget TargetDesign CoupledTargets NetRemovalMass NetRemovalNonlinear CoupledContactGauge CoupledContactContrast IntervalPower; do
+    for module in RRRClip ColdSpline ColdPanels GlobalJacobian JacobianCells NoiseScale NoiseMoments TargetGauges TargetBudget TargetDesign CoupledTargets NetRemovalMass NetRemovalNonlinear CoupledContactGauge CoupledContactContrast ContactDuration ContactCalibration IntervalPower; do
         lean -DwarningAsError=true -R "$formal/identifiability" -o "$build/$module.olean" "$formal/identifiability/$module.lean"
     done
     lean -DwarningAsError=true -R "$formal/virtual_body" -o "$build/VirtualBodyStep.olean" "$formal/virtual_body/Step.lean"
     for module in ThermalStability WeightedStability ComponentStability; do
         lean -DwarningAsError=true -R "$formal/numerics" -o "$build/$module.olean" "$formal/numerics/$module.lean"
     done
+    lean -DwarningAsError=true -R "$formal/identifiability" -o "$build/ContactMemory.olean" "$formal/identifiability/ContactMemory.lean"
     for module in OUOrder OUEquivalence OUEvent OUBlock OUFinite OUStationary OUStream OUSchedule; do
         lean -DwarningAsError=true -R "$formal/inference" -o "$build/$module.olean" "$formal/inference/$module.lean"
     done

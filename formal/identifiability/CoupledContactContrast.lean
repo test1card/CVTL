@@ -1,4 +1,5 @@
 import Mathlib.Analysis.Calculus.Deriv.MeanValue
+import Mathlib.Analysis.Calculus.Deriv.Mul
 import Mathlib.Tactic.Linarith
 import Mathlib.Tactic.Ring
 
@@ -46,22 +47,57 @@ theorem many_window_gain {ι : Type*} [Fintype ι] (k X F Y : ι → ℝ) (m G B
       rw [← balance]
       ring
 
-/-- Quantitative finite-sample derivative error. Continuity up to both endpoints,
-differentiability on the open sampling interval, and |T'(t)−s|≤Lt suffice.
-Endpoint temperature errors are eps0,epsh; the bound is deterministic. -/
+/-- Subtract a quadratic envelope before applying the mean value theorem.
+The deterministic secant error contains half the linear derivative-drift term. -/
+theorem secant_error_half (T d : ℝ → ℝ) {h L s y0 yh eps0 epsh : ℝ}
+    (hh : 0 < h) (cont : ContinuousOn T (Set.Icc 0 h))
+    (der : ∀ t ∈ Set.Ioo 0 h, HasDerivAt T (d t) t)
+    (slope : ∀ t ∈ Set.Ioo 0 h, |d t-s| ≤ L*t)
+    (obs0 : |y0-T 0| ≤ eps0) (obsh : |yh-T h| ≤ epsh) :
+    |(yh-y0)/h-s| ≤ (epsh+eps0)/h + L*h/2 := by
+  have oneSide (f df : ℝ → ℝ) (r : ℝ) (hc : ContinuousOn f (Set.Icc 0 h))
+      (hd : ∀ t ∈ Set.Ioo 0 h, HasDerivAt f (df t) t)
+      (rate : ∀ t ∈ Set.Ioo 0 h, df t-r ≤ L*t) :
+      f h-f 0-r*h ≤ L*h*h/2 := by
+    let x := fun t => f t - r*t - L*t*t/2
+    have continuous : ContinuousOn x (Set.Icc 0 h) :=
+      (hc.sub (continuousOn_const.mul continuousOn_id)).sub
+        (((continuousOn_const.mul continuousOn_id).mul continuousOn_id).div_const 2)
+    have dx (t : ℝ) (ht : t ∈ Set.Ioo 0 h) : HasDerivAt x (df t-r-L*t) t := by
+      have lin := (hasDerivAt_id t).const_mul r
+      have quad := (((hasDerivAt_id t).const_mul L).mul (hasDerivAt_id t)).div_const 2
+      exact (((hd t ht).sub lin).sub quad).congr_deriv (by dsimp; ring)
+    obtain ⟨t, ht, eq⟩ := exists_hasDerivAt_eq_slope x _ hh continuous dx
+    have nonpos : (x h - x 0) / h ≤ 0 := by
+      rw [sub_zero] at eq
+      linarith only [eq, rate t ht]
+    have ends : x h - x 0 ≤ 0 := by simpa using (div_le_iff₀ hh).mp nonpos
+    dsimp [x] at ends
+    linarith only [ends]
+  have up := oneSide T d s cont der (fun t ht => (abs_le.mp (slope t ht)).2)
+  have low := oneSide (fun t => -T t) (fun t => -d t) (-s) cont.neg
+    (fun t ht => (der t ht).neg) (fun t ht => by linarith only [(abs_le.mp (slope t ht)).1])
+  have clean : |(T h-T 0)/h-s| ≤ L*h/2 := by
+    rw [show (T h-T 0)/h-s = (T h-T 0-s*h)/h by
+      rw [sub_div (T h-T 0) (s*h), mul_div_cancel_right₀ _ hh.ne'], abs_div, abs_of_pos hh]
+    apply (div_le_iff₀ hh).2
+    rw [abs_le]
+    constructor <;> nlinarith only [up, low]
+  have split : (yh-y0)/h-s = ((yh-T h)-(y0-T 0))/h + ((T h-T 0)/h-s) := by ring
+  rw [split]
+  apply (abs_add_le ..).trans (add_le_add _ clean)
+  rw [abs_div, abs_of_pos hh]
+  exact div_le_div_of_nonneg_right ((abs_sub _ _).trans (add_le_add obsh obs0)) hh.le
+
 theorem secant_error (T d : ℝ → ℝ) {h L s y0 yh eps0 epsh : ℝ}
     (hh : 0 < h) (hL : 0 ≤ L) (cont : ContinuousOn T (Set.Icc 0 h))
     (der : ∀ t ∈ Set.Ioo 0 h, HasDerivAt T (d t) t)
     (slope : ∀ t ∈ Set.Ioo 0 h, |d t-s| ≤ L*t)
     (obs0 : |y0-T 0| ≤ eps0) (obsh : |yh-T h| ≤ epsh) :
     |(yh-y0)/h-s| ≤ (epsh+eps0)/h + L*h := by
-  obtain ⟨t,ht,mid⟩ := exists_hasDerivAt_eq_slope T d hh cont der
-  rw [sub_zero] at mid
-  have move : (yh-y0)/h-s = ((yh-T h)-(y0-T 0))/h + (d t-s) := by rw [mid]; ring
-  rw [move]
-  apply (abs_add_le ..).trans (add_le_add _ ((slope t ht).trans (mul_le_mul_of_nonneg_left ht.2.le hL)))
-  rw [abs_div, abs_of_pos hh]
-  exact div_le_div_of_nonneg_right ((abs_sub _ _).trans (add_le_add obsh obs0)) hh.le
+  have sharp := secant_error_half T d hh cont der slope obs0 obsh
+  have drift : L*h/2 ≤ L*h := div_le_self (mul_nonneg hL hh.le) (by norm_num)
+  linarith only [sharp, drift]
 
 /-- Gain error allows uncertainty in both initial slopes and the contact-feature contrast.
 A certified lower bound on |Dhat| makes this bound informative in an experiment. -/
