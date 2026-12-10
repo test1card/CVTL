@@ -42,7 +42,7 @@ cd -- "$mathlib"
         TargetGauges TargetBudget TargetDesign CoupledTargets NetRemovalMass NetRemovalNonlinear \
         CoupledContactGauge CoupledContactContrast ContactDuration ContactCalibration ContactTube \
         ContactSlope ContactSource ContactFieldIVP ContactPhysicalIVP ContactUnique ContactCPU \
-        ThermalWindow ContactWidth IntervalEuler IntervalPower; do
+        ContactMeanDiameter ContactFixtureLaws ContactFinite ThermalWindow ContactWidth IntervalEuler IntervalPower; do
         lean -DwarningAsError=true -R "$formal/identifiability" -o "$build/$module.olean" "$formal/identifiability/$module.lean"
     done
     lean -DwarningAsError=true -R "$formal/virtual_body" -o "$build/VirtualBodyStep.olean" "$formal/virtual_body/Step.lean"
@@ -50,7 +50,7 @@ cd -- "$mathlib"
         lean -DwarningAsError=true -R "$formal/numerics" -o "$build/$module.olean" "$formal/numerics/$module.lean"
     done
     lean -DwarningAsError=true -R "$formal/identifiability" -o "$build/ContactMemory.olean" "$formal/identifiability/ContactMemory.lean"
-    for module in OUOrder OUEquivalence OUEvent OUBlock OUFinite OUStationary OUStream OUSchedule; do
+    for module in OUOrder OUEquivalence OUEvent OUBlock OUFinite OUStationary OUStream OUSchedule ContactContrastVariance; do
         lean -DwarningAsError=true -R "$formal/inference" -o "$build/$module.olean" "$formal/inference/$module.lean"
     done
 ' _ "$build" "$root/formal"
