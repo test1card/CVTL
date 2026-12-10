@@ -35,9 +35,12 @@ cd -- "$mathlib"
     for module in MaterialTableReal MaterialInverseReal MaterialBisectionReal; do
         lean -DwarningAsError=true -R "$formal" -o "$build/$module.olean" "$formal/$module.lean"
     done
-    for module in BenchAReal BenchAODE BenchAWindow; do
+    for module in BenchAReal BenchAODE BenchAWindow BenchABinary64 BenchAResidual; do
         lean -DwarningAsError=true -R "$formal/bench_a" -o "$build/$module.olean" "$formal/bench_a/$module.lean"
     done
+    "${PYTHON_BIN:-python3}" -B "$formal/bench_a/check_rounding.py" \
+        "$build/bench-a-rounding.json" --lean "$build/BenchARoundingEvidence.lean"
+    lean -DwarningAsError=true -R "$build" -o "$build/BenchARoundingEvidence.olean" "$build/BenchARoundingEvidence.lean"
     for module in RRRClip ColdSpline ColdPanels GlobalJacobian JacobianCells NoiseScale NoiseMoments \
         TargetGauges TargetBudget TargetDesign CoupledTargets NetRemovalMass NetRemovalNonlinear \
         CoupledContactGauge CoupledContactContrast ContactDuration ContactCalibration ContactTube \
