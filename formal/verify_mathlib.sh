@@ -42,7 +42,7 @@ cd -- "$mathlib"
         TargetGauges TargetBudget TargetDesign CoupledTargets NetRemovalMass NetRemovalNonlinear \
         CoupledContactGauge CoupledContactContrast ContactDuration ContactCalibration ContactTube \
         ContactSlope ContactSource ContactFieldIVP ContactPhysicalIVP ContactUnique ContactCPU \
-        ContactMeanDiameter ContactFixtureLaws ContactFinite ThermalWindow ContactWidth IntervalEuler \
+        ContactMeanDiameter ContactFixtureLaws ContactFinite ThermalWindow EndpointEnthalpy ContactWidth IntervalEuler \
         NetRemovalFeatures NetRemovalDesign ReferenceAnchors ReferenceWindow IntervalPower \
         ContactAperture ContactFiniteAperture WindowTiming WindowTimingSharp WindowTimingReference ReferencePrior \
         ContactRepeats SimultaneousTargets MenuDuration; do
@@ -53,6 +53,7 @@ cd -- "$mathlib"
         lean -DwarningAsError=true -R "$formal/numerics" -o "$build/$module.olean" "$formal/numerics/$module.lean"
     done
     lean -DwarningAsError=true -R "$formal/rust" -o "$build/CommandReal.olean" "$formal/rust/CommandReal.lean"
+    lean -DwarningAsError=true -R "$formal/holdout" -o "$build/ValidationBounds.olean" "$formal/holdout/ValidationBounds.lean"
     lean -DwarningAsError=true -R "$formal/identifiability" -o "$build/ContactMemory.olean" "$formal/identifiability/ContactMemory.lean"
     for module in OUOrder OUEquivalence OUEvent OUBlock OUFinite OUStationary OUStream OUSchedule ContactContrastVariance PosteriorOdds PosteriorTargets; do
         lean -DwarningAsError=true -R "$formal/inference" -o "$build/$module.olean" "$formal/inference/$module.lean"
