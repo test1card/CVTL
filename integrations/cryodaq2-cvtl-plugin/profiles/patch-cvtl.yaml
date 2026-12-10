@@ -16,7 +16,7 @@ plugins:
           - "--sense"
           - "remote"
           - "--interval-ms"
-          - "500"
+          - "230"
         enabled: true
         restart_backoff_ms: 1000
 

@@ -10,12 +10,37 @@ import type { ChannelRings } from '../../state/ring';
 
 export type CvtlMaterial = 'copper_ofhc' | 'ss304' | 'aluminum6061';
 export type CvtlBridgeKind = 'constant' | 'cryogenic_contact';
+export type CvtlFixtureProfile = 'legacy_44_22' | 'new_50_25';
+export type CvtlT1CoverageStatus = 'none' | 'confirmed' | 'partial' | 'unconfirmed';
+
+export function fixtureResistancesForProfile(profile: CvtlFixtureProfile): {
+  rAOhm: number;
+  rBOhm: number;
+} {
+  return profile === 'new_50_25' ? { rAOhm: 50, rBOhm: 25 } : { rAOhm: 44, rBOhm: 22 };
+}
+
+/**
+ * Maximum total A+B power (W) inside Keithley 2604B continuous DC envelope
+ * at equal cartridge current with k_v = k_i = 0.9 safety margin:
+ * - legacy 44/22 Ohm: 44.18 W -> UI cap 44 W
+ * - new 50/25 Ohm (2:1): 75 * (36/50)^2 = 38.88 W (vs 48 W raw at 40 V / 1 A)
+ */
+export function maxEnvelopePowerW(profile: CvtlFixtureProfile): number {
+  return profile === 'new_50_25' ? 38.88 : 44;
+}
 
 export interface CvtlStateMeta {
-  code: number;
+  code: number | null;
   label: string;
   tone: 'muted' | 'caution' | 'ok' | 'fault';
 }
+
+export const CVTL_UNKNOWN_STATE: CvtlStateMeta = {
+  code: null,
+  label: 'НЕИЗВЕСТНО · Unknown',
+  tone: 'fault',
+};
 
 export const CVTL_STATE_META: readonly CvtlStateMeta[] = [
   { code: 0, label: 'НЕ ВЗВЕДЁН', tone: 'muted' },
@@ -37,8 +62,10 @@ export const KDE420SA_REFERENCE: readonly { t2K: number; pW: number }[] = [
 ];
 
 export interface CvtlArmDraft {
+  fixtureProfile: CvtlFixtureProfile;
   bodyMaterial: CvtlMaterial;
   bodyMassKg: string;
+  bodyHeatW: string;
   minHeatCapacityJK: string;
   bridgeKind: CvtlBridgeKind;
   bridgeG: string;
@@ -47,12 +74,21 @@ export interface CvtlArmDraft {
   triggerSlopeKMin: string;
   enableColdConfirm: boolean;
   coldConfirmCsv: string;
+  coldQFinishW: string;
+  requireT1Confirmation: boolean;
   enableFixtureComp: boolean;
+  fixtureMassCuHotKg: string;
+  fixtureMassCuMidKg: string;
+  fixtureMassCuTailKg: string;
+  fixtureMassSsFastenersKg: string;
+  bottomCoverInstalled: boolean;
 }
 
 export const DEFAULT_CVTL_DRAFT: CvtlArmDraft = {
+  fixtureProfile: 'legacy_44_22',
   bodyMaterial: 'copper_ofhc',
   bodyMassKg: '1.5',
+  bodyHeatW: '0',
   minHeatCapacityJK: '0',
   bridgeKind: 'constant',
   bridgeG: '2.0',
@@ -61,7 +97,14 @@ export const DEFAULT_CVTL_DRAFT: CvtlArmDraft = {
   triggerSlopeKMin: '0.15',
   enableColdConfirm: false,
   coldConfirmCsv: '5.2, 1.5, 0',
+  coldQFinishW: '0.25',
+  requireT1Confirmation: true,
   enableFixtureComp: false,
+  fixtureMassCuHotKg: '0.117859',
+  fixtureMassCuMidKg: '0.704568',
+  fixtureMassCuTailKg: '0.152085',
+  fixtureMassSsFastenersKg: '0.020',
+  bottomCoverInstalled: false,
 };
 
 export const CVTL_T1_MISMATCH_WARN_K = 2.0;
@@ -81,7 +124,13 @@ export interface CvtlLiveSnapshot {
   tfCheckAsymMk: number | null;
   calDeltaMw: number | null;
   calT1MismatchK: number | null;
+  calT1WorstMismatchK: number | null;
+  calT1CoverageStatus: CvtlT1CoverageStatus;
   calT1MismatchWarning: boolean;
+  calShelvesOrdered: number | null;
+  calShelvesCompleted: number | null;
+  calShelvesSkipped: number | null;
+  orderedShelvesW: number[] | null;
   t2K: number | null;
   pMeasTotalW: number | null;
 }
@@ -110,22 +159,83 @@ function readNum(latest: Record<string, Measurement>, ...keys: string[]): number
 }
 
 export function stateMetaForCode(code: number | null): CvtlStateMeta {
-  if (code === null || !Number.isFinite(code)) return CVTL_STATE_META[0]!;
-  const idx = Math.max(0, Math.min(CVTL_STATE_META.length - 1, Math.round(code)));
+  if (code === null || !Number.isFinite(code)) return CVTL_UNKNOWN_STATE;
+  const idx = Math.round(code);
+  if (idx < 0 || idx >= CVTL_STATE_META.length) return CVTL_UNKNOWN_STATE;
   return CVTL_STATE_META[idx]!;
 }
 
-export function readCvtlSnapshot(latest: Record<string, Measurement>): CvtlLiveSnapshot {
+function readOrderedShelvesFromConfig(coreConfig: unknown): number[] | null {
+  if (!coreConfig || typeof coreConfig !== 'object') return null;
+  const cvtl = (coreConfig as Record<string, unknown>).cvtl;
+  if (!cvtl || typeof cvtl !== 'object') return null;
+  const run = (cvtl as Record<string, unknown>).run;
+  if (!run || typeof run !== 'object') return null;
+  const runObj = run as Record<string, unknown>;
+  if (runObj.command !== 'arm') return null;
+  const pts = runObj.cold_confirm_points_w;
+  if (!Array.isArray(pts)) return null;
+  return pts.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+}
+
+export function readCvtlSnapshot(
+  latest: Record<string, Measurement>,
+  coreConfig?: unknown,
+): CvtlLiveSnapshot {
   const stateCode = readNum(latest, 'cvtl_state', 'CVTL_1/cvtl_state');
   const pA = readNum(latest, 'smua_P', 'KEITHLEY_1/smua_P');
   const pB = readNum(latest, 'smub_P', 'KEITHLEY_1/smub_P');
-  const pMeasTotalW =
-    pA !== null && pB !== null ? pA + pB : pA !== null ? pA : pB !== null ? pB : null;
+  // Fail-closed: both branches must be present & good; never display one branch as A+B sum.
+  const pMeasTotalW = pA !== null && pB !== null ? pA + pB : null;
+  const calDeltaMw = readNum(latest, 'cvtl_cal_delta_mw', 'CVTL_1/cvtl_cal_delta_mw');
   const calT1MismatchK = readNum(
     latest,
     'cvtl_cal_t1_mismatch_k',
     'CVTL_1/cvtl_cal_t1_mismatch_k',
   );
+  // Fail-closed: never substitute latest mismatch when worst mismatch is missing.
+  const calT1WorstMismatchK = readNum(
+    latest,
+    'cvtl_cal_t1_worst_mismatch_k',
+    'CVTL_1/cvtl_cal_t1_worst_mismatch_k',
+  );
+  const calT1StatusCode = readNum(latest, 'cvtl_cal_t1_status', 'CVTL_1/cvtl_cal_t1_status');
+  const calT1CoverageStatus: CvtlT1CoverageStatus =
+    calT1StatusCode !== null
+      ? Math.round(calT1StatusCode) === 0
+        ? 'confirmed'
+        : Math.round(calT1StatusCode) === 1
+          ? 'partial'
+          : 'unconfirmed'
+      : calDeltaMw !== null && calT1MismatchK === null
+        ? 'unconfirmed'
+        : 'none';
+  const orderedShelvesW = readOrderedShelvesFromConfig(coreConfig);
+  const calShelvesOrderedRaw = readNum(
+    latest,
+    'cvtl_cal_shelves_ordered',
+    'CVTL_1/cvtl_cal_shelves_ordered',
+  );
+  const calShelvesOrdered =
+    calShelvesOrderedRaw !== null
+      ? Math.max(0, Math.round(calShelvesOrderedRaw))
+      : orderedShelvesW !== null
+        ? orderedShelvesW.length
+        : null;
+  const calShelvesCompletedRaw = readNum(
+    latest,
+    'cvtl_cal_shelves_completed',
+    'CVTL_1/cvtl_cal_shelves_completed',
+  );
+  const calShelvesCompleted =
+    calShelvesCompletedRaw !== null ? Math.max(0, Math.round(calShelvesCompletedRaw)) : null;
+  const calShelvesSkippedRaw = readNum(
+    latest,
+    'cvtl_cal_shelves_skipped',
+    'CVTL_1/cvtl_cal_shelves_skipped',
+  );
+  const calShelvesSkipped =
+    calShelvesSkippedRaw !== null ? Math.max(0, Math.round(calShelvesSkippedRaw)) : null;
 
   return {
     state: stateMetaForCode(stateCode),
@@ -140,9 +250,16 @@ export function readCvtlSnapshot(latest: Record<string, Measurement>): CvtlLiveS
     t2WinMean60sK: readNum(latest, 'cvtl_t2_win_mean_60s_k', 'CVTL_1/cvtl_t2_win_mean_60s_k'),
     t2SlopeKMin: readNum(latest, 'cvtl_t2_slope_k_min', 'CVTL_1/cvtl_t2_slope_k_min'),
     tfCheckAsymMk: readNum(latest, 'cvtl_tf_check_asym_mk', 'CVTL_1/cvtl_tf_check_asym_mk'),
-    calDeltaMw: readNum(latest, 'cvtl_cal_delta_mw', 'CVTL_1/cvtl_cal_delta_mw'),
+    calDeltaMw,
     calT1MismatchK,
-    calT1MismatchWarning: isT1MismatchWarning(calT1MismatchK),
+    calT1WorstMismatchK,
+    calT1CoverageStatus,
+    calT1MismatchWarning:
+      isT1MismatchWarning(calT1WorstMismatchK) || isT1MismatchWarning(calT1MismatchK),
+    calShelvesOrdered,
+    calShelvesCompleted,
+    calShelvesSkipped,
+    orderedShelvesW,
     t2K: readNum(latest, 'T2', 'LS218_1/T2', 'SIM_1/T2'),
     pMeasTotalW,
   };
@@ -180,7 +297,17 @@ export function buildDynamicCurveFromRings(rings: ChannelRings): DynamicCurvePoi
       points.push({ t2K: tv, qcW: qv });
     }
   }
-  return points.slice(-240);
+  const MAX_CURVE_POINTS = 240;
+  if (points.length <= MAX_CURVE_POINTS) {
+    return points;
+  }
+  const strided: DynamicCurvePoint[] = [];
+  const lastIdx = points.length - 1;
+  for (let k = 0; k < MAX_CURVE_POINTS; k += 1) {
+    const idx = Math.round((k * lastIdx) / (MAX_CURVE_POINTS - 1));
+    strided.push(points[idx]!);
+  }
+  return strided;
 }
 
 /** Parse descending cold-end confirmation points CSV (empty if disabled). */
@@ -200,15 +327,43 @@ export function validateAndBuildArmConfig(
   draft: CvtlArmDraft,
   grantId: string,
 ): { ok: true; payload: Record<string, unknown>; pMaxW: number } | { ok: false; error: string } {
-  const mass = Number(draft.bodyMassKg);
-  const rawMinC = draft.minHeatCapacityJK.trim().replace(',', '.');
-  const minHeatCapacityJK = rawMinC === '' ? 0 : Number(rawMinC);
-  const gVal = Number(draft.bridgeG);
-  const pMax = Number(draft.pMaxW);
-  const drop = Number(draft.triggerDropK);
-  const slope = Number(draft.triggerSlopeKMin);
+  const profile = draft.fixtureProfile;
+  if (profile !== 'legacy_44_22' && profile !== 'new_50_25') {
+    return {
+      ok: false,
+      error: 'неподдерживаемый профиль оснастки (ожидается legacy_44_22 или new_50_25)',
+    };
+  }
+  const { rAOhm, rBOhm } = fixtureResistancesForProfile(profile);
+  const maxEnvW = maxEnvelopePowerW(profile);
+
+  const parseNum = (raw: string | undefined, fallback?: number): number => {
+    const cleaned = (raw ?? '').trim().replace(',', '.');
+    if (cleaned === '' && fallback !== undefined) return fallback;
+    return Number(cleaned);
+  };
+
+  const mass = parseNum(draft.bodyMassKg);
+  const bodyHeatW = parseNum(draft.bodyHeatW, 0);
+  const minHeatCapacityJK = parseNum(draft.minHeatCapacityJK, 0);
+  const gVal = parseNum(draft.bridgeG);
+  const pMax = parseNum(draft.pMaxW);
+  const drop = parseNum(draft.triggerDropK);
+  const slope = parseNum(draft.triggerSlopeKMin);
+  const coldQFinishW = parseNum(draft.coldQFinishW, 0.25);
+  const cuHotKg = parseNum(draft.fixtureMassCuHotKg, 0.117859);
+  const cuMidKg = parseNum(draft.fixtureMassCuMidKg, 0.704568);
+  const cuTailKg = parseNum(draft.fixtureMassCuTailKg, 0.152085);
+  const ssFastenersKg = parseNum(draft.fixtureMassSsFastenersKg, 0.02);
+
   if (!Number.isFinite(mass) || mass <= 0 || mass > 500) {
     return { ok: false, error: 'масса виртуального тела должна быть в (0; 500] кг' };
+  }
+  if (!Number.isFinite(bodyHeatW) || bodyHeatW < 0 || bodyHeatW > maxEnvW) {
+    return {
+      ok: false,
+      error: `собственное тепло вирт. тела P_body должно быть в [0; ${maxEnvW}] Вт (${rAOhm}/${rBOhm} Ом)`,
+    };
   }
   if (!Number.isFinite(minHeatCapacityJK) || minHeatCapacityJK < 0 || minHeatCapacityJK > 50_000) {
     return {
@@ -219,14 +374,40 @@ export function validateAndBuildArmConfig(
   if (!Number.isFinite(gVal) || gVal <= 0 || gVal > 500) {
     return { ok: false, error: 'проводимость моста G должна быть в (0; 500] Вт/К' };
   }
-  if (!Number.isFinite(pMax) || pMax <= 0 || pMax > 44) {
-    return { ok: false, error: 'P_max должен быть в (0; 44] Вт (предел Keithley 2604B)' };
+  if (!Number.isFinite(pMax) || pMax <= 0 || pMax > maxEnvW) {
+    return {
+      ok: false,
+      error: `P_max должен быть в (0; ${maxEnvW}] Вт (огибающая Keithley 2604B для ${rAOhm}/${rBOhm} Ом с запасом 0.9)`,
+    };
   }
   if (!Number.isFinite(drop) || drop < 0.1 || drop > 50) {
     return { ok: false, error: 'порог старта ΔT должен быть в [0.1; 50] К' };
   }
   if (!Number.isFinite(slope) || slope <= 0 || slope > 20) {
     return { ok: false, error: 'порог скорости dT/dt должен быть в (0; 20] К/мин' };
+  }
+  if (!Number.isFinite(coldQFinishW) || coldQFinishW < 0 || coldQFinishW > maxEnvW) {
+    return {
+      ok: false,
+      error: `порог входа cold_q_finish_w должен быть в [0; ${maxEnvW}] Вт`,
+    };
+  }
+  const masses = [cuHotKg, cuMidKg, cuTailKg, ssFastenersKg];
+  if (
+    masses.some((m) => !Number.isFinite(m) || m < 0) ||
+    cuMidKg <= 0 ||
+    masses.reduce((a, b) => a + b, 0) > 500
+  ) {
+    return {
+      ok: false,
+      error: 'массы насадки C1 (Cu/SS304) должны быть конечными ≥ 0 кг, причём Cu (середина) > 0',
+    };
+  }
+  if (draft.bottomCoverInstalled && Math.abs(cuTailKg - 0.152085) < 1e-6) {
+    return {
+      ok: false,
+      error: 'при установленной нижней крышке (~61.4 г) добавьте её взвешенную массу в Cu (хвост, кг)',
+    };
   }
 
   const bridge =
@@ -249,14 +430,26 @@ export function validateAndBuildArmConfig(
       arm_nonce: armNonce,
       grant_id: grantId,
       target_source: 'keithley-1',
+      fixture_profile: profile,
+      r_branch_a_ohm: rAOhm,
+      r_branch_b_ohm: rBOhm,
       body_material: draft.bodyMaterial,
       body_mass_kg: mass,
+      body_heat_w: bodyHeatW,
       min_heat_capacity_j_per_k: minHeatCapacityJK,
       bridge,
+      fixture_masses: {
+        cu_hot_kg: cuHotKg,
+        cu_mid_kg: cuMidKg,
+        cu_tail_kg: cuTailKg,
+        ss304_fasteners_kg: ssFastenersKg,
+      },
       p_max_w: pMax,
       t_engage_k: 35.0,
       trigger_drop_k: drop,
       trigger_slope_k_per_min: slope,
+      cold_q_finish_w: coldQFinishW,
+      require_t1_confirmation: Boolean(draft.requireT1Confirmation),
       enable_fixture_compensation: draft.enableFixtureComp,
       cold_confirm_points_w: coldPoints,
     },

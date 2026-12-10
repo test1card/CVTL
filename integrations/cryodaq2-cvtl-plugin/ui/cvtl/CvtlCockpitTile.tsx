@@ -9,17 +9,20 @@
 import { For, Show, createMemo, createSignal } from 'solid-js';
 import { outcomeIsFailure, outcomeText, send } from '../../api/control';
 import { formatNumeric, MISSING, unitLabel } from '../../format/numeric';
-import { latest, refreshSnapshot, rings } from '../../state/store';
+import { config, latest, refreshSnapshot, rings } from '../../state/store';
 import { replay } from '../../state/ui';
 import type { TileProps } from '../types';
 import {
   DEFAULT_CVTL_DRAFT,
   KDE420SA_REFERENCE,
   buildDynamicCurveFromRings,
+  maxEnvelopePowerW,
+  parseColdConfirmPoints,
   readCvtlSnapshot,
   validateAndBuildArmConfig,
   type CvtlArmDraft,
   type CvtlBridgeKind,
+  type CvtlFixtureProfile,
   type CvtlMaterial,
 } from './model';
 import './cvtl.css';
@@ -56,7 +59,7 @@ export function CvtlCockpitTile(_props: TileProps) {
   const [statusMsg, setStatusMsg] = createSignal('');
   const [statusFault, setStatusFault] = createSignal(false);
 
-  const snap = createMemo(() => readCvtlSnapshot(latest()));
+  const snap = createMemo(() => readCvtlSnapshot(latest(), config()));
   const dynCurve = createMemo(() => {
     latest(); // subscribe to live measurement ticks
     return buildDynamicCurveFromRings(rings);
@@ -81,7 +84,20 @@ export function CvtlCockpitTile(_props: TileProps) {
     return a !== null && Math.abs(a) > limitMk;
   });
 
-  const isArmedOrActive = createMemo(() => snap().state.code >= 1 && snap().state.code <= 3);
+  const isArmedOrActive = createMemo(() => {
+    const code = snap().state.code;
+    return code !== null && code >= 1 && code <= 3;
+  });
+  const maxEnvW = createMemo(() => maxEnvelopePowerW(draft().fixtureProfile));
+  const shelfThresholdWarn = createMemo(() => {
+    const d = draft();
+    if (!d.enableColdConfirm) return false;
+    const pMax = Number(d.pMaxW.replace(',', '.'));
+    const qFin = Number((d.coldQFinishW || '0.25').replace(',', '.'));
+    if (!Number.isFinite(pMax) || !Number.isFinite(qFin)) return false;
+    const pts = parseColdConfirmPoints(true, d.coldConfirmCsv, pMax);
+    return pts.length > 0 && pts[0]! > qFin + 1e-6;
+  });
 
   function updateField<K extends keyof CvtlArmDraft>(key: K, value: CvtlArmDraft[K]): void {
     setDraft((prev) => ({ ...prev, [key]: value }));
@@ -144,9 +160,25 @@ export function CvtlCockpitTile(_props: TileProps) {
         'cvtl',
         'оператор: взведение КВТН (ожидание пуска криокулера)',
       );
-      setStatusMsg(outcomeText(cfgRes));
-      setStatusFault(outcomeIsFailure(cfgRes));
+      if (outcomeIsFailure(cfgRes)) {
+        setStatusMsg(`configure: ${outcomeText(cfgRes)}`);
+        setStatusFault(true);
+        await refreshSnapshot();
+        return;
+      }
       await refreshSnapshot();
+      const postSnap = readCvtlSnapshot(latest(), config());
+      if (postSnap.state.code === 1) {
+        setStatusMsg(
+          `конфиг записан (${outcomeText(cfgRes)}) · плагин подтвердил ВЗВЕДЁН (P_max ≤ ${built.pMaxW} Вт)`,
+        );
+        setStatusFault(false);
+      } else {
+        setStatusMsg(
+          `конфиг записан (${outcomeText(cfgRes)}), но Arm ещё не подтверждён плагином (cvtl_state: ${postSnap.state.label})`,
+        );
+        setStatusFault(false);
+      }
     } finally {
       setBusy(false);
     }
@@ -239,6 +271,43 @@ export function CvtlCockpitTile(_props: TileProps) {
               <Show when={snap().calT1MismatchK !== null}>
                 <span data-testid="cvtl-t1-mismatch-value">
                   ΔT1 (дин − полка): {fmt(snap().calT1MismatchK, 'K')}
+                </span>
+              </Show>
+              <Show
+                when={
+                  snap().calT1WorstMismatchK !== null ||
+                  snap().calT1MismatchK !== null ||
+                  snap().calDeltaMw !== null
+                }
+              >
+                <span data-testid="cvtl-t1-worst-mismatch-value">
+                  ΔT1 (худш.):{' '}
+                  {snap().calT1WorstMismatchK !== null
+                    ? fmt(snap().calT1WorstMismatchK, 'K')
+                    : 'Unknown'}
+                </span>
+              </Show>
+              <Show when={snap().calT1CoverageStatus === 'confirmed'}>
+                <span class="cvtl-pill tone-ok" data-testid="cvtl-t1-coverage-status" role="status">
+                  T1 подтверждён (2 ступени)
+                </span>
+              </Show>
+              <Show when={snap().calT1CoverageStatus === 'partial'}>
+                <span
+                  class="cvtl-pill tone-caution"
+                  data-testid="cvtl-t1-coverage-status"
+                  role="status"
+                >
+                  T1 полка подтверждена · нет дин. покрытия T1
+                </span>
+              </Show>
+              <Show when={snap().calT1CoverageStatus === 'unconfirmed'}>
+                <span
+                  class="cvtl-pill tone-caution"
+                  data-testid="cvtl-t1-coverage-status"
+                  role="status"
+                >
+                  ⚠ T1 не подтверждён (одноступенчатая полка)
                 </span>
               </Show>
               <Show when={snap().calT1MismatchWarning}>
@@ -363,9 +432,57 @@ export function CvtlCockpitTile(_props: TileProps) {
           </div>
         </div>
 
+        <div class="cvtl-shelves" data-testid="cvtl-shelves-summary">
+          <span class="cvtl-pill tone-muted" data-testid="cvtl-shelves-ordered">
+            Заказано полок:{' '}
+            {snap().calShelvesOrdered !== null ? String(snap().calShelvesOrdered) : 'Unknown'}
+            <Show when={snap().orderedShelvesW !== null}>
+              {' '}
+              ({snap().orderedShelvesW!.length > 0 ? `${snap().orderedShelvesW!.join(', ')} Вт` : 'нет'})
+            </Show>
+          </span>
+          <span
+            class={`cvtl-pill ${
+              snap().calShelvesCompleted !== null &&
+              snap().calShelvesOrdered !== null &&
+              snap().calShelvesCompleted! >= snap().calShelvesOrdered!
+                ? 'tone-ok'
+                : 'tone-muted'
+            }`}
+            data-testid="cvtl-shelves-completed"
+          >
+            Пройдено:{' '}
+            {snap().calShelvesCompleted !== null ? String(snap().calShelvesCompleted) : 'Unknown'}
+          </span>
+          <span
+            class={`cvtl-pill ${
+              snap().calShelvesSkipped !== null && snap().calShelvesSkipped! > 0
+                ? 'tone-caution'
+                : 'tone-muted'
+            }`}
+            data-testid="cvtl-shelves-skipped"
+          >
+            Пропущено:{' '}
+            {snap().calShelvesSkipped !== null ? String(snap().calShelvesSkipped) : 'Unknown'}
+          </span>
+        </div>
+
         <details class="cvtl-config" open>
           <summary>Параметры виртуального тела и холодной калибровки отклика</summary>
           <div class="cvtl-form">
+            <label class="cvtl-field">
+              Профиль нагревателей A/B (2:1)
+              <select
+                data-testid="cvtl-fixture-profile-select"
+                value={draft().fixtureProfile}
+                onChange={(e) =>
+                  updateField('fixtureProfile', e.currentTarget.value as CvtlFixtureProfile)
+                }
+              >
+                <option value="legacy_44_22">44 / 22 Ом (устар., ≤44 Вт)</option>
+                <option value="new_50_25">50 / 25 Ом (новый 2:1, ≤38.88 Вт с 0.9)</option>
+              </select>
+            </label>
             <label class="cvtl-field">
               Материал вирт. тела
               <select
@@ -383,6 +500,17 @@ export function CvtlCockpitTile(_props: TileProps) {
                 type="text"
                 value={draft().bodyMassKg}
                 onInput={(e) => updateField('bodyMassKg', e.currentTarget.value)}
+              />
+            </label>
+            <label class="cvtl-field">
+              Мощность вирт. тела P_body, Вт
+              <input
+                type="text"
+                data-testid="cvtl-body-heat-input"
+                value={draft().bodyHeatW}
+                placeholder="0"
+                title={`Постоянное внутреннее тепловыделение виртуального тела (0..${maxEnvW()} Вт)`}
+                onInput={(e) => updateField('bodyHeatW', e.currentTarget.value)}
               />
             </label>
             <label class="cvtl-field">
@@ -404,9 +532,10 @@ export function CvtlCockpitTile(_props: TileProps) {
               </select>
             </label>
             <label class="cvtl-field">
-              Предел P_max (2604B), Вт
+              Предел P_max (2604B, ≤{maxEnvW()} Вт)
               <input
                 type="text"
+                data-testid="cvtl-pmax-input"
                 value={draft().pMaxW}
                 onInput={(e) => updateField('pMaxW', e.currentTarget.value)}
               />
@@ -430,6 +559,46 @@ export function CvtlCockpitTile(_props: TileProps) {
                 onInput={(e) => updateField('minHeatCapacityJK', e.currentTarget.value)}
               />
             </label>
+            <label class="cvtl-field">
+              Паспорт C1 Cu верх (Tf_hot), кг
+              <input
+                type="text"
+                value={draft().fixtureMassCuHotKg}
+                onInput={(e) => updateField('fixtureMassCuHotKg', e.currentTarget.value)}
+              />
+            </label>
+            <label class="cvtl-field">
+              Паспорт C1 Cu центр (Tf_mid), кг
+              <input
+                type="text"
+                value={draft().fixtureMassCuMidKg}
+                onInput={(e) => updateField('fixtureMassCuMidKg', e.currentTarget.value)}
+              />
+            </label>
+            <label class="cvtl-field">
+              Паспорт C1 Cu хвост (Tf_tail), кг
+              <input
+                type="text"
+                value={draft().fixtureMassCuTailKg}
+                onInput={(e) => updateField('fixtureMassCuTailKg', e.currentTarget.value)}
+              />
+            </label>
+            <label class="cvtl-field">
+              Паспорт C1 крепёж SS304, кг
+              <input
+                type="text"
+                value={draft().fixtureMassSsFastenersKg}
+                onInput={(e) => updateField('fixtureMassSsFastenersKg', e.currentTarget.value)}
+              />
+            </label>
+            <label class="cvtl-check">
+              <input
+                type="checkbox"
+                checked={draft().bottomCoverInstalled}
+                onChange={(e) => updateField('bottomCoverInstalled', e.currentTarget.checked)}
+              />
+              Установлена нижняя крышка / накладка 61.4 г (по умолчанию НЕ включена в 974.51 г Cu — добавьте в Cu хвост!)
+            </label>
             <label class="cvtl-check">
               <input
                 type="checkbox"
@@ -439,7 +608,7 @@ export function CvtlCockpitTile(_props: TileProps) {
               Опциональная холодная калибровка отклика в конце (убывающие полки без реверса, Вт):
             </label>
             <Show when={draft().enableColdConfirm}>
-              <label class="cvtl-field" style={{ 'grid-column': 'span 3' }}>
+              <label class="cvtl-field" style={{ 'grid-column': 'span 2' }}>
                 Точки подтверждения (Вт, по убыванию, без реверса вверх)
                 <input
                   type="text"
@@ -447,6 +616,28 @@ export function CvtlCockpitTile(_props: TileProps) {
                   onInput={(e) => updateField('coldConfirmCsv', e.currentTarget.value)}
                 />
               </label>
+              <label class="cvtl-field">
+                Порог входа cold_q_finish_w, Вт
+                <input
+                  type="text"
+                  data-testid="cvtl-cold-q-finish-input"
+                  value={draft().coldQFinishW}
+                  onInput={(e) => updateField('coldQFinishW', e.currentTarget.value)}
+                />
+              </label>
+              <label class="cvtl-check">
+                <input
+                  type="checkbox"
+                  checked={draft().requireT1Confirmation}
+                  onChange={(e) => updateField('requireT1Confirmation', e.currentTarget.checked)}
+                />
+                Требовать непрерывное подтверждение стабильности T1 на полках (|dT1/dt| ≤ 0.02 К/мин)
+              </label>
+              <Show when={shelfThresholdWarn()}>
+                <span class="cvtl-outcome is-fault" style={{ 'grid-column': 'span 3' }}>
+                  ⚠ Верхняя полка выше cold_q_finish_w: без поднятия cold_q_finish_w и P_body полки будут пропущены запретом реверса!
+                </span>
+              </Show>
             </Show>
           </div>
         </details>
