@@ -775,6 +775,540 @@ def _is_zero_power_cooldown_sweep(t2_trace: _Trace | None, sa: float, sb: float,
     return span > max(5.0, 10.0 * t2_span_cap) and slope > max(0.5, 10.0 * slope_limit_k_min)
 
 
+def _pearson_corr(x: np.ndarray, y: np.ndarray) -> float | None:
+    """Return finite Pearson correlation in [-1, 1], or None when variance is zero or < 2 points."""
+    if x.size < 2 or y.size < 2:
+        return None
+    xc = x - float(np.mean(x))
+    yc = y - float(np.mean(y))
+    nx = float(np.linalg.norm(xc))
+    ny = float(np.linalg.norm(yc))
+    if nx <= 1e-15 or ny <= 1e-15:
+        return None
+    val = float((xc @ yc) / (nx * ny))
+    return max(-1.0, min(1.0, val))
+
+
+def _t2_regime_tags(
+    t2_k: float | np.ndarray | None,
+    *,
+    excess_cooling_t2_max_k: float = 5.0,
+    hocu2_t2_min_k: float = 6.0,
+    hocu2_t2_max_k: float = 8.5,
+) -> list[str] | None:
+    """Return exploratory, non-gating regime tags for T2 values in low-T GM bands, or None if not estimated.
+
+    Strictly exploratory informational markers — never used as acceptance/rejection gates:
+    - ``excess_cooling_lt_5K``: ``T2 < 5.0 K`` (inspired by Wei et al. 2025, where 4.8 K is
+      the local regenerator heat-extraction temperature rather than a universal T2 sensor gate).
+    - ``hocu2_inversion_6_to_8p5K``: ``6.0 <= T2 <= 8.5 K`` (inspired by Snodgrass et al. 2022
+      on pulse-tube regenerators, where asymmetry onset near ~8 K depends on material, warm-end
+      temperature, and mass flow).
+    """
+    if t2_k is None:
+        return None
+    arr = np.asarray(t2_k, dtype=float)
+    finite = arr[np.isfinite(arr)]
+    if finite.size == 0:
+        return None
+    tags: list[str] = []
+    if bool(np.any(finite < excess_cooling_t2_max_k)):
+        tags.append("excess_cooling_lt_5K")
+    if bool(np.any((finite >= hocu2_t2_min_k) & (finite <= hocu2_t2_max_k))):
+        tags.append("hocu2_inversion_6_to_8p5K")
+    return tags
+
+
+_PLAMBECK_SCOPE_NOTE = (
+    "Exploratory non-gating diagnostic inspired by Plambeck, Thatte & Sykes (1992), BIMA Memo 28 "
+    "Fig. 10 (3rd/2nd stages at 15 s cadence); +/-0.05 K on T1/T2 is unverified as a causal fault gate."
+)
+
+
+def _not_estimated_anticorrelation(
+    *,
+    reason: str,
+    t2_k: np.ndarray | None = None,
+    t2_mean_k: float | None = None,
+    n_samples: int = 0,
+    excess_cooling_t2_max_k: float = 5.0,
+    hocu2_t2_min_k: float = 6.0,
+    hocu2_t2_max_k: float = 8.5,
+) -> dict:
+    """Build a canonical non-estimated stage-anticorrelation diagnostic record."""
+    if t2_mean_k is None and t2_k is not None:
+        finite = np.asarray(t2_k, dtype=float)
+        finite = finite[np.isfinite(finite)]
+        t2_mean_k = float(np.mean(finite)) if finite.size else None
+    return {
+        "schema_version": 2,
+        "n_samples": int(n_samples),
+        "status": "not_estimated",
+        "not_estimated_reason": reason,
+        "outcome": "not_estimated",
+        "diagnostic_role": "non_admission_diagnostic_tag_only",
+        "gating": False,
+        "detector_basis": "sustained_physical_time_anticorrelation",
+        "plambeck_scope": _PLAMBECK_SCOPE_NOTE,
+        "window_s": None,
+        "slow_block_samples": None,
+        "corr_t1_t2": None,
+        "corr_dt1_dt2": None,
+        "corr_t1_t2_slow": None,
+        "corr_dt1_dt2_slow": None,
+        "anticorrelation_detected": None,
+        "anticorrelation_event_count": None,
+        "anticorrelation_events": None,
+        "anticorrelation_tag": "not_estimated",
+        "t2_mean_K": t2_mean_k,
+        "regime_tags_exploratory": True,
+        "regime_tags_gating": False,
+        "regime_tags_scope": "non_admission_diagnostic_tag_only",
+        "regime_tags": _t2_regime_tags(
+            t2_k,
+            excess_cooling_t2_max_k=excess_cooling_t2_max_k,
+            hocu2_t2_min_k=hocu2_t2_min_k,
+            hocu2_t2_max_k=hocu2_t2_max_k,
+        ),
+        "mean_regime_tags": _t2_regime_tags(
+            t2_mean_k,
+            excess_cooling_t2_max_k=excess_cooling_t2_max_k,
+            hocu2_t2_min_k=hocu2_t2_min_k,
+            hocu2_t2_max_k=hocu2_t2_max_k,
+        ),
+    }
+
+
+def _coalesce_duplicate_times(
+    times_s: np.ndarray, t1_k: np.ndarray, t2_k: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Sort by time and average any exact duplicate timestamps so step dt > 0 strictly."""
+    if times_s.size < 2:
+        return times_s, t1_k, t2_k
+    if np.any(np.diff(times_s) < 0.0):
+        order = np.argsort(times_s, kind="mergesort")
+        times_s = times_s[order]
+        t1_k = t1_k[order]
+        t2_k = t2_k[order]
+    if not np.any(np.diff(times_s) <= 0.0):
+        return times_s, t1_k, t2_k
+    uniq_t, inv = np.unique(times_s, return_inverse=True)
+    counts = np.bincount(inv).astype(float)
+    t1_avg = np.bincount(inv, weights=t1_k) / counts
+    t2_avg = np.bincount(inv, weights=t2_k) / counts
+    return uniq_t, t1_avg, t2_avg
+
+
+def _coalesce_single_series(times_s: np.ndarray, vals: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Sort a single channel trace by timestamp and average exact duplicates."""
+    if times_s.size < 2:
+        return times_s, vals
+    if np.any(np.diff(times_s) < 0.0):
+        order = np.argsort(times_s, kind="mergesort")
+        times_s = times_s[order]
+        vals = vals[order]
+    if not np.any(np.diff(times_s) <= 0.0):
+        return times_s, vals
+    uniq_t, inv = np.unique(times_s, return_inverse=True)
+    counts = np.bincount(inv).astype(float)
+    return uniq_t, np.bincount(inv, weights=vals) / counts
+
+
+def _pair_synchronous_t1_t2(
+    t1_times: np.ndarray,
+    t1_vals: np.ndarray,
+    t2_times: np.ndarray,
+    t2_vals: np.ndarray,
+    *,
+    sync_tol_s: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Pair synchronous T1 and T2 samples within strict cadence and timestamp skew bounds."""
+    if t1_times.size < 4 or t2_times.size < 4:
+        return None
+    dt1 = np.diff(t1_times)
+    dt2 = np.diff(t2_times)
+    dt1_med = float(np.median(dt1))
+    dt2_med = float(np.median(dt2))
+    if dt1_med <= 0.0 or dt2_med <= 0.0:
+        return None
+    if max(dt1_med, dt2_med) / min(dt1_med, dt2_med) > 1.25:
+        return None
+    eff_tol = min(float(sync_tol_s), 0.15 * min(dt1_med, dt2_med))
+    a_ov = max(float(t1_times[0]), float(t2_times[0])) - eff_tol
+    b_ov = min(float(t1_times[-1]), float(t2_times[-1])) + eff_tol
+    m1 = (t1_times >= a_ov) & (t1_times <= b_ov)
+    m2 = (t2_times >= a_ov) & (t2_times <= b_ov)
+    t1_ov, y1_ov = t1_times[m1], t1_vals[m1]
+    t2_ov, y2_ov = t2_times[m2], t2_vals[m2]
+    if t1_ov.size < 4 or t2_ov.size < 4 or t1_ov.size != t2_ov.size:
+        return None
+    if not np.all(np.abs(t1_ov - t2_ov) <= eff_tol + 1e-12):
+        return None
+    return 0.5 * (t1_ov + t2_ov), y1_ov, y2_ov
+
+
+def _trap_mean(t: np.ndarray, y: np.ndarray, a: float, b: float) -> float:
+    """Exact time-weighted mean of piecewise-linear interpolant of (t, y) on [a, b]."""
+    if b <= a + 1e-12:
+        return float(np.interp(a, t, y))
+    inner = t[(t > a + 1e-12) & (t < b - 1e-12)]
+    ks = np.concatenate(([a], inner, [b]))
+    ys = np.interp(ks, t, y)
+    return float(np.sum(0.5 * (ys[:-1] + ys[1:]) * np.diff(ks)) / (b - a))
+
+
+def _time_weighted_median(t: np.ndarray, y: np.ndarray, a: float, b: float) -> float:
+    """Time-weighted median of piecewise-linear segment midpoints on [a, b]."""
+    if b <= a + 1e-12:
+        return float(np.interp(a, t, y))
+    inner = t[(t > a + 1e-12) & (t < b - 1e-12)]
+    ks = np.concatenate(([a], inner, [b]))
+    ys = np.interp(ks, t, y)
+    mids = 0.5 * (ys[:-1] + ys[1:])
+    ws = np.diff(ks)
+    total_w = float(np.sum(ws))
+    if total_w <= 0.0:
+        return float(np.median(ys))
+    order = np.argsort(mids, kind="mergesort")
+    mids_s = mids[order]
+    cw = np.cumsum(ws[order]) / total_w
+    idx = min(int(np.searchsorted(cw, 0.5, side="left")), len(mids_s) - 1)
+    return float(mids_s[idx])
+
+
+def _physical_window_width_s(times_s: np.ndarray) -> float:
+    """Choose physical pre/post persistence window width [s] covering multiple ripple cycles."""
+    dur = float(times_s[-1] - times_s[0])
+    if dur >= 16.0:
+        return min(60.0, 0.25 * dur)
+    return max(2.0, 0.20 * dur)
+
+
+def _contiguous_runs(n: int, step_ok: np.ndarray) -> list[tuple[int, int]]:
+    """Return inclusive [lo, hi] index ranges where every interior step satisfies step_ok."""
+    if n <= 0:
+        return []
+    if n == 1:
+        return [(0, 0)]
+    runs: list[tuple[int, int]] = []
+    start = 0
+    for idx, ok in enumerate(step_ok):
+        if not bool(ok):
+            runs.append((start, idx))
+            start = idx + 1
+    runs.append((start, n - 1))
+    return runs
+
+
+def diagnose_stage_anticorrelation(
+    t1_k: np.ndarray | list[float],
+    t2_k: np.ndarray | list[float],
+    times_s: np.ndarray | list[float] | None = None,
+    *,
+    t1_times_s: np.ndarray | list[float] | None = None,
+    t2_times_s: np.ndarray | list[float] | None = None,
+    sync_tol_s: float = 0.15,
+    dt2_threshold_k: float = 0.05,
+    dt1_threshold_k: float = -0.05,
+    excess_cooling_t2_max_k: float = 5.0,
+    hocu2_t2_min_k: float = 6.0,
+    hocu2_t2_max_k: float = 8.5,
+    max_gap_s: float | None = None,
+) -> dict:
+    """Diagnose sustained Stage-1/Stage-2 anticorrelation and exploratory low-T GM regime tags.
+
+    Motivated by Plambeck, Thatte & Sykes (1992), BIMA Memo 28, Fig. 10 (3rd/2nd stages, 15 s
+    cadence: "Often the 2nd stage temperature decreases at the moment the 3rd stage temperature
+    increases"), and Plambeck (1994) distinguishing ~0.3 K GM cyclic ripple from sustained drifts.
+    This diagnostic is strictly exploratory and non-gating; +/-0.05 K on T1/T2 is NOT verified
+    as a causal fault or seal-leak attribution.
+
+    Requires synchronous T1/T2 timestamps (when separate timestamps are supplied) and continuous
+    gap-free physical-seconds coverage across the entire pre/event/post evaluation window. Uses
+    time-weighted trapezoidal means, time-weighted medians, and sub-window persistence checks
+    to reject 1 Hz GM ripple with arbitrary initial phase and sampling jitter.
+    Uses ``None`` (never ``NaN``) for undefined/not-estimated values so JSON/CSV stay strict.
+    """
+    if max_gap_s is not None:
+        max_gap_val = float(max_gap_s)
+        if not math.isfinite(max_gap_val) or max_gap_val <= 0.0:
+            raise ValueError("max_gap_s must be finite and strictly positive")
+    else:
+        max_gap_val = None
+    if not math.isfinite(float(sync_tol_s)) or float(sync_tol_s) <= 0.0:
+        raise ValueError("sync_tol_s must be finite and strictly positive")
+
+    t1_arr = np.asarray(t1_k, dtype=float)
+    t2_arr = np.asarray(t2_k, dtype=float)
+    if t1_arr.ndim != 1 or t2_arr.ndim != 1:
+        raise ValueError("t1_k and t2_k must be 1D arrays")
+
+    has_sep_times = t1_times_s is not None or t2_times_s is not None
+    raw_valid_mask: np.ndarray | None = None
+    if has_sep_times:
+        t1_t_in = np.asarray(times_s if t1_times_s is None else t1_times_s, dtype=float) if (t1_times_s is not None or times_s is not None) else None
+        t2_t_in = np.asarray(times_s if t2_times_s is None else t2_times_s, dtype=float) if (t2_times_s is not None or times_s is not None) else None
+        if t1_t_in is None or t2_t_in is None:
+            raise ValueError("both t1_times_s and t2_times_s (or times_s) are required when using separate timestamps")
+        if t1_t_in.ndim != 1 or t1_t_in.shape != t1_arr.shape:
+            raise ValueError("t1_times_s must be a 1D array matching t1_k shape")
+        if t2_t_in.ndim != 1 or t2_t_in.shape != t2_arr.shape:
+            raise ValueError("t2_times_s must be a 1D array matching t2_k shape")
+        m1 = np.isfinite(t1_arr) & np.isfinite(t1_t_in)
+        m2 = np.isfinite(t2_arr) & np.isfinite(t2_t_in)
+        t1_c, y1_c = _coalesce_single_series(t1_t_in[m1], t1_arr[m1])
+        t2_c, y2_c = _coalesce_single_series(t2_t_in[m2], t2_arr[m2])
+        paired = _pair_synchronous_t1_t2(t1_c, y1_c, t2_c, y2_c, sync_tol_s=float(sync_tol_s))
+        if paired is None:
+            return _not_estimated_anticorrelation(
+                reason="asynchronous_t1_t2_cadence",
+                t2_k=y2_c,
+                n_samples=min(int(t1_c.size), int(t2_c.size)),
+                excess_cooling_t2_max_k=excess_cooling_t2_max_k,
+                hocu2_t2_min_k=hocu2_t2_min_k,
+                hocu2_t2_max_k=hocu2_t2_max_k,
+            )
+        times_valid, t1_v, t2_v = paired
+    else:
+        if t1_arr.shape != t2_arr.shape:
+            raise ValueError("t1_k and t2_k must be 1D arrays with identical shape")
+        valid = np.isfinite(t1_arr) & np.isfinite(t2_arr)
+        times_valid = None
+        if times_s is not None:
+            times_arr = np.asarray(times_s, dtype=float)
+            if times_arr.ndim != 1 or times_arr.shape != t1_arr.shape:
+                raise ValueError("times_s must be a 1D array matching t1_k/t2_k shape")
+            valid &= np.isfinite(times_arr)
+            times_valid = times_arr[valid]
+        else:
+            raw_valid_mask = valid
+        t1_v = t1_arr[valid]
+        t2_v = t2_arr[valid]
+        if times_valid is not None:
+            times_valid, t1_v, t2_v = _coalesce_duplicate_times(times_valid, t1_v, t2_v)
+
+    n = int(t1_v.size)
+    if n < 4:
+        return _not_estimated_anticorrelation(
+            reason="insufficient_samples",
+            t2_k=t2_v,
+            n_samples=n,
+            excess_cooling_t2_max_k=excess_cooling_t2_max_k,
+            hocu2_t2_min_k=hocu2_t2_min_k,
+            hocu2_t2_max_k=hocu2_t2_max_k,
+        )
+
+    eff_max_gap_s: float | None = max_gap_val
+    dts: np.ndarray | None = None
+    if times_valid is not None:
+        dts = np.diff(times_valid)
+        if eff_max_gap_s is None:
+            pos_dts = dts[dts > 0.0]
+            dt_med = float(np.median(pos_dts)) if pos_dts.size else 0.0
+            eff_max_gap_s = 1.5 * dt_med if dt_med > 0.0 else None
+        step_ok = dts > 0.0
+        if eff_max_gap_s is not None:
+            step_ok &= dts <= eff_max_gap_s + 1e-10
+    else:
+        assert raw_valid_mask is not None
+        valid_orig_idx = np.flatnonzero(raw_valid_mask)
+        step_ok = np.diff(valid_orig_idx) == 1
+
+    runs = _contiguous_runs(n, step_ok)
+    if times_valid is not None:
+        w_s = _physical_window_width_s(times_valid)
+        # Ensure at least one contiguous run supports a pre + step + post window in physical seconds
+        evaluable_runs = [
+            (lo, hi) for lo, hi in runs if (hi - lo + 1) >= 4 and float(times_valid[hi] - times_valid[lo]) > 0.0
+        ]
+        # Require at least one interior step in a contiguous run whose [t_a - w_s, t_b + w_s] stays inside [t_lo, t_hi]
+        has_full_window = False
+        for lo, hi in evaluable_runs:
+            t_lo, t_hi = float(times_valid[lo]), float(times_valid[hi])
+            for idx in range(lo, hi):
+                if float(times_valid[idx]) - w_s >= t_lo - 1e-9 and float(times_valid[idx + 1]) + w_s <= t_hi + 1e-9:
+                    has_full_window = True
+                    break
+            if has_full_window:
+                break
+        if not has_full_window:
+            return _not_estimated_anticorrelation(
+                reason="insufficient_continuous_physical_window",
+                t2_k=t2_v,
+                n_samples=n,
+                excess_cooling_t2_max_k=excess_cooling_t2_max_k,
+                hocu2_t2_min_k=hocu2_t2_min_k,
+                hocu2_t2_max_k=hocu2_t2_max_k,
+            )
+    else:
+        w_s = None
+        if not any((hi - lo + 1) >= 4 for lo, hi in runs):
+            return _not_estimated_anticorrelation(
+                reason="insufficient_contiguous_samples",
+                t2_k=t2_v,
+                n_samples=n,
+                excess_cooling_t2_max_k=excess_cooling_t2_max_k,
+                hocu2_t2_min_k=hocu2_t2_min_k,
+                hocu2_t2_max_k=hocu2_t2_max_k,
+            )
+
+    dt1 = np.diff(t1_v)
+    dt2 = np.diff(t2_v)
+    corr_t1_t2 = _pearson_corr(t1_v, t2_v)
+    # Compute step correlation only over contiguous gap-free steps
+    cont_step_idx = np.flatnonzero(step_ok)
+    corr_dt1_dt2 = _pearson_corr(dt1[cont_step_idx], dt2[cont_step_idx]) if cont_step_idx.size >= 2 else None
+
+    # Slow-band block correlation computed ONLY inside contiguous gap-free segments (never bridging gaps)
+    k_win = 2 if n < 8 else min(max(2, round(15.0 / float(np.median(dts[step_ok])))) if (times_valid is not None and np.any(step_ok) and float(np.median(dts[step_ok])) > 0.0) else 4, max(2, n // 4))
+    if k_win > 2 and k_win % 2 == 1:
+        k_win -= 1
+    blk_t1_parts: list[np.ndarray] = []
+    blk_t2_parts: list[np.ndarray] = []
+    blk_dt1_parts: list[np.ndarray] = []
+    blk_dt2_parts: list[np.ndarray] = []
+    for lo, hi in runs:
+        seg_n = hi - lo + 1
+        seg_blocks = seg_n // k_win if seg_n >= 2 * k_win else 0
+        if seg_blocks >= 2:
+            b1 = np.mean(t1_v[lo : lo + seg_blocks * k_win].reshape(seg_blocks, k_win), axis=1)
+            b2 = np.mean(t2_v[lo : lo + seg_blocks * k_win].reshape(seg_blocks, k_win), axis=1)
+            blk_t1_parts.append(b1)
+            blk_t2_parts.append(b2)
+            blk_dt1_parts.append(np.diff(b1))
+            blk_dt2_parts.append(np.diff(b2))
+    if blk_t1_parts:
+        all_b1 = np.concatenate(blk_t1_parts)
+        all_b2 = np.concatenate(blk_t2_parts)
+        all_db1 = np.concatenate(blk_dt1_parts)
+        all_db2 = np.concatenate(blk_dt2_parts)
+        corr_t1_t2_slow = _pearson_corr(all_b1, all_b2)
+        corr_dt1_dt2_slow = _pearson_corr(all_db1, all_db2)
+    else:
+        corr_t1_t2_slow = None
+        corr_dt1_dt2_slow = None
+
+    events: list[dict] = []
+    run_of_idx = np.empty(n, dtype=int)
+    for r_i, (lo, hi) in enumerate(runs):
+        run_of_idx[lo : hi + 1] = r_i
+
+    raw_mask = (dt2 > float(dt2_threshold_k)) & (dt1 < float(dt1_threshold_k)) & step_ok
+    for idx in np.flatnonzero(raw_mask):
+        r_lo, r_hi = runs[run_of_idx[idx]]
+        if times_valid is not None:
+            assert w_s is not None
+            t_a = float(times_valid[idx])
+            t_b = float(times_valid[idx + 1])
+            t_pre_start = t_a - w_s
+            t_post_end = t_b + w_s
+            # Continuous coverage check across the ENTIRE [t_pre_start, t_post_end] window in physical seconds
+            if t_pre_start < float(times_valid[r_lo]) - 1e-9 or t_post_end > float(times_valid[r_hi]) + 1e-9:
+                continue
+            seg_t = times_valid[r_lo : r_hi + 1]
+            seg_t1 = t1_v[r_lo : r_hi + 1]
+            seg_t2 = t2_v[r_lo : r_hi + 1]
+            shift_t2_mean = _trap_mean(seg_t, seg_t2, t_b, t_post_end) - _trap_mean(seg_t, seg_t2, t_pre_start, t_a)
+            shift_t1_mean = _trap_mean(seg_t, seg_t1, t_b, t_post_end) - _trap_mean(seg_t, seg_t1, t_pre_start, t_a)
+            shift_t2_med = _time_weighted_median(seg_t, seg_t2, t_b, t_post_end) - _time_weighted_median(seg_t, seg_t2, t_pre_start, t_a)
+            shift_t1_med = _time_weighted_median(seg_t, seg_t1, t_b, t_post_end) - _time_weighted_median(seg_t, seg_t1, t_pre_start, t_a)
+            if not (
+                shift_t2_mean > float(dt2_threshold_k)
+                and shift_t1_mean < float(dt1_threshold_k)
+                and shift_t2_med > float(dt2_threshold_k)
+                and shift_t1_med < float(dt1_threshold_k)
+            ):
+                continue
+            if w_s >= 16.0:
+                # Require persistence across both half-windows AND immediate pre/post quarters
+                # to eliminate phase-locked jitter aliasing and off-front ripple false triggers.
+                h2_near = _trap_mean(seg_t, seg_t2, t_b, t_b + 0.5 * w_s) - _trap_mean(seg_t, seg_t2, t_a - 0.5 * w_s, t_a)
+                h2_far = _trap_mean(seg_t, seg_t2, t_b + 0.5 * w_s, t_post_end) - _trap_mean(seg_t, seg_t2, t_pre_start, t_a - 0.5 * w_s)
+                h1_near = _trap_mean(seg_t, seg_t1, t_b, t_b + 0.5 * w_s) - _trap_mean(seg_t, seg_t1, t_a - 0.5 * w_s, t_a)
+                h1_far = _trap_mean(seg_t, seg_t1, t_b + 0.5 * w_s, t_post_end) - _trap_mean(seg_t, seg_t1, t_pre_start, t_a - 0.5 * w_s)
+                q2_imm = _trap_mean(seg_t, seg_t2, t_b, t_b + 0.25 * w_s) - _trap_mean(seg_t, seg_t2, t_a - 0.25 * w_s, t_a)
+                q1_imm = _trap_mean(seg_t, seg_t1, t_b, t_b + 0.25 * w_s) - _trap_mean(seg_t, seg_t1, t_a - 0.25 * w_s, t_a)
+                if not (
+                    h2_near > float(dt2_threshold_k)
+                    and h2_far > float(dt2_threshold_k)
+                    and q2_imm > float(dt2_threshold_k)
+                    and h1_near < float(dt1_threshold_k)
+                    and h1_far < float(dt1_threshold_k)
+                    and q1_imm < float(dt1_threshold_k)
+                ):
+                    continue
+        else:
+            if idx - (k_win - 1) < r_lo or idx + k_win > r_hi:
+                continue
+            pre_sl = slice(idx - k_win + 1, idx + 1)
+            post_sl = slice(idx + 1, idx + 1 + k_win)
+            shift_t2_mean = float(np.mean(t2_v[post_sl]) - np.mean(t2_v[pre_sl]))
+            shift_t1_mean = float(np.mean(t1_v[post_sl]) - np.mean(t1_v[pre_sl]))
+            shift_t2_med = float(np.median(t2_v[post_sl]) - np.median(t2_v[pre_sl]))
+            shift_t1_med = float(np.median(t1_v[post_sl]) - np.median(t1_v[pre_sl]))
+            if not (
+                shift_t2_mean > float(dt2_threshold_k)
+                and shift_t1_mean < float(dt1_threshold_k)
+                and shift_t2_med > float(dt2_threshold_k)
+                and shift_t1_med < float(dt1_threshold_k)
+            ):
+                continue
+
+        ev = {
+            "index": int(idx),
+            "dT1_K": float(dt1[idx]),
+            "dT2_K": float(dt2[idx]),
+            "slow_shift_T1_K": float(shift_t1_mean),
+            "slow_shift_T2_K": float(shift_t2_mean),
+            "T1_after_K": float(t1_v[idx + 1]),
+            "T2_after_K": float(t2_v[idx + 1]),
+        }
+        if times_valid is not None:
+            ev["t_from_s"] = float(times_valid[idx])
+            ev["t_to_s"] = float(times_valid[idx + 1])
+        events.append(ev)
+
+    t2_mean = float(np.mean(t2_v)) if n else None
+    detected = bool(events)
+    return {
+        "schema_version": 2,
+        "n_samples": n,
+        "status": "ok",
+        "not_estimated_reason": None,
+        "outcome": "stage_anticorrelation_observed" if detected else "no_event_observed",
+        "diagnostic_role": "non_admission_diagnostic_tag_only",
+        "gating": False,
+        "detector_basis": "sustained_physical_time_anticorrelation",
+        "plambeck_scope": _PLAMBECK_SCOPE_NOTE,
+        "window_s": float(w_s) if w_s is not None else None,
+        "slow_block_samples": int(k_win),
+        "corr_t1_t2": corr_t1_t2,
+        "corr_dt1_dt2": corr_dt1_dt2,
+        "corr_t1_t2_slow": corr_t1_t2_slow,
+        "corr_dt1_dt2_slow": corr_dt1_dt2_slow,
+        "anticorrelation_detected": detected,
+        "anticorrelation_event_count": len(events),
+        "anticorrelation_events": events,
+        "anticorrelation_tag": "stage_anticorrelation_event" if detected else "no_event_observed",
+        "t2_mean_K": t2_mean,
+        "regime_tags_exploratory": True,
+        "regime_tags_gating": False,
+        "regime_tags_scope": "non_admission_diagnostic_tag_only",
+        "regime_tags": _t2_regime_tags(
+            t2_v,
+            excess_cooling_t2_max_k=excess_cooling_t2_max_k,
+            hocu2_t2_min_k=hocu2_t2_min_k,
+            hocu2_t2_max_k=hocu2_t2_max_k,
+        ),
+        "mean_regime_tags": _t2_regime_tags(
+            t2_mean,
+            excess_cooling_t2_max_k=excess_cooling_t2_max_k,
+            hocu2_t2_min_k=hocu2_t2_min_k,
+            hocu2_t2_max_k=hocu2_t2_max_k,
+        ),
+    }
+
+
 def _summarize(journal, passport, traces, sources, required, objects, branches, a, b,
                duration, slope_limit, range_limit, source, *, t1_slope_limit=None, t2_range_limit=None,
                vacuum_trace=None, forward_jumps=()):
@@ -900,6 +1434,29 @@ def _summarize(journal, passport, traces, sources, required, objects, branches, 
             if finite_seg.size:
                 p_vac_mean = float(np.mean(finite_seg))
                 p_vac_max = float(np.max(finite_seg))
+    t2_mean_k = (t2 or {}).get("mean_K")
+    t2_regime_tags = _t2_regime_tags(t2_mean_k)
+    t1_name, t2_name = tmap["T1"], tmap["T2"]
+    if t1_name in data and t2_name in data:
+        t1_s, t2_s = data[t1_name], data[t2_name]
+        pair_gap = max(float(t1_s.max_gap_s), float(t2_s.max_gap_s))
+        stage_anticorr = diagnose_stage_anticorrelation(
+            t1_s.y,
+            t2_s.y,
+            t1_times_s=t1_s.t,
+            t2_times_s=t2_s.t,
+            max_gap_s=pair_gap if math.isfinite(pair_gap) else None,
+        )
+    else:
+        missing_parts = [
+            f"{ch}:{issues[ch]}" if ch in issues else f"{ch}:missing"
+            for ch in (t1_name, t2_name)
+            if ch not in data
+        ]
+        stage_anticorr = _not_estimated_anticorrelation(
+            reason=";".join(missing_parts) or "missing_t1_or_t2_series",
+            t2_mean_k=t2_mean_k,
+        )
     out = {"plateau_id": None, "direction": None, "start_s": a, "end_s": b, "duration_s": length,
            "T2_mean_K": (t2 or {}).get("mean_K"), "T2_sd_K": (t2 or {}).get("std_K"),
            "T1_mean_K": (t1 or {}).get("mean_K"), **{f"{n}_mean_K": v for n, v in copper.items()},
@@ -929,6 +1486,16 @@ def _summarize(journal, passport, traces, sources, required, objects, branches, 
                    "reason": "utc_forward_jump"} for j in hit_jumps)],
                key=lambda span: (span["a_s"], span["b_s"], span["channel"])),
            "T1_local_slope_satisfied_s": t1_satisfied_s,
+           "T2_regime_tags": t2_regime_tags,
+           "T2_regime_tags_gating": False,
+           "T2_regime_tags_scope": "non_admission_diagnostic_tag_only",
+           "stage_anticorrelation_status": stage_anticorr["status"],
+           "stage_anticorrelation_outcome": stage_anticorr["outcome"],
+           "stage_anticorrelation_detected": stage_anticorr["anticorrelation_detected"],
+           "stage_anticorrelation_event_count": stage_anticorr["anticorrelation_event_count"],
+           "stage_anticorrelation_gating": stage_anticorr["gating"],
+           "stage_anticorrelation_scope": stage_anticorr["diagnostic_role"],
+           "stage_anticorrelation": stage_anticorr,
            **budget}
     for role in ("Tf", "T2", "T1"):
         for key in ("mean_K", "std_K", "slope_K_min", "max_local_slope_K_min", "span_K", "min_K", "max_K"):

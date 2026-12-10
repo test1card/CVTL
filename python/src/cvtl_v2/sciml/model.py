@@ -26,6 +26,7 @@ from .physics import (
     _GL8_X,
     _T_EXT_MAX,
     _T_EXT_MIN,
+    _ZERO_POWER_NOISE_TOL_W,
     _cp_nist_smooth,
     _cp_ss304_smooth,
     _enthalpy_ops,
@@ -198,7 +199,22 @@ class BayesV2Model:
         step_mode: str = "fixed",
         max_dt_s: float | None = None,
         n_sub_jump: int | None = None,
+        cold_lead_loss_fraction: float = 0.0,
+        r_cold_lead_ohm: float = 0.0,
+        r_heater_ohm: float | None = None,
+        g_mli_w_per_k: float = 0.0,
     ):
+        """Initialize the 4-node cryogenic calorimeter ODE model.
+
+        Notes on optional parasitic terms:
+        - ``r_heater_ohm`` defaults to ``None`` (no silent stand resistance assumption). Whenever
+          ``r_cold_lead_ohm > 0``, callers (including CLI/config adapters) must explicitly provide
+          a finite positive ``r_heater_ohm`` matching the actual powered heater resistance at the
+          four-wire ``heater_sense`` boundary, or supply ``cold_lead_loss_fraction`` directly.
+        - ``q_lead = cold_lead_frac * P`` deposits uniform-wire Joule heat onto ``cu_hot`` under
+          constant-property 50/50 split; it does not apply to arbitrary thermal anchors or ``R(T)``.
+        - ``g_mli_w_per_k`` adds a local linear MLI spacer conductance distributed by ``rad_fractions``.
+        """
         self.times_s = np.asarray(times_s, dtype=float)
         self.forcing = np.asarray(forcing, dtype=float)
         self.assembly = np.asarray(assembly_si, dtype=float)
@@ -243,6 +259,32 @@ class BayesV2Model:
         self.eta_min = float(eta_min)
         if self.eta_min < 0.0:
             raise ValueError("eta_min must be nonnegative")
+        self.cold_lead_loss_fraction = float(cold_lead_loss_fraction)
+        self.r_cold_lead_ohm = float(r_cold_lead_ohm)
+        self.r_heater_ohm = None if r_heater_ohm is None else float(r_heater_ohm)
+        self.g_mli_w_per_k = float(g_mli_w_per_k)
+        if not (
+            math.isfinite(self.cold_lead_loss_fraction)
+            and math.isfinite(self.r_cold_lead_ohm)
+            and math.isfinite(self.g_mli_w_per_k)
+            and (self.r_heater_ohm is None or math.isfinite(self.r_heater_ohm))
+        ):
+            raise ValueError("cold_lead_loss_fraction, r_cold_lead_ohm, r_heater_ohm, and g_mli_w_per_k must be finite")
+        if self.cold_lead_loss_fraction < 0.0 or self.r_cold_lead_ohm < 0.0 or self.g_mli_w_per_k < 0.0:
+            raise ValueError("cold_lead_loss_fraction, r_cold_lead_ohm, and g_mli_w_per_k must be nonnegative")
+        if self.r_heater_ohm is not None and self.r_heater_ohm <= 0.0:
+            raise ValueError("r_heater_ohm must be strictly positive")
+        if self.cold_lead_loss_fraction > 0.0 and self.r_cold_lead_ohm > 0.0:
+            raise ValueError("specify at most one of cold_lead_loss_fraction or r_cold_lead_ohm")
+        if self.r_cold_lead_ohm > 0.0 and self.r_heater_ohm is None:
+            raise ValueError("r_heater_ohm must be explicitly provided and strictly positive when r_cold_lead_ohm > 0")
+        if self.cold_lead_loss_fraction > 0.0:
+            self.effective_cold_lead_fraction = self.cold_lead_loss_fraction
+        elif self.r_cold_lead_ohm > 0.0:
+            assert self.r_heater_ohm is not None
+            self.effective_cold_lead_fraction = 0.5 * self.r_cold_lead_ohm / self.r_heater_ohm
+        else:
+            self.effective_cold_lead_fraction = 0.0
         if solver not in {"kvaerno3", "kvaerno5"}:
             raise ValueError(f"unsupported solver: {solver!r} (expected 'kvaerno3' or 'kvaerno5')")
         self.solver = str(solver)
@@ -284,6 +326,11 @@ class BayesV2Model:
             raise ValueError("times_s must be strictly increasing with >= 2 points")
         if self.forcing.shape != (len(self.times_s), 4) or not np.isfinite(self.forcing).all():
             raise ValueError("forcing must be finite (N, 4): [T2, T_screen, T_intercept, P_h]")
+        if np.any(self.forcing[:, 3] < -_ZERO_POWER_NOISE_TOL_W):
+            raise ValueError(
+                "forcing heater power must be >= -0.5 mW ADC zero-offset tolerance "
+                "(negative dissipative heater power rejected fail-closed)"
+            )
         if self.assembly.shape != (6,) or np.any(self.assembly <= 0):
             raise ValueError("assembly_si must be 6 positive floats: [m_top, m_mid, m_bot, C_heater, A/L_1, A/L_2]")
         if self.initial_k.shape != (4,) or np.any((self.initial_k < 2.2) | (self.initial_k > 325.0)):
@@ -354,6 +401,8 @@ class BayesV2Model:
         has_ss304 = bool(np.any(ss_mass_np > 0.0))
         rad_f_j = jnp.asarray(self.rad_fractions)
         is_t_branch = self.topology == "c1_t_branch"
+        cold_lead_frac = float(self.effective_cold_lead_fraction)
+        g_mli = float(self.g_mli_w_per_k)
         init_j = jnp.asarray(self.initial_k)
         k = len(self.knots_k)
         n_sens = len(self.sensor_nodes)
@@ -508,35 +557,46 @@ class BayesV2Model:
             qc_lo_tail = g_lo * (jnp.minimum(t_contact, _T_EXT_MIN) - jnp.minimum(t2, _T_EXT_MIN))
             qc_hi_tail = g_hi * (jnp.maximum(t_contact, _T_EXT_MAX) - jnp.maximum(t2, _T_EXT_MAX))
             qc = qc_int + qc_lo_tail + qc_hi_tail
-            # Distributed radiation across copper zones (top, mid, bot); clip T^4 to [2, 330] K so
-            # transient negative-T guesses never flip the sign of d(rad)/dT.
+            # Distributed radiation + optional linear MLI spacer conductance across copper zones
+            # (top, mid, bot); clip T^4 to [2, 330] K so transient negative-T guesses never flip d(rad)/dT.
             t_rad = jnp.clip(temp[1:], _T_EXT_MIN, _T_EXT_MAX)
             rad_nodes = rad_f_j * eps_a * SIGMA * (screen - t_rad) * (screen + t_rad) * (
                 screen**2 + t_rad**2
             )
-            rad_tot = jnp.sum(rad_nodes)
+            bg_nodes = rad_nodes + rad_f_j * g_mli * (screen - temp[1:]) if g_mli > 0.0 else rad_nodes
+            rad_tot = jnp.sum(bg_nodes)
             wire = gwire * (intercept - th)
+            # Optional cold-lead Joule heating (0.5 * I^2 * R_cold_lead = fraction * max(P_heater, 0))
+            # injected onto cu_hot and tracked in cumulative background channel E_B for exact conservation.
+            # Statically skipped when cold_lead_frac == 0.0 so the default JAX graph is unchanged.
+            if cold_lead_frac > 0.0:
+                q_lead = cold_lead_frac * jnp.maximum(power, 0.0)
+                cu_hot_in = bg_nodes[0] + q_lead
+                bg_rate = rad_tot + wire + q_lead + b0
+            else:
+                cu_hot_in = bg_nodes[0]
+                bg_rate = rad_tot + wire + b0
             if is_t_branch:
                 # Real C1 CAD T-branch topology: heater -> cu_hot -> cu_mid <-> T2, cu_tail is dead-end stub off cu_mid
                 return jnp.stack(
                     (
                         power + wire - ht,
-                        ht + rad_nodes[0] - tm,
-                        tm + rad_nodes[1] - mb + b0 - qc,
-                        mb + rad_nodes[2],
+                        ht + cu_hot_in - tm,
+                        tm + bg_nodes[1] - mb + b0 - qc,
+                        mb + bg_nodes[2],
                         power,
-                        rad_tot + wire + b0,
+                        bg_rate,
                         qc,
                     )
                 )
             return jnp.stack(
                 (
                     power + wire - ht,
-                    ht + rad_nodes[0] - tm,
-                    tm + rad_nodes[1] - mb,
-                    mb + rad_nodes[2] + b0 - qc,
+                    ht + cu_hot_in - tm,
+                    tm + bg_nodes[1] - mb,
+                    mb + bg_nodes[2] + b0 - qc,
                     power,
-                    rad_tot + wire + b0,
+                    bg_rate,
                     qc,
                 )
             )

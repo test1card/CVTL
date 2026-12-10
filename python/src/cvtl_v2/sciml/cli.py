@@ -109,6 +109,10 @@ def run_sciml_offline(
     nuts_init_scale: float = 1.2,
     nuts_prior_power: float = 1.0,
     unshielded_ambient_k: float | None = None,
+    cold_lead_loss_fraction: float | None = None,
+    r_cold_lead_ohm: float | None = None,
+    r_heater_ohm: float | None = None,
+    g_mli_w_per_k: float | None = None,
 ) -> dict:
     """Run validated offline SciML inference from canonical journal v1 + passport v1 + inference-config v1.
 
@@ -156,19 +160,55 @@ def run_sciml_offline(
     lengths_s = tuple(float(x) for x in win_cfg["lengths_s"])
     step_s = float(win_cfg["step_s"])
     params_cfg = model_cfg.get("parameters", {})
+    supported_params = {
+        "white_sd_k",
+        "corr_sd_k",
+        "tau_s",
+        "unshielded_ambient_k",
+        "cold_lead_loss_fraction",
+        "r_cold_lead_ohm",
+        "r_heater_ohm",
+        "g_mli_w_per_k",
+        "rad_fractions",
+    }
+    unsupported_params = sorted(set(params_cfg.keys()) - supported_params)
+    if unsupported_params:
+        raise ContractError(
+            f"unsupported model.parameters keys for BayesV2Model: {unsupported_params}"
+        )
+
+    def _resolve_scalar(name: str, override: float | None, default: float | None) -> float | None:
+        if override is not None:
+            if isinstance(override, bool) or not isinstance(override, (int, float)):
+                raise ContractError(f"{name} must be a scalar number, got {override!r}")
+            return float(override)
+        if name in params_cfg:
+            raw_v = params_cfg[name]
+            if isinstance(raw_v, (list, bool)) or not isinstance(raw_v, (int, float)):
+                raise ContractError(f"model.parameters.{name} must be a scalar number, got {raw_v!r}")
+            return float(raw_v)
+        return default
+
     knots_k = (
         tuple(float(x) for x in model_cfg["spline_nodes"])
         if "spline_nodes" in model_cfg
         else (4.0, 15.0, 60.0, 300.0)
     )
-    corr_sd = 0.0 if config["noise_model"] == "white" else float(params_cfg.get("corr_sd_k", 0.020))
-    white_sd = float(params_cfg.get("white_sd_k", 0.015))
-    tau_s = float(params_cfg.get("tau_s", 25.0))
-    eff_unshielded_ambient_k = (
-        float(unshielded_ambient_k)
-        if unshielded_ambient_k is not None
-        else (float(params_cfg["unshielded_ambient_k"]) if "unshielded_ambient_k" in params_cfg else None)
-    )
+    white_sd = float(_resolve_scalar("white_sd_k", None, 0.015))  # type: ignore[arg-type]
+    corr_sd = 0.0 if config["noise_model"] == "white" else float(_resolve_scalar("corr_sd_k", None, 0.020))  # type: ignore[arg-type]
+    tau_s = float(_resolve_scalar("tau_s", None, 25.0))  # type: ignore[arg-type]
+    eff_unshielded_ambient_k = _resolve_scalar("unshielded_ambient_k", unshielded_ambient_k, None)
+    eff_cold_lead_loss_fraction = float(_resolve_scalar("cold_lead_loss_fraction", cold_lead_loss_fraction, 0.0))  # type: ignore[arg-type]
+    eff_r_cold_lead_ohm = float(_resolve_scalar("r_cold_lead_ohm", r_cold_lead_ohm, 0.0))  # type: ignore[arg-type]
+    eff_r_heater_ohm = _resolve_scalar("r_heater_ohm", r_heater_ohm, None)
+    eff_g_mli_w_per_k = float(_resolve_scalar("g_mli_w_per_k", g_mli_w_per_k, 0.0))  # type: ignore[arg-type]
+    if "rad_fractions" in params_cfg:
+        raw_rf = params_cfg["rad_fractions"]
+        if not isinstance(raw_rf, list) or len(raw_rf) != 3:
+            raise ContractError(f"model.parameters.rad_fractions must be a 3-element list, got {raw_rf!r}")
+        eff_rad_fractions = (float(raw_rf[0]), float(raw_rf[1]), float(raw_rf[2]))
+    else:
+        eff_rad_fractions = (0.25, 0.55, 0.20)
 
     package_versions = _collect_package_versions()
     nuts_seed = int(seed + 202)
@@ -206,6 +246,11 @@ def run_sciml_offline(
         "corr_sd": corr_sd,
         "tau_s": tau_s,
         "unshielded_ambient_k": eff_unshielded_ambient_k,
+        "cold_lead_loss_fraction": eff_cold_lead_loss_fraction,
+        "r_cold_lead_ohm": eff_r_cold_lead_ohm,
+        "r_heater_ohm": eff_r_heater_ohm,
+        "g_mli_w_per_k": eff_g_mli_w_per_k,
+        "rad_fractions": list(eff_rad_fractions),
         "starts": int(starts),
         "lbfgs_maxiter": int(lbfgs_maxiter),
         "newton_steps": int(newton_steps),
@@ -244,11 +289,17 @@ def run_sciml_offline(
         tau_s=tau_s,
         solver=solver,
         step_mode=step_mode,
+        rad_fractions=eff_rad_fractions,
         unshielded_ambient_k=eff_unshielded_ambient_k,
+        cold_lead_loss_fraction=eff_cold_lead_loss_fraction,
+        r_cold_lead_ohm=eff_r_cold_lead_ohm,
+        r_heater_ohm=eff_r_heater_ohm,
+        g_mli_w_per_k=eff_g_mli_w_per_k,
     )
     effective_run_options["eta_min"] = float(meta["eta_min"])
     effective_run_options["beta_sd"] = float(meta["beta_prior_sd"])
     effective_run_options["beta_prior_center_log_w_k"] = list(meta["beta_prior_center_log_w_k"])
+    effective_run_options["effective_cold_lead_fraction"] = float(meta["effective_cold_lead_fraction"])
 
     map_res = fit_map_laplace_v2(
         model,
@@ -406,6 +457,12 @@ def run_sciml_offline(
             "unshielded_ambient_k": meta["unshielded_ambient_k"],
             "screen_fallback_to_t1": bool(meta["screen_fallback_to_t1"]),
             "t1_fallback_to_t2": bool(meta["t1_fallback_to_t2"]),
+            "cold_lead_loss_fraction": float(meta["cold_lead_loss_fraction"]),
+            "r_cold_lead_ohm": float(meta["r_cold_lead_ohm"]),
+            "r_heater_ohm": meta["r_heater_ohm"],
+            "effective_cold_lead_fraction": float(meta["effective_cold_lead_fraction"]),
+            "g_mli_w_per_k": float(meta["g_mli_w_per_k"]),
+            "rad_fractions": list(meta["rad_fractions"]),
         },
         "map_summary": {
             "converged": bool(map_res.converged),
@@ -507,6 +564,30 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Explicit ambient radiation temperature [K] (e.g. 300.0) when passport.temperatures.screens is empty",
     )
+    parser.add_argument(
+        "--cold-lead-loss-fraction",
+        type=float,
+        default=None,
+        help="Direct parasitic cold-lead loss fraction (mutually exclusive with r_cold_lead_ohm > 0)",
+    )
+    parser.add_argument(
+        "--r-cold-lead-ohm",
+        type=float,
+        default=None,
+        help="Total cold-lead resistance between 4-wire sense boundary and thermal anchor [Ohm]",
+    )
+    parser.add_argument(
+        "--r-heater-ohm",
+        type=float,
+        default=None,
+        help="Measured powered heater resistance [Ohm] (required > 0 when r_cold_lead_ohm > 0)",
+    )
+    parser.add_argument(
+        "--g-mli-w-per-k",
+        type=float,
+        default=None,
+        help="Linear MLI spacer conductance [W/K] distributed across copper zones by rad_fractions",
+    )
     parser.add_argument("--code-version", type=str, default="cvtl-v2-sciml")
     raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
     args = parser.parse_args(raw_argv)
@@ -537,6 +618,10 @@ def main(argv: list[str] | None = None) -> int:
         nuts_target_accept=args.nuts_target_accept,
         nuts_init_scale=args.nuts_init_scale,
         unshielded_ambient_k=args.unshielded_ambient_k,
+        cold_lead_loss_fraction=args.cold_lead_loss_fraction,
+        r_cold_lead_ohm=args.r_cold_lead_ohm,
+        r_heater_ohm=args.r_heater_ohm,
+        g_mli_w_per_k=args.g_mli_w_per_k,
     )
     print(
         json.dumps(
