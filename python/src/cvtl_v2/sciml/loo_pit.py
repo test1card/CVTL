@@ -27,7 +27,7 @@ def _resolve_rng(
         return seed, None, "caller_generator"
     if isinstance(seed, np.random.SeedSequence):
         eff_seed = int(seed.generate_state(1, dtype=np.uint64)[0] & np.uint64((1 << 53) - 1))
-        return np.random.default_rng(seed), eff_seed, "caller_seed_sequence"
+        return np.random.default_rng(eff_seed), eff_seed, "caller_seed_sequence"
     if isinstance(seed, (int, np.integer)) and not isinstance(seed, bool):
         eff_seed = int(seed)
         return np.random.default_rng(eff_seed), eff_seed, "caller_int"
@@ -236,19 +236,37 @@ def psis_loo_pit(
         "ok" if calibration_reliable else "unreliable_psis_weights_requires_exact_loo"
     )
 
+    is_dependent_conditional = likelihood_structure == "conditional_loo"
     if calibration_reliable or not require_reliable:
-        ks_res = kstest(pit_flat, "uniform")
-        ks_stat: float | None = float(ks_res.statistic)
-        ks_p: float | None = float(ks_res.pvalue)
         two_sided_p = 2.0 * np.minimum(pit_flat, 1.0 - pit_flat)
         cauchy_stat_val, cauchy_p_val = _cauchy_combination_p(two_sided_p)
         cauchy_stat: float | None = cauchy_stat_val
         cauchy_p: float | None = cauchy_p_val
+        if is_dependent_conditional:
+            # KS assumes i.i.d. Uniform(0, 1) PITs; correlated conditional_loo PITs remain
+            # marginally uniform but mutually dependent, so only Liu & Xie (2020) Cauchy
+            # combination is valid without joint-null calibration.
+            ks_stat = None
+            ks_p = None
+            ks_status = "withheld_dependent_conditional_loo"
+            calibration_note = (
+                "PSIS Pareto-k checks weight stability only; i.i.d. KS p-value is withheld under "
+                "conditional_loo because correlated LOO-PITs remain mutually dependent (use "
+                "cauchy_combination_p or joint-null simulation)."
+            )
+        else:
+            ks_res = kstest(pit_flat, "uniform")
+            ks_stat = float(ks_res.statistic)
+            ks_p = float(ks_res.pvalue)
+            ks_status = "ok"
+            calibration_note = "PSIS Pareto-k weight check passed; pointwise conditional KS and Cauchy tests evaluated."
     else:
         ks_stat = None
         ks_p = None
         cauchy_stat = None
         cauchy_p = None
+        ks_status = "withheld_unreliable_psis_weights"
+        calibration_note = "PSIS Pareto-k exceeded threshold; aggregate KS and Cauchy p-values withheld pending exact LOO refit."
 
     pit_full = np.full(y_obs_arr.shape, np.nan, dtype=float)
     pit_full[mask_arr] = pit_flat
@@ -283,6 +301,9 @@ def psis_loo_pit(
         "n_boundary_ranks": int(np.sum(boundary_flat)),
         "ks_statistic": ks_stat,
         "ks_p_value": ks_p,
+        "ks_status": ks_status,
+        "ks_p_value_status": ks_status,
+        "calibration_note": calibration_note,
         "cauchy_statistic": cauchy_stat,
         "cauchy_combination_p": cauchy_p,
         "pit_mean": float(np.mean(pit_flat)),
@@ -300,7 +321,7 @@ def psis_loo_pit(
 
     if y_obs_arr.ndim == 2:
         by_channel: list[dict] = []
-        ch_ks_ps: list[float] = []
+        ch_agg_ps: list[float] = []
         all_ch_reliable = calibration_reliable
         for col in range(y_obs_arr.shape[1]):
             col_mask = mask_arr[:, col]
@@ -317,24 +338,35 @@ def psis_loo_pit(
                 col_ext_ok = external_khat_ok
             col_reliable = bool((not np.any(col_bad)) and col_ext_ok)
             all_ch_reliable = all_ch_reliable and col_reliable
+            col_dep_cond = likelihood_structure == "conditional_loo"
             if col_reliable or not require_reliable:
-                col_ks = kstest(col_pit, "uniform")
                 col_two_sided = 2.0 * np.minimum(col_pit, 1.0 - col_pit)
                 _, col_cauchy_p_val = _cauchy_combination_p(col_two_sided)
-                col_ks_stat: float | None = float(col_ks.statistic)
-                col_ks_p: float | None = float(col_ks.pvalue)
                 col_cauchy_p: float | None = col_cauchy_p_val
-                ch_ks_ps.append(float(col_ks.pvalue))
+                if col_dep_cond:
+                    col_ks_stat: float | None = None
+                    col_ks_p: float | None = None
+                    col_ks_status = "withheld_dependent_conditional_loo"
+                    ch_agg_ps.append(float(col_cauchy_p_val))
+                else:
+                    col_ks = kstest(col_pit, "uniform")
+                    col_ks_stat = float(col_ks.statistic)
+                    col_ks_p = float(col_ks.pvalue)
+                    col_ks_status = "ok"
+                    ch_agg_ps.append(float(col_ks.pvalue))
             else:
                 col_ks_stat = None
                 col_ks_p = None
                 col_cauchy_p = None
+                col_ks_status = "withheld_unreliable_psis_weights"
             by_channel.append(
                 {
                     "channel_index": col,
                     "n_obs": int(col_pit.size),
                     "ks_statistic": col_ks_stat,
                     "ks_p_value": col_ks_p,
+                    "ks_status": col_ks_status,
+                    "ks_p_value_status": col_ks_status,
                     "cauchy_combination_p": col_cauchy_p,
                     "max_pareto_k": _safe_max_khat(col_khat),
                     "n_high_khat": int(np.sum(col_bad)),
@@ -343,8 +375,8 @@ def psis_loo_pit(
                 }
             )
         out["by_channel"] = by_channel
-        if ch_ks_ps and (all_ch_reliable or not require_reliable):
-            _, ch_comb_p = _cauchy_combination_p(np.asarray(ch_ks_ps, dtype=float))
+        if ch_agg_ps and (all_ch_reliable or not require_reliable):
+            _, ch_comb_p = _cauchy_combination_p(np.asarray(ch_agg_ps, dtype=float))
             out["channel_cauchy_combination_p"] = ch_comb_p
         else:
             out["channel_cauchy_combination_p"] = None

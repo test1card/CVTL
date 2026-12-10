@@ -618,10 +618,24 @@ def test_psis_loo_pit_finite_sample_calibration_and_guards():
     from cvtl_v2.sciml.observation import _simulate_ar1_obs
 
     y_ou_sim = _simulate_ar1_obs(m_ou, np.zeros(m_ou.dimension), mask_ou, np.random.default_rng(77), pred=pred_ou)
-    d_ou_model = ou_conditional_loo_pit(m_ou, z_draws_ou, y_ou_sim, mask_ou, seed=7)
+    d_ou_model = ou_conditional_loo_pit(m_ou, z_draws_ou, y_ou_sim, mask_ou, seed=np.random.SeedSequence(7))
     assert d_ou_model["conditional_law_verified"] is True
     assert d_ou_model["calibration_reliable"] is True
-    assert d_ou_model["ks_p_value"] > 0.05
+    assert d_ou_model["ks_p_value"] is None
+    assert d_ou_model["ks_status"] == "withheld_dependent_conditional_loo"
+    assert d_ou_model["ks_p_value_status"] == "withheld_dependent_conditional_loo"
+    assert "mutually dependent" in d_ou_model["calibration_note"]
+    assert all(ch["ks_p_value"] is None and ch["ks_status"] == "withheld_dependent_conditional_loo" for ch in d_ou_model["by_channel"])
+    assert d_ou_model["cauchy_combination_p"] > 0.05
+    assert d_ou_model["channel_cauchy_combination_p"] > 0.05
+    d_ou_replay = ou_conditional_loo_pit(m_ou, z_draws_ou, y_ou_sim, mask_ou, seed=d_ou_model["seed"])
+    np.testing.assert_array_equal(d_ou_model["pit_values"], d_ou_replay["pit_values"])
+
+    # SeedSequence replay reproducibility: seed=result["seed"] reproduces exact PITs
+    d_ss = psis_loo_pit(y_tie_all, rep_tie_all, ll_tie_all, seed=np.random.SeedSequence(12345))
+    d_ss_replay = psis_loo_pit(y_tie_all, rep_tie_all, ll_tie_all, seed=d_ss["seed"])
+    np.testing.assert_array_equal(d_ss["pit_values"], d_ss_replay["pit_values"])
+    assert d_ss["ks_p_value"] == d_ss_replay["ks_p_value"]
 
     # Guard against NaN in float mask
     bad_mask = np.ones(10, dtype=float)
