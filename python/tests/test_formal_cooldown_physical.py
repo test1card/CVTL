@@ -177,6 +177,7 @@ def physical_fixture(
     free_cooling=False,
     anchor_epoch="2025-12-30T00:00:00Z",
     anchor_delivery="observed",
+    adaptive=False,
 ):
     _, assembly = analytic_case()
     assembly.update(
@@ -306,6 +307,27 @@ def physical_fixture(
         "maximum_T2_mean_half_width_K": 0,
         "maximum_capacity_half_width_W": 0,
     }
+    window_policy = {"window_size_s": 256}
+    if adaptive:
+        window_policy = {
+            "adaptive_window_policy": {
+                "minimum_s": 256,
+                "maximum_s": 512,
+                "quantum_s": 1,
+                "lookback_s": 5,
+                "rate_margin_K_per_s": 0,
+                "bands": [{
+                    "temperature_band_K": [3, 310],
+                    "maximum_span_K": 297,
+                    "endpoint_error_J": 1,
+                    "timing_coefficient_J_s_per_K": 0,
+                    "power_floor_W": 0,
+                    "capacity_error_J_per_K": 0,
+                    "drift_W_per_s": 0,
+                    "curve_slope_W_per_K": 0,
+                }],
+            },
+        }
     protocol = descriptor(
         base,
         "schedule.json",
@@ -320,7 +342,7 @@ def physical_fixture(
                 ),
                 "external": [],
             },
-            "window_size_s": 256,
+            **window_policy,
             "window_defaults": limits,
         },
     )
@@ -543,10 +565,15 @@ def physical_fixture(
     return base / plan["path"], base / evidence["path"]
 
 
-def test_generated_full_acquisition_through_physical_contract(tmp_path):
-    result = audit(*physical_fixture(tmp_path))
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_generated_full_acquisition_through_physical_contract(tmp_path, adaptive):
+    result = audit(*physical_fixture(tmp_path, adaptive=adaptive))
     assert result["full_cooldown_status"] == "qualified"
     assert result["physical_schedule"]["primary_T2_records"] == 257
+    if adaptive:
+        schedule = result["physical_schedule"]
+        assert schedule["window_policy"] == "adaptive"
+        assert schedule["window_forecast"][0]["planning_status"] == "rate_unavailable"
     assert result["planned_heating_regime"] == "measured_heating"
     assert result["full_capacity_status"] == {"N": "qualified"}
     assert result["minimum_T2_K"] == (Fraction(7, 2), Fraction(7, 2))
@@ -570,6 +597,17 @@ def test_generated_full_acquisition_through_physical_contract(tmp_path):
     )
     assert result["recorded_T2_time_coverage"]["time_fraction"] == 1
     assert result["coverage"]["N"]["time_fraction"] == 1
+
+
+def test_physical_schedule_rejects_an_adaptive_window_limit_edit(tmp_path):
+    plan_path, evidence = physical_fixture(tmp_path, adaptive=True)
+    plan = json.loads(plan_path.read_text())
+    plan["windows"][0]["maximum_span_K"] = 296
+    report = json.loads(evidence.read_text())
+    report["plan_sha256"] = write(plan_path, plan)
+    write(evidence, report)
+    with pytest.raises(ValueError, match="window 0 differs from adaptive replay"):
+        audit(plan_path, evidence)
 
 
 def test_approved_window_start_does_not_certify_an_unvisited_300_K(tmp_path):

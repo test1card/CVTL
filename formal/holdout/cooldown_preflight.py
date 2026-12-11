@@ -280,7 +280,7 @@ def verify(protocol_path, passport_path, sources_path):
         "normalization_recipes": protocol["normalization_recipes"],
         "run_id": scope[0],
         "assembly_id": scope[1],
-        "window_size_s": size,
+        **({"window_policy": "adaptive"} if size is None else {"window_size_s": size}),
         "required_recording_units": channels,
         "unknown_object_properties": [
             part["id"]

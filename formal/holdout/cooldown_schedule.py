@@ -6,6 +6,7 @@ from fractions import Fraction
 from math import ceil
 
 from formal.holdout.assess_family import digest_text, interval, name, rational, read
+from formal.holdout.cooldown_adaptive import adaptive_plan, parse_policy
 
 PLAN_SETTINGS = (
     "operating_regime",
@@ -78,9 +79,6 @@ def _window_settings(spec):
 
 
 def _window_policy(protocol):
-    size = rational(protocol["window_size_s"])
-    if size <= 0:
-        raise ValueError("cooldown window grid must have a positive step")
     defaults = protocol.get("window_defaults", {})
     overrides = protocol.get("window_overrides", {})
     fields = {"temperature_band_K", *WINDOW_LIMITS}
@@ -88,6 +86,19 @@ def _window_policy(protocol):
         raise TypeError("cooldown window defaults and overrides must be objects")
     if defaults.keys() - fields:
         raise ValueError("unknown cooldown window default")
+    if "adaptive_window_policy" in protocol:
+        if "window_size_s" in protocol or overrides:
+            raise ValueError("adaptive cooldown cannot use a fixed grid or per-index overrides")
+        if defaults.keys() != fields:
+            raise ValueError("adaptive cooldown needs complete window defaults")
+        if _window_settings(defaults)[1] <= 0:
+            raise ValueError("adaptive cooldown needs a positive default span")
+        domain = interval(protocol["plan_settings"]["temperature_domain_K"], strict=True)
+        parse_policy(protocol["adaptive_window_policy"], domain)
+        return None, defaults, overrides
+    size = rational(protocol["window_size_s"])
+    if size <= 0:
+        raise ValueError("cooldown window grid must have a positive step")
     if fields <= defaults.keys():
         _window_settings(defaults)
     for index, values in overrides.items():
@@ -105,13 +116,25 @@ def _window_policy(protocol):
     return size, defaults, overrides
 
 
-def _window_grid(protocol, plan, first, last):
+def _check_windows(protocol, plan, first, last, journal):
     size, defaults, overrides = _window_policy(protocol)
     if first >= last or interval(plan["window_s"], strict=True) != (first, last):
         raise ValueError(
             "cooldown plan must cover first through last primary T2 record"
         )
     windows = plan["windows"]
+    if size is None:
+        derived, forecast = adaptive_plan(protocol, journal)
+        if len(windows) != len(derived["windows"]):
+            raise ValueError("cooldown window count differs from adaptive replay")
+        for i, (window, expected) in enumerate(zip(windows, derived["windows"], strict=True)):
+            if (
+                window["id"] != expected["id"]
+                or interval(window["window_s"], strict=True) != interval(expected["window_s"], strict=True)
+                or _window_settings(window) != _window_settings(expected)
+            ):
+                raise ValueError(f"cooldown window {i} differs from adaptive replay")
+        return {"window_policy": "adaptive", "window_forecast": forecast}
     count = ceil((last - first) / size)
     if len(windows) != count:
         raise ValueError("cooldown window count differs from the declared grid")
@@ -129,7 +152,7 @@ def _window_grid(protocol, plan, first, last):
             raise ValueError(
                 f"cooldown window {i} differs from predeclared grid or limits"
             )
-    return size
+    return {"window_size_s": size}
 
 
 def normalization_recipes(document):
@@ -299,7 +322,7 @@ def physical_schedule(
     if len(times) < 2:
         raise ValueError("physical cooldown needs at least two primary T2 records")
     first, last = min(times), max(times)
-    size = _window_grid(protocol, plan, first, last)
+    window_policy = _check_windows(protocol, plan, first, last, primary_journal)
     declared_end = acquisition.get("cooldown_ended_utc")
     attested_end_matches = (
         declared_end is not None and _utc(declared_end) == epoch + last
@@ -321,5 +344,5 @@ def physical_schedule(
         "primary_T2_span_unix_s": (epoch + first, epoch + last),
         "cooldown_ended_utc": declared_end,
         "attested_end_matches_primary_T2": attested_end_matches,
-        "window_size_s": size,
+        **window_policy,
     }
