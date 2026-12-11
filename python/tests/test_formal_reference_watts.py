@@ -10,7 +10,13 @@ from pathlib import Path
 import pytest
 from formal.holdout.assess_family import audit, read_frozen_family, read_frozen_plan
 from formal.holdout.reference_readiness import audit as reference_readiness
-from formal.holdout.reference_watts import BOUNDARIES, build_references, curve_storage
+from formal.holdout.reference_watts import (
+    BOUNDARIES,
+    MissingReference,
+    build_references,
+    compatible_offset,
+    curve_storage,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGETS = ("q_c", "N", "Q_2")
@@ -520,6 +526,152 @@ def test_capacity_curve_crosses_knot_and_feeds_all_watt_balances(tmp_path, cooli
         assert curve["passport_sha256"] == PASSPORT
         assert curve["temperature_input_sha256"]
         assert curve["capacity_input_sha256"]
+
+
+def offset_case(directory, *, cooling=False, slope=1, **overrides):
+    source_journal = "d" * 64
+
+    def link(measurements):
+        thermometer_path = directory / "Tobj.json"
+        thermometer = json.loads(thermometer_path.read_bytes())
+        thermometer["rate_bound_K_per_s"] = "1/5"
+        for sample in thermometer["samples"]:
+            sample["reading_error_K"] = "1/10"
+        input_digest = write(thermometer_path, thermometer)
+        for row in measurements["rows"]:
+            node = row["object_storage"][0]
+            node["thermometer"]["sha256"] = input_digest
+            link_capacity_curve(
+                directory,
+                node,
+                knots=[
+                    {
+                        "temperature_K": t,
+                        "capacity_J_per_K": [10 + slope * (t - 10)] * 2,
+                    }
+                    for t in (9, 12)
+                ],
+            )
+            path = directory / "common-offset.json"
+            evidence = {
+                "schema_version": 1,
+                "model": "common_additive_at_endpoints",
+                "origin": "test_only",
+                "passport_sha256": PASSPORT,
+                "node_id": node["id"],
+                "storage_role": "object",
+                "temperature_coordinate": "Tobj",
+                "temperature_input_sha256": input_digest,
+                "temperature_journal_sha256": node["thermometer"][
+                    "source_journal_sha256"
+                ],
+                "window_s": WINDOW,
+                "source_journal_sha256": source_journal,
+                "offset_K": ["-1/10", "1/10"],
+                "endpoint_nominal_K": [11, 10] if cooling else [10, 11],
+                "endpoint_residual_K": [[0, 0], [0, 0]],
+                **overrides,
+            }
+            node["common_temperature_offset"] = {
+                "path": path.name,
+                "sha256": write(path, evidence),
+                "source_journal_sha256": source_journal,
+            }
+
+    return make_case(directory, cooling=cooling, width="1/20", change=link)
+
+
+@pytest.mark.parametrize("cooling", [False, True])
+@pytest.mark.parametrize("slope", [0, 1])
+def test_common_offset_changes_only_storage_budget_in_all_targets(
+    tmp_path, cooling, slope
+):
+    paths = offset_case(tmp_path, cooling=cooling, slope=slope)
+    measurements = json.loads(paths[2].read_bytes())
+    report = build_references(*paths)
+    center = (-1 if cooling else 1) * (10 + Fraction(slope, 2))
+    radius = Fraction(slope, 10)
+    expected_storage = center - radius, center + radius
+    expected_thermal = tuple((10 - end) / 10 for end in reversed(expected_storage))
+    expected_net = tuple(
+        q + Fraction(1 if cooling else -1, 5) for q in expected_thermal
+    )
+    assert [row["interval_W"] for row in report["rows"]] == [
+        expected_thermal,
+        expected_net,
+        tuple(q + Fraction(2, 5) for q in expected_net),
+    ]
+    for row in report["reference_details"]:
+        (curve,) = row["storage_calibrations"]
+        assert curve["storage_J"] == expected_storage
+        details = curve["common_temperature_offset"]
+        assert details["compatible_offset_K"] == (-Fraction(1, 10), Fraction(1, 10))
+        assert details["envelope_slope_J_per_K2"] == slope
+        assert details["shift_error_J"] == (radius, radius)
+        assert details["source_journal_sha256"] == "d" * 64
+
+    for row in measurements["rows"]:
+        del row["object_storage"][0]["common_temperature_offset"]
+    write(paths[2], measurements)
+    assert build_references(*paths)["rows"] == []
+
+
+def test_shared_offset_projection_uses_both_endpoints_and_the_change_bound():
+    observed = {
+        "endpoint_temperature_K": ((10, 10), (10, 11)),
+        "signed_temperature_change_K": (0, Fraction(1, 2)),
+    }
+    assert compatible_offset((-2, 2), (10, 11), (11, 12), observed) == (
+        -1,
+        Fraction(-1, 2),
+    )
+    with pytest.raises(MissingReference, match="contradicts window thermometry"):
+        compatible_offset((0, 1), (10, 11), (11, 12), observed)
+    with pytest.raises(MissingReference, match="contradicts signed temperature change"):
+        compatible_offset((-2, 2), (9, 9), (11, 12), observed)
+
+
+def test_common_offset_keeps_residual_endpoint_errors_and_applies_width_limit(tmp_path):
+    paths = offset_case(tmp_path, endpoint_residual_K=[["-1/20", "1/20"]] * 2)
+    report = build_references(*paths)
+    assert report["rows"] == []
+    for row in report["reference_details"]:
+        (curve,) = row["storage_calibrations"]
+        details = curve["common_temperature_offset"]
+        assert details["shift_error_J"] == (Fraction(9, 100), Fraction(11, 100))
+        assert curve["storage_J"] == (Fraction("9.36"), Fraction("11.66"))
+
+
+def test_common_offset_withholds_transition_outside_calibration(tmp_path):
+    paths = offset_case(tmp_path, endpoint_residual_K=[[-3, 3], [0, 0]])
+    report = build_references(*paths)
+    assert report["rows"] == []
+    assert all(
+        "offset envelope outside storage calibration" in row["reason"]
+        for row in report["reference_details"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("model", "separate_offsets"),
+        ("window_s", [0, 9]),
+        ("origin", "physical"),
+        ("node_id", "other-object"),
+        ("storage_role", "stage"),
+        ("temperature_input_sha256", "e" * 64),
+        ("temperature_journal_sha256", "e" * 64),
+        ("source_journal_sha256", "e" * 64),
+        ("passport_sha256", "e" * 64),
+    ],
+)
+def test_common_offset_requires_same_window_and_qualified_source(
+    tmp_path, field, value
+):
+    paths = offset_case(tmp_path, **{field: value})
+    with pytest.raises(ValueError, match="shared offset calibration differs"):
+        build_references(*paths)
 
 
 @pytest.mark.parametrize("collapse", [False, True])

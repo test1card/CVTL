@@ -110,6 +110,92 @@ def signed_trapezoids(knots, a, b):
     return (low, high) if a <= b else (-high, -low)
 
 
+def compatible_offset(offset, start, end, observed):
+    """Project the endpoint boxes and their signed change onto the shared shift."""
+    (a_lo, a_hi), (b_lo, b_hi) = start, end
+    (s_lo, s_hi), (t_lo, t_hi) = observed["endpoint_temperature_K"]
+    change_lo, change_hi = observed["signed_temperature_change_K"]
+    if max(change_lo, b_lo - a_hi, t_lo - s_hi) > min(
+        change_hi, b_hi - a_lo, t_hi - s_lo
+    ):
+        raise MissingReference(
+            "shared offset model contradicts signed temperature change"
+        )
+    lo = max(
+        offset[0],
+        s_lo - a_hi,
+        t_lo - b_hi,
+        t_lo - a_hi - change_hi,
+        change_lo + s_lo - b_hi,
+    )
+    hi = min(
+        offset[1],
+        s_hi - a_lo,
+        t_hi - b_lo,
+        change_hi + s_hi - b_lo,
+        t_hi - change_lo - a_lo,
+    )
+    if lo > hi:
+        raise MissingReference("shared offset model contradicts window thermometry")
+    return lo, hi
+
+
+def offset_storage(base, descriptor, scope, knots, observed):
+    evidence, digest = read(
+        base / name(descriptor["path"]), digest_text(descriptor["sha256"])
+    )
+    source = digest_text(descriptor["source_journal_sha256"])
+    if (
+        evidence["model"] != "common_additive_at_endpoints"
+        or digest_text(evidence["source_journal_sha256"]) != source
+        or any(evidence[key] != value for key, value in scope.items())
+        or interval(evidence["window_s"]) != observed["window_s"]
+    ):
+        raise ValueError(
+            "shared offset calibration differs from the frozen storage scope"
+        )
+
+    nominal = evidence["endpoint_nominal_K"]
+    if not isinstance(nominal, list) or len(nominal) != 2:
+        raise ValueError("shared offset needs two nominal temperatures in time order")
+    nominal_start, nominal_end = map(rational, nominal)
+    start_residual, end_residual = map(interval, evidence["endpoint_residual_K"])
+    start = add((nominal_start, nominal_start), start_residual)
+    end = add((nominal_end, nominal_end), end_residual)
+    offset = compatible_offset(interval(evidence["offset_K"]), start, end, observed)
+    domain_start = min(start[0], end[0]) + offset[0]
+    domain_end = max(start[1], end[1]) + offset[1]
+    if domain_start < knots[0][0] or knots[-1][0] < domain_end:
+        raise MissingReference("shared offset envelope outside storage calibration")
+
+    slope = max(
+        (
+            abs(y - x) / width
+            for width, starts, ends in capacity_cells(knots, domain_start, domain_end)
+            if width > 0
+            for x, y in zip(starts, ends, strict=True)
+        ),
+        default=Fraction(0),
+    )
+    middle = sum(offset) / 2
+    radius = (offset[1] - offset[0]) / 2
+    a_lo, a_hi = add(start, (middle, middle))
+    b_lo, b_hi = add(end, (middle, middle))
+    lower_shift_error = slope * abs(b_lo - a_hi) * radius
+    upper_shift_error = slope * abs(b_hi - a_lo) * radius
+    return {
+        "input_sha256": digest,
+        "source_journal_sha256": source,
+        "compatible_offset_K": offset,
+        "envelope_slope_J_per_K2": slope,
+        "shift_error_J": (lower_shift_error, upper_shift_error),
+        "storage_J": (
+            signed_trapezoids(knots, a_hi, b_lo)[0] - lower_shift_error,
+            signed_trapezoids(knots, a_lo, b_hi)[1] + upper_shift_error,
+        ),
+    }
+
+
 def curve_storage(base, node, observed, role, plan_row):
     descriptor = node["capacity_curve"]
     curve, digest = read(
@@ -175,6 +261,22 @@ def curve_storage(base, node, observed, role, plan_row):
         change,
     )
     storage = max(direct[0], change_bound[0]), min(direct[1], change_bound[1])
+    offset = None
+    if node.get("common_temperature_offset") is not None:
+        scope = {
+            "origin": plan_row["origin"],
+            "passport_sha256": passport,
+            "node_id": identifier,
+            "storage_role": role,
+            "temperature_coordinate": thermometer["temperature_coordinate"],
+            "temperature_input_sha256": thermometer["sha256"],
+            "temperature_journal_sha256": thermometer["source_journal_sha256"],
+        }
+        offset = offset_storage(
+            base, node["common_temperature_offset"], scope, knots, observed
+        )
+        lo, hi = offset["storage_J"]
+        storage = max(storage[0], lo), min(storage[1], hi)
     if storage[0] > storage[1]:
         raise MissingReference(
             f"{identifier}: incompatible capacity and temperature bounds"
@@ -193,6 +295,7 @@ def curve_storage(base, node, observed, role, plan_row):
         "signed_temperature_change_K": change,
         "endpoint_storage_J": direct,
         "change_storage_J": change_bound,
+        **({"common_temperature_offset": offset} if offset is not None else {}),
         "storage_J": storage,
     }
 
@@ -214,6 +317,8 @@ def storage_inventory(nodes):
 def storage_node(base, identifier, node, window, reports, role, plan_row):
     calibration = name(required(node, "capacity_calibration_id"))
     curve = node.get("capacity_curve")
+    if curve is None and node.get("common_temperature_offset") is not None:
+        raise ValueError(f"{identifier}: shared offset requires a capacity curve")
     if curve is not None and any(
         node.get(key) is not None
         for key in ("capacity_J_per_K", "calibration_temperature_K")
