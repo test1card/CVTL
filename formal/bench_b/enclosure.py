@@ -107,7 +107,7 @@ class CopperTable(Material):
                         ),
                     )
 
-        rate = temp.derivative() * (1 / duration)
+        rate = (temp.derivative() or Polynomial((F(0),))) * (1 / duration)
         return (
             cp * rate,
             conductivity,

@@ -112,10 +112,12 @@ def window_budgets(data, candidate, model, steps, joins):
             if t in candidate_temps:
                 displayed = candidate_temps[t]
                 reconstructed = [poly.evaluate(elapsed / duration) for poly in temps]
+                # The centered primitive is zero at both ends of a base step.
+                readout_displacement = F(0) if elapsed in (0, duration) else correction
                 errors = [
                     abs(displayed[j] - t_ref)
                     + (
-                        correction
+                        readout_displacement
                         + component_bound(
                             component_errors[j],
                             sources[j],
