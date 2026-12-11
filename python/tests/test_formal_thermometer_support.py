@@ -106,6 +106,53 @@ def test_8hz_geometry_and_one_missed_conversion():
         assert envelope.window_extrema(0, gap) == (10 - allowance, 10 + allowance)
 
 
+def test_optional_temperature_mean_integrates_the_tent(tmp_path):
+    document = json.loads(TENT.read_bytes())
+    window = document["windows"][0]
+    window["include_mean"] = True
+    document["windows"].append(window | {"window_s": [3, 3], "include_mean": False})
+    path = tmp_path / "input.json"
+    path.write_text(json.dumps(document))
+    mean, point = audit(path)["windows"]
+    assert mean.pop("mean_temperature_K") == (Fraction(39, 4), Fraction(41, 4))
+    assert mean == audit(TENT)["windows"][0]
+    assert "mean_temperature_K" not in point
+
+
+@pytest.mark.parametrize(
+    ("samples", "rate", "window", "expected"),
+    [
+        # Both anchors lie outside the window. The lower and upper envelopes
+        # change slope at 1 and 3, respectively.
+        ([(0, 0, 0), (4, 2, 2)], 1, ("1/2", "7/2"), ("1/12", "23/12")),
+        ([(0, 10, 10), (2, 12, 12), (4, 10, 10)], 1, (0, 4), (11, 11)),
+        ([(2, 9, 10)], 1, (0, 6), ("22/3", "35/3")),
+        ([(2, 9, 10)], 1, (4, 6), (6, 13)),
+        ([(2, 9, 10)], 1, (0, 1), ("15/2", "23/2")),
+        ([(0, 8, 10), (2, 9, 11)], 0, (0, 4), (9, 10)),
+    ],
+)
+def test_mean_integrates_clipped_segments_and_exterior_anchors(
+    samples, rate, window, expected
+):
+    mean = TemperatureEnvelope(samples, rate).window_mean(*map(Fraction, window))
+    assert all(isinstance(value, Fraction) for value in mean)
+    assert mean == tuple(map(Fraction, expected))
+
+
+@pytest.mark.parametrize(
+    ("flag", "message"),
+    [(1, "boolean"), (None, "boolean"), ("false", "boolean"), (True, "positive")],
+)
+def test_mean_requires_boolean_request_and_positive_duration(tmp_path, flag, message):
+    document = json.loads(TENT.read_bytes())
+    document["windows"][0].update(window_s=[3, 3], include_mean=flag)
+    path = tmp_path / "input.json"
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match=message):
+        audit(path)
+
+
 def test_zero_rate_and_impossible_samples(tmp_path):
     doc = json.loads(TENT.read_bytes())
     doc["rate_bound_K_per_s"] = 0
@@ -119,10 +166,12 @@ def test_zero_rate_and_impossible_samples(tmp_path):
     assert result["windows"][0]["span_upper_K"] == 0
 
     doc["samples"][1]["temperature_K"] = 11
+    doc["windows"][0]["include_mean"] = True
     path.write_text(json.dumps(doc))
     inconsistent = audit(path)
     assert inconsistent["status"] == "inconsistent"
     assert inconsistent["windows"][0]["status"] == "inconsistent"
+    assert "mean_temperature_K" not in inconsistent["windows"][0]
     with pytest.raises(InconsistentBands, match="disjoint bands"):
         TemperatureEnvelope([(0, 0, 1), (0, 2, 3)], 1)
 

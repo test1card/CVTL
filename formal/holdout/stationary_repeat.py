@@ -26,6 +26,7 @@ from formal.holdout.reference_watts import (
     interval_for_row,
     required,
 )
+from formal.holdout.stationary_plot import audit_plot, plot_plan
 
 
 def nonnegative(value):
@@ -161,6 +162,10 @@ def observe(base, spec, role, plateau, journal, allowed, plan, reports):
         )
     except MissingReference as error:
         result["missing"].append(str(error))
+    except FileNotFoundError as error:
+        if "plot_bands" not in plan:
+            raise
+        result["missing"].append(f"missing T2 certificate: {Path(error.filename).name}")
     try:
         name(required(spec, "applied_power_evidence_id"))
         if spec.get("heater_energy") is not None:
@@ -178,6 +183,12 @@ def observe(base, spec, role, plateau, journal, allowed, plan, reports):
         )
     except MissingReference as error:
         result["missing"].append(str(error))
+    except FileNotFoundError as error:
+        if "plot_bands" not in plan:
+            raise
+        result["missing"].append(
+            f"missing heater certificate: {Path(error.filename).name}"
+        )
     if q2_plan is not None and not result["missing"]:
         try:
             evidence = required(spec, "Q2")
@@ -361,6 +372,10 @@ def audit(plan_path, evidence_path):
         name(pair["before"]) == name(pair["after"]) for pair in pairs.values()
     ):
         raise ValueError("plan needs repeat pairs with distinct before and after roles")
+    if "plot_bands" in plan:
+        plan["plot_bands"] = plot_plan(
+            plan["plot_bands"], plan["condition_tolerances"], pairs
+        )
     base = evidence_path.parent
     source, plateaus = read_c1(base, evidence["c1_receipt"], plan["origin"])
     if source["run_id"] != name(plan["run_id"]) or source[
@@ -408,7 +423,7 @@ def audit(plan_path, evidence_path):
         compare(pair, results.get(pair["before"]), results.get(pair["after"]), plan)
         for pair in pairs.values()
     ]
-    return {
+    result = {
         "schema_version": 1,
         "plan_sha256": plan_digest,
         "evidence_sha256": evidence_digest,
@@ -430,6 +445,23 @@ def audit(plan_path, evidence_path):
         "observations": list(results.values()),
         "pairs": compared,
     }
+    if "plot_bands" in plan:
+        result["plot"] = audit_plot(
+            base,
+            evidence,
+            plan,
+            plan_digest,
+            source,
+            selection_digest,
+            roles,
+            observations,
+            results,
+            compared,
+            allowed,
+            reports,
+            passport,
+        )
+    return result
 
 
 def read_csv(path):

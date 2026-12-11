@@ -66,8 +66,8 @@ class RateEnvelope:
             bounds.append((lo, hi))
         return bounds
 
-    def window_extrema(self, left: Fraction, right: Fraction) -> Band:
-        """Return sharp lower and upper values over all compatible paths."""
+    def _window_segments(self, left, right):
+        """Yield the lower and upper envelope vertices between consecutive cuts."""
         left, right = Fraction(left), Fraction(right)
         if left > right:
             raise ValueError("reversed window endpoints")
@@ -75,7 +75,6 @@ class RateEnvelope:
         first = bisect_right(self.times, left)
         stop = bisect_left(self.times, right, lo=first)
         cuts = [left, *self.times[first:stop], right]
-        minima, maxima = [], []
         for i, (a, b) in enumerate(pairwise(cuts), start=first):
             lower, upper = [], []
             if i:
@@ -86,9 +85,32 @@ class RateEnvelope:
                 b_lo, b_hi = self.suffix[i]
                 lower.append((b_lo, r))
                 upper.append((b_hi, -r))
-            minima.append(self.segment_extreme(a, b, lower, max, min))
-            maxima.append(self.segment_extreme(a, b, upper, min, max))
+            yield self._vertices(a, b, lower, max), self._vertices(a, b, upper, min)
+
+    def window_extrema(self, left: Fraction, right: Fraction) -> Band:
+        """Return sharp lower and upper values over all compatible paths."""
+        minima, maxima = [], []
+        for lower, upper in self._window_segments(left, right):
+            minima.append(min(y for _, y in lower))
+            maxima.append(max(y for _, y in upper))
         return min(minima), max(maxima)
+
+    def window_mean(self, left: Fraction, right: Fraction) -> Band:
+        """Integrate both attainable envelopes exactly over a positive duration."""
+        duration = Fraction(right) - Fraction(left)
+        if duration <= 0:
+            raise ValueError("temperature mean requires a positive window duration")
+
+        def trapezoids(vertices):
+            return sum(
+                (b - a) * (ya + yb) / 2 for (a, ya), (b, yb) in pairwise(vertices)
+            )
+
+        low_area, high_area = Fraction(0), Fraction(0)
+        for lower, upper in self._window_segments(left, right):
+            low_area += trapezoids(lower)
+            high_area += trapezoids(upper)
+        return low_area / duration, high_area / duration
 
     def inward_extrema(self, left: Fraction, right: Fraction) -> Band:
         """Return min(upper), max(lower); reversed bounds mean no guaranteed visits."""
@@ -109,15 +131,16 @@ class RateEnvelope:
         return min(hi for _, hi in bounds), max(lo for lo, _ in bounds)
 
     @staticmethod
-    def segment_extreme(left, right, lines, envelope, extremum):
-        times = [left, right]
+    def _vertices(left, right, lines, envelope):
+        times = [left]
         if len(lines) == 2:
             (a, slope_a), (b, slope_b) = lines
             if slope_a != slope_b:
                 crossing = (b - a) / (slope_a - slope_b)
                 if left < crossing < right:
                     times.append(crossing)
-        return extremum(envelope(a + m * t for a, m in lines) for t in times)
+        times.append(right)
+        return [(t, envelope(a + m * t for a, m in lines)) for t in times]
 
 
 TemperatureEnvelope = RateEnvelope
@@ -173,6 +196,7 @@ def audit(path, expected=None):
     if rate < 0:
         raise ValueError("temperature rate must be nonnegative")
     windows = []
+    mean_windows = set()
     for window, row in keyed(
         data["windows"], lambda row: interval(row["window_s"])
     ).items():
@@ -182,6 +206,13 @@ def audit(path, expected=None):
             raise ValueError("requested window outside rate domain")
         if maximum_span < 0:
             raise ValueError("negative maximum span")
+        include_mean = row.get("include_mean", False)
+        if type(include_mean) is not bool:
+            raise ValueError("include_mean must be a boolean")
+        if include_mean:
+            if window[0] == window[1]:
+                raise ValueError("temperature mean requires a positive window duration")
+            mean_windows.add(window)
         windows.append(
             {
                 "window_s": window,
@@ -226,6 +257,8 @@ def audit(path, expected=None):
         band_ok = allowed_lo <= lo and hi <= allowed_hi
         span_ok = span <= request["maximum_span_K"]
         inner = evidence.inward_extrema(a, b)
+        if request["window_s"] in mean_windows:
+            request["mean_temperature_K"] = evidence.window_mean(a, b)
         request.update(
             extremal_temperature_K=(lo, hi),
             inward_extrema_K=inner,
