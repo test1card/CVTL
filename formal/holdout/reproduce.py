@@ -205,7 +205,12 @@ def main():
         action="store_true",
         help="also fit MAP and run importance sampling twice",
     )
+    parser.add_argument(
+        "--first-report", type=Path, help="save the exact first synthetic CLI report"
+    )
     args = parser.parse_args()
+    if args.first_report is not None and not args.full_cli:
+        parser.error("--first-report requires --full-cli")
     if jax.default_backend() != "cpu":
         raise RuntimeError("Run with JAX_PLATFORMS=cpu")
     with tempfile.TemporaryDirectory(prefix="cvtl-holdout-") as tmp:
@@ -241,6 +246,10 @@ def main():
         }
         if args.full_cli:
             summary["pipeline"] = compare_pipeline(directory, paths, passport, config)
+            if args.first_report is not None:
+                report_path = directory / paths[0].stem / "sciml_report.json"
+                with args.first_report.open("xb") as target:
+                    target.write(report_path.read_bytes())
         print(json.dumps(summary, indent=2))
 
 
