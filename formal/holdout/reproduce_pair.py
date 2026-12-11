@@ -9,6 +9,7 @@ from pathlib import Path
 
 from cvtl_v2.sciml import run_sciml_offline
 
+from formal.holdout.absolute_accuracy import audit as audit_accuracy
 from formal.holdout.paired_accuracy import compare
 from formal.holdout.reproduce import synthetic_inputs, write_json
 
@@ -50,7 +51,18 @@ def run(output):
             "schema_version": 1,
             "temperature_coordinate": "T2",
             "suitability_profile": "strict",
+            "reference_origin": "test_only",
             "paired_accuracy": {"minimum_paired_fraction": 1, "minimum_gain_W": 0},
+            "absolute_accuracy": [
+                {
+                    "id": "contact",
+                    "operating_regime": "test_only",
+                    "window_family": "three_nonoverlapping_windows",
+                    "minimum_fraction": 1,
+                    "error_limit_W": "1/2",
+                    "estimator_half_width_limit_W": "3/8",
+                }
+            ],
             "cycles": [
                 {
                     "id": "test_only",
@@ -59,6 +71,9 @@ def run(output):
                             "target": "q_c",
                             "boundary": "object_to_stage2",
                             "temperature_band_K": [11, 13],
+                            "maximum_span_K": 2,
+                            "reference_half_width_limit_W": "1/5",
+                            "accuracy_group": "contact",
                             "window_s": window,
                         }
                         for window in windows
@@ -134,6 +149,7 @@ def run(output):
             "schema_version": 1,
             "plan_sha256": digest(plan),
             "estimates_sha256": digest(estimates),
+            "origin": "test_only",
             "rows": [],
         },
     )
@@ -147,6 +163,13 @@ def run(output):
         raise ValueError("unexpected eligibility for the fixed test-only scenario")
     (output / "comparison.json").write_text(
         json.dumps(result, indent=2, default=str) + "\n", encoding="utf-8"
+    )
+    accuracy = audit_accuracy(plan, estimates, references)
+    (accuracy_group,) = accuracy["groups"]
+    if any(row["reason"] != "report_rejected" for row in accuracy_group["rows"]):
+        raise ValueError("a rejected SciML point was admitted to absolute accuracy")
+    (output / "absolute_accuracy.json").write_text(
+        json.dumps(accuracy, indent=2, default=str) + "\n", encoding="utf-8"
     )
 
 

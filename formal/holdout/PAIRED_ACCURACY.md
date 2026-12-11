@@ -35,6 +35,7 @@ out=$(mktemp -d)
 OPENBLAS_NUM_THREADS=1 JAX_PLATFORMS=cpu PYTHONPATH=python/src \
     .local/formal/pyenv/bin/python -B -O -m formal.holdout.reproduce_pair "$out/run"
 python3 -B -m formal.holdout.paired_accuracy "$out/run/"{plan,estimates,references}.json
+python3 -B -m formal.holdout.absolute_accuracy "$out/run/"{plan,estimates,references}.json
 ```
 
 Для сравнения методов на C1 нужны одинаковые окна, подтверждённые температурные полосы и независимые физические опоры. Сравнение программ виртуальной нагрузки со стационарным режимом отдельно требует сопоставимого температурного охвата, разрешения, точности и полного времени испытаний. [Карта E3](../COVERAGE.md#эксперимент-и-время)
