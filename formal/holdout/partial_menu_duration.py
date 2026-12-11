@@ -51,8 +51,12 @@ def read_menu(path):
         if not isinstance(programme["design"], dict) or not programme["design"]:
             raise ValueError("freeze the design for each programme")
         if plan["time_basis"] == "recorded_campaigns":
-            name(programme["design"]["campaign_id"])
             digest_text(programme["design"]["campaign_plan_sha256"])
+    if plan["time_basis"] == "recorded_campaigns":
+        keyed(
+            programmes.values(),
+            lambda programme: name(programme["design"]["campaign_id"]),
+        )
     return plan, digest, criteria, programmes
 
 

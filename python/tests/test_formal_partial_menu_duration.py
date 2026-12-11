@@ -274,6 +274,17 @@ def test_recorded_clock_needs_estimate_freeze_for_the_planned_campaign(tmp_path)
         audit(*paths)
 
 
+def test_recorded_menu_cannot_count_one_campaign_as_two_programmes(tmp_path):
+    paths = fixture(
+        tmp_path, [("A", "met", ([0, 1], [30, 31])), ("B", None, None)], recorded=True
+    )
+    menu = json.loads(paths[0].read_bytes())
+    menu["programmes"][1]["design"]["campaign_id"] = "A"
+    write(paths[0], menu)
+    with pytest.raises(ValueError, match="duplicate key: A"):
+        audit(*paths)
+
+
 @pytest.mark.parametrize(
     ("case", "message"),
     [
