@@ -1,5 +1,6 @@
 """Reconstruct a three-window synthetic cooldown from one frozen primary journal."""
 
+import json
 from fractions import Fraction
 from pathlib import Path
 
@@ -42,7 +43,7 @@ def samples(window, values, field, error_field):
     ]
 
 
-def heater_certificate(base, identifier, journal, window, current):
+def heater_certificate(base, identifier, journal, window, current, *, pulse=False):
     branches = []
     for branch, (voltage_channel, current_channel) in BRANCHES.items():
         segment = {"kind": "continuous", "window_s": window, "cell_edges_s": window}
@@ -50,14 +51,45 @@ def heater_certificate(base, identifier, journal, window, current):
             ("voltage", voltage_channel, "V", 1),
             ("current", current_channel, "A", current),
         ):
+            times, readings, rate = window, [value, value], 0
+            if pulse and branch == "A" and role == "current":
+                times, readings, rate = [0, 1, 2], [0, 0.1, 0], ".1"
+                segment["cell_edges_s"] = times
             segment[role] = {
                 "channel": channel,
                 "unit": unit,
                 "calibration_id": f"test-{channel}",
                 "rate_domain_s": window,
-                "rate_bound_per_s": 0,
-                "samples": samples(window, [value, value], "reading", "reading_error"),
+                "rate_bound_per_s": rate,
+                "samples": samples(times, readings, "reading", "reading_error"),
             }
+        segments = [segment]
+        if pulse and branch == "A":
+            segment["window_s"] = [0, 2]
+            segment["voltage"]["samples"] = samples(
+                [0, 2], [1, 1], "reading", "reading_error"
+            )
+            segment["voltage"]["rate_domain_s"] = segment["window_s"]
+            segment["current"]["rate_domain_s"] = segment["window_s"]
+            tail = [2, window[1]]
+            segments.append(
+                {
+                    "kind": "continuous",
+                    "window_s": tail,
+                    "cell_edges_s": tail,
+                    **{
+                        role: segment[role]
+                        | {
+                            "rate_domain_s": tail,
+                            "rate_bound_per_s": 0,
+                            "samples": samples(
+                                tail, [value, value], "reading", "reading_error"
+                            ),
+                        }
+                        for role, value in (("current", 0), ("voltage", 1))
+                    },
+                }
+            )
         branches.append(
             {
                 "id": branch,
@@ -66,7 +98,7 @@ def heater_certificate(base, identifier, journal, window, current):
                 "physical_boundary": "heater_sense",
                 "current_sign": 1,
                 "nonnegative_terminal_power": True,
-                "segments": [segment],
+                "segments": segments,
             }
         )
     return descriptor(
@@ -94,6 +126,9 @@ def cooldown_fixture(
     clipped_temperature_window=None,
     reference=False,
     free_cooling=True,
+    reversed_stage_source=False,
+    brief_heater_pulse=False,
+    rejected_physical_passport=False,
 ):
     plan_path, evidence_path = base / "plan.json", base / "evidence.json"
     passport = descriptor(
@@ -101,6 +136,7 @@ def cooldown_fixture(
         "passport.json",
         {
             "assembly_id": "test-assembly",
+            **({"status": "owner_accepted"} if rejected_physical_passport else {}),
             "temperatures": {"T2": "T2"},
             "parts": [{"id": "object", "temperature_channel": "Tf"}],
             "branches": [
@@ -145,13 +181,19 @@ def cooldown_fixture(
         records.extend(
             record(channel, time, value) for channel, value in readings.items()
         )
+    if brief_heater_pulse:
+        records.extend(record("IA", time, value) for time, value in ((1, 0.1), (2, 0)))
+        records.append(record("UA", 2, 1))
+        records.sort(key=lambda row: row["t_s"])
     journal = descriptor(
         base,
         "normalized-journal.json",
         {
             "run_id": "test-cooldown",
             "assembly_id": "test-assembly",
-            "origin": {"kind": "test_only"},
+            "origin": {
+                "kind": "external" if rejected_physical_passport else "test_only"
+            },
             "channels": channels,
             "records": records,
             "commands": [],
@@ -165,7 +207,7 @@ def cooldown_fixture(
         },
     )
     scope = {
-        "origin": "test_only",
+        "origin": "physical" if rejected_physical_passport else "test_only",
         "operating_regime": "stage1-unloaded",
         "journal_sha256": journal["sha256"],
         "passport_sha256": passport["sha256"],
@@ -188,6 +230,25 @@ def cooldown_fixture(
     if clipped_temperature_window == "cold":
         windows[-1]["temperature_band_K"] = [3.75, 4]
     reference_plan, reference_evidence = {}, {}
+    external_plan, external_evidence = {}, {}
+    if reversed_stage_source:
+        external = descriptor(
+            base,
+            "external.json",
+            {
+                **json.loads((base / journal["path"]).read_bytes()),
+                "records": [record("T2", 0, 110), record("T2", 100, 300)],
+            },
+        )
+        external_plan = {
+            "external_journals": [
+                {
+                    "sha256": external["sha256"],
+                    "alignment_evidence_id": "allegedly-aligned",
+                }
+            ]
+        }
+        external_evidence = {"external_journals": [external]}
     if reference:
         anchors = {
             "id": "test-background",
@@ -242,7 +303,13 @@ def cooldown_fixture(
             "stage_storage_nodes": {"stage2": "T2"},
             "windows": windows,
             **reference_plan,
+            **external_plan,
             **({"maximum_residual_heater_W": "0.01"} if free_cooling else {}),
+            **(
+                {"maximum_branch_residual_W": {"A": ".02", "B": ".02"}}
+                if brief_heater_pulse
+                else {}
+            ),
         },
     )
     curve = descriptor(
@@ -317,6 +384,17 @@ def cooldown_fixture(
                     },
                 ),
             }
+        stage_thermometer = sensors["T2"]
+        if reversed_stage_source and identifier == "warm":
+            sensor = json.loads((base / stage_thermometer["path"]).read_bytes())
+            sensor["journal_sha256"] = external["sha256"]
+            sensor["samples"] = samples(
+                window, [110, 300], "temperature_K", "reading_error_K"
+            )
+            stage_thermometer = descriptor(base, "external-T2.json", sensor) | {
+                "temperature_coordinate": "T2",
+                "source_journal_sha256": external["sha256"],
+            }
         qualification = descriptor(
             base,
             f"{identifier}-qualification.json",
@@ -334,7 +412,12 @@ def cooldown_fixture(
                 "storage_inventory_evidence_id": "test-inventory",
                 "band_thermometer": sensors["T2"],
                 "heater_energy": heater_certificate(
-                    base, identifier, journal["sha256"], window, current
+                    base,
+                    identifier,
+                    journal["sha256"],
+                    window,
+                    current,
+                    pulse=brief_heater_pulse and identifier == "warm",
                 ),
                 "object_storage": [
                     {
@@ -348,7 +431,7 @@ def cooldown_fixture(
                 "stage_storage": [
                     {
                         "id": "stage2",
-                        "thermometer": sensors["T2"],
+                        "thermometer": stage_thermometer,
                         "capacity_calibration_id": "test-stage2",
                         "capacity_curve": curve,
                     }
@@ -361,12 +444,13 @@ def cooldown_fixture(
         evidence_path,
         {
             "schema_version": 1,
-            "origin": "test_only",
+            "origin": scope["origin"],
             "plan_sha256": plan_sha,
             "passport": passport,
             "journal": journal,
             "observations": observations,
             **reference_evidence,
+            **external_evidence,
         },
     )
     return plan_path, evidence_path
@@ -419,8 +503,30 @@ def test_middle_window_cannot_change_temperature_with_zero_rate():
 
 def test_nonstationary_cooling_with_recorded_heat_counts_actual_power(tmp_path):
     result = audit(*cooldown_fixture(tmp_path, current=1 / 32, free_cooling=False))
-    assert result["heating_regime"] == "measured_heating"
+    assert result["planned_heating_regime"] == "measured_heating"
     assert result["rows"][-1]["N_W"] == (Fraction("0.4125"), Fraction("0.4125"))
+
+
+def test_cooldown_rejects_reversed_thermometer_in_stage_storage(tmp_path):
+    with pytest.raises(ValueError, match=r"T2.*(source|certificate|journal)"):
+        audit(*cooldown_fixture(tmp_path, reversed_stage_source=True))
+
+
+def test_owner_accepted_label_cannot_replace_a_physical_passport(tmp_path):
+    with pytest.raises(ValueError, match="invalid passport"):
+        audit(*cooldown_fixture(tmp_path, rejected_physical_passport=True))
+
+
+def test_small_mean_power_does_not_hide_a_branch_excursion(tmp_path):
+    result = audit(*cooldown_fixture(tmp_path, brief_heater_pulse=True))
+    assert result["points"][0]["T2_mean_K"] == (205, 205)
+    assert result["points"][0]["missing"] == [
+        {
+            "field": "heater_energy",
+            "reason": "terminal power exceeds a branch free-cooling limit within the window",
+        }
+    ]
+    assert [row["id"] for row in result["rows"]] == ["middle", "cold"]
 
 
 def test_reference_capacity_uses_qualified_background_and_keeps_cold_net_removal(

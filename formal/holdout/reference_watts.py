@@ -498,7 +498,7 @@ def independent_calibration_sources(measurement):
     } - {digest_text(measurement["estimation_journal_sha256"])}
 
 
-def heater_energy(base, measurement, window, origin):
+def heater_energy(base, measurement, window, origin, *, include_branches=False):
     frozen = measurement.get("heater_energy")
     if frozen is None:
         return {
@@ -521,13 +521,16 @@ def heater_energy(base, measurement, window, origin):
         )
     if report["status"] != "available":
         raise MissingReference(report["reason"])
-    return {
+    result = {
         "method": "terminal_voltage_current",
         "heater_input_sha256": report["input_sha256"],
         "source_journal_sha256": report["source_journal_sha256"],
         "evidence_id": report["evidence_id"],
         "heater_J": report["heater_J"],
     }
+    if include_branches:
+        result["branches"] = report["branches"]
+    return result
 
 
 def reference_correction(base, measurement, window, plan_row, reports):

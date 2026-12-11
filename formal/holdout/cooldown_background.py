@@ -2,7 +2,17 @@
 
 import hashlib
 
-from formal.holdout.assess_family import digest_text, interval, name, rational, read
+from formal.holdout.assess_family import (
+    digest_text,
+    interval,
+    keyed,
+    name,
+    rational,
+    read,
+)
+from formal.holdout.c2_transfer import traces
+from formal.holdout.cooldown_conditions import checked_source
+from formal.holdout.cooldown_provenance import read_replayed_acquisition
 from formal.holdout.reference_background import background_anchors
 from formal.holdout.reference_watts import (
     MissingReference,
@@ -13,7 +23,129 @@ from formal.holdout.reference_watts import (
 CORRECTION_MODEL = "object_background_plus_actual_minus_reference_stage2_background"
 
 
-def read_calibration(base, plan, evidence, acquisition_digests):
+def calibration_samples(journal, sample_refs, anchors, coordinate):
+    """Confirm each anchor refers to paired readings in the independent acquisition."""
+    if len(anchors) != len(sample_refs):
+        raise ValueError("background qualification does not cover every anchor")
+    readings = keyed(
+        (row for row in journal["records"] if row["quality"] == "good"),
+        lambda row: (row["channel"], rational(row["t_s"])),
+    )
+    for anchor, pair in zip(anchors, sample_refs, strict=True):
+        time = rational(pair["time_s"])
+        power_channel = name(pair["background_channel"])
+        if journal["channels"].get(coordinate, {}).get("unit") != "K" or (
+            journal["channels"].get(power_channel, {}).get("unit") != "W"
+        ):
+            raise ValueError("background anchor channel units differ from K and W")
+        observed_temperature = readings.get((coordinate, time))
+        observed_power = readings.get((power_channel, time))
+        if observed_temperature is None or observed_power is None:
+            raise ValueError(
+                "background anchor has no paired good readings in the independent journal"
+            )
+        estimated = rational(observed_power["value"])
+        bound = rational(pair["background_error_W"])
+        lo, hi = interval(anchor["reference_background_W"])
+        if (
+            rational(observed_temperature["value"]) != rational(anchor["temperature_K"])
+            or bound < 0
+            or not lo <= estimated - bound <= estimated + bound <= hi
+        ):
+            raise ValueError(
+                "background anchor disagrees with its independent paired readings"
+            )
+
+
+def independent_acquisition(
+    base, source, document, plan, acquired, acquisition_digests
+):
+    """Check capture lineage and detectable copies, with metrology reviewed externally."""
+    entry = required(document, "source_acquisition")
+    if digest_text(entry["journal_sha256"]) != digest_text(source["sha256"]):
+        raise ValueError(
+            "background source differs from its replayed normalized journal"
+        )
+    independent_digests, meta = read_replayed_acquisition(
+        base,
+        entry,
+        base / name(source["path"]),
+        passport_sha256=plan["passport_sha256"],
+    )
+    if independent_digests & acquisition_digests:
+        raise ValueError(
+            "background calibration reuses raw or normalized cooldown acquisition bytes"
+        )
+    journal = meta["journal"]
+    if (
+        journal["assembly_id"]
+        != acquired[plan["journal_sha256"]]["journal"]["assembly_id"]
+    ):
+        raise ValueError("background acquisition belongs to a different assembly")
+    capture_ids = set(meta["capture_ids"])
+    if not capture_ids:
+        raise MissingReference("no background physical acquisition identity")
+    independent_traces = {
+        digest
+        for digest, varied in traces(journal, journal["channels"]).values()
+        if varied
+    }
+    for candidate in acquired.values():
+        other = candidate["journal"]
+        if not candidate["capture_ids"]:
+            raise MissingReference(
+                "no physical acquisition identity for a cooldown source"
+            )
+        if journal["run_id"] == other["run_id"] or capture_ids.intersection(
+            candidate["capture_ids"]
+        ):
+            raise ValueError(
+                "background source and cooldown share an acquisition identity"
+            )
+        if independent_traces.intersection(
+            signature
+            for signature, varied in traces(other, other["channels"]).values()
+            if varied
+        ):
+            raise ValueError("background source reuses a cooldown measurement series")
+    descriptor = required(document, "anchor_qualification")
+    qualification_path = base / name(descriptor["path"])
+    qualification, qualification_sha = read(
+        qualification_path, digest_text(descriptor["sha256"])
+    )
+    expected = {
+        "origin": "physical",
+        "journal_sha256": source["sha256"],
+        "passport_sha256": plan["passport_sha256"],
+        "reference_regime": document["reference_regime"],
+        "independent_evidence_id": document["independent_evidence_id"],
+        "calibration": document["calibration"],
+    }
+    if any(qualification[key] != value for key, value in expected.items()):
+        raise ValueError(
+            "background witness does not bind the independent anchors and regime"
+        )
+    name(qualification["authority"])
+    witness = checked_source(
+        qualification_path.parent, required(qualification, "source")
+    )
+    if witness in acquisition_digests:
+        raise ValueError("background anchor witness reuses a cooldown acquisition")
+    calibration_samples(
+        journal,
+        required(qualification, "anchor_records"),
+        document["calibration"]["anchors"],
+        plan["temperature_coordinate"],
+    )
+    return {
+        "anchor_qualification_sha256": qualification_sha,
+        "anchor_witness_sha256": witness,
+        "independent_run_id": journal["run_id"],
+        "independent_raw_sha256": meta["raw_sha256"],
+    }
+
+
+def read_calibration(base, plan, evidence, acquisition_digests, acquired=None):
     """Read the frozen calibration once. A missing input leaves Q2 unresolved."""
     target = plan.get("Q2")
     descriptor = evidence.get("background_calibration")
@@ -81,6 +213,10 @@ def read_calibration(base, plan, evidence, acquisition_digests):
             raise ValueError("background calibration source SHA-256 mismatch")
         if actual == hashlib.sha256(b"").hexdigest():
             return None
+        if plan["origin"] == "physical":
+            document["physical_basis"] = independent_acquisition(
+                path.parent, source, document, plan, acquired or {}, acquisition_digests
+            )
     except (MissingReference, FileNotFoundError):
         return None
     return document
@@ -132,4 +268,5 @@ def correction(base, plan, observation, window, reports, calibration):
         "temperature_journal_sha256": thermometer["source_journal_sha256"],
         "independent_evidence_id": calibration["independent_evidence_id"],
         "background_applicability_evidence_id": applicability,
+        **calibration.get("physical_basis", {}),
     }

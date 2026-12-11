@@ -14,7 +14,9 @@ with pytest.MonkeyPatch.context() as monkeypatch:
     monkeypatch.syspath_prepend(str(ROOT))
     from formal.holdout.cooldown_background import (
         CORRECTION_MODEL,
+        calibration_samples,
         correction,
+        independent_acquisition,
         read_calibration,
     )
     from formal.holdout.reference_watts import MissingReference
@@ -128,3 +130,57 @@ def test_unknown_anchor_uncertainty_leaves_calibration_unavailable(tmp_path):
     del document["calibration"]["anchors"][0]["temperature_error_K"]
     descriptor["sha256"] = plan["Q2"]["calibration_sha256"] = write(path, document)
     assert read_calibration(tmp_path, plan, evidence, set()) is None
+
+
+def test_physical_anchors_must_enclose_their_independent_paired_readings():
+    journal = {
+        "channels": {"T2": {"unit": "K"}, "B": {"unit": "W"}},
+        "records": [
+            {"channel": "T2", "t_s": 0, "value": 4, "quality": "good"},
+            {"channel": "B", "t_s": 0, "value": ".2", "quality": "good"},
+        ],
+    }
+    pairs = [{"time_s": 0, "background_channel": "B", "background_error_W": ".01"}]
+    anchors = [{"temperature_K": 4, "reference_background_W": [".19", ".21"]}]
+    calibration_samples(journal, pairs, anchors, "T2")
+    anchors[0]["reference_background_W"] = [".20", ".21"]
+    with pytest.raises(ValueError, match="disagrees with"):
+        calibration_samples(journal, pairs, anchors, "T2")
+
+
+def test_reencoded_and_time_shifted_cooldown_is_not_independent_background(
+    tmp_path, monkeypatch
+):
+    acquisition, normalized = "a" * 64, "b" * 64
+
+    def journal(run, axis, offset):
+        return {
+            "run_id": run,
+            "assembly_id": "stand",
+            "channels": {axis: {"unit": "K"}},
+            "records": [
+                {
+                    "channel": axis,
+                    "t_s": offset + index,
+                    "value": reading,
+                    "quality": "good",
+                }
+                for index, reading in enumerate((300, 8, 4))
+            ],
+        }
+
+    original = {"journal": journal("cooldown", "T2", 0), "capture_ids": ["one"]}
+    relabeled = {"journal": journal("ref", "other", 100), "capture_ids": ["two"]}
+    monkeypatch.setattr(
+        "formal.holdout.cooldown_background.read_replayed_acquisition",
+        lambda *args, **kwargs: ({normalized}, relabeled),
+    )
+    with pytest.raises(ValueError, match="reuses a cooldown measurement series"):
+        independent_acquisition(
+            tmp_path,
+            {"path": "ref.json", "sha256": normalized},
+            {"source_acquisition": {"journal_sha256": normalized}},
+            {"journal_sha256": acquisition, "passport_sha256": "c" * 64},
+            {acquisition: original},
+            {acquisition},
+        )

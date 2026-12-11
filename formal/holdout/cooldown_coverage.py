@@ -29,6 +29,17 @@ def _components(span, intervals):
     return covered, gaps, length, length / (span[1] - span[0])
 
 
+def recorded_time(span, windows):
+    """Report acquisition cadence coverage without using temperature envelopes."""
+    covered, gaps, seconds, fraction = _components(span, windows)
+    return {
+        "covered_time_s": covered,
+        "time_gaps_s": gaps,
+        "covered_duration_s": seconds,
+        "time_fraction": fraction,
+    }
+
+
 def coverage(planned_span, temperature_band, points):
     """Summarize certified windows of thermometry, actual load capacity N, and optional Q₂.
 
