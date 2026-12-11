@@ -37,6 +37,10 @@ def archive(
     if passport["temperatures"]["Tf"] == "Tf_mid":
         passport["temperatures"]["Tf"] = channel
     passport_digest = write(passport_path, passport)
+    plan_path = root / paths["plan"]
+    cycle_plan = json.loads(plan_path.read_bytes())
+    cycle_plan["cycles"][0]["passport_sha256"] = passport_digest
+    plan_digest = write(plan_path, cycle_plan)
     capture = directory / "raw-acquisition.txt" if reused_raw is None else reused_raw
     if reused_raw is None:
         capture.write_text(f"test-only acquisition {assembly}\n")
@@ -60,6 +64,7 @@ def archive(
     journal_digest = write(journal_path, journal)
     estimates_path = root / paths["estimates"]
     estimates = json.loads(estimates_path.read_bytes())
+    estimates["plan_sha256"] = plan_digest
     cycle = estimates["cycles"][0]
     cycle["journal_sha256"] = journal_digest
     descriptor = cycle["report"]
@@ -78,6 +83,7 @@ def archive(
     estimates_sha = write(estimates_path, estimates)
     measurements_path = root / paths["measurements"]
     measurements = json.loads(measurements_path.read_bytes())
+    measurements["plan_sha256"] = plan_digest
     measurements["estimates_sha256"] = estimates_sha
     for row in measurements["rows"]:
         row["estimation_journal_sha256"] = journal_digest
@@ -103,11 +109,10 @@ def archive(
             )
     measurement_sha = write(measurements_path, measurements)
     references_path = root / paths["references"]
-    references = build_references(
-        root / paths["plan"], estimates_path, measurements_path
-    )
+    references = build_references(plan_path, estimates_path, measurements_path)
     references_path.write_text(json.dumps(references, default=str))
     plan.update(
+        plan_sha256=plan_digest,
         assembly_id=assembly,
         passport_sha256=passport_digest,
         mass_part_id="cu_mid_zone",
@@ -321,6 +326,74 @@ def test_transfer_cli_accepts_the_prespecified_different_mass_on_common_support(
     assert report["minimum_observed_mass_separation_kg"] == "1/2"
     assert report["groups"][0]["common_fraction_bounds"] == ["1/4", "1/4"]
     assert report["observed_second_mass_transfer"] == "pass"
+
+
+@pytest.mark.parametrize("arm_name", ["development", "control"])
+@pytest.mark.parametrize("unrecorded", [False, True])
+def test_transfer_rejects_conflicting_cycle_passport(tmp_path, arm_name, unrecorded):
+    protocol_path, evidence_path = inputs(tmp_path)
+    protocol = json.loads(protocol_path.read_bytes())
+    evidence = json.loads(evidence_path.read_bytes())
+    arm = protocol[arm_name]
+    paths = {
+        key: tmp_path / evidence[arm_name][key]
+        for key in ("plan", "estimates", "measurements", "references")
+    }
+    plan = json.loads(paths["plan"].read_bytes())
+    estimates = json.loads(paths["estimates"].read_bytes())
+    different = "a" * 64
+    assert different != arm["passport_sha256"]
+    cycle_id = plan["cycles"][0]["id"]
+    if unrecorded:
+        cycle_id = "unrecorded"
+        plan["cycles"].append(plan["cycles"][0] | {"id": cycle_id})
+        estimates["cycles"].append(
+            {"id": cycle_id, "journal_sha256": None, "report": None}
+        )
+    plan["cycles"][-1]["passport_sha256"] = different
+    measurements = json.loads(paths["measurements"].read_bytes())
+    references = json.loads(paths["references"].read_bytes())
+    # Keep every dependent digest consistent to isolate the passport conflict.
+    estimates["plan_sha256"] = write(paths["plan"], plan)
+    hashes = {
+        "plan_sha256": estimates["plan_sha256"],
+        "estimates_sha256": write(paths["estimates"], estimates),
+    }
+    measurements.update(hashes)
+    hashes["measurements_sha256"] = write(paths["measurements"], measurements)
+    references.update(hashes)
+    hashes["references_sha256"] = write(paths["references"], references)
+    if arm_name == "development":
+        arm.update(hashes)
+    else:
+        arm["plan_sha256"] = hashes["plan_sha256"]
+    evidence["protocol_sha256"] = write(protocol_path, protocol)
+    timeline_path = tmp_path / evidence["chronology"]["path"]
+    timeline = json.loads(timeline_path.read_bytes())
+    timeline["protocol_sha256"] = evidence["protocol_sha256"]
+    if arm_name == "control":
+        timeline.update(
+            {
+                key: hashes[key]
+                for key in (
+                    "estimates_sha256",
+                    "measurements_sha256",
+                    "references_sha256",
+                )
+            }
+        )
+    evidence["chronology"]["sha256"] = write(timeline_path, timeline)
+    write(evidence_path, evidence)
+    with pytest.raises(ValueError, match=f"{cycle_id}: conflicting passport"):
+        audit(protocol_path, evidence_path)
+
+
+def test_transfer_rejects_inventory_passport_bytes_that_changed(tmp_path):
+    protocol, evidence = inputs(tmp_path)
+    path = tmp_path / "c2" / "bound-passport.json"
+    path.write_bytes(path.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        audit(protocol, evidence)
 
 
 @pytest.mark.parametrize(

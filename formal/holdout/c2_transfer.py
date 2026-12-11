@@ -283,14 +283,6 @@ def validate_arm_inventory(frozen, sources, passport_digest, origins, exhaustive
             raise ValueError(
                 "matched acquisition origin differs from the transfer protocol"
             )
-        report = entry["report"]
-        if (
-            report is not None
-            and digest_text(report["passport_sha256"]) != passport_digest
-        ):
-            raise ValueError(
-                "estimate used a passport other than the planned assembly passport"
-            )
 
 
 def same_acquisition(first, second):
@@ -511,8 +503,8 @@ def audit(protocol_path, evidence_path):
         raise ValueError(
             "declared transfer origin differs from the acquisition journals"
         )
-    frozen1, *paths1 = read_arm(base, c1, e1)
-    frozen2, *paths2 = read_arm(base, c2, e2)
+    frozen1, *paths1 = read_arm(base, c1, e1, passport_sha256=mass1["passport_sha256"])
+    frozen2, *paths2 = read_arm(base, c2, e2, passport_sha256=mass2["passport_sha256"])
     validate_arm_inventory(
         frozen1, dev, mass1["passport_sha256"], admissible_origins, exhaustive=False
     )

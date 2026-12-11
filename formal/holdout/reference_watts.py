@@ -118,8 +118,8 @@ def curve_storage(base, node, observed, role, plan_row):
     identifier = node["id"]
     thermometer = node["thermometer"]
     calibration = node["capacity_calibration_id"]
-    passports = plan_row.get("passports", ())
-    if not passports:
+    expected_passport = plan_row.get("passport_sha256")
+    if expected_passport is None:
         raise MissingReference(
             f"{identifier}: no frozen passport for the capacity curve"
         )
@@ -130,7 +130,7 @@ def curve_storage(base, node, observed, role, plan_row):
         or curve["node_id"] != identifier
         or curve["capacity_calibration_id"] != calibration
         or curve["temperature_coordinate"] != thermometer["temperature_coordinate"]
-        or any(digest_text(expected) != passport for expected in passports)
+        or digest_text(expected_passport) != passport
     ):
         raise ValueError(
             f"{identifier}: capacity curve scope differs from the storage node"
@@ -528,13 +528,15 @@ def build_references(
     passport_sha256=None,
     diagnostic=False,
 ):
-    frozen = read_frozen_plan(plan_path, estimates_path)
+    frozen = read_frozen_plan(
+        plan_path, estimates_path, passport_sha256=passport_sha256
+    )
     origin = frozen.plan["reference_origin"]
     bindings, inputs, measurement_digest = read_frozen_measurements(
         measurements_path, frozen.receipt, origin
     )
     planned = {
-        (cycle["id"], Row.read(row)): (row, cycle.get("passport_sha256"))
+        (cycle["id"], Row.read(row)): row
         for cycle in frozen.plan["cycles"]
         for row in cycle["rows"]
     }
@@ -543,7 +545,7 @@ def build_references(
 
     details, bands = [], []
     reports = {}
-    for (cycle, row), (specification, planned_passport) in planned.items():
+    for (cycle, row), specification in planned.items():
         details_row = {"cycle": cycle, **row.report()}
         details.append(details_row)
         measurement = inputs.get((cycle, row))
@@ -556,20 +558,10 @@ def build_references(
         maximum_span = rational(specification["maximum_span_K"])
         if min(maximum_width, maximum_span) < 0:
             raise ValueError("reference budget and allowed span must be nonnegative")
-        report = frozen.manifest[cycle]["report"]
-        passports = tuple(
-            item
-            for item in (
-                passport_sha256,
-                report and report["passport_sha256"],
-                planned_passport,
-            )
-            if item is not None
-        )
         limits = {
             "maximum_span": maximum_span,
             "origin": origin,
-            "passports": passports,
+            "passport_sha256": frozen.passports[cycle],
         }
         if row.target == "Q_2":
             limits["reference_regime"] = name(specification["reference_regime"])

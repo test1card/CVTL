@@ -215,7 +215,7 @@ def observe(base, spec, role, plateau, journal, allowed, plan, reports):
                         "reference_temperature_coordinate": plan[
                             "temperature_coordinate"
                         ],
-                        "passports": (plan["passport_sha256"],),
+                        "passport_sha256": plan["passport_sha256"],
                     },
                     coordinate=plan["temperature_coordinate"],
                     measurement=evidence | {"band_thermometer": descriptor},

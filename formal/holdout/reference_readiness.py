@@ -149,8 +149,6 @@ def audit(plan_path, estimates_path, measurements_path):
         plan_path, estimates_path, measurements_path, diagnostic=True
     )
     plan, _ = read(plan_path, ledger["plan_sha256"])
-    estimates, _ = read(estimates_path, ledger["estimates_sha256"])
-    estimate_cycles = keyed(estimates["cycles"], lambda entry: name(entry["id"]))
     planned_families = keyed(
         plan.get("absolute_accuracy", []), lambda entry: name(entry["id"])
     )
@@ -168,17 +166,6 @@ def audit(plan_path, estimates_path, measurements_path):
     )
     groups = {}
     for cycle in plan["cycles"]:
-        passport = cycle.get("passport_sha256")
-        estimation_report = estimate_cycles[cycle["id"]]["report"]
-        if (
-            passport is not None
-            and estimation_report is not None
-            and digest_text(passport)
-            != digest_text(estimation_report["passport_sha256"])
-        ):
-            raise ValueError(
-                f"{cycle['id']}: planned passport and estimator receipt disagree"
-            )
         for item in cycle["rows"]:
             row = Row.read(item)
             conditions = group_conditions(cycle, item, row, planned_families)

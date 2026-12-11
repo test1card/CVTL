@@ -4,10 +4,11 @@ import subprocess
 import sys
 from copy import deepcopy
 from fractions import Fraction
+from itertools import product
 from pathlib import Path
 
 import pytest
-from formal.holdout.assess_family import audit, read_frozen_family
+from formal.holdout.assess_family import audit, read_frozen_family, read_frozen_plan
 from formal.holdout.reference_readiness import audit as reference_readiness
 from formal.holdout.reference_watts import BOUNDARIES, build_references, curve_storage
 
@@ -547,7 +548,7 @@ def test_curve_intersects_endpoint_enclosure_with_signed_change(tmp_path, collap
             "signed_temperature_change_K": (-delta, delta),
         },
         "object",
-        {"origin": "test_only", "passports": (PASSPORT,)},
+        {"origin": "test_only", "passport_sha256": PASSPORT},
     )
     assert report["endpoint_storage_J"] == (-Fraction(23, 4), Fraction(23, 4))
     assert report["storage_J"] == (-12 * delta, 12 * delta)
@@ -579,7 +580,7 @@ def test_curve_rejects_other_verified_campaign_passport(tmp_path):
         link_capacity_curve(tmp_path, measurements["rows"][0]["object_storage"][0])
 
     paths = make_case(tmp_path, change=link, targets=("q_c",))
-    with pytest.raises(ValueError, match="capacity curve scope"):
+    with pytest.raises(ValueError, match="conflicting passport"):
         build_references(*paths, passport_sha256="d" * 64)
 
 
@@ -1035,7 +1036,79 @@ def test_readiness_rejects_receipt_for_another_planned_passport(tmp_path):
     measured = json.loads(paths[2].read_bytes())
     measured["estimates_sha256"] = write(paths[1], receipt)
     write(paths[2], measured)
-    with pytest.raises(
-        ValueError, match="planned passport and estimator receipt disagree"
-    ):
+    with pytest.raises(ValueError, match="conflicting passport"):
         reference_readiness(*paths)
+
+
+@pytest.mark.parametrize(
+    ("planned", "reported", "verified"),
+    tuple(product((None, PASSPORT, "d" * 64), repeat=3)),
+)
+def test_frozen_plan_reconciles_every_present_passport(
+    tmp_path, planned, reported, verified
+):
+    plan_path, estimates_path, _ = make_case(tmp_path, targets=("q_c",))
+    plan = json.loads(plan_path.read_bytes())
+    estimates = json.loads(estimates_path.read_bytes())
+    plan["cycles"][0]["passport_sha256"] = planned
+    estimates["plan_sha256"] = write(plan_path, plan)
+    estimates["cycles"][0].update(
+        journal_sha256=None if reported is None else JOURNAL,
+        report=None if reported is None else {"passport_sha256": reported},
+    )
+    write(estimates_path, estimates)
+    supplied = {p for p in (planned, reported, verified) if p is not None}
+    if len(supplied) > 1:
+        with pytest.raises(ValueError, match="test: conflicting passport"):
+            read_frozen_plan(plan_path, estimates_path, passport_sha256=verified)
+    else:
+        frozen = read_frozen_plan(plan_path, estimates_path, passport_sha256=verified)
+        assert frozen.passports == {"test": next(iter(supplied), None)}
+
+
+def test_reference_diagnostic_rejects_null_passport_in_present_report(tmp_path):
+    paths = make_case(tmp_path, targets=("q_c",))
+    receipt = json.loads(paths[1].read_bytes())
+    receipt["cycles"][0]["report"] = {"passport_sha256": None}
+    measured = json.loads(paths[2].read_bytes())
+    measured["estimates_sha256"] = write(paths[1], receipt)
+    write(paths[2], measured)
+    with pytest.raises(ValueError, match="expected lowercase SHA-256"):
+        build_references(*paths, diagnostic=True)
+
+
+def test_scalar_references_remain_available_without_any_passport_declaration(tmp_path):
+    paths = make_case(tmp_path, targets=("q_c",))
+    plan = json.loads(paths[0].read_bytes())
+    receipt = json.loads(paths[1].read_bytes())
+    measured = json.loads(paths[2].read_bytes())
+    plan["cycles"][0].pop("passport_sha256")
+    receipt["plan_sha256"] = write(paths[0], plan)
+    measured["plan_sha256"] = receipt["plan_sha256"]
+    measured["estimates_sha256"] = write(paths[1], receipt)
+    write(paths[2], measured)
+    frozen = read_frozen_plan(*paths[:2])
+    assert frozen.passports == {"test": None}
+    (row,) = build_references(*paths)["rows"]
+    assert row["interval_W"] == (0, 0)
+
+
+def test_report_only_passport_does_not_pool_unscoped_cycles(tmp_path):
+    paths = readiness_family(
+        make_case(tmp_path, targets=("q_c",)),
+        [("first", {}, None), ("second", {}, None)],
+    )
+    plan = json.loads(paths[0].read_bytes())
+    receipt = json.loads(paths[1].read_bytes())
+    for cycle in plan["cycles"]:
+        cycle.pop("passport_sha256")
+    for cycle in receipt["cycles"]:
+        cycle["report"] = {"passport_sha256": PASSPORT}
+    receipt["plan_sha256"] = write(paths[0], plan)
+    measured = json.loads(paths[2].read_bytes())
+    measured["plan_sha256"] = receipt["plan_sha256"]
+    measured["estimates_sha256"] = write(paths[1], receipt)
+    write(paths[2], measured)
+    groups = reference_readiness(*paths)["groups"]
+    assert [group["cycle_scope"] for group in groups] == ["first", "second"]
+    assert all(group["passport_sha256"] is None for group in groups)

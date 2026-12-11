@@ -304,7 +304,7 @@ def evaluate_arm(base, arm, evidence, events, recipe):
     return result
 
 
-def read_arm(base, arm, evidence):
+def read_arm(base, arm, evidence, *, passport_sha256=None):
     arm_id = name(arm["campaign_id"])
     if evidence["campaign_id"] != arm_id:
         raise ValueError("evidence is assigned to a different campaign")
@@ -312,7 +312,9 @@ def read_arm(base, arm, evidence):
         base / name(evidence[key])
         for key in ("plan", "estimates", "references", "measurements")
     )
-    frozen = read_frozen_family(plan, estimates, references)
+    frozen = read_frozen_family(
+        plan, estimates, references, passport_sha256=passport_sha256
+    )
     if frozen.receipt["plan_sha256"] != digest_text(arm["plan_sha256"]):
         raise ValueError(f"{arm_id}: plan differs from the frozen comparison")
     return frozen, estimates, references, measurements

@@ -4,7 +4,7 @@ import argparse
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -194,6 +194,7 @@ class FrozenPlan:
     receipt: dict
     manifest: dict
     families: dict
+    passports: dict[str, str | None] = field(default_factory=dict, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -201,7 +202,25 @@ class FrozenFamily(FrozenPlan):
     references: dict
 
 
-def read_frozen_plan(plan_path, estimates_path):
+def reconcile_passport(cycle, estimate, verified):
+    planned = cycle.get("passport_sha256")
+    report = estimate["report"]
+    declared = []
+    if planned is not None:
+        declared.append(digest_text(planned))
+    if report is not None:
+        declared.append(digest_text(report["passport_sha256"]))
+    if verified is not None:
+        declared.append(verified)
+    if not declared:
+        return None
+    passport, *other = declared
+    if any(digest != passport for digest in other):
+        raise ValueError(f"{cycle['id']}: conflicting passport SHA-256 declarations")
+    return passport
+
+
+def read_frozen_plan(plan_path, estimates_path, *, passport_sha256=None):
     plan, plan_digest = read(plan_path)
     estimates, estimates_digest = read(estimates_path)
     if estimates["plan_sha256"] != plan_digest:
@@ -214,6 +233,11 @@ def read_frozen_plan(plan_path, estimates_path):
     manifest = keyed(estimates["cycles"], lambda row: name(row["id"]))
     if not cycles or manifest.keys() != cycles.keys():
         raise ValueError("estimate freeze must account for each named planned cycle")
+    verified = digest_text(passport_sha256) if passport_sha256 is not None else None
+    passports = {
+        cycle_id: reconcile_passport(cycle, manifest[cycle_id], verified)
+        for cycle_id, cycle in cycles.items()
+    }
     journals = [
         digest_text(entry["journal_sha256"])
         for entry in manifest.values()
@@ -235,11 +259,15 @@ def read_frozen_plan(plan_path, estimates_path):
         "temperature_coordinate": coordinate,
         "suitability_profile": profile,
     }
-    return FrozenPlan(plan, receipt, manifest, families)
+    return FrozenPlan(plan, receipt, manifest, families, passports=passports)
 
 
-def read_frozen_family(plan_path, estimates_path, references_path):
-    frozen = read_frozen_plan(plan_path, estimates_path)
+def read_frozen_family(
+    plan_path, estimates_path, references_path, *, passport_sha256=None
+):
+    frozen = read_frozen_plan(
+        plan_path, estimates_path, passport_sha256=passport_sha256
+    )
     references, references_digest = read(references_path)
     if any(
         references[k] != frozen.receipt[k] for k in ("plan_sha256", "estimates_sha256")
@@ -258,7 +286,14 @@ def read_frozen_family(plan_path, estimates_path, references_path):
             raise ValueError(f"{cycle_id}: reference does not match a planned row")
         bands[key] = interval(entry["interval_W"])
     receipt = frozen.receipt | {"references_sha256": references_digest}
-    return FrozenFamily(frozen.plan, receipt, frozen.manifest, frozen.families, bands)
+    return FrozenFamily(
+        frozen.plan,
+        receipt,
+        frozen.manifest,
+        frozen.families,
+        bands,
+        passports=frozen.passports,
+    )
 
 
 def audit(plan_path, estimates_path, references_path):
