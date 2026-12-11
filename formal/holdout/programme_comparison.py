@@ -294,6 +294,17 @@ def timings(base, descriptor, arm, receipt, events):
 
 
 def evaluate_arm(base, arm, evidence, events, recipe):
+    frozen, estimates, references, measurements = read_arm(base, arm, evidence)
+    result = evaluate_frozen_arm(
+        frozen, estimates, references, measurements, arm, recipe
+    )
+    result["report"]["timing"] = timings(
+        base, evidence.get("timing"), arm["campaign_id"], frozen.receipt, events
+    )
+    return result
+
+
+def read_arm(base, arm, evidence):
     arm_id = name(arm["campaign_id"])
     if evidence["campaign_id"] != arm_id:
         raise ValueError("evidence is assigned to a different campaign")
@@ -304,18 +315,21 @@ def evaluate_arm(base, arm, evidence, events, recipe):
     frozen = read_frozen_family(plan, estimates, references)
     if frozen.receipt["plan_sha256"] != digest_text(arm["plan_sha256"]):
         raise ValueError(f"{arm_id}: plan differs from the frozen comparison")
+    return frozen, estimates, references, measurements
+
+
+def evaluate_frozen_arm(frozen, estimates, references, measurements, arm, recipe):
     accuracy = audit_accuracy(frozen, estimates)
     support = audit_temperature(frozen, accuracy, references, measurements)
     cycles = audit_cycles(frozen, estimates)["conditional_assessment"]
     domain = analysis_domain(arm)
     report = {
         **frozen.receipt,
-        "campaign_id": arm_id,
+        "campaign_id": arm["campaign_id"],
         "reference_origin": accuracy["reference_origin"],
         "measurements_sha256": support["measurements_sha256"],
         "analysis_domain_s": domain,
         "estimator_recipe": check_recipe(estimates, frozen.manifest, recipe, domain),
-        "timing": timings(base, evidence.get("timing"), arm_id, frozen.receipt, events),
         "conditional_cycle_coverage": cycles,
     }
     return {
