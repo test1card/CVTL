@@ -301,9 +301,15 @@ def same_acquisition(first, second):
     )
 
 
-def same_trace_multiset(first, second):
+def trace_match_kind(first, second):
     left = sorted(sig for sig, _ in first["traces"].values())
-    return bool(left) and left == sorted(sig for sig, _ in second["traces"].values())
+    if left and left == sorted(sig for sig, _ in second["traces"].values()):
+        return "identical_estimator_trace_multiset"
+    if {sig for sig, informative in first["traces"].values() if informative} & {
+        sig for sig, informative in second["traces"].values() if informative
+    }:
+        return "identical_informative_estimator_trace"
+    return None
 
 
 def copy_screen(development, control, protected, scored_development):
@@ -313,31 +319,20 @@ def copy_screen(development, control, protected, scored_development):
         for item in development.values():
             if same_acquisition(item, holdout):
                 reused.append({"development": item["id"], "control": holdout["id"]})
-            if same_trace_multiset(item, holdout):
+            kind = trace_match_kind(item, holdout)
+            if kind is not None:
                 exact_traces.append(
                     {
                         "development": item["id"],
                         "control": holdout["id"],
-                        "kind": "identical_estimator_trace_multiset",
-                    }
-                )
-            elif {
-                sig for sig, informative in item["traces"].values() if informative
-            } & {sig for sig, informative in holdout["traces"].values() if informative}:
-                exact_traces.append(
-                    {
-                        "development": item["id"],
-                        "control": holdout["id"],
-                        "kind": "identical_informative_estimator_trace",
+                        "kind": kind,
                     }
                 )
     disclosed = []
     for item in protected.values():
         for arm, sources in (("development", development), ("control", control)):
             for source in sources.values():
-                if item["journal_sha256"] == source["journal_sha256"] or set(
-                    item["capture_sha256"]
-                ) & set(source["capture_sha256"]):
+                if same_acquisition(item, source):
                     disclosed.append(
                         {"reference": item["id"], "estimator": source["id"], "arm": arm}
                     )
@@ -363,14 +358,13 @@ def copy_screen(development, control, protected, scored_development):
             pair = {"arm": arm, "first": first["id"], "second": second["id"]}
             if same_acquisition(first, second):
                 within_arm_reuse.append(pair)
-            if same_trace_multiset(first, second):
-                exact_traces.append(
-                    pair | {"kind": "identical_estimator_trace_multiset"}
-                )
+            kind = trace_match_kind(first, second)
+            if kind is not None:
+                exact_traces.append(pair | {"kind": kind})
     return {
         "reused_acquisitions": reused,
         "within_arm_reuse": within_arm_reuse,
-        "protected_journal_already_available": disclosed,
+        "protected_source_overlap": disclosed,
         "exact_trace_matches": exact_traces,
     }
 
@@ -607,7 +601,7 @@ def audit(protocol_path, evidence_path):
         ),
         "acquisition_separation": not screen["reused_acquisitions"]
         and not screen["within_arm_reuse"]
-        and not screen["protected_journal_already_available"],
+        and not screen["protected_source_overlap"],
         "exact_copy_screen": not screen["exact_trace_matches"],
     }
     decisions = {group["decision"] for group in groups}

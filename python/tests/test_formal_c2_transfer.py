@@ -143,6 +143,7 @@ def inputs(
     alias=False,
     reuse=False,
     disclose=False,
+    shared_acquisition_id=False,
     early=False,
     missing_lineage=False,
     bad_raw=False,
@@ -214,7 +215,9 @@ def inputs(
     ctl_sha = write(root / "control.json", {"schema_version": 1, "acquisitions": [ctl]})
     protected = {
         "id": "c2-protected",
-        "physical_acquisition_id": "c2-reference",
+        "physical_acquisition_id": (
+            ctl["physical_acquisition_id"] if shared_acquisition_id else "c2-reference"
+        ),
         "channels": [channel if disclose else "holdback_probe"],
         "journal": ctl["journal"]
         if disclose
@@ -326,6 +329,7 @@ def test_transfer_cli_accepts_the_prespecified_different_mass_on_common_support(
         ({"alias": True}, "exact_copy_screen"),
         ({"reuse": True}, "acquisition_separation"),
         ({"disclose": True}, "acquisition_separation"),
+        ({"shared_acquisition_id": True}, "acquisition_separation"),
         ({"prior_disclosure": True}, "acquisition_separation"),
         ({"early": True}, "chronology"),
         ({"missing_lineage": True}, "reference_lineage"),
@@ -365,3 +369,37 @@ def test_differently_named_cycles_from_one_raw_capture_are_flagged():
     assert (
         result["exact_trace_matches"][0]["kind"] == "identical_estimator_trace_multiset"
     )
+
+
+@pytest.mark.parametrize("arm", ["development", "control"])
+def test_one_copied_informative_trace_flags_cycles_within_each_arm(arm):
+    first = {
+        "id": "first",
+        "physical_acquisition_id": "one",
+        "journal_sha256": "a" * 64,
+        "capture_sha256": ["b" * 64],
+        "traces": {"T2": ("c" * 64, True), "heater": ("d" * 64, True)},
+    }
+    other = {
+        "id": "second",
+        "physical_acquisition_id": "two",
+        "journal_sha256": "e" * 64,
+        "capture_sha256": ["f" * 64],
+        "traces": {"renamed_T2": ("c" * 64, True), "heater": ("0" * 64, True)},
+    }
+    sources = {"first": first, "second": other}
+    result = copy_screen(
+        sources if arm == "development" else {},
+        sources if arm == "control" else {},
+        {},
+        sources.values() if arm == "development" else [],
+    )
+    assert result["within_arm_reuse"] == []
+    assert result["exact_trace_matches"] == [
+        {
+            "arm": arm,
+            "first": "first",
+            "second": "second",
+            "kind": "identical_informative_estimator_trace",
+        }
+    ]
