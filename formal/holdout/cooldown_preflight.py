@@ -82,6 +82,19 @@ def source_recipe(base, source):
             _utc(mapping["t0_iso"])
             fixed_epoch_s = _utc(fixed_cryodaq_epoch(mapping))
         channels, _ = cryodaq._parse_specs(mapping)
+        for channel, spec in mapping["channels"].items():
+            native_unit = spec.get("source_unit")
+            unit = channels[channel]["unit"]
+            if native_unit is not None:
+                name(native_unit)
+                if (
+                    "scale" not in spec
+                    and native_unit != unit
+                    and (native_unit, unit) not in cryodaq._UNIT_SCALES
+                ):
+                    raise ValueError(
+                        f"no automatic unit conversion {native_unit!r} -> {unit!r} for {channel}; specify scale"
+                    )
     clock = mapping["snapshot"]["clock"]
     if input_format == "tabular" and not isinstance(clock, dict):
         raise ValueError("the tabular clock must allow a UTC epoch in snapshot.clock")

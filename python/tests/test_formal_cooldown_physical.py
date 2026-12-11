@@ -90,13 +90,26 @@ def table_mapping(*, reference=False, epoch=EPOCH):
 
 
 def capture_table(
-    base, passport, warm_K, *, free_cooling=False, reference=False, epoch=EPOCH
+    base,
+    passport,
+    warm_K,
+    *,
+    free_cooling=False,
+    reference=False,
+    epoch=EPOCH,
+    delivery_column=None,
 ):
     folder = base / "anchor-capture" if reference else base
     folder.mkdir(exist_ok=True)
     raw = folder / "generated.tsv"
     mapping = table_mapping(reference=reference, epoch=epoch)
     units = mapping["channels"]
+    columns = ["time", *units]
+    if delivery_column == "delivered":
+        columns.append("delivered")
+    if delivery_column is not None:
+        for channel in units.values():
+            channel["availability_time_column"] = delivery_column
 
     def row(t):
         values = readings(t, warm_K, 0 if free_cooling else 0.25) | {
@@ -105,12 +118,14 @@ def capture_table(
         }
         if reference:
             values.update(T2=3 + 297 * t / 256, Tf=4 + t, B_ref=0.25)
-        return [t, *(values[channel] for channel in units)]
+        result = [t, *(values[channel] for channel in units)]
+        if delivery_column == "delivered":
+            result.append(t + 1)
+        return result
 
     ticks = range(257)
     raw.write_text(
-        "time\t"
-        + "\t".join(units)
+        "\t".join(columns)
         + "\n"
         + "".join("\t".join(map(str, row(t))) + "\n" for t in ticks)
     )
@@ -161,6 +176,7 @@ def physical_fixture(
     ended_utc="2026-01-01T00:04:16Z",
     free_cooling=False,
     anchor_epoch="2025-12-30T00:00:00Z",
+    anchor_delivery="observed",
 ):
     _, assembly = analytic_case()
     assembly.update(
@@ -198,7 +214,14 @@ def physical_fixture(
     }
     if free_cooling:
         anchor, anchor_source = capture_table(
-            base, passport, warm_K, reference=True, epoch=anchor_epoch
+            base,
+            passport,
+            warm_K,
+            reference=True,
+            epoch=anchor_epoch,
+            delivery_column={"observed": "delivered", "alias": "time"}.get(
+                anchor_delivery
+            ),
         )
         frozen_anchors = {
             "id": "generated-constant-background",
@@ -221,11 +244,24 @@ def physical_fixture(
             "independent_evidence_id": "generated-fit",
             "calibration": frozen_anchors,
         }
+        archive_evidence = {}
+        if anchor_delivery == "attested":
+            claims = {
+                "raw_sha256": anchor_source["raw"]["sha256"],
+                "available_by_utc": "2025-12-30T00:04:16.125Z",
+                "authority": "synthetic archive custodian",
+                "record_id": "generated-archive-receipt",
+            }
+            archive_evidence["archive_availability"] = {
+                **claims,
+                "source": descriptor(base, "custody-receipt.json", claims),
+            }
         anchor_qualification = descriptor(
             base,
             "anchor-qualification.json",
             {
                 **anchor_scope,
+                **archive_evidence,
                 "journal_sha256": anchor["sha256"],
                 "authority": "generated independent metrology",
                 "source": descriptor(
@@ -646,6 +682,7 @@ def test_free_cooling_replays_published_c1_receipt_and_sums_signed_storage(tmp_p
     assert correction["correction_J"] == (60, 68)
     assert correction["independent_run_id"] == "independent-anchor-fit"
     assert correction["independent_effective_t0_utc"] == "2025-12-30T00:00:00Z"
+    assert correction["archive_availability_basis"] == "observed_delivery"
     assert correction["registered_utc"] == "2025-12-31T23:59:59Z"
     anchor_raw = tmp_path / "anchor-capture/generated.tsv"
     assert correction["independent_raw_sha256"] == file_descriptor(anchor_raw)["sha256"]
@@ -660,16 +697,27 @@ def test_free_cooling_replays_published_c1_receipt_and_sums_signed_storage(tmp_p
 
 
 @pytest.mark.parametrize(
-    ("anchor_epoch", "reason"),
+    ("anchor_epoch", "anchor_delivery", "reason"),
     [
-        ("2025-12-31T23:59:58Z", "255 s after registration"),
-        (None, "no replayed UTC epoch"),
+        ("2025-12-31T23:59:58Z", "observed", "256 s after registration"),
+        (None, "observed", "no replayed UTC epoch"),
+        ("2025-12-30T00:00:00Z", "alias", "no external archive availability receipt"),
+        (
+            "2025-12-30T00:00:00Z",
+            "unobserved",
+            "no external archive availability receipt",
+        ),
     ],
 )
 def test_unavailable_anchor_chronology_withholds_only_q2(
-    tmp_path, anchor_epoch, reason
+    tmp_path, anchor_epoch, anchor_delivery, reason
 ):
-    paths = physical_fixture(tmp_path, free_cooling=True, anchor_epoch=anchor_epoch)
+    paths = physical_fixture(
+        tmp_path,
+        free_cooling=True,
+        anchor_epoch=anchor_epoch,
+        anchor_delivery=anchor_delivery,
+    )
     report = audit(*paths)
     assert report["full_cooldown_status"] == "qualified"
     assert report["full_capacity_status"] == {"N": "qualified", "Q2": "unresolved"}
@@ -680,3 +728,22 @@ def test_unavailable_anchor_chronology_withholds_only_q2(
     (missing,) = point["Q2_missing"]
     assert missing["field"] == "reference_background"
     assert reason in missing["reason"]
+
+
+def test_external_archive_receipt_bounds_unobserved_delivery(tmp_path):
+    paths = physical_fixture(tmp_path, free_cooling=True, anchor_delivery="attested")
+    report = audit(*paths)
+    assert report["full_capacity_status"] == {"N": "qualified", "Q2": "qualified"}
+    (point,) = report["Q2_rows"]
+    assert point["Q2_W"] == (Fraction(2923, 512), Fraction(2939, 512))
+    correction = point["Q2_reference_correction"]
+    assert correction["archive_availability_basis"] == "external_receipt"
+    assert "independent_last_available_unix_s" not in correction
+    assert (
+        correction["independent_available_by_unix_s"]
+        - correction["independent_availability_lower_bound_unix_s"]
+    ) == Fraction(1, 8)
+    assert (
+        correction["archive_availability"]["source_sha256"]
+        == file_descriptor(tmp_path / "custody-receipt.json")["sha256"]
+    )

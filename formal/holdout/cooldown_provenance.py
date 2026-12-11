@@ -1,5 +1,6 @@
 """Replay saved physical acquisition bytes and bind their clocks to a cooldown plan."""
 
+import csv
 import hashlib
 import json
 import math
@@ -65,6 +66,10 @@ def normalization_recipe_sha256(
             )
     elif input_format == "cryodaq-v1":
         policy.setdefault("delimiter", ",")
+        if any(
+            type(spec.get("scale")) is bool for spec in mapping["channels"].values()
+        ):
+            raise TypeError("CryoDAQ channel scale must be numeric, not boolean")
         if rollback is None or rational(rollback) < 0:
             raise ValueError(
                 "CryoDAQ normalization needs a nonnegative clock rollback tolerance"
@@ -201,19 +206,65 @@ def _cryodaq_epoch(staged_raw, mapping):
     return stamp + (fraction[1:] if "." in fraction else "") + "+00:00"
 
 
+def _last_tabular_delivery(source, mapping):
+    """Keep the original decimal clock for the anchor cutoff comparison."""
+    from cvtl_v2._c1_tabular import _TIME_EXPONENT, _channel_specs, _read_time
+
+    _, half_widths, _ = _channel_specs(mapping)
+    offsets = {}
+    for channel, spec in mapping["channels"].items():
+        if "availability_time_column" in spec:
+            column, offset = spec["availability_time_column"], 0
+        else:
+            column = spec.get("sample_time_column", mapping["time_column"])
+            offset = half_widths[channel]
+        offsets[column] = max(offset, offsets.get(column, 0))
+    default_delimiter = "\t" if source.suffix.lower() in {".tsv", ".tab"} else ","
+    exponent = _TIME_EXPONENT[mapping["time_unit"]]
+    with source.open(encoding="utf-8-sig", newline="") as stream:
+        rows = csv.reader(
+            stream, delimiter=mapping.get("delimiter", default_delimiter), strict=True
+        )
+        indexed = [
+            (index, offsets[col])
+            for index, col in enumerate(next(rows))
+            if col in offsets
+        ]
+        return max(
+            _read_time(row[index], exponent, "anchor acquisition clock") + offset
+            for row in rows
+            for index, offset in indexed
+        )
+
+
 def read_replayed_acquisition(
-    base, entry, normalized_path, *, expected_origin="physical", passport_sha256=None
+    base,
+    entry,
+    normalized_path,
+    *,
+    expected_origin="physical",
+    passport_sha256=None,
+    track_availability=False,
 ):
     """Return verified source digests and the exact journal replayed by the C1 adapter."""
     try:
-        return _replay(base, entry, normalized_path, expected_origin, passport_sha256)
+        return _replay(
+            base,
+            entry,
+            normalized_path,
+            expected_origin,
+            passport_sha256,
+            track_availability,
+        )
     except FileNotFoundError as error:
         raise MissingReference(
             f"missing acquisition file: {error.filename or error}"
         ) from error
 
 
-def _replay(base, entry, normalized_path, expected_origin, passport_sha256):
+def _replay(
+    base, entry, normalized_path, expected_origin, passport_sha256, track_availability
+):
     from cvtl_v2._c1_cryodaq_v1 import adapt_cryodaq_v1_to_journal
     from cvtl_v2._c1_tabular import adapt_tabular_to_journal
     from cvtl_v2.contracts import _decode
@@ -265,6 +316,7 @@ def _replay(base, entry, normalized_path, expected_origin, passport_sha256):
         )
         replayed = root / "normalized.json"
         epoch = None
+        last_delivery = None
         if input_format == "cryodaq-v1":
             adapt_cryodaq_v1_to_journal(
                 staged_raw,
@@ -275,6 +327,8 @@ def _replay(base, entry, normalized_path, expected_origin, passport_sha256):
             epoch = _cryodaq_epoch(staged_raw, mapping)
         else:
             adapt_tabular_to_journal(staged_raw, mapping_path, replayed)
+            if track_availability:
+                last_delivery = _last_tabular_delivery(staged_raw, mapping)
         _checked(replayed, journal_sha)
     journal, _ = read(Path(normalized_path), journal_sha)
     origin = journal["origin"]
@@ -310,6 +364,19 @@ def _replay(base, entry, normalized_path, expected_origin, passport_sha256):
         )
         for channel, spec in mapping["channels"].items()
     }
+    observed_delivery_channels = []
+    if input_format == "tabular":
+        acquisition_columns = {mapping["time_column"]} | {
+            spec["sample_time_column"]
+            for spec in mapping["channels"].values()
+            if "sample_time_column" in spec
+        }
+        observed_delivery_channels = sorted(
+            channel
+            for channel, spec in mapping["channels"].items()
+            if "availability_time_column" in spec
+            and spec["availability_time_column"] not in acquisition_columns
+        )
     return captures | {journal_sha, map_sha, receipt_sha}, {
         "journal": journal,
         "input_format": input_format,
@@ -322,6 +389,8 @@ def _replay(base, entry, normalized_path, expected_origin, passport_sha256):
         "passport_sha256": receipt_passport,
         "related_capture_sha256": sorted(extra),
         "aliases": aliases,
+        "observed_delivery_channels": observed_delivery_channels,
+        "exact_tabular_last_available_s": last_delivery,
         "t0_iso": mapping.get("t0_iso"),
         "effective_t0_utc": epoch,
     }

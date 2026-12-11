@@ -9,13 +9,14 @@ from test_formal_cooldown_physical import physical_fixture, table_mapping
 from test_formal_cooldown_provenance import descriptor
 from test_formal_planned_family import write
 
+from cvtl_v2._c1_cryodaq_v1 import adapt_cryodaq_v1_to_journal
 from cvtl_v2.c1 import run_c1_pipeline
 from cvtl_v2.contracts import ContractError
 
 with pytest.MonkeyPatch.context() as monkeypatch:
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
     from formal.holdout.cooldown_plot import audit
-    from formal.holdout.cooldown_preflight import main, verify
+    from formal.holdout.cooldown_preflight import main, source_recipe, verify
     from formal.holdout.cooldown_provenance import normalization_recipe_sha256
 
 
@@ -207,3 +208,41 @@ def test_preflight_validates_the_composition_of_source_maps(
     else:
         with pytest.raises(ValueError, match=error):
             verify(rule, passport, sources)
+
+
+def test_native_unit_conversion_is_checked_before_recipe_can_be_frozen(tmp_path):
+    mapping = table_mapping()
+    del mapping["time_unit"], mapping["time_column"]
+    channel = mapping["channels"]["IA"]
+    channel["source_channel"] = channel.pop("column")
+    channel["source_unit"] = "mA"
+    mapping["channels"] = {"IA": channel}
+    path = tmp_path / "native.json"
+    write(path, mapping)
+    source = {
+        "input_format": "cryodaq-v1",
+        "path": path.name,
+        "max_clock_rollback_s": 1,
+    }
+    raw = tmp_path / "native.csv"
+    raw.write_text(
+        "timestamp,instrument_id,channel,value,unit,status\n"
+        "2026-01-01T00:00:00Z,fixture,IA,10,mA,ok\n"
+        "2026-01-01T00:00:01Z,fixture,IA,20,mA,ok\n"
+    )
+    with pytest.raises(ContractError, match="no automatic unit conversion"):
+        adapt_cryodaq_v1_to_journal(raw, path)
+    with pytest.raises(ValueError, match="no automatic unit conversion"):
+        source_recipe(tmp_path, source)
+
+    channel["scale"] = True
+    write(path, mapping)
+    with pytest.raises(TypeError, match="scale must be numeric"):
+        source_recipe(tmp_path, source)
+
+    channel["scale"] = 0.001
+    write(path, mapping)
+    prepared = source_recipe(tmp_path, source)
+    assert prepared.channels["IA"]["unit"] == "A"
+    journal = adapt_cryodaq_v1_to_journal(raw, path)
+    assert [row["value"] for row in journal["records"]] == [0.01, 0.02]

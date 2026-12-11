@@ -15,6 +15,7 @@ with pytest.MonkeyPatch.context() as monkeypatch:
     from formal.holdout.cooldown_background import (
         CORRECTION_MODEL,
         _anchor_chronology,
+        _archive_availability,
         calibration_samples,
         correction,
         independent_acquisition,
@@ -26,19 +27,71 @@ with pytest.MonkeyPatch.context() as monkeypatch:
 def test_complete_anchor_archive_must_be_available_at_registration():
     meta = {
         "effective_t0_utc": "1970-01-01T03:00:00+03:00",
+        "input_format": "tabular",
+        "observed_delivery_channels": ["other", "T2"],
         "journal": {
+            "channels": {"T2": {}, "other": {}},
             "records": [
-                {"quality": "bad", "t_s": 0, "available_at_s": "1.25"},
-                {"quality": "good", "t_s": 1, "available_at_s": 1},
-            ]
+                {
+                    "channel": "other",
+                    "quality": "bad",
+                    "t_s": 0,
+                    "available_at_s": "1.25",
+                },
+                {"channel": "T2", "quality": "good", "t_s": 1, "available_at_s": 1},
+            ],
         },
     }
     receipt = _anchor_chronology(meta, "1970-01-01T00:00:01.25Z")
     assert receipt["independent_last_available_unix_s"] == Fraction(5, 4)
+    with pytest.raises(MissingReference, match="1/10000000000000000000000 s after"):
+        _anchor_chronology(
+            meta
+            | {"exact_tabular_last_available_s": Fraction("1.2500000000000000000001")},
+            "1970-01-01T00:00:01.25Z",
+        )
     with pytest.raises(MissingReference, match="1/100 s after registration"):
         _anchor_chronology(meta, "1970-01-01T00:00:01.24Z")
     with pytest.raises(MissingReference, match="no registration UTC"):
         _anchor_chronology(meta, None)
+
+    cutoff = "1970-01-01T00:00:01.25Z"
+    with pytest.raises(MissingReference, match="unobserved delivery"):
+        _anchor_chronology(meta | {"observed_delivery_channels": ["T2"]}, cutoff)
+    meta["journal"]["channels"]["other"]["availability_basis"] = (
+        "aperture_end_not_observed"
+    )
+    with pytest.raises(MissingReference, match="unobserved delivery"):
+        _anchor_chronology(meta, cutoff)
+    with pytest.raises(MissingReference, match="precedes the last anchor"):
+        _anchor_chronology(
+            meta, cutoff, {"available_by_utc": "1970-01-01T00:00:01.249999999Z"}
+        )
+    with pytest.raises(MissingReference, match="exceeds the registration"):
+        _anchor_chronology(
+            meta, cutoff, {"available_by_utc": "1970-01-01T00:00:01.250000001Z"}
+        )
+    meta["input_format"] = "cryodaq-v1"
+    receipt = _anchor_chronology(meta, cutoff, {"available_by_utc": cutoff})
+    assert receipt["independent_available_by_unix_s"] == Fraction(5, 4)
+    assert "independent_last_available_unix_s" not in receipt
+
+
+def test_archive_receipt_binds_raw_bytes_and_external_claims(tmp_path):
+    claims = {
+        "available_by_utc": "2025-12-30T00:04:17Z",
+        "authority": "synthetic custodian",
+        "record_id": "archive-receipt",
+        "raw_sha256": "a" * 64,
+    }
+    digest = write(tmp_path / "receipt.json", {"schema_version": 1, **claims})
+    item = claims | {"source": {"path": "receipt.json", "sha256": digest}}
+    with pytest.raises(ValueError, match="different independent raw"):
+        _archive_availability(tmp_path, item, "b" * 64, set())
+    with pytest.raises(ValueError, match="reuses acquisition bytes"):
+        _archive_availability(tmp_path, item, "a" * 64, {digest})
+    with pytest.raises(ValueError, match="differs from the qualification"):
+        _archive_availability(tmp_path, item | {"record_id": "other"}, "a" * 64, set())
 
 
 def setup_ramp(base):

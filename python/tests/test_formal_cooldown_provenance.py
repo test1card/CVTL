@@ -34,7 +34,12 @@ def emit(path, value):
 
 
 def capture(
-    base, label="one", flavor="tabular", t0_iso="2026-01-01T00:00:00Z", origin=None
+    base,
+    label="one",
+    flavor="tabular",
+    t0_iso="2026-01-01T00:00:00Z",
+    origin=None,
+    final_delivery=None,
 ):
     folder = base / label
     folder.mkdir()
@@ -48,7 +53,13 @@ def capture(
         spec["column"] = "temperature"
         mapping.update(time_unit="s", time_column="time")
         raw_path = folder / "data.tsv"
-        raw_path.write_text("time\ttemperature\n0\t5.125\n2\t4.125\n")
+        if final_delivery is None:
+            raw_path.write_text("time\ttemperature\n0\t5.125\n2\t4.125\n")
+        else:
+            spec["availability_time_column"] = "received"
+            raw_path.write_text(
+                f"time\ttemperature\treceived\n0\t5.125\t1\n2\t4.125\t{final_delivery}\n"
+            )
     else:
         if t0_iso is not None:
             mapping["t0_iso"] = t0_iso
@@ -103,6 +114,25 @@ def passport(tmp_path):
     path = tmp_path / "passport.json"
     desc = emit(path, doc)
     return desc, read(path)[0]
+
+
+def test_anchor_delivery_retains_authenticated_decimal_past_the_normalized_cutoff(
+    tmp_path, passport
+):
+    delivery = "2.2500000000000000000001"
+    entry, normalized = capture(tmp_path, final_delivery=delivery)
+    _, meta = read_replayed_acquisition(
+        tmp_path,
+        entry,
+        normalized,
+        passport_sha256=passport[0]["sha256"],
+        track_availability=True,
+    )
+    assert str(meta["journal"]["records"][-1]["available_at_s"]) == "2.25"
+    assert (
+        meta["exact_tabular_last_available_s"] == Fraction(delivery) > Fraction("2.25")
+    )
+    assert meta["observed_delivery_channels"] == ["T2"]
 
 
 @pytest.mark.parametrize("flavor", ["tabular", "csv", "db", "db-dir"])

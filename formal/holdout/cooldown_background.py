@@ -30,26 +30,86 @@ class _UnavailableCalibration:
     reason: str
 
 
-def _anchor_chronology(meta, registered_utc):
+def _archive_availability(base, item, raw_sha, acquisition_digests):
+    """Match the custodian's separately hashed receipt to the replayed archive."""
+    claims = {
+        "raw_sha256": digest_text(required(item, "raw_sha256")),
+        "available_by_utc": name(required(item, "available_by_utc")),
+        "authority": name(required(item, "authority")),
+        "record_id": name(required(item, "record_id")),
+    }
+    if claims["raw_sha256"] != raw_sha:
+        raise ValueError(
+            "archive availability names a different independent raw archive"
+        )
+    source = required(item, "source")
+    receipt_sha = digest_text(required(source, "sha256"))
+    if receipt_sha in acquisition_digests:
+        raise ValueError("archive availability receipt reuses acquisition bytes")
+    receipt, _ = read(base / name(required(source, "path")), receipt_sha)
+    if any(receipt.get(key) != value for key, value in claims.items()):
+        raise ValueError(
+            "external archive availability receipt differs from the qualification"
+        )
+    return claims | {"source_sha256": receipt_sha}
+
+
+def _anchor_chronology(meta, registered_utc, attestation=None):
+    """Bound delivery of every archived record as of registration."""
     epoch = meta["effective_t0_utc"]
     if epoch is None:
         raise MissingReference("independent anchor capture has no replayed UTC epoch")
     if registered_utc is None:
         raise MissingReference("no registration UTC for the independent anchor cutoff")
-    last_delivery = max(
-        rational(row["available_at_s"]) for row in meta["journal"]["records"]
-    )
+    journal = meta["journal"]
+    last_delivery = meta.get("exact_tabular_last_available_s")
+    if last_delivery is None:
+        last_delivery = max(
+            rational(row["available_at_s"]) for row in journal["records"]
+        )
     last_unix = _utc(epoch) + last_delivery
-    lateness = last_unix - _utc(registered_utc)
+    cutoff = _utc(registered_utc)
+    lateness = last_unix - cutoff
     if lateness > 0:
         raise MissingReference(
-            f"independent anchor archive became available {lateness} s after "
+            f"independent anchor archive availability is at least {lateness} s after "
             f"registration ({registered_utc})"
         )
-    return {
+    result = {
         "independent_effective_t0_utc": epoch,
-        "independent_last_available_unix_s": last_unix,
         "registered_utc": registered_utc,
+    }
+    channels = {row["channel"] for row in journal["records"]}
+    observed = (
+        meta["input_format"] == "tabular"
+        and channels.issubset(meta.get("observed_delivery_channels", []))
+        and all("availability_basis" not in journal["channels"][ch] for ch in channels)
+    )
+    if attestation is not None:
+        by = _utc(attestation["available_by_utc"])
+        if by < last_unix:
+            raise MissingReference(
+                "attested availability precedes the last anchor record's lower bound"
+            )
+        if by > cutoff:
+            raise MissingReference(
+                "attested archive availability exceeds the registration cutoff"
+            )
+        result["archive_availability"] = attestation
+        result["independent_available_by_unix_s"] = by
+    if observed:
+        return result | {
+            "archive_availability_basis": "observed_delivery",
+            "independent_last_available_unix_s": last_unix,
+        }
+    if attestation is None:
+        raise MissingReference(
+            "independent anchor archive has unobserved delivery times and no external "
+            "archive availability receipt"
+        )
+    return result | {
+        "archive_availability_basis": "external_receipt",
+        "independent_availability_lower_bound_unix_s": last_unix,
     }
 
 
@@ -101,6 +161,7 @@ def independent_acquisition(
         entry,
         base / name(source["path"]),
         passport_sha256=plan["passport_sha256"],
+        track_availability=True,
     )
     if independent_digests & acquisition_digests:
         raise ValueError(
@@ -167,12 +228,20 @@ def independent_acquisition(
         document["calibration"]["anchors"],
         plan["temperature_coordinate"],
     )
+    attestation = qualification.get("archive_availability")
+    if attestation is not None:
+        attestation = _archive_availability(
+            qualification_path.parent,
+            attestation,
+            meta["raw_sha256"],
+            independent_digests | acquisition_digests,
+        )
     return {
         "anchor_qualification_sha256": qualification_sha,
         "anchor_witness_sha256": witness,
         "independent_run_id": journal["run_id"],
         "independent_raw_sha256": meta["raw_sha256"],
-        **_anchor_chronology(meta, registered_utc),
+        **_anchor_chronology(meta, registered_utc, attestation),
     }
 
 
