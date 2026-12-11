@@ -8,13 +8,14 @@ from pathlib import Path
 
 import pytest
 from formal.holdout.assess_family import audit, read_frozen_family
-from formal.holdout.reference_watts import BOUNDARIES, build_references
+from formal.holdout.reference_watts import BOUNDARIES, build_references, curve_storage
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGETS = ("q_c", "N", "Q_2")
 WINDOW = [0, 10]
 BAND = [7, 9]
 JOURNAL = "b" * 64
+PASSPORT = "a" * 64
 
 
 def write(path, document):
@@ -141,7 +142,7 @@ def make_case(
                 "risk_below": ".05",
                 "reference_risk": 0,
             },
-            "cycles": [{"id": "test", "rows": planned}],
+            "cycles": [{"id": "test", "rows": planned, "passport_sha256": PASSPORT}],
         },
     )
     estimate_digest = write(
@@ -467,3 +468,170 @@ def test_reference_rejects_incompatible_heater_certificate(tmp_path, field, mess
 
     with pytest.raises(ValueError, match=message):
         build_references(*make_case(tmp_path, change=link, targets=("q_c",)))
+
+
+def link_capacity_curve(directory, node, *, role="object", **overrides):
+    node.pop("capacity_J_per_K")
+    node.pop("calibration_temperature_K")
+    curve = {
+        "schema_version": 1,
+        "origin": "test_only",
+        "node_id": node["id"],
+        "storage_role": role,
+        "capacity_calibration_id": node["capacity_calibration_id"],
+        "temperature_coordinate": node["thermometer"]["temperature_coordinate"],
+        "passport_sha256": PASSPORT,
+        "coverage": "pointwise",
+        "knots": [
+            {"temperature_K": t, "capacity_J_per_K": band}
+            for t, band in [(9, [8, 9]), ("21/2", [10, 12]), (12, [14, 16])]
+        ],
+        **overrides,
+    }
+    path = directory / f"{role}-capacity.json"
+    node["capacity_curve"] = {"path": path.name, "sha256": write(path, curve)}
+    return node
+
+
+@pytest.mark.parametrize("cooling", [False, True])
+def test_capacity_curve_crosses_knot_and_feeds_all_watt_balances(tmp_path, cooling):
+    def link(measurements):
+        for row in measurements["rows"]:
+            link_capacity_curve(tmp_path, row["object_storage"][0])
+
+    report = build_references(*make_case(tmp_path, cooling=cooling, change=link))
+    storage = (
+        (Fraction(-145, 12), Fraction(-61, 6))
+        if cooling
+        else (Fraction(61, 6), Fraction(145, 12))
+    )
+    q_c = tuple((10 - endpoint) / 10 for endpoint in reversed(storage))
+    stage = Fraction(-1 if cooling else 1, 5)
+    assert [row["interval_W"] for row in report["rows"]] == [
+        q_c,
+        tuple(q - stage for q in q_c),
+        tuple(q - stage + Fraction(2, 5) for q in q_c),
+    ]
+    for row in report["reference_details"]:
+        (curve,) = row["storage_calibrations"]
+        assert curve["storage_J"] == curve["endpoint_storage_J"] == storage
+        assert curve["passport_sha256"] == PASSPORT
+        assert curve["temperature_input_sha256"]
+        assert curve["capacity_input_sha256"]
+
+
+@pytest.mark.parametrize("collapse", [False, True])
+def test_curve_intersects_endpoint_enclosure_with_signed_change(tmp_path, collapse):
+    node = link_capacity_curve(
+        tmp_path,
+        {
+            "id": "object",
+            "capacity_calibration_id": "test-capacity",
+            "capacity_J_per_K": [8, 16],
+            "calibration_temperature_K": [9, 12],
+            "thermometer": {
+                "temperature_coordinate": "Tobj",
+                "sha256": "c" * 64,
+                "source_journal_sha256": JOURNAL,
+            },
+        },
+    )
+    delta = Fraction(0 if collapse else 1, 10)
+    report = curve_storage(
+        tmp_path,
+        node,
+        {
+            "extremal_temperature_K": (Fraction(10), Fraction(21, 2)),
+            "endpoint_temperature_K": ((Fraction(10), Fraction(21, 2)),) * 2,
+            "signed_temperature_change_K": (-delta, delta),
+        },
+        "object",
+        {"origin": "test_only", "passports": (PASSPORT,)},
+    )
+    assert report["endpoint_storage_J"] == (-Fraction(23, 4), Fraction(23, 4))
+    assert report["storage_J"] == (-12 * delta, 12 * delta)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("passport_sha256", "d" * 64),
+        ("temperature_coordinate", "T2"),
+        ("capacity_calibration_id", "unrelated-calibration"),
+        ("storage_role", "stage"),
+        ("node_id", "different-node"),
+        ("origin", "physical"),
+    ],
+)
+def test_curve_rejects_calibration_for_other_scope(tmp_path, field, value):
+    def link(measurements):
+        link_capacity_curve(
+            tmp_path, measurements["rows"][0]["object_storage"][0], **{field: value}
+        )
+
+    with pytest.raises(ValueError, match="capacity curve scope"):
+        build_references(*make_case(tmp_path, change=link, targets=("q_c",)))
+
+
+def test_curve_rejects_other_verified_campaign_passport(tmp_path):
+    def link(measurements):
+        link_capacity_curve(tmp_path, measurements["rows"][0]["object_storage"][0])
+
+    paths = make_case(tmp_path, change=link, targets=("q_c",))
+    with pytest.raises(ValueError, match="capacity curve scope"):
+        build_references(*paths, passport_sha256="d" * 64)
+
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("hash", "SHA-256 mismatch"),
+        ("journal", "source journal differs"),
+        ("flat", "single storage calibration"),
+        ("duplicate", "increasing knots"),
+        ("zero", "positive bands"),
+    ],
+)
+def test_curve_rejects_invalid_bytes_or_knots(tmp_path, field, message):
+    def link(measurements):
+        node = measurements["rows"][0]["object_storage"][0]
+        link_capacity_curve(tmp_path, node, source_journal_sha256=JOURNAL)
+        path = tmp_path / node["capacity_curve"]["path"]
+        curve = json.loads(path.read_bytes())
+        node["capacity_curve"]["source_journal_sha256"] = JOURNAL
+        if field == "hash":
+            path.write_bytes(path.read_bytes() + b"\n")
+        elif field == "journal":
+            node["capacity_curve"]["source_journal_sha256"] = "e" * 64
+        elif field == "flat":
+            node["capacity_J_per_K"] = [10, 11]
+        else:
+            if field == "duplicate":
+                curve["knots"][1]["temperature_K"] = curve["knots"][0]["temperature_K"]
+            else:
+                curve["knots"][1]["capacity_J_per_K"] = [0, 5]
+            node["capacity_curve"]["sha256"] = write(path, curve)
+
+    with pytest.raises(ValueError, match=message):
+        build_references(*make_case(tmp_path, change=link, targets=("q_c",)))
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "reason"),
+    [
+        ("coverage", "knots_only", "between knots"),
+        (
+            "knots",
+            [{"temperature_K": t, "capacity_J_per_K": [10, 12]} for t in (10, "21/2")],
+            "temperature support outside",
+        ),
+    ],
+)
+def test_curve_reports_missing_physical_coverage(tmp_path, key, value, reason):
+    def link(measurements):
+        node = measurements["rows"][0]["stage_storage"][0]
+        link_capacity_curve(tmp_path, node, role="stage", **{key: value})
+
+    report = build_references(*make_case(tmp_path, change=link, targets=("N",)))
+    assert report["rows"] == []
+    assert reason in report["reference_details"][0]["reason"]

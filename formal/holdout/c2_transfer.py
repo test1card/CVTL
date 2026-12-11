@@ -395,9 +395,11 @@ def chronology(base, descriptor, bindings):
     }
 
 
-def reference_reconstruction(plan_path, frozen, paths):
+def reference_reconstruction(plan_path, frozen, paths, passport):
     estimates_path, _, measurements_path = paths
-    rebuilt = build_references(plan_path, estimates_path, measurements_path)
+    rebuilt = build_references(
+        plan_path, estimates_path, measurements_path, passport_sha256=passport
+    )
     rows = {
         (
             row["cycle"],
@@ -566,8 +568,13 @@ def audit(protocol_path, evidence_path):
         "measurements_sha256"
     ) == measurement_sha and reference_protection(frozen2, measurements, protected_ids)
     references_rebuilt = all(
-        reference_reconstruction(base / name(observed["plan"]), frozen, paths)
-        for observed, frozen, paths in ((e1, frozen1, paths1), (e2, frozen2, paths2))
+        reference_reconstruction(
+            base / name(observed["plan"]), frozen, paths, mass["passport_sha256"]
+        )
+        for observed, frozen, paths, mass in (
+            (e1, frozen1, paths1, mass1),
+            (e2, frozen2, paths2, mass2),
+        )
     )
     timeline = chronology(
         base,

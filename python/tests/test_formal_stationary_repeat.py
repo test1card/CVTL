@@ -51,6 +51,7 @@ def fixture(
     missing_q2=False,
     foreign_source=False,
     negative=False,
+    capacity_curve=False,
 ):
     passport_path = base / "passport.json"
     passport = write(passport_path, {"schema_version": 1, "temperatures": {"T2": "T2"}})
@@ -156,6 +157,31 @@ def fixture(
                 },
             }
         )
+        if capacity_curve:
+            node = observations[-1]["Q2"]["stage_storage"][0]
+            node.pop("capacity_J_per_K")
+            node.pop("calibration_temperature_K")
+            path = base / "stage-capacity.json"
+            node["capacity_curve"] = {
+                "path": path.name,
+                "sha256": write(
+                    path,
+                    {
+                        "schema_version": 1,
+                        "origin": "test_only",
+                        "storage_role": "stage",
+                        "node_id": "stage2",
+                        "capacity_calibration_id": "C-stage2",
+                        "temperature_coordinate": "T2",
+                        "passport_sha256": passport,
+                        "coverage": "pointwise",
+                        "knots": [
+                            {"temperature_K": 8, "capacity_J_per_K": [1, 2]},
+                            {"temperature_K": 12, "capacity_J_per_K": [5, 6]},
+                        ],
+                    },
+                ),
+            }
         if missing_q2 and i == 2:
             del observations[-1]["Q2"]["reference_correction_J"]
         if foreign_source and i == 2:
@@ -238,6 +264,14 @@ def test_combined_balance_and_signed_repeat_on_unequal_windows(tmp_path):
     journal.write_bytes(journal.read_bytes() + b"\n")
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         audit(*paths)
+
+
+def test_stationary_calorimetry_binds_stage_curve_to_passport(tmp_path):
+    report = audit(*fixture(tmp_path, capacity_curve=True))
+    for row in report["observations"]:
+        (curve,) = row["Q2_storage_calibrations"]
+        assert curve["storage_J"] == (0, 0)
+        assert curve["passport_sha256"] == report["passport_sha256"]
 
 
 @pytest.mark.parametrize(

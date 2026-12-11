@@ -204,6 +204,7 @@ def observe(base, spec, role, plateau, journal, allowed, plan, reports):
                         check_journal(required(node, "thermometer"), allowed)
                 if evidence.get("reference_thermometer") is not None:
                     check_journal(evidence["reference_thermometer"], allowed)
+                storage_details = []
                 watts, _, correction = interval_for_row(
                     base,
                     row,
@@ -214,13 +215,17 @@ def observe(base, spec, role, plateau, journal, allowed, plan, reports):
                         "reference_temperature_coordinate": plan[
                             "temperature_coordinate"
                         ],
+                        "passports": (plan["passport_sha256"],),
                     },
                     coordinate=plan["temperature_coordinate"],
                     measurement=evidence | {"band_thermometer": descriptor},
                     reports=reports,
                     resolved_heater=heater,
+                    storage_details=storage_details,
                 )
                 result["Q2_reference_correction"] = correction
+                if storage_details:
+                    result["Q2_storage_calibrations"] = storage_details
             else:
                 raise ValueError(f"{point_id}: unsupported Q2 qualification method")
             result.update(

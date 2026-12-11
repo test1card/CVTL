@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from itertools import pairwise
 from pathlib import Path
 
 from formal.holdout.assess_family import (
@@ -76,23 +77,149 @@ def band_temperature(base, descriptor, row, coordinate, maximum_span, reports):
     return support
 
 
-def storage_nodes(base, nodes, window, reports):
+def capacity_cells(knots, a, b):
+    """Clip the calibrated affine cells to a closed temperature interval."""
+    for (left, start), (right, end) in pairwise(knots):
+        x, y = max(a, left), min(b, right)
+        if x <= y:
+            fractions = ((x - left) / (right - left), (y - left) / (right - left))
+            left_band, right_band = (
+                tuple(p + fraction * (q - p) for p, q in zip(start, end, strict=True))
+                for fraction in fractions
+            )
+            yield y - x, left_band, right_band
+
+
+def signed_trapezoids(knots, a, b):
+    low, high = 0, 0
+    for width, x, y in capacity_cells(knots, min(a, b), max(a, b)):
+        low += width * (x[0] + y[0]) / 2
+        high += width * (x[1] + y[1]) / 2
+    return (low, high) if a <= b else (-high, -low)
+
+
+def curve_storage(base, node, observed, role, plan_row):
+    descriptor = node["capacity_curve"]
+    curve, digest = read(
+        base / name(descriptor["path"]), digest_text(descriptor["sha256"])
+    )
+    identifier = node["id"]
+    thermometer = node["thermometer"]
+    calibration = node["capacity_calibration_id"]
+    passports = plan_row.get("passports", ())
+    if not passports:
+        raise MissingReference(
+            f"{identifier}: no frozen passport for the capacity curve"
+        )
+    passport = digest_text(curve["passport_sha256"])
+    if (
+        curve["origin"] != plan_row["origin"]
+        or curve["storage_role"] != role
+        or curve["node_id"] != identifier
+        or curve["capacity_calibration_id"] != calibration
+        or curve["temperature_coordinate"] != thermometer["temperature_coordinate"]
+        or any(digest_text(expected) != passport for expected in passports)
+    ):
+        raise ValueError(
+            f"{identifier}: capacity curve scope differs from the storage node"
+        )
+    if curve.get("coverage") != "pointwise":
+        raise MissingReference(f"{identifier}: capacity between knots is not qualified")
+    journal = descriptor.get("source_journal_sha256")
+    if journal != curve.get("source_journal_sha256"):
+        raise ValueError(
+            f"{identifier}: capacity curve source journal differs from the descriptor"
+        )
+    if journal is not None:
+        digest_text(journal)
+    knots = [
+        (rational(knot["temperature_K"]), interval(knot["capacity_J_per_K"]))
+        for knot in curve["knots"]
+    ]
+    if (
+        len(knots) < 2
+        or knots[0][0] < 0
+        or any(a >= b for (a, _), (b, _) in pairwise(knots))
+        or any(band[0] <= 0 for _, band in knots)
+    ):
+        raise ValueError(
+            f"{identifier}: capacity curve needs increasing knots and positive bands"
+        )
+    domain = knots[0][0], knots[-1][0]
+    check_calibration_domain(identifier, domain, observed)
+    (a_lo, a_hi), (b_lo, b_hi) = observed["endpoint_temperature_K"]
+    direct = (
+        signed_trapezoids(knots, a_hi, b_lo)[0],
+        signed_trapezoids(knots, a_lo, b_hi)[1],
+    )
+    capacities = [
+        end
+        for _, left, right in capacity_cells(knots, min(a_lo, b_lo), max(a_hi, b_hi))
+        for end in (left, right)
+    ]
+    change = observed["signed_temperature_change_K"]
+    change_bound = product(
+        (min(band[0] for band in capacities), max(band[1] for band in capacities)),
+        change,
+    )
+    storage = max(direct[0], change_bound[0]), min(direct[1], change_bound[1])
+    if storage[0] > storage[1]:
+        raise MissingReference(
+            f"{identifier}: incompatible capacity and temperature bounds"
+        )
+    return {
+        "node_id": identifier,
+        "storage_role": role,
+        "capacity_calibration_id": calibration,
+        "capacity_input_sha256": digest,
+        "passport_sha256": passport,
+        "calibration_temperature_K": domain,
+        "temperature_input_sha256": thermometer["sha256"],
+        "temperature_journal_sha256": thermometer["source_journal_sha256"],
+        "source_journal_sha256": journal,
+        "endpoint_temperature_K": observed["endpoint_temperature_K"],
+        "signed_temperature_change_K": change,
+        "endpoint_storage_J": direct,
+        "change_storage_J": change_bound,
+        "storage_J": storage,
+    }
+
+
+def check_calibration_domain(identifier, domain, observed):
+    lo, hi = observed["extremal_temperature_K"]
+    if domain[0] > lo or hi > domain[1]:
+        raise MissingReference(
+            f"{identifier}: temperature support outside storage calibration"
+        )
+
+
+def storage_nodes(base, nodes, window, reports, role, plan_row, storage_details):
     if not nodes:
         raise MissingReference("unqualified storage inventory")
     inventory = keyed(nodes, lambda node: name(node["id"]))
     result = {}
     for identifier, node in inventory.items():
-        name(node["capacity_calibration_id"])
-        domain_lo, domain_hi = interval(node["calibration_temperature_K"], strict=True)
-        capacity = interval(node["capacity_J_per_K"])
+        name(required(node, "capacity_calibration_id"))
+        curve = node.get("capacity_curve")
+        if curve is not None and any(
+            node.get(key) is not None
+            for key in ("capacity_J_per_K", "calibration_temperature_K")
+        ):
+            raise ValueError(f"{identifier}: provide a single storage calibration")
+        observed = temperature_window(
+            base, required(node, "thermometer"), window, reports
+        )
+        if curve is not None:
+            details = curve_storage(base, node, observed, role, plan_row)
+            if storage_details is not None:
+                storage_details.append(details)
+            result[identifier] = details["storage_J"]
+            continue
+        domain = interval(required(node, "calibration_temperature_K"), strict=True)
+        capacity = interval(required(node, "capacity_J_per_K"))
         if capacity[0] <= 0:
             raise ValueError(f"{identifier}: whole-node heat capacity must be positive")
-        observed = temperature_window(base, node["thermometer"], window, reports)
-        lo, hi = observed["extremal_temperature_K"]
-        if domain_lo > lo or hi > domain_hi:
-            raise MissingReference(
-                f"{identifier}: temperature support outside storage calibration"
-            )
+        check_calibration_domain(identifier, domain, observed)
         result[identifier] = product(capacity, observed["signed_temperature_change_K"])
     return result
 
@@ -180,7 +307,15 @@ def reference_correction(base, measurement, window, plan_row, reports):
 
 
 def interval_for_row(
-    base, row, plan_row, coordinate, measurement, reports, *, resolved_heater=None
+    base,
+    row,
+    plan_row,
+    coordinate,
+    measurement,
+    reports,
+    *,
+    resolved_heater=None,
+    storage_details=None,
 ):
     descriptor = required(measurement, "band_thermometer")
     support = band_temperature(
@@ -194,7 +329,13 @@ def interval_for_row(
         else resolved_heater
     )
     object_nodes = storage_nodes(
-        base, required(measurement, "object_storage"), row.window, reports
+        base,
+        required(measurement, "object_storage"),
+        row.window,
+        reports,
+        "object",
+        plan_row,
+        storage_details,
     )
     object_store = sum_storage(object_nodes)
     total = subtract(energy["heater_J"], object_store)
@@ -204,7 +345,13 @@ def interval_for_row(
         total = add(total, background)
     else:
         stage_nodes = storage_nodes(
-            base, required(measurement, "stage_storage"), row.window, reports
+            base,
+            required(measurement, "stage_storage"),
+            row.window,
+            reports,
+            "stage",
+            plan_row,
+            storage_details,
         )
         if object_nodes.keys() & stage_nodes.keys():
             raise ValueError("object and stage storage inventories overlap")
@@ -238,14 +385,16 @@ def read_frozen_measurements(measurements_path, receipt, origin):
     return bindings, inputs, measurement_digest
 
 
-def build_references(plan_path, estimates_path, measurements_path):
+def build_references(
+    plan_path, estimates_path, measurements_path, *, passport_sha256=None
+):
     frozen = read_frozen_plan(plan_path, estimates_path)
     origin = frozen.plan["reference_origin"]
     bindings, inputs, measurement_digest = read_frozen_measurements(
         measurements_path, frozen.receipt, origin
     )
     planned = {
-        (cycle["id"], Row.read(row)): row
+        (cycle["id"], Row.read(row)): (row, cycle.get("passport_sha256"))
         for cycle in frozen.plan["cycles"]
         for row in cycle["rows"]
     }
@@ -254,7 +403,7 @@ def build_references(plan_path, estimates_path, measurements_path):
 
     details, bands = [], []
     reports = {}
-    for (cycle, row), specification in planned.items():
+    for (cycle, row), (specification, planned_passport) in planned.items():
         details_row = {"cycle": cycle, **row.report()}
         details.append(details_row)
         measurement = inputs.get((cycle, row))
@@ -267,7 +416,21 @@ def build_references(plan_path, estimates_path, measurements_path):
         maximum_span = rational(specification["maximum_span_K"])
         if min(maximum_width, maximum_span) < 0:
             raise ValueError("reference budget and allowed span must be nonnegative")
-        limits = {"maximum_span": maximum_span, "origin": origin}
+        report = frozen.manifest[cycle]["report"]
+        passports = tuple(
+            item
+            for item in (
+                passport_sha256,
+                report and report["passport_sha256"],
+                planned_passport,
+            )
+            if item is not None
+        )
+        limits = {
+            "maximum_span": maximum_span,
+            "origin": origin,
+            "passports": passports,
+        }
         if row.target == "Q_2":
             limits["reference_regime"] = name(specification["reference_regime"])
             if "reference_temperature_coordinate" in specification:
@@ -290,6 +453,7 @@ def build_references(plan_path, estimates_path, measurements_path):
         details_row["independent_evidence_id"] = name(
             measurement["independent_evidence_id"]
         )
+        storage_details = []
         try:
             watts, energy, correction = interval_for_row(
                 measurements_path.parent,
@@ -298,6 +462,7 @@ def build_references(plan_path, estimates_path, measurements_path):
                 frozen.receipt["temperature_coordinate"],
                 measurement,
                 reports,
+                storage_details=storage_details,
             )
         except MissingReference as error:
             details_row.update(status="unavailable", reason=str(error))
@@ -308,6 +473,8 @@ def build_references(plan_path, estimates_path, measurements_path):
         )
         if correction is not None:
             details_row["reference_correction"] = correction
+        if storage_details:
+            details_row["storage_calibrations"] = storage_details
         if half_width > maximum_width:
             details_row.update(
                 status="unavailable", reason="reference exceeds the planned half-width"
