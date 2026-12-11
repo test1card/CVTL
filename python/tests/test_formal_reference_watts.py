@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 from formal.holdout.assess_family import audit, read_frozen_family
+from formal.holdout.reference_readiness import audit as reference_readiness
 from formal.holdout.reference_watts import BOUNDARIES, build_references, curve_storage
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -815,3 +816,226 @@ def test_diagnostic_cli_retains_wholly_absent_measurement_row(tmp_path):
         "object_storage",
         "stage_storage",
     }
+
+
+def readiness_family(paths, variants):
+    plan_path, estimates_path, measurements_path = paths
+    plan, receipt, measured = (json.loads(path.read_bytes()) for path in paths)
+    planned_row = plan["cycles"][0]["rows"][0]
+    measured_row = measured["rows"][0]
+    plan["absolute_accuracy"] = [
+        {
+            "id": "early-pass",
+            "operating_regime": "cooldown",
+            "window_family": "contact",
+            "minimum_fraction": "9/10",
+            "error_limit_W": "1/2",
+            "estimator_half_width_limit_W": "1/5",
+        }
+    ]
+    plan["cycles"], receipt["cycles"], measured["rows"] = [], [], []
+    for cycle, changes, evidence in variants:
+        digest = hashlib.sha256(f"run-{cycle}".encode()).hexdigest()
+        cycle_plan = {
+            "id": cycle,
+            "rows": [planned_row | {"accuracy_group": "early-pass"} | changes],
+        }
+        if cycle != "passport-absent":
+            cycle_plan["passport_sha256"] = PASSPORT
+        plan["cycles"].append(cycle_plan)
+        receipt["cycles"].append(
+            {"id": cycle, "report": None, "journal_sha256": digest}
+        )
+        if evidence is not None:
+            measured["rows"].append(
+                measured_row
+                | changes
+                | evidence
+                | {
+                    "cycle": cycle,
+                    "estimation_journal_sha256": digest,
+                }
+            )
+    receipt["plan_sha256"] = write(plan_path, plan)
+    measured["plan_sha256"] = receipt["plan_sha256"]
+    measured["estimates_sha256"] = write(estimates_path, receipt)
+    write(measurements_path, measured)
+    return paths
+
+
+def readiness_thermometer(tmp_path, label, endpoints):
+    directory = tmp_path / label
+    directory.mkdir()
+    descriptor = thermometer(directory, "T2", endpoints, "1/10", BAND)
+    return {"band_thermometer": descriptor | {"path": f"{label}/T2.json"}}
+
+
+def test_reference_ready_temperature_union_counts_overlap_once_and_keeps_denominator(
+    tmp_path,
+):
+    paths = readiness_family(
+        make_case(tmp_path, targets=("q_c",)),
+        [
+            ("ready-first", {}, readiness_thermometer(tmp_path, "same-a", [7, 8])),
+            (
+                "ready-second",
+                {"window_s": ["0.0", "20/2"]},
+                readiness_thermometer(tmp_path, "same-b", [7, 8]),
+            ),
+            (
+                "budget-exceeded",
+                {},
+                readiness_thermometer(tmp_path, "outside", [8, 9])
+                | {"heater_J": [0, 10]},
+            ),
+            ("missing", {}, None),
+        ],
+    )
+    (group,) = reference_readiness(*paths)["groups"]
+    assert group["planned_rows"] == 4
+    assert group["measurement_rows_supplied"] == 3
+    assert group["reference_ready_rows"] == 2
+    assert group["reference_ready_fraction"] == Fraction(1, 2)
+    assert group["temperature_status_counts"] == {"guaranteed": 3, "unavailable": 1}
+    assert group["energy_complete_rows"] == 3
+    assert group["known_width_exceeds_limit_rows"] == 1
+    assert group["missing_term_rows_among_supplied"] == {}
+    assert group["ready_temperature_coverage"] == {
+        "guaranteed_intervals_K": [(7, 8)],
+        "possible_intervals_K": [(7, 8)],
+        "length_bounds_K": (1, 1),
+        "fraction_bounds": (Fraction(1, 2), Fraction(1, 2)),
+    }
+    assert group["largest_width_deficit"] == {
+        "J": 3,
+        "W": Fraction(3, 10),
+        "windows": [{"cycle": "budget-exceeded", "window_s": (0, 10)}],
+    }
+    assert "rows" not in reference_readiness(*paths)
+
+
+def test_ready_plateau_has_zero_guaranteed_covered_length(tmp_path):
+    paths = readiness_family(
+        make_case(tmp_path, targets=("q_c",)),
+        [
+            (
+                "plateau",
+                {},
+                readiness_thermometer(tmp_path, "constant-endpoints", [8, 8]),
+            )
+        ],
+    )
+    (group,) = reference_readiness(*paths)["groups"]
+    assert group["reference_ready_fraction"] == 1
+    assert group["ready_temperature_coverage"]["guaranteed_intervals_K"] == [(8, 8)]
+    assert group["ready_temperature_coverage"]["fraction_bounds"] == (0, Fraction(1, 2))
+
+
+def test_readiness_does_not_pool_duration_width_reference_regime_or_unknown_passport(
+    tmp_path,
+):
+    paths = readiness_family(
+        make_case(tmp_path, targets=("Q_2",)),
+        [
+            ("base", {}, None),
+            ("passport-absent", {}, None),
+            ("longer", {"window_s": [0, 20]}, None),
+            ("different-width", {"reference_half_width_limit_W": "3/10"}, None),
+            ("different-regime", {"reference_regime": "other-regime"}, None),
+            (
+                "different-coordinate",
+                {"reference_temperature_coordinate": "T2_other"},
+                None,
+            ),
+            (
+                "unsupported",
+                {"target": "q_c_minus_B_object", "boundary": "object_to_stage2"},
+                None,
+            ),
+        ],
+    )
+    report = reference_readiness(*paths)
+    groups = {group["cycle_ids"][0]: group for group in report["groups"]}
+    assert len(groups) == 7
+    assert groups["longer"]["window_duration_s"] == 20
+    assert groups["different-width"]["reference_half_width_limit_W"] == Fraction(3, 10)
+    assert groups["different-regime"]["reference_regime"] == "other-regime"
+    assert (
+        groups["different-coordinate"]["reference_temperature_coordinate"] == "T2_other"
+    )
+    assert groups["passport-absent"]["cycle_scope"] == "passport-absent"
+    assert groups["base"]["reference_ready_fraction"] == 0
+    assert groups["unsupported"]["reference_ready_fraction"] is None
+    assert all(group["planned_rows"] == 1 for group in groups.values())
+
+
+def test_readiness_counts_overlapping_blockers_and_all_largest_deficit_witnesses(
+    tmp_path,
+):
+    paths = readiness_family(
+        make_case(tmp_path, targets=("q_c",)),
+        [
+            ("at-limit", {}, {"heater_J": [8, 12]}),
+            (
+                "multiple-gaps",
+                {},
+                readiness_thermometer(tmp_path, "inconsistent", [7, 9])
+                | {
+                    "heater_J": [7, 13],
+                    "object_background_J": None,
+                    "object_storage": [{"id": "hot"}, {"id": "cold"}],
+                },
+            ),
+            ("absent", {}, None),
+            ("over-limit", {}, {"heater_J": [7, 13]}),
+        ],
+    )
+    command = [sys.executable, "-B", "-m", "formal.holdout.reference_readiness", *paths]
+    decoded = json.loads(
+        subprocess.run(command, cwd=ROOT, check=True, capture_output=True).stdout
+    )
+    (group,) = decoded["groups"]
+    assert decoded["kind"] == "reference_readiness"
+    assert decoded["origin"] == "test_only"
+    assert group["planned_rows"] == 4
+    assert group["measurement_rows_supplied"] == 3
+    assert group["energy_complete_rows"] == 2
+    assert group["known_width_exceeds_limit_rows"] == 2
+    assert group["temperature_and_metrology_open_rows"] == 2
+    assert group["reference_ready_fraction"] == "1/4"
+    assert group["worst_ready_reference_half_width_W"] == "1/5"
+    assert group["temperature_status_counts"] == {
+        "guaranteed": 2,
+        "inconsistent": 1,
+        "unavailable": 1,
+    }
+    assert group["band_criterion_false_rows"] == group["span_criterion_false_rows"] == 0
+    assert group["missing_term_rows_among_supplied"] == {
+        "object_background": 1,
+        "object_storage": 1,
+    }
+    assert group["missing_storage_node_rows_among_supplied"] == [
+        {"term": "object_storage", "node_id": "cold", "rows": 1},
+        {"term": "object_storage", "node_id": "hot", "rows": 1},
+    ]
+    assert group["largest_width_deficit"] == {
+        "J": "1",
+        "W": "1/10",
+        "windows": [
+            {"cycle": "multiple-gaps", "window_s": ["0", "10"]},
+            {"cycle": "over-limit", "window_s": ["0", "10"]},
+        ],
+    }
+
+
+def test_readiness_rejects_receipt_for_another_planned_passport(tmp_path):
+    paths = make_case(tmp_path, targets=("q_c",))
+    receipt = json.loads(paths[1].read_bytes())
+    receipt["cycles"][0]["report"] = {"passport_sha256": "d" * 64}
+    measured = json.loads(paths[2].read_bytes())
+    measured["estimates_sha256"] = write(paths[1], receipt)
+    write(paths[2], measured)
+    with pytest.raises(
+        ValueError, match="planned passport and estimator receipt disagree"
+    ):
+        reference_readiness(*paths)
