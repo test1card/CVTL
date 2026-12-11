@@ -5,15 +5,14 @@ from math import isqrt
 
 from formal.bench_a.check import Interval
 
-from .accepted_execution import ABS_ROUNDING, RHS_ERROR_W, UNIT, gamma
+from .accepted_execution import ABS_ROUNDING, RHS_ERROR_W, UNIT, gamma, upward
 from .defect import EXPERIMENTS, RADIATION
+from .floating_decoder import POW_RELATIVE_ERROR, certify_decoder
 from .kernels import TEMPERATURE_SUPPORT, TIME_END, boundary_error, moment_error
 from .material import catalog_rows
 
 SQRT_ERROR_K = F(1, 2**52)
-POW_RELATIVE_ERROR = 16 * UNIT
 EDGE_ERROR_K = F("2e-14")
-DECODER_ERROR_K = F("1e-13")
 FORCING_ERROR_K = F("1e-14")
 CONTACT_CONDUCTANCE_ERROR_W_K = F("1e-12")
 OTHER_RATE_ROUNDING_W = F("5e-12")
@@ -75,6 +74,11 @@ def conductivity_shape(material):
             raise ValueError("conductivity denominator close to zero")
         exact_quotient = magnitude(n) / denominator.lo
         quotient_error = (en + exact_quotient * ed) / (denominator.lo - ed)
+        if (
+            exact_quotient + quotient_error + UNIT * (exact_quotient + quotient_error)
+            >= 5
+        ):
+            raise ValueError("conductivity exponent outside the native pow proof")
         exponent_error = max(
             exponent_error,
             quotient_error + UNIT * (exact_quotient + quotient_error) + ABS_ROUNDING,
@@ -105,13 +109,13 @@ def geometric_edge_rounding():
     return upper_edge * (log_edge_error + exp_relative) / (1 - log_edge_error)
 
 
-def certify_conductivity(data, material):
+def certify_conductivity(data, material, decoder_error):
     nodes = list(map(F, data["gl8_nodes"]))
     weights = list(map(F, data["gl8_weights"]))
     panels = list(map(F, data["conductivity_panels"]))
     if panels != [F(i, 4) for i in range(5)]:
         raise ValueError("unexpected conductivity panel layout")
-    edge_bound = geometric_edge_rounding()
+    edge_bound = upward(geometric_edge_rounding())
     if edge_bound > EDGE_ERROR_K:
         raise ValueError("geometric edge error exceeds the integral budget")
     quadrature = moment_error(material.conductivity, nodes, weights, F(1))
@@ -119,9 +123,9 @@ def certify_conductivity(data, material):
     # The ideal geometric edges lie between the decoded temperatures.
     # No monotonicity assumption is needed on the rounded edges. Integrals
     # over the four rounded panels telescope, including reversed panels.
-    endpoint = DECODER_ERROR_K + EDGE_ERROR_K
+    endpoint = decoder_error + edge_bound
     low, high = TEMPERATURE_SUPPORT
-    width = high - low + 2 * DECODER_ERROR_K + 8 * EDGE_ERROR_K
+    width = high - low + 2 * decoder_error + 8 * edge_bound
     # Endpoints near 8 K fulfill Sterbenz's condition. Each width is exact.
     # A sampled node is a product and an addition (or one FMA).
     node_error = UNIT * (F("8.5") + (1 + UNIT) * width) + 2 * ABS_ROUNDING
@@ -139,14 +143,13 @@ def certify_conductivity(data, material):
         quadrature + weight_sum * samples + reduction
     )
     return {
-        "pow_relative_error_assumption": POW_RELATIVE_ERROR,
+        "pow_relative_error_bound_on_frozen_cpu": POW_RELATIVE_ERROR,
         "geometric_edge_error_from_cpu_primitive_contracts_K": edge_bound,
-        "decoder_error_assumption_K": DECODER_ERROR_K,
-        "conductivity_exponent_error": exponent,
-        "conductivity_evaluation_error_W_m_K": evaluation,
-        "conductivity_derivative_bound_W_m_K2": slope,
-        "conductivity_node_rounding_error_K": node_error,
-        "conductivity_integral_error_W_m": integral,
+        "conductivity_exponent_error": upward(exponent),
+        "conductivity_evaluation_error_W_m_K": upward(evaluation),
+        "conductivity_derivative_bound_W_m_K2": upward(slope),
+        "conductivity_node_rounding_error_K": upward(node_error),
+        "conductivity_integral_error_W_m": upward(integral),
     }
 
 
@@ -197,11 +200,13 @@ def forcing_rounding(data):
 
 
 def certify_rhs_prerequisites(data, material):
-    conductivity = certify_conductivity(data, material)
+    decoder = certify_decoder(data, material)
+    decoder_error = decoder["decoder_error_bound_K"]
+    conductivity = certify_conductivity(data, material, decoder_error)
     forcing_bound = forcing_rounding(data)
     if forcing_bound > FORCING_ERROR_K:
         raise ValueError("boundary rounding exceeds the RHS allowance")
-    temperature_gap = DECODER_ERROR_K + forcing_bound
+    temperature_gap = decoder_error + forcing_bound
     # The boundary ramp stays in [7.9,8.1] K through the overshooting stage.
     contact_span = F(".301")
     weights = list(map(F, data["gl8_weights"]))
@@ -209,7 +214,7 @@ def certify_rhs_prerequisites(data, material):
         sum(weights) * CONTACT_CONDUCTANCE_ERROR_W_K + F("1.05") * abs(1 - sum(weights))
     )
     fluxes = {
-        "heater_to_copper": F("3.5") * 2 * DECODER_ERROR_K,
+        "heater_to_copper": F("3.5") * 2 * decoder_error,
         "within_copper": F(".055") * conductivity["conductivity_integral_error_W_m"],
         "contact": contact,
         "wire": F(".002") * temperature_gap,
@@ -218,11 +223,12 @@ def certify_rhs_prerequisites(data, material):
     # A transfer enters two rates in the selected energy coordinates. The
     # remainder includes heater power, coefficient and assembly rounding,
     # and all non-copper quadrature arithmetic other than the stated inputs.
-    rhs = 2 * sum(fluxes.values()) + OTHER_RATE_ROUNDING_W
+    rhs = upward(2 * sum(fluxes.values()) + OTHER_RATE_ROUNDING_W)
     if rhs > RHS_ERROR_W:
         raise ValueError("primitive budgets exceed the accepted-run RHS target")
     return {
         **conductivity,
+        "decoder": decoder,
         "forcing_error_bound_from_cpu_primitive_contracts_K": forcing_bound,
         "contact_conductance_error_assumption_W_K": CONTACT_CONDUCTANCE_ERROR_W_K,
         "other_rate_rounding_l1_assumption_W": OTHER_RATE_ROUNDING_W,

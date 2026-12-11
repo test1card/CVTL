@@ -7,14 +7,13 @@ from math import ceil
 from .certify import CAPACITY_FLOOR
 from .certify_steps import read_tableau
 from .defect import EXPERIMENTS
+from .kernels import TEMPERATURE_SUPPORT
 
 UNIT = F(1, 2**53)
 ABS_ROUNDING = F(1, 2**100)  # overbounds subnormal rounding by a wide margin
 RHS_ERROR_W = F("5e-11")
-INITIAL_ERROR_J = F("1e-12")
 STORED_ENERGY_NORM_J = F(36)
 STORED_RATE_NORM_W = F(".088")
-DECODER_READOUT_ERROR_K = F("7.999998e-9")
 TEMPERATURE_BUDGET_K = F("0.366e-6")
 POWER_BUDGET_W = F("0.668e-6")
 COORDINATES = 6
@@ -155,7 +154,7 @@ def readout_limits(data, grid, tableau):
     return dense, interpolation, windows
 
 
-def certify_accepted_execution(data, gains, ideal_trials):
+def certify_accepted_execution(data, gains, ideal_trials, kernels):
     grid, _, tableau = read_tableau(data)
     if any(row[i] != tableau[-1][-1] for i, row in enumerate(tableau) if i):
         raise ValueError("expected one common diagonal on the implicit stages")
@@ -164,14 +163,18 @@ def certify_accepted_execution(data, gains, ideal_trials):
     assembly = assembly_limits(grid, tableau)
     dense, interpolation, window_arithmetic = readout_limits(data, grid, tableau)
     lipschitz = gains["field_lipschitz_per_s"]
+    rhs_error = kernels["conditional_rhs_error_l1_W"]
+    decoder_error = kernels["decoder"]["decoder_error_bound_K"]
     residual = COORDINATES * atol
-    correction_base = (residual + rtol * (residual + RHS_ERROR_W)) / (1 - rtol)
+    correction_base = (residual + rtol * (residual + rhs_error)) / (1 - rtol)
     correction_slope = rtol / (1 - rtol)
-    rate_base = residual + RHS_ERROR_W + correction_base
+    rate_base = residual + rhs_error + correction_base
     cases = []
     for trial, arithmetic in zip(ideal_trials, window_arithmetic, strict=True):
         bounds = []
-        previous_error = INITIAL_ERROR_J
+        # Both coordinate systems subtract their own energy origin at the
+        # common physical start. The shifted state begins at exact zero.
+        previous_error = F(0)
         previous_offset = F(0)
         for (start, end), steps, exact in zip(
             pairwise(grid), gains["steps"], trial["steps"], strict=True
@@ -230,7 +233,17 @@ def certify_accepted_execution(data, gains, ideal_trials):
             for row in bounds
             if row["end_s"] in (10, 20, 30)
         }
-        readout = DECODER_READOUT_ERROR_K + interpolation
+        low, high = trial["temperature_trial_range_K"]
+        support_low, support_high = TEMPERATURE_SUPPORT
+        # The ideal stage interval already encloses a continuous family of
+        # exact states up to an energy error. The enthalpy margin certifies
+        # existence of an inverse for the rounded saved states in the same
+        # box, before the pointwise decoder contract is applied there.
+        if (max(saved.values()) + trial["max_stage_error_J"]) / CAPACITY_FLOOR >= min(
+            low - support_low, support_high - high
+        ):
+            raise ValueError("rounded saves may leave the decoder support")
+        readout = decoder_error + interpolation
         temperature = max(saved.values()) / CAPACITY_FLOOR + readout
         power = (saved[10] + saved[30]) / 20 + max(arithmetic.values())
         if temperature > TEMPERATURE_BUDGET_K or power > POWER_BUDGET_W:
@@ -243,10 +256,11 @@ def certify_accepted_execution(data, gains, ideal_trials):
             }
         )
     return {
-        "rhs_error_assumption_W": RHS_ERROR_W,
-        "initial_error_assumption_J": INITIAL_ERROR_J,
+        "rhs_allowance_W": RHS_ERROR_W,
+        "conditional_rhs_error_bound_W": rhs_error,
+        "initial_difference_after_rebasing_J": F(0),
         "absolute_assembly_state_norm_assumption_J": STORED_ENERGY_NORM_J,
-        "temperature_decoder_readout_assumption_K": DECODER_READOUT_ERROR_K,
+        "temperature_decoder_readout_bound_K": decoder_error,
         "temperature_interpolation_roundoff_bound_K": interpolation,
         "power_readout_roundoff_and_bias_bounds_W": window_arithmetic,
         "effective_newton_atol_W": atol,

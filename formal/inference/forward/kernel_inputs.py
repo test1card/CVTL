@@ -4,6 +4,7 @@ import hashlib
 import inspect
 import json
 import sys
+from fractions import Fraction
 from importlib.metadata import version
 from pathlib import Path
 
@@ -40,6 +41,27 @@ def execution_options(model):
     }
 
 
+def decoder_prefix_snapshot(model, index):
+    # These are the captured host doubles passed as weighted-cp data to the
+    # compiled solver. The in-solver reduction and cumsum round separately.
+    simulate = inspect.getclosurevars(model._simulate_with_diag).nonlocals
+    prefix = inspect.getclosurevars(simulate["prefix_fn"]).nonlocals
+    weighted = np.asarray(prefix["quad_w_cp"], dtype=np.float64)
+    if not np.all(np.isfinite(weighted)) or not np.all(weighted > 0):
+        raise ValueError("unexpected nominal prefix terms")
+    sums = [sum(map(Fraction, row)) for row in weighted]
+    return {
+        "weighted_cp_shape": list(weighted.shape),
+        "weighted_cp_sha256": hashlib.sha256(
+            weighted.astype("<f8").tobytes()
+        ).hexdigest(),
+        "min_cell_sum_J_kg": str(min(sums)),
+        "all_cell_sum_J_kg": str(sum(sums)),
+        "before_active_cell_sum_J_kg": str(sum(sums[:index])),
+        "through_active_cell_sum_J_kg": str(sum(sums[: index + 1])),
+    }
+
+
 def freeze():
     models = [setup(index, 0.5e-9) for index in range(2)]
     if not all(
@@ -48,6 +70,13 @@ def freeze():
         and model.smooth_forcing
         and not model.fit_rrr
         and not model.background_unknown
+        and model.heater_cp_table is None
+        and np.all(model.initial_k == 8.0)
+        and np.all(model.ss304_mass_by_node == 0.0)
+        and np.array_equal(model.assembly[:4], [0.12, 0.70, 0.15, 5.0])
+        and np.all(model.theta0[:8] == 0.0)
+        and np.all(model.theta0[12:] == 0.0)
+        and np.array_equal(model.prior_cholesky, np.eye(len(model.theta0)))
         and np.all(model.forcing[:, 3] == model.forcing[0, 3])
         for model in models
     ):
@@ -73,6 +102,9 @@ def freeze():
     options = [execution_options(model) for model in models]
     if options[0] != options[1]:
         raise ValueError("the two FORM-07 cases require the same execution settings")
+    prefixes = [decoder_prefix_snapshot(model, i) for model in models]
+    if prefixes[0] != prefixes[1]:
+        raise ValueError("the two FORM-07 cases have different nominal prefix inputs")
     sources = {
         module.__name__: hashlib.sha256(
             Path(inspect.getsourcefile(module)).read_bytes()
@@ -97,6 +129,7 @@ def freeze():
         "tableau_diagonal": diffrax.Kvaerno5.tableau.a_diagonal.tolist(),
         "tableau_output": diffrax.Kvaerno5.tableau.b_sol.tolist(),
         "decoder_cell_K": [float(lo), float(hi)],
+        "decoder_prefix": prefixes[0],
         "prefix_cell_nodes_K": (lo + width * physics._GL8_X).tolist(),
         "prefix_cell_weights_K": (width * physics._GL8_W).tolist(),
         "gl5_nodes": physics._GL5_X.tolist(),

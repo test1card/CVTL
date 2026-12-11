@@ -226,11 +226,14 @@ def certify(data, tableau_trials, continuous_trials):
             },
         )
         results.append(trial)
+    kernel_contract = certify_rhs_prerequisites(data, material)
     return {
         "step_bounds": gains,
         "discretization": results,
-        "accepted_execution_contract": certify_accepted_execution(data, gains, results),
-        "rhs_primitive_contract": certify_rhs_prerequisites(data, material),
+        "accepted_execution_contract": certify_accepted_execution(
+            data, gains, results, kernel_contract
+        ),
+        "rhs_primitive_contract": kernel_contract,
     }
 
 

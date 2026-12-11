@@ -183,14 +183,17 @@ def test_form07_fixture_and_adapter_reproduce_in_standard_pytest(tmp_path):
     assert F(steps["global_uniform_stage_defect_weight"]) < 67
     assert F(steps["global_uniform_output_defect_weight"]) < 21
     accepted = tableau["accepted_execution_contract"]
-    assert F(accepted["rhs_error_assumption_W"]) == F("5e-11")
+    assert F(accepted["rhs_allowance_W"]) == F("5e-11")
+    assert F(accepted["initial_difference_after_rebasing_J"]) == 0
+    assert F(accepted["temperature_decoder_readout_bound_K"]) < F("2.5e-14")
     assert F(accepted["effective_newton_atol_W"]) == F("1.19330e-11")
     assert F(accepted["assembly_bound_J"]) == F("1e-13")
     primitive = tableau["rhs_primitive_contract"]
     assert F(primitive["conductivity_integral_error_W_m"]) < F("3.77e-10")
-    assert F(primitive["conditional_rhs_error_l1_W"]) < F(
-        accepted["rhs_error_assumption_W"]
+    assert F(primitive["conditional_rhs_error_l1_W"]) == F(
+        accepted["conditional_rhs_error_bound_W"]
     )
+    assert F(accepted["conditional_rhs_error_bound_W"]) < F(accepted["rhs_allowance_W"])
     assert len(accepted["results"]) == 2
     for result in accepted["results"]:
         assert len(result["steps"]) == 20
