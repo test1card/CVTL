@@ -3,6 +3,7 @@
 import argparse
 import json
 import re
+from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 
@@ -34,6 +35,114 @@ MATCHED = (
 )
 DOMAIN_FIELDS = ("start_s", "end_s")
 RECIPE_METADATA = {"code_version", "git_sha", *DOMAIN_FIELDS}
+# Structural contract of schema_version=1 in cvtl_v2/sciml/cli.py.
+INTEGER_SETTINGS = {
+    "node_count",
+    "seed",
+    "starts",
+    "lbfgs_maxiter",
+    "newton_steps",
+    "is_draws",
+}
+REAL_SETTINGS = {
+    "grid_step_s",
+    "window_step_s",
+    "white_sd",
+    "corr_sd",
+    "tau_s",
+    "cold_lead_loss_fraction",
+    "r_cold_lead_ohm",
+    "g_mli_w_per_k",
+    "nuts_prior_power",
+    "eta_min",
+    "beta_sd",
+    "effective_cold_lead_fraction",
+}
+REAL_LIST_SETTINGS = {
+    "window_lengths_s",
+    "knots_k",
+    "rad_fractions",
+    "beta_prior_center_log_w_k",
+}
+BOOLEAN_SETTINGS = {"compute_exact_hessian", "use_nuts", "auto_escalate_nuts"}
+STRING_SETTINGS = {"solver", "step_mode"}
+NULLABLE_REAL_SETTINGS = {
+    "unshielded_ambient_k",
+    "r_heater_ohm",
+    "auto_escalate_ess_threshold",
+}
+NUTS_COUNTS = {"nuts_chains", "nuts_warmup", "nuts_samples"}
+NUTS_INTEGER_FIELDS = {
+    "chains",
+    "warmup",
+    "samples",
+    "max_depth",
+    "seed",
+    "init_rng_seed",
+}
+NUTS_REAL_FIELDS = {"target_accept", "prior_power", "init_scale", "initial_step_size"}
+NUTS_STRING_FIELDS = {"mass_matrix", "adaptation"}
+NUMBERS = (int, Decimal)
+
+
+def complete_nuts(settings):
+    return (
+        isinstance(settings, dict)
+        and settings.keys()
+        == NUTS_INTEGER_FIELDS | NUTS_REAL_FIELDS | NUTS_STRING_FIELDS
+        and all(type(settings[k]) is int for k in NUTS_INTEGER_FIELDS)
+        and all(type(settings[k]) in NUMBERS for k in NUTS_REAL_FIELDS)
+        and all(
+            isinstance(settings[k], str) and settings[k].strip()
+            for k in NUTS_STRING_FIELDS
+        )
+    )
+
+
+def complete_options(settings):
+    if not isinstance(settings, dict) or settings.keys() != (
+        INTEGER_SETTINGS
+        | REAL_SETTINGS
+        | REAL_LIST_SETTINGS
+        | BOOLEAN_SETTINGS
+        | STRING_SETTINGS
+        | NULLABLE_REAL_SETTINGS
+        | NUTS_COUNTS
+        | {"requested_nuts_settings", "nuts_settings"}
+    ):
+        return False
+    requested = settings["requested_nuts_settings"]
+    realized = settings["nuts_settings"]
+    uses_nuts = settings["use_nuts"] or settings["auto_escalate_nuts"]
+    return (
+        all(type(settings[k]) is int for k in INTEGER_SETTINGS)
+        and all(type(settings[k]) in NUMBERS for k in REAL_SETTINGS)
+        and all(
+            isinstance(settings[k], list)
+            and settings[k]
+            and all(type(x) in NUMBERS for x in settings[k])
+            for k in REAL_LIST_SETTINGS
+        )
+        and all(type(settings[k]) is bool for k in BOOLEAN_SETTINGS)
+        and all(
+            isinstance(settings[k], str) and settings[k].strip()
+            for k in STRING_SETTINGS
+        )
+        and all(
+            settings[k] is None or type(settings[k]) in NUMBERS
+            for k in NULLABLE_REAL_SETTINGS
+        )
+        and (complete_nuts(requested) if uses_nuts else requested is None)
+        and (
+            (uses_nuts and complete_nuts(realized))
+            if realized is not None
+            else not settings["use_nuts"]
+        )
+        and all(
+            type(settings[k]) is int if realized is not None else settings[k] is None
+            for k in NUTS_COUNTS
+        )
+    )
 
 
 def read_recipe(specification):
@@ -42,14 +151,14 @@ def read_recipe(specification):
         raise ValueError("estimator recipe requires a Git commit SHA")
     settings = specification["run_options"]
     if (
-        not isinstance(settings, dict)
-        or not settings
-        or settings.keys() & RECIPE_METADATA
+        type(specification["effective_options_schema"]) is not int
+        or specification["effective_options_schema"] != 1
     ):
-        raise ValueError(
-            "freeze realized run options without campaign domain or revision fields"
-        )
+        raise ValueError("unsupported effective-options schema for estimator recipe")
+    if not complete_options(settings):
+        raise ValueError("freeze the complete version 1 effective estimator options")
     return {
+        "effective_options_schema": 1,
         "git_sha": revision,
         "code_version": name(specification["code_version"]),
         "config_sha256": digest_text(specification["config_sha256"]),
@@ -80,23 +189,42 @@ def check_recipe(estimates, manifest, expected, domain):
         options = report.get("effective_run_options")
         version = report["receipt"].get("code_version")
         revision = options.get("git_sha") if isinstance(options, dict) else None
-        if not version or not revision or any(k not in options for k in DOMAIN_FIELDS):
+        if not version or not revision or not RECIPE_METADATA.issubset(options):
+            unavailable.append(cycle)
+            continue
+        settings = {k: v for k, v in options.items() if k not in RECIPE_METADATA}
+        escalated = report.get("escalated_to_nuts")
+        if (
+            not complete_options(settings)
+            or type(escalated) is not bool
+            or (
+                escalated
+                and (settings["use_nuts"] or not settings["auto_escalate_nuts"])
+            )
+            or (
+                (settings["use_nuts"] or escalated)
+                != (settings["nuts_settings"] is not None)
+            )
+            or any(
+                options[k] is not None and type(options[k]) not in NUMBERS
+                for k in DOMAIN_FIELDS
+            )
+        ):
             unavailable.append(cycle)
             continue
         actual = {
+            "effective_options_schema": report["schema_version"],
             "code_version": version,
             "git_sha": revision,
             "config_sha256": descriptor["config_sha256"],
-            "run_options": {
-                k: v for k, v in options.items() if k not in RECIPE_METADATA
-            },
+            "run_options": settings,
         }
         checked.append(cycle)
         domain_matches = tuple(options[key] for key in DOMAIN_FIELDS) == domain
         if (
             actual != expected
             or not domain_matches
-            or options.get("code_version", version) != version
+            or options["code_version"] != version
         ):
             mismatched.append(cycle)
     return {

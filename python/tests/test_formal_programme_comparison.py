@@ -11,6 +11,7 @@ from formal.holdout.reference_watts import build_references
 from test_formal_absolute_accuracy import ROOT, make_frozen_accuracy_case, write
 
 RECIPE = {
+    "effective_options_schema": 1,
     "git_sha": "a" * 40,
     "code_version": "test-sciml",
     "config_sha256": "b" * 64,
@@ -20,6 +21,36 @@ RECIPE = {
         "seed": 7,
         "window_lengths_s": [10],
         "window_step_s": 10,
+        "node_count": 4,
+        "knots_k": [4, 15, 60, 300],
+        "white_sd": 0.015,
+        "corr_sd": 0.02,
+        "tau_s": 25,
+        "unshielded_ambient_k": None,
+        "cold_lead_loss_fraction": 0,
+        "r_cold_lead_ohm": 0,
+        "r_heater_ohm": None,
+        "g_mli_w_per_k": 0,
+        "rad_fractions": [0.25, 0.55, 0.2],
+        "starts": 1,
+        "lbfgs_maxiter": 8,
+        "newton_steps": 0,
+        "compute_exact_hessian": False,
+        "step_mode": "fixed",
+        "is_draws": 32,
+        "use_nuts": False,
+        "auto_escalate_nuts": False,
+        "auto_escalate_ess_threshold": None,
+        "nuts_prior_power": 1,
+        "nuts_chains": None,
+        "nuts_warmup": None,
+        "nuts_samples": None,
+        "requested_nuts_settings": None,
+        "nuts_settings": None,
+        "eta_min": 0.95,
+        "beta_sd": 1.05,
+        "beta_prior_center_log_w_k": [-1, 0, 1, 3],
+        "effective_cold_lead_fraction": 0,
     },
 }
 START = "first_planned_preparation"
@@ -43,10 +74,14 @@ def arm(root, campaign_id, start, stop, *, cold=False, recipe_changed=False):
     )
     frozen_report["effective_run_options"] = RECIPE["run_options"] | {
         "git_sha": RECIPE["git_sha"],
+        "code_version": RECIPE["code_version"],
         "start_s": None,
         "end_s": None,
     }
-    if recipe_changed:
+    frozen_report["escalated_to_nuts"] = False
+    if recipe_changed == "truncated":
+        del frozen_report["effective_run_options"]["solver"]
+    elif recipe_changed:
         frozen_report["effective_run_options"]["seed"] = 8
     report_sha = write(report, frozen_report)
     manifest = json.loads(estimates.read_bytes())
@@ -178,6 +213,11 @@ def test_comparison_cli_certifies_observed_wall_time_on_common_support(tmp_path)
             "estimator_recipe_mismatch",
             "estimator_recipe_mismatch",
         ),
+        (
+            {"recipe_changed": "truncated"},
+            "estimator_recipe_unresolved",
+            "estimator_recipe_unresolved",
+        ),
     ],
 )
 def test_criteria_precede_time_order_and_population_is_separate(
@@ -192,8 +232,24 @@ def test_criteria_precede_time_order_and_population_is_separate(
         assert result["groups"][0]["common_fraction_bounds"] == (0, 0)
     if "stop" in kwargs and kwargs["stop"] is None:
         assert result["comparator"]["timing"]["status"] == "timing_event_missing"
+    if kwargs.get("recipe_changed") == "truncated":
+        assert result["comparator"]["estimator_recipe"]["missing_metadata_cycles"] == [
+            "test"
+        ]
 
 
 def test_impossible_campaign_chronology_is_rejected(tmp_path):
     with pytest.raises(ValueError, match="chronological"):
         audit(*inputs(tmp_path, stop=(900, 999)))
+
+
+def test_frozen_recipe_requires_complete_effective_settings(tmp_path):
+    comparison, evidence = inputs(tmp_path, recipe_changed="truncated")
+    specification = json.loads(comparison.read_bytes())
+    specification["estimator_recipe"]["run_options"] = {"seed": 7}
+    digest = write(comparison, specification)
+    write(evidence, json.loads(evidence.read_bytes()) | {"comparison_sha256": digest})
+    with pytest.raises(
+        ValueError, match="complete version 1 effective estimator options"
+    ):
+        audit(comparison, evidence)
