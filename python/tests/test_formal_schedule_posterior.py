@@ -1,5 +1,6 @@
 """Regression checks for the exact-rational FORM-07 certificate and its inputs."""
 
+import gzip
 import json
 import os
 import subprocess
@@ -8,10 +9,12 @@ from fractions import Fraction as F
 from itertools import product
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 INFERENCE = ROOT / "formal/inference"
+ARCHIVES = INFERENCE / "fixtures"
 
 
 @pytest.fixture
@@ -20,6 +23,41 @@ def certificate(monkeypatch):
     from formal.inference import certify_schedule_posterior
 
     return certify_schedule_posterior
+
+
+def unpack_archive(directory, name):
+    archive = ARCHIVES / f"form07-{name}.json.gz"
+    path = directory / f"certified-{name}.json"
+    path.write_bytes(gzip.decompress(archive.read_bytes()))
+    return path
+
+
+def assert_fixture_reproduced(fresh, frozen):
+    for key in frozen["metadata"].keys() - {"python", "versions"}:
+        assert fresh["metadata"][key] == frozen["metadata"][key]
+    for mode in ("stress", "control"):
+        for observed, expected in zip(
+            fresh[mode]["experiments"], frozen[mode]["experiments"], strict=True
+        ):
+            for key in expected.keys() - {"hypotheses"}:
+                assert observed[key] == expected[key]
+            for actual, baseline in zip(
+                observed["hypotheses"], expected["hypotheses"], strict=True
+            ):
+                for key in ("G_W_K", "eta", "white_sd_K", "corr_sd_K"):
+                    assert actual[key] == baseline[key]
+                np.testing.assert_allclose(
+                    actual["prediction_K"],
+                    baseline["prediction_K"],
+                    rtol=0,
+                    atol=1e-7,
+                    equal_nan=False,
+                    strict=True,
+                )
+                assert actual["targets_W"].keys() == baseline["targets_W"].keys()
+                assert actual["targets_W"] == pytest.approx(
+                    baseline["targets_W"], rel=0, abs=1e-8
+                )
 
 
 def test_innovations_enclose_binary64_inputs_and_reject_reversed_times(certificate):
@@ -80,21 +118,30 @@ def test_fixed_determinants_cancel_but_eta_to_the_negative_count_remains(certifi
 
 
 def test_form07_fixture_and_adapter_reproduce_in_standard_pytest(tmp_path):
-    env = {**os.environ, "JAX_PLATFORMS": "cpu"}
+    env = {**os.environ, "JAX_PLATFORMS": "cpu", "PYTHONPATH": str(ROOT)}
 
     def run(script, *args):
-        return subprocess.run(
-            [sys.executable, "-O", str(INFERENCE / script), *map(str, args)],
-            cwd=ROOT,
-            env=env,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
+        try:
+            return subprocess.run(
+                [sys.executable, "-O", str(INFERENCE / script), *map(str, args)],
+                cwd=ROOT,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        except subprocess.CalledProcessError as error:
+            error.add_note(error.stderr)
+            raise
 
-    fixture_path = tmp_path / "fixture.json"
-    run("reproduce_posterior_fixture.py", fixture_path)
-    report = json.loads(run("certify_schedule_posterior.py", fixture_path))
+    generated_fixture = tmp_path / "fixture.json"
+    run("reproduce_posterior_fixture.py", generated_fixture)
+    fixture_path = unpack_archive(tmp_path, "fixture")
+    assert_fixture_reproduced(
+        json.loads(generated_fixture.read_bytes()),
+        json.loads(fixture_path.read_bytes()),
+    )
+    report = json.loads(run("certify_schedule_posterior.py", generated_fixture))
     for row in report["stress"]["targets"].values():
         assert F(row["above_threshold"]["raw"][0]) > F(1, 20)
         assert F(row["above_threshold"]["event"][1]) < F(1, 20)
@@ -126,9 +173,22 @@ def test_form07_fixture_and_adapter_reproduce_in_standard_pytest(tmp_path):
         assert F(row["above_threshold_event_minus_raw"][1]) < 0
         assert F(row["q95_W"]["event"][1]) < F(row["q95_W"]["raw"][0])
 
-    reference_path = tmp_path / "continuous-forward.json"
-    run("reproduce_continuous_posterior.py", reference_path)
-    reference = json.loads(reference_path.read_text())
+    generated_forward = tmp_path / "continuous-forward.json"
+    run("reproduce_continuous_posterior.py", generated_forward)
+    reference = json.loads(generated_forward.read_bytes())
+    reference_path = unpack_archive(tmp_path, "forward")
+    frozen_forward = json.loads(reference_path.read_bytes())
+    for key in ("common_G_W_K", "target_order", "sources"):
+        assert reference[key] == frozen_forward[key]
+    for key, limit in (("retained_prediction_K", 1e-7), ("target_W", 1e-8)):
+        np.testing.assert_allclose(
+            reference[key],
+            frozen_forward[key],
+            rtol=0,
+            atol=limit,
+            equal_nan=False,
+            strict=True,
+        )
     assert reference["distinct_forward_inputs"] == 324
     assert reference["failed_forwards"] == 0
     assert reference["offgrid_prediction_error_K"] < 1e-7
@@ -335,14 +395,21 @@ def test_form07_fixture_and_adapter_reproduce_in_standard_pytest(tmp_path):
             else:
                 assert -F("2.571e-6") < lo <= 0 <= hi < F("2.571e-6")
 
-    reference["retained_prediction_K"][0][0][0] += 1e-6
-    reference_path.write_text(json.dumps(reference))
+    tampered_fixture = tmp_path / "modified-fixture.json"
+    tampered_fixture.write_bytes(fixture_path.read_bytes() + b"\n")
+    with pytest.raises(subprocess.CalledProcessError) as failure:
+        run("certify_continuous_posterior.py", tampered_fixture)
+    assert "expected the frozen FORM-07 fixture archive" in failure.value.stderr
+
+    frozen_forward["retained_prediction_K"][0][0][0] += 1e-6
+    tampered_forward = tmp_path / "modified-forward.json"
+    tampered_forward.write_text(json.dumps(frozen_forward))
     with pytest.raises(subprocess.CalledProcessError) as failure:
         run(
             "certify_continuous_posterior.py",
             fixture_path,
             "--forward-archive",
-            reference_path,
+            tampered_forward,
         )
     assert "expected the frozen thermal forward arrays" in failure.value.stderr
 
