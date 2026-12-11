@@ -1,0 +1,4219 @@
+"""M2 — Joint Sequential Bayesian Estimator for OED2 (Q2(T) + Physical Assembly).
+
+Implements:
+- Single-source-of-truth cryogenic physics delegated directly to `.physics`
+  (NIST OFHC copper & SS304 cp/enthalpy, `C1FixtureMasses`, `copper_conductivity_w_m_k`,
+  and canonical `prior_q2_curve_w`).
+- Joint fixed-dimension parameter vector `theta` (dim = len(t_grid_k) + 9 = 22) built from
+  `config.assembly_prior: AssemblyPriorSpec` with FULL posterior covariance:
+    * `q2_knots[0:n]` on `DEFAULT_T_GRID_K` (4.5 .. 280.0 K) with Matérn-3/2 GP prior
+    * `background_b0_w`    (theta[n+0]): constant parasitic background B0 [W]
+    * `ln_rad_eps_a`       (theta[n+1]): log radiative coupling ln(eps*A / m^2)
+    * `cu_cp_scale`        (theta[n+2]): smooth OFHC Cu specific-heat scale (fixed passport
+                                         fixture mass; weighing SD tracked separately)
+    * `stage2_mass_cu_kg`  (theta[n+3]): Stage-2 copper thermal mass H2(T) [kg]
+    * `ln_contact_g20`     (theta[n+4]): log physical contact conductance ln(G_c,20 / [W/K])
+    * `contact_exp`        (theta[n+5]): contact conductance exponent gamma in (T/20)^gamma
+    * `ln_cu_k_scale`      (theta[n+6]): log bulk copper conductivity scale
+    * `cu_rrr`             (theta[n+7]): OFHC copper RRR entering copper_conductivity_w_m_k
+    * `ln_heater_contact`  (theta[n+8]): log heater-to-fixture contact ln(G_h-f / [W/K])
+- Zero errors-in-variables (EIV) multi-channel observation likelihood:
+    * Pure enthalpy-rate observations on LHS (`y_fix = -dH_fix_nom`, `y_s2 = -dH_s2_nom`
+      when 3-zone fixture sensors are present; `y_tot = -dH_tot_nom` for single-node T2),
+      plus internal copper conduction drop `y_grad = mean(Tf_top - Tf_bot)`.
+    * Exact physical boundary conservation: internal contact flux q_c cancels identically
+      in the joint fixture + Stage-2 sum; contact uncertainty is NEVER double-counted as an
+      independent flux error on net cooling N.
+- Strict causality (`available_time_s <= state.now_s`) and strict `(channel, conversion_id)`
+  deduplication: duplicate polls leave posterior mean & covariance bit-for-bit unchanged.
+- Honest ZOH power integration (`integrate_power_zoh`) with ZERO backward extrapolation
+  before the first sample, separate A/B channels, and exact `w^T Sigma w` variance.
+- Common-boundary `[t_a, t_b]` alignment of 3-zone fixture sensors (`Tf_top`, `Tf_mid`,
+  `Tf_bot`) with explicit desync variance on dropouts.
+- Square-root QR information filter (SRIF) + vectorized damped Gauss-Newton MAP
+  re-linearization (adding `R_prior` ONCE and every observation ONCE) + retrospective
+  `batch_map_laplace` / `retrospective_map()`.
+- Exact Schur conditional variance reduction `D_g(T) = Sigma_Qg pinv(Sigma_gg) Sigma_gQ`
+  with numerical rank checking, populating `q2_conditional_sd_gain_by_group_mw` [mW],
+  `q2_sensitivity_by_param`, `param_corr_top`, and `unidentifiable_params`.
+- NIS chi-square miscalibration detection with SPD likelihood tempering + excess RMS
+  discrepancy variance floor.
+- Non-mutating `predict_information_gain` using full updated posterior `theta` & `cov`.
+
+Strict anti-leakage boundary: never imports or accesses `TruthReference`.
+"""
+
+from __future__ import annotations
+
+import math
+from bisect import bisect_left, bisect_right
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from functools import lru_cache
+
+import numpy as np
+from scipy.interpolate import CubicSpline, PchipInterpolator
+from scipy.linalg import cho_factor, cho_solve, solve_triangular
+
+from .contracts import (
+    AssemblyPriorSpec,
+    BeliefSnapshot,
+    InputEvent,
+    ObservationLedger,
+    PlantConfig,
+    PlantState,
+)
+from .physics import (
+    _GL8_W,
+    _GL8_X,
+    DEFAULT_T_GRID_K,
+    SIGMA_SB,
+    T_MAX_K,
+    T_MIN_K,
+    C1FixtureMasses,
+    copper_conductivity_and_drrr,
+    prior_q2_curve_w,
+    specific_enthalpy_j_kg,
+    specific_heat_j_kg_k,
+)
+
+# Canonical nominal prior mean on DEFAULT_T_GRID_K (single source of truth from physics.py)
+DEFAULT_Q2_PRIOR_MEAN_W: tuple[float, ...] = tuple(
+    float(prior_q2_curve_w(t)) for t in DEFAULT_T_GRID_K
+)
+
+# 11 physical assembly & background parameters after the n_knots Q2 entries
+ASSEMBLY_PARAM_NAMES: tuple[str, ...] = (
+    "background_b0_w",
+    "ln_rad_eps_a",
+    "cu_cp_scale",
+    "stage2_mass_cu_kg",
+    "ln_contact_g20",
+    "contact_exp",
+    "ln_cu_k_scale",
+    "cu_rrr",
+    "ln_heater_contact",
+    "bg_fix_frac",
+    "ln_power_gain",
+)
+# Alias for backwards compatibility
+NUISANCE_NAMES: tuple[str, ...] = ASSEMBLY_PARAM_NAMES
+
+# Physical index offsets inside theta[n_knots:]
+IDX_B0: int = 0
+IDX_LN_RAD: int = 1
+IDX_CP_SCALE: int = 2
+IDX_STAGE2_MASS: int = 3
+IDX_LN_G20: int = 4
+IDX_CONTACT_EXP: int = 5
+IDX_LN_K_SCALE: int = 6
+IDX_CU_RRR: int = 7
+IDX_LN_HEATER_G: int = 8
+IDX_BG_FIX_FRAC: int = 9
+IDX_LN_POWER_GAIN: int = 10
+N_ASSEMBLY_PARAMS: int = len(ASSEMBLY_PARAM_NAMES)
+
+# Physical parameter groups for Schur conditional variance reduction D_g (non-additive!)
+ASSEMBLY_PARAM_GROUPS: dict[str, tuple[int, ...]] = {
+    "background_radiation": (IDX_B0, IDX_LN_RAD, IDX_BG_FIX_FRAC),
+    "heat_capacity_cu": (IDX_CP_SCALE,),
+    "stage2_inertia": (IDX_STAGE2_MASS,),
+    "contact_conductance": (IDX_LN_G20, IDX_CONTACT_EXP),
+    "copper_conductivity": (IDX_LN_K_SCALE, IDX_CU_RRR),
+    "heater_contact": (IDX_LN_HEATER_G,),
+    "watt_reference_gain": (IDX_LN_POWER_GAIN,),
+}
+
+# Physical fixture internal geometry factors matching C1 copper bar (plant.py)
+_G12_GEOM_M: float = 0.014
+_G23_GEOM_M: float = 0.016
+# Nominal heater cartridge mass (Node 0: unmeasured heater block + sheath/fasteners)
+_HEATER_CU_KG: float = 0.052
+_HEATER_SS_KG: float = 0.020
+_STAGE2_SS_KG: float = 0.080
+# Relative node-1 and node-3 shares of fixture parasitic background f_bg * B0 (0.15/0.45 and 0.10/0.45)
+_BG1_REL: float = 0.15 / 0.45
+_BG3_REL: float = 0.10 / 0.45
+
+
+# ---------------------------------------------------------------------------
+# Fast cached cryogenic property & basis helpers
+# ---------------------------------------------------------------------------
+
+
+def copper_cp_j_per_kg_k(temp_k: float) -> float:
+    """Smooth NIST OFHC copper specific heat cp(T) [J/(kg*K)] via `.physics`."""
+    return float(specific_heat_j_kg_k("copper_ofhc", float(temp_k)))
+
+
+def copper_dcp_dt_j_per_kg_k2(temp_k: float) -> float:
+    """Smooth central-difference derivative d(cp)/dT [J/(kg*K^2)] of NIST copper."""
+    t = min(max(float(temp_k), 2.05), 319.95)
+    h = max(1e-3, 1e-4 * t)
+    t_lo = max(2.0, t - h)
+    t_hi = min(320.0, t + h)
+    return (copper_cp_j_per_kg_k(t_hi) - copper_cp_j_per_kg_k(t_lo)) / (t_hi - t_lo)
+
+
+def copper_enthalpy_j_per_kg(temp_k: float) -> float:
+    """Specific enthalpy h(T) - h(2 K) [J/kg] of OFHC copper via `.physics`."""
+    return float(specific_enthalpy_j_kg("copper_ofhc", float(temp_k)))
+
+
+def ss304_cp_j_per_kg_k(temp_k: float) -> float:
+    """Smooth NIST SS304 specific heat cp(T) [J/(kg*K)] via `.physics`."""
+    return float(specific_heat_j_kg_k("ss304", float(temp_k)))
+
+
+def ss304_enthalpy_j_per_kg(temp_k: float) -> float:
+    """Specific enthalpy h(T) - h(2 K) [J/kg] of SS304 via `.physics`."""
+    return float(specific_enthalpy_j_kg("ss304", float(temp_k)))
+
+
+def q2_prior_curve_w(temp_k: float, t_grid_k: Sequence[float] = DEFAULT_T_GRID_K) -> float:
+    """Evaluate smooth canonical KDE420SA nominal Q2 prior at arbitrary temperature [K]."""
+    _ = t_grid_k
+    return float(prior_q2_curve_w(float(temp_k)))
+
+
+@lru_cache(maxsize=32)
+def _cached_log_grid(
+    t_grid_tuple: tuple[float, ...],
+) -> tuple[np.ndarray, np.ndarray, CubicSpline]:
+    grid = np.asarray(t_grid_tuple, dtype=np.float64)
+    log_grid = np.log(grid)
+    # Cardinal natural cubic spline basis in log(T): exact interpolation at knots,
+    # C^2-smooth between knots, strictly linear in q2_knots, rows sum to 1.0 identically.
+    cs_basis = CubicSpline(log_grid, np.eye(grid.size, dtype=np.float64), bc_type="natural")
+    return grid, log_grid, cs_basis
+
+
+def q2_basis_weights(temp_k: float, t_grid_k: Sequence[float]) -> np.ndarray:
+    """C^2 natural cubic spline basis phi(T) in log(T) with linear extrapolation above T_max."""
+    grid, log_grid, cs_basis = _cached_log_grid(tuple(float(x) for x in t_grid_k))
+    n = grid.size
+    t = float(temp_k)
+    if t <= grid[0]:
+        phi = np.zeros(n, dtype=np.float64)
+        phi[0] = 1.0
+        return phi
+    if t >= grid[-1]:
+        # Gentle linear-in-log(T) continuation above T_max (preserves sum(phi) == 1.0)
+        lt = math.log(min(t, 320.0))
+        dlt = lt - log_grid[-1]
+        span = max(log_grid[-1] - log_grid[-2], 1e-9)
+        frac = min(dlt / span, 0.5)
+        phi = np.zeros(n, dtype=np.float64)
+        phi[-1] = 1.0 + frac
+        phi[-2] = -frac
+        return phi
+    return np.asarray(cs_basis(math.log(t)), dtype=np.float64)
+
+
+def _trapezoidal_basis_weights(
+    times: np.ndarray,
+    temps: np.ndarray,
+    t_grid_k: tuple[float, ...],
+) -> np.ndarray:
+    """Exact trapezoidal time-average (1/L) * integral phi(T(t)) dt over window samples."""
+    grid, log_grid, cs_basis = _cached_log_grid(t_grid_k)
+    n = grid.size
+    m = temps.size
+    if m == 0:
+        return np.zeros(n, dtype=np.float64)
+    if m == 1 or times[-1] <= times[0] + 1e-12:
+        return q2_basis_weights(float(np.mean(temps)), t_grid_k)
+
+    # Evaluate cardinal spline basis vectorized for interior points, handle endpoints cleanly
+    t_arr = np.asarray(temps, dtype=np.float64)
+    t_clip = np.clip(t_arr, grid[0], grid[-1])
+    phi_pts = np.asarray(cs_basis(np.log(t_clip)), dtype=np.float64)
+    # Apply linear-in-log(T) continuation for any samples above grid[-1] (e.g., 280..297 K)
+    above = t_arr > grid[-1]
+    if np.any(above):
+        span = max(log_grid[-1] - log_grid[-2], 1e-9)
+        frac = np.minimum((np.log(np.minimum(t_arr[above], 320.0)) - log_grid[-1]) / span, 0.5)
+        phi_pts[above, :] = 0.0
+        phi_pts[above, -1] = 1.0 + frac
+        phi_pts[above, -2] = -frac
+    below = t_arr < grid[0]
+    if np.any(below):
+        phi_pts[below, :] = 0.0
+        phi_pts[below, 0] = 1.0
+
+    dt = np.diff(times)
+    dur = float(times[-1] - times[0])
+    tw = np.zeros(m, dtype=np.float64)
+    tw[:-1] += 0.5 * dt / dur
+    tw[1:] += 0.5 * dt / dur
+    return tw @ phi_pts
+
+
+@lru_cache(maxsize=64)
+def _cached_pchip(
+    t_grid_tuple: tuple[float, ...],
+    q2_vals_tuple: tuple[float, ...],
+) -> tuple[PchipInterpolator, PchipInterpolator, float, float]:
+    grid = np.asarray(t_grid_tuple, dtype=np.float64)
+    vals = np.asarray(q2_vals_tuple, dtype=np.float64)
+    log_grid = np.log(grid)
+    pchip = PchipInterpolator(log_grid, vals, extrapolate=True)
+    return pchip, pchip.derivative(), float(grid[0]), float(grid[-1])
+
+
+def eval_q2_smooth_and_slope(
+    temp_k: float,
+    t_grid_k: Sequence[float],
+    q2_values_w: Sequence[float],
+) -> tuple[float, float]:
+    """C^1-smooth PCHIP evaluation of (Q2(T), dQ2/dT(T)) in log(T) coordinates."""
+    t_tup = tuple(float(x) for x in t_grid_k)
+    q_tup = tuple(float(x) for x in q2_values_w)
+    pchip, dpchip, t_lo, t_hi = _cached_pchip(t_tup, q_tup)
+    t_clamped = min(max(float(temp_k), t_lo), t_hi)
+    lt = math.log(t_clamped)
+    q2_val = float(pchip(lt))
+    dq2_dlogt = float(dpchip(lt))
+    return q2_val, dq2_dlogt / t_clamped
+
+
+def _lag_transfer_and_deriv(lag_tau_s: float, window_duration_s: float) -> tuple[float, float]:
+    """Smooth bounded lag transfer helper (kept exported for compatibility)."""
+    _ = window_duration_s
+    tau_cap = 120.0
+    x = float(np.clip(lag_tau_s / tau_cap, -10.0, 10.0))
+    th = math.tanh(x)
+    return tau_cap * th, 1.0 - th * th
+
+
+# ---------------------------------------------------------------------------
+# Unified L-Stable Backward-Euler Node-0 (Heater Cartridge) Propagator + Exact IFT
+# ---------------------------------------------------------------------------
+
+
+class FastNode0EnthalpyTable:
+    """High-accuracy piecewise-cubic Hermite table for Node-0 H_0_nom(T) with exact C_0 = dH/dT.
+
+    Guarantees dH/dT == C identically to machine precision for exact IFT differentiation,
+    < 1e-7 J enthalpy accuracy across [2, 320] K, and O(1) lookup speed for MAP relin.
+    """
+
+    def __init__(self, m_cu_kg: float = _HEATER_CU_KG, m_ss_kg: float = _HEATER_SS_KG) -> None:
+        self.m_cu_kg = float(m_cu_kg)
+        self.m_ss_kg = float(m_ss_kg)
+        raw = np.unique(np.r_[np.geomspace(T_MIN_K, T_MAX_K, 512), 4.0, 300.0])
+        self._t = raw
+        n = raw.size
+        gl_x = np.asarray(_GL8_X, dtype=np.float64)
+        gl_w = np.asarray(_GL8_W, dtype=np.float64)
+        h_vals = np.zeros(n, dtype=np.float64)
+        c_vals = np.empty(n, dtype=np.float64)
+        for i, tk in enumerate(raw):
+            tf = float(tk)
+            c_vals[i] = self.m_cu_kg * specific_heat_j_kg_k("copper_ofhc", tf) + (
+                self.m_ss_kg * specific_heat_j_kg_k("ss304", tf) if self.m_ss_kg > 0.0 else 0.0
+            )
+            if i > 0:
+                a = float(raw[i - 1])
+                span = tf - a
+                seg = 0.0
+                for x, w in zip(gl_x, gl_w):
+                    tm = a + span * float(x)
+                    cm = self.m_cu_kg * specific_heat_j_kg_k("copper_ofhc", tm) + (
+                        self.m_ss_kg * specific_heat_j_kg_k("ss304", tm)
+                        if self.m_ss_kg > 0.0
+                        else 0.0
+                    )
+                    seg += float(w) * cm
+                h_vals[i] = h_vals[i - 1] + span * seg
+
+        dt = np.diff(raw)
+        dh = np.diff(h_vals)
+        a0 = h_vals[:-1]
+        a1 = c_vals[:-1]
+        a2 = (3.0 * dh / dt - 2.0 * c_vals[:-1] - c_vals[1:]) / dt
+        a3 = (c_vals[:-1] + c_vals[1:] - 2.0 * dh / dt) / (dt * dt)
+
+        self._t_list: tuple[float, ...] = tuple(float(x) for x in raw)
+        self._a0: tuple[float, ...] = tuple(float(x) for x in a0)
+        self._a1: tuple[float, ...] = tuple(float(x) for x in a1)
+        self._a2: tuple[float, ...] = tuple(float(x) for x in a2)
+        self._a3: tuple[float, ...] = tuple(float(x) for x in a3)
+        self._n_int: int = n - 1
+        self._h_max: float = float(h_vals[-1])
+        self._c_lo: float = float(c_vals[0])
+        self._c_hi: float = float(c_vals[-1])
+        self._log_min: float = math.log(T_MIN_K)
+        self._inv_dlog: float = 511.0 / (math.log(T_MAX_K) - self._log_min)
+
+    def eval_h_and_c(self, temp_k: float) -> tuple[float, float]:
+        """Return (H_0_nom(T) [J], C_0_nom(T) [J/K]) with exact C^1 consistency dH/dT == C."""
+        t = float(temp_k)
+        if t <= T_MIN_K:
+            return self._c_lo * (t - T_MIN_K), self._c_lo
+        if t >= T_MAX_K:
+            return self._h_max + self._c_hi * (t - T_MAX_K), self._c_hi
+
+        idx = int((math.log(t) - self._log_min) * self._inv_dlog)
+        n_last = self._n_int - 1
+        if idx < 0:
+            idx = 0
+        elif idx > n_last:
+            idx = n_last
+        t_list = self._t_list
+        while idx < n_last and t >= t_list[idx + 1]:
+            idx += 1
+        while idx > 0 and t < t_list[idx]:
+            idx -= 1
+
+        dx = t - t_list[idx]
+        a3 = self._a3[idx]
+        a2 = self._a2[idx]
+        a1 = self._a1[idx]
+        a0 = self._a0[idx]
+        h_val = ((a3 * dx + a2) * dx + a1) * dx + a0
+        c_val = (3.0 * a3 * dx + 2.0 * a2) * dx + a1
+        return h_val, c_val
+
+
+@lru_cache(maxsize=8)
+def _get_node0_table(m_cu_kg: float = _HEATER_CU_KG, m_ss_kg: float = _HEATER_SS_KG) -> FastNode0EnthalpyTable:
+    return FastNode0EnthalpyTable(m_cu_kg=round(float(m_cu_kg), 8), m_ss_kg=round(float(m_ss_kg), 8))
+
+
+_DEFAULT_NODE0_TABLE: FastNode0EnthalpyTable = _get_node0_table(_HEATER_CU_KG, _HEATER_SS_KG)
+
+
+@dataclass(frozen=True)
+class CartridgeWindowInput:
+    """Compact per-window scalars required by the unified Node-0 cartridge propagator."""
+
+    t_start_s: float
+    t_end_s: float
+    tf_top_start_k: float
+    tf_top_end_k: float
+    power_avg_w: float
+    gap_power_w: float | None = None
+    power_first_half_w: float | None = None
+    power_second_half_w: float | None = None
+
+
+@dataclass(frozen=True)
+class CartridgeWindowOutput:
+    """Exact Node-0 window-average flux q01_bar and exact IFT sensitivities."""
+
+    q01_bar_w: float
+    dq01_ds_cp: float
+    dq01_dln_gh: float
+    dq01_dln_pg: float
+    dq01_dth0: float
+    q01_integral_w: float
+    t_h_start_k: float
+    t_h_end_k: float
+    du_end_ds_cp: float
+    dv_end_dln_gh: float
+    dz_end_dln_pg: float
+    dw_end_dth0: float
+    max_newton_resid_j: float
+
+
+@dataclass
+class UnifiedCartridgeState:
+    """Sequential causal Node-0 state (T_h, dT_h/ds_cp, dT_h/dln_gh, dT_h/dln_pg, dT_h/dT_h0)."""
+
+    t_s: float = 0.0
+    t_h_k: float = 297.0
+    tf_top_k: float = 297.0
+    u_ds_cp: float = 0.0
+    v_dln_gh: float = 0.0
+    z_dln_pg: float = 0.0
+    w_dth0: float = 1.0
+    initialized: bool = False
+
+
+def _g01_and_deriv(t_h: float, tf_top: float, gh: float) -> tuple[float, float, float]:
+    """Exact plant.py G_01(T_h, Tf_top; G_h), flux q_01, and exact dq_01/dT_h."""
+    t01_raw = 0.5 * (t_h + tf_top)
+    if t01_raw <= T_MIN_K:
+        t01 = T_MIN_K
+        p25 = (T_MIN_K / 200.0) ** 0.25
+        phi = 0.70 + 0.30 * p25
+        dphi_dth = 0.0
+    elif t01_raw >= T_MAX_K:
+        t01 = T_MAX_K
+        p25 = (T_MAX_K / 200.0) ** 0.25
+        phi = 0.70 + 0.30 * p25
+        dphi_dth = 0.0
+    else:
+        t01 = t01_raw
+        p25 = (t01 * 0.005) ** 0.25
+        phi = 0.70 + 0.30 * p25
+        dphi_dth = 0.0375 * p25 / t01
+
+    g01 = gh * phi
+    dt = t_h - tf_top
+    q01 = g01 * dt
+    dq01_dth = g01 + gh * dphi_dth * dt
+    return g01, q01, dq01_dth
+
+
+def _backward_euler_substep(
+    t_old: float,
+    h_old: float,
+    c_old: float,
+    u_old: float,
+    v_old: float,
+    z_old: float,
+    w_old: float,
+    tf_top_end: float,
+    p_in_w: float,
+    dt_s: float,
+    s_cp: float,
+    gh: float,
+    table: FastNode0EnthalpyTable,
+) -> tuple[float, float, float, float, float, float, float, float, float]:
+    """One exact L-stable Backward Euler substep + exact IFT sensitivities (u, v, z, w)."""
+    g_guess, q_guess, dq_guess = _g01_and_deriv(t_old, tf_top_end, gh)
+    denom0 = s_cp * c_old + dt_s * max(dq_guess, g_guess * 0.5)
+    t_new = t_old + dt_s * (p_in_w - q_guess) / max(denom0, 1e-12)
+    if t_new < 1.5:
+        t_new = max(1.5, min(t_old, tf_top_end))
+    elif t_new > 380.0:
+        t_new = 380.0
+
+    h_new = h_old
+    c_new = c_old
+    q01_new = q_guess
+    dq01_dth = dq_guess
+    resid = 0.0
+
+    for _ in range(12):
+        h_new, c_new = table.eval_h_and_c(t_new)
+        _, q01_new, dq01_dth = _g01_and_deriv(t_new, tf_top_end, gh)
+        resid = s_cp * (h_new - h_old) + dt_s * (q01_new - p_in_w)
+        if abs(resid) <= 1e-14 * max(1.0, abs(h_new - h_old), dt_s * abs(p_in_w), dt_s * abs(q01_new)):
+            break
+        jac = s_cp * c_new + dt_s * dq01_dth
+        if jac <= 1e-14:
+            jac = max(s_cp * c_new + dt_s * 1e-6, 1e-12)
+        step = resid / jac
+        if step > 40.0:
+            step = 40.0
+        elif step < -40.0:
+            step = -40.0
+        t_cand = t_new - step
+        if t_cand < 1.0:
+            t_cand = 0.5 * (t_new + 1.0)
+        t_new = t_cand
+        if abs(step) <= 1e-14 * max(1.0, abs(t_new)):
+            h_new, c_new = table.eval_h_and_c(t_new)
+            _, q01_new, dq01_dth = _g01_and_deriv(t_new, tf_top_end, gh)
+            resid = s_cp * (h_new - h_old) + dt_s * (q01_new - p_in_w)
+            break
+
+    jac_final = max(s_cp * c_new + dt_s * dq01_dth, 1e-14)
+    sc_old = s_cp * c_old
+    dh_nom = h_new - h_old
+    u_new = (sc_old * u_old - dh_nom) / jac_final
+    v_new = (sc_old * v_old - dt_s * q01_new) / jac_final
+    z_new = (sc_old * z_old + dt_s * p_in_w) / jac_final
+    w_new = (sc_old * w_old) / jac_final
+    return t_new, h_new, c_new, u_new, v_new, z_new, w_new, q01_new, abs(resid)
+
+
+def propagate_cartridge_window(
+    state: UnifiedCartridgeState,
+    win: CartridgeWindowInput,
+    s_cp: float,
+    ln_gh: float,
+    ln_pg: float = 0.0,
+    *,
+    max_substep_s: float = 2.5,
+    min_substeps: int = 2,
+    table: FastNode0EnthalpyTable = _DEFAULT_NODE0_TABLE,
+) -> CartridgeWindowOutput:
+    """Advance Node-0 cartridge across one window (including any inter-window gap) in place."""
+    s_cp_eff = max(float(s_cp), 0.1)
+    gh_eff = math.exp(min(max(float(ln_gh), -4.0), 4.0))
+    gp_eff = math.exp(min(max(float(ln_pg), -0.10), 0.10))
+
+    if not state.initialized:
+        state.t_s = float(win.t_start_s)
+        state.t_h_k = float(win.tf_top_start_k)
+        state.tf_top_k = float(win.tf_top_start_k)
+        state.u_ds_cp = 0.0
+        state.v_dln_gh = 0.0
+        state.z_dln_pg = 0.0
+        state.w_dth0 = 1.0
+        state.initialized = True
+
+    t_cur = state.t_h_k
+    h_cur, c_cur = table.eval_h_and_c(t_cur)
+    u_cur = state.u_ds_cp
+    v_cur = state.v_dln_gh
+    z_cur = state.z_dln_pg
+    w_cur = state.w_dth0
+    max_resid = 0.0
+
+    # 1. Bridge any inter-window gap [state.t_s, win.t_start_s] continuously
+    gap_s = float(win.t_start_s) - state.t_s
+    if gap_s > 1e-9:
+        p_gap_in = gp_eff * (win.power_avg_w if win.gap_power_w is None else float(win.gap_power_w))
+        n_gap = max(1, math.ceil(gap_s / max_substep_s))
+        dt_g = gap_s / float(n_gap)
+        tf0 = state.tf_top_k
+        tf1 = float(win.tf_top_start_k)
+        for k in range(1, n_gap + 1):
+            frac = k / float(n_gap)
+            tf_k = tf0 + frac * (tf1 - tf0)
+            t_cur, h_cur, c_cur, u_cur, v_cur, z_cur, w_cur, _, res = _backward_euler_substep(
+                t_cur,
+                h_cur,
+                c_cur,
+                u_cur,
+                v_cur,
+                z_cur,
+                w_cur,
+                tf_k,
+                p_gap_in,
+                dt_g,
+                s_cp_eff,
+                gh_eff,
+                table,
+            )
+            max_resid = max(max_resid, res)
+
+    t_h_a = t_cur
+    h_a = h_cur
+    c_a = c_cur
+    u_a = u_cur
+    v_a = v_cur
+    z_a = z_cur
+    w_a = w_cur
+
+    # 2. Substep across window [win.t_start_s, win.t_end_s] with L-stable Backward Euler
+    dur_s = float(win.t_end_s) - float(win.t_start_s)
+    has_halves = win.power_first_half_w is not None and win.power_second_half_w is not None
+    p_first = float(win.power_first_half_w) if has_halves else float(win.power_avg_w)
+    p_second = float(win.power_second_half_w) if has_halves else float(win.power_avg_w)
+    p_bar_in = gp_eff * (0.5 * (p_first + p_second))
+    if dur_s <= 1e-12:
+        state.t_s = float(win.t_end_s)
+        state.tf_top_k = float(win.tf_top_end_k)
+        return CartridgeWindowOutput(
+            q01_bar_w=p_bar_in,
+            dq01_ds_cp=0.0,
+            dq01_dln_gh=0.0,
+            dq01_dln_pg=p_bar_in,
+            dq01_dth0=0.0,
+            q01_integral_w=p_bar_in,
+            t_h_start_k=t_h_a,
+            t_h_end_k=t_h_a,
+            du_end_ds_cp=u_a,
+            dv_end_dln_gh=v_a,
+            dz_end_dln_pg=z_a,
+            dw_end_dth0=w_a,
+            max_newton_resid_j=max_resid,
+        )
+
+    n_sub = max(min_substeps, math.ceil(dur_s / max_substep_s))
+    if has_halves and (n_sub % 2 != 0):
+        n_sub += 1
+    half_sub = n_sub // 2
+    dt_sub = dur_s / float(n_sub)
+    tf_a = float(win.tf_top_start_k)
+    tf_b = float(win.tf_top_end_k)
+    e_q01_j = 0.0
+
+    for k in range(1, n_sub + 1):
+        frac = k / float(n_sub)
+        tf_k = tf_a + frac * (tf_b - tf_a)
+        p_in_k = gp_eff * (p_first if (not has_halves or k <= half_sub) else p_second)
+        t_cur, h_cur, c_cur, u_cur, v_cur, z_cur, w_cur, q01_k, res = _backward_euler_substep(
+            t_cur,
+            h_cur,
+            c_cur,
+            u_cur,
+            v_cur,
+            z_cur,
+            w_cur,
+            tf_k,
+            p_in_k,
+            dt_sub,
+            s_cp_eff,
+            gh_eff,
+            table,
+        )
+        e_q01_j += dt_sub * q01_k
+        max_resid = max(max_resid, res)
+
+    t_h_b = t_cur
+    h_b = h_cur
+    c_b = c_cur
+    u_b = u_cur
+    v_b = v_cur
+    z_b = z_cur
+    w_b = w_cur
+
+    state.t_s = float(win.t_end_s)
+    state.t_h_k = t_h_b
+    state.tf_top_k = tf_b
+    state.u_ds_cp = u_b
+    state.v_dln_gh = v_b
+    state.z_dln_pg = z_b
+    state.w_dth0 = w_b
+
+    dh_nom = h_b - h_a
+    q01_bar = p_bar_in - (s_cp_eff * dh_nom) / dur_s
+    q01_int = e_q01_j / dur_s
+    dq01_ds_cp = -(dh_nom + s_cp_eff * (c_b * u_b - c_a * u_a)) / dur_s
+    dq01_dln_gh = -(s_cp_eff * (c_b * v_b - c_a * v_a)) / dur_s
+    dq01_dln_pg = p_bar_in - (s_cp_eff * (c_b * z_b - c_a * z_a)) / dur_s
+    dq01_dth0 = -(s_cp_eff * (c_b * w_b - c_a * w_a)) / dur_s
+
+    return CartridgeWindowOutput(
+        q01_bar_w=q01_bar,
+        dq01_ds_cp=dq01_ds_cp,
+        dq01_dln_gh=dq01_dln_gh,
+        dq01_dln_pg=dq01_dln_pg,
+        dq01_dth0=dq01_dth0,
+        q01_integral_w=q01_int,
+        t_h_start_k=t_h_a,
+        t_h_end_k=t_h_b,
+        du_end_ds_cp=u_b,
+        dv_end_dln_gh=v_b,
+        dz_end_dln_pg=z_b,
+        dw_end_dth0=w_b,
+        max_newton_resid_j=max_resid,
+    )
+
+
+def propagate_cartridge_trajectory(
+    windows: Sequence[CartridgeWindowInput],
+    s_cp: float,
+    ln_gh: float,
+    ln_pg: float = 0.0,
+    *,
+    t_h_init_k: float | None = None,
+    t_init_s: float | None = None,
+    max_substep_s: float = 2.5,
+    min_substeps: int = 2,
+    table: FastNode0EnthalpyTable = _DEFAULT_NODE0_TABLE,
+) -> list[CartridgeWindowOutput]:
+    """Recompute exact cartridge trajectory & sensitivities cleanly from t=0 across all windows."""
+    if not windows:
+        return []
+    t0_k = windows[0].tf_top_start_k if t_h_init_k is None else float(t_h_init_k)
+    t0_s = windows[0].t_start_s if t_init_s is None else float(t_init_s)
+    st = UnifiedCartridgeState(t_s=t0_s, t_h_k=t0_k, tf_top_k=t0_k, w_dth0=1.0, initialized=True)
+    return [
+        propagate_cartridge_window(
+            st,
+            w,
+            s_cp,
+            ln_gh,
+            ln_pg,
+            max_substep_s=max_substep_s,
+            min_substeps=min_substeps,
+            table=table,
+        )
+        for w in windows
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Configuration and Prior dataclasses
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class NoiseModelConfig:
+    """Observation noise, OU correlation, and thermal-inventory parameters."""
+
+    white_k: float = 0.002
+    ou_k: float = 0.005
+    ou_tau_s: float = 20.0
+    gm_ripple_k: float = 0.025
+    gm_ripple_hz: float = 1.2
+    power_noise_w: float = 0.008
+    power_rel_noise: float = 0.002
+    corr_residual_w: float = 0.015
+    corr_residual_tau_s: float = 25.0
+    grad_model_floor_k: float = 0.020
+    grad_rel_floor: float = 0.04
+    ss304_fixture_kg: float = _HEATER_SS_KG
+    ss304_stage2_kg: float = _STAGE2_SS_KG
+    min_window_samples: int = 4
+    min_window_s: float = 3.0
+    max_window_s: float = 45.0
+    target_window_span_k: float = 5.0
+    max_gap_s: float = 15.0
+
+
+@dataclass(frozen=True)
+class PriorSpec:
+    """Fixed-dimension Gaussian prior over theta = [q2_knots, 9 assembly parameters]."""
+
+    t_grid_k: tuple[float, ...]
+    mean: np.ndarray
+    cov: np.ndarray
+    R_prior: np.ndarray  # Upper triangular so R_prior.T @ R_prior == cov^{-1}
+    q2_prior_sd: np.ndarray
+    gp_lengthscale_log_t: float = 0.85
+    assembly_prior: AssemblyPriorSpec = field(default_factory=AssemblyPriorSpec)
+
+    @property
+    def dim(self) -> int:
+        return int(self.mean.size)
+
+    @property
+    def n_knots(self) -> int:
+        return len(self.t_grid_k)
+
+    @property
+    def param_names(self) -> tuple[str, ...]:
+        return ASSEMBLY_PARAM_NAMES
+
+
+def build_prior_from_assembly(
+    assembly_prior: AssemblyPriorSpec,
+    t_grid_k: Sequence[float] = DEFAULT_T_GRID_K,
+) -> PriorSpec:
+    """Construct joint Gaussian prior directly from researcher's `AssemblyPriorSpec`."""
+    grid = tuple(float(t) for t in t_grid_k)
+    n = len(grid)
+    q2_mean = np.array([float(prior_q2_curve_w(t)) for t in grid], dtype=np.float64)
+    q2_sd = np.maximum(
+        float(assembly_prior.q2_prior_floor_w),
+        float(assembly_prior.q2_prior_rel_sd) * np.abs(q2_mean),
+    )
+
+    lengthscale = max(float(assembly_prior.q2_corr_length_log_t), 1e-3)
+    log_t = np.log(np.asarray(grid, dtype=np.float64))
+    dist = np.abs(log_t[:, None] - log_t[None, :])
+    scaled = math.sqrt(3.0) * dist / lengthscale
+    k_corr = (1.0 + scaled) * np.exp(-scaled)
+    k_corr[np.diag_indices(n)] += 1e-6
+    cov_q2 = (q2_sd[:, None] * k_corr) * q2_sd[None, :]
+
+    k_scale_mean = max(float(assembly_prior.cu_k_scale_mean), 0.05)
+    k_scale_log_sd = max(float(assembly_prior.cu_k_scale_sd) / k_scale_mean, 1e-4)
+    pg_mean = max(float(assembly_prior.power_gain_mean), 0.1)
+    pg_log_sd = max(float(assembly_prior.power_gain_sd) / pg_mean, 1e-5)
+
+    assembly_mean = np.array(
+        [
+            float(assembly_prior.background_b0_w_mean),
+            math.log(max(float(assembly_prior.rad_eps_a_m2_mean), 1e-6)),
+            max(float(assembly_prior.cu_cp_scale_mean), 0.2),
+            max(float(assembly_prior.stage2_mass_cu_kg_mean), 0.02),
+            math.log(max(float(assembly_prior.contact_g20_w_per_k_mean), 1e-3)),
+            float(assembly_prior.contact_exp_mean),
+            math.log(k_scale_mean),
+            max(float(assembly_prior.cu_rrr_mean), 10.0),
+            math.log(max(float(assembly_prior.heater_contact_w_per_k_mean), 1e-3)),
+            float(np.clip(assembly_prior.bg_fix_frac_mean, 0.05, 0.95)),
+            math.log(pg_mean),
+        ],
+        dtype=np.float64,
+    )
+    assembly_sd = np.array(
+        [
+            max(float(assembly_prior.background_b0_w_sd), 1e-4),
+            max(float(assembly_prior.rad_eps_a_log_sd), 1e-4),
+            max(float(assembly_prior.cu_cp_scale_sd), 1e-4),
+            max(float(assembly_prior.stage2_mass_cu_kg_sd), 1e-4),
+            max(float(assembly_prior.contact_g20_log_sd), 1e-4),
+            max(float(assembly_prior.contact_exp_sd), 1e-4),
+            k_scale_log_sd,
+            max(float(assembly_prior.cu_rrr_sd), 1e-2),
+            max(float(assembly_prior.heater_contact_log_sd), 1e-4),
+            max(float(assembly_prior.bg_fix_frac_sd), 1e-4),
+            pg_log_sd,
+        ],
+        dtype=np.float64,
+    )
+
+    dim = n + N_ASSEMBLY_PARAMS
+    mean = np.concatenate([q2_mean, assembly_mean])
+    cov = np.zeros((dim, dim), dtype=np.float64)
+    cov[:n, :n] = cov_q2
+    cov[n:, n:] = np.diag(assembly_sd**2)
+
+    chol_lower = np.linalg.cholesky(cov)
+    inv_l = solve_triangular(chol_lower, np.eye(dim, dtype=np.float64), lower=True)
+    _, r_prior = np.linalg.qr(inv_l, mode="reduced")
+    signs = np.where(np.diag(r_prior) >= 0.0, 1.0, -1.0)
+    r_prior = signs[:, None] * r_prior
+
+    return PriorSpec(
+        t_grid_k=grid,
+        mean=mean,
+        cov=cov,
+        R_prior=r_prior,
+        q2_prior_sd=q2_sd,
+        gp_lengthscale_log_t=lengthscale,
+        assembly_prior=assembly_prior,
+    )
+
+
+def build_default_prior(
+    t_grid_k: Sequence[float] = DEFAULT_T_GRID_K,
+    *,
+    assembly_prior: AssemblyPriorSpec | None = None,
+    q2_min_sd_w: float | None = None,
+    q2_rel_sd: float | None = None,
+    gp_lengthscale_log_t: float | None = None,
+    b0_mean_w: float | None = None,
+    b0_sd_w: float | None = None,
+    rad_eps_a_mean_m2: float | None = None,
+    rad_eps_a_log_sd: float | None = None,
+    cp_scale_mean: float | None = None,
+    cp_scale_sd: float | None = None,
+    stage2_mass_mean_kg: float | None = None,
+    stage2_mass_sd_kg: float | None = None,
+) -> PriorSpec:
+    """Build joint PriorSpec from `AssemblyPriorSpec` with optional keyword overrides."""
+    base = assembly_prior if assembly_prior is not None else AssemblyPriorSpec()
+    spec = AssemblyPriorSpec(
+        origin=base.origin,
+        cu_cp_scale_mean=base.cu_cp_scale_mean if cp_scale_mean is None else float(cp_scale_mean),
+        cu_cp_scale_sd=base.cu_cp_scale_sd if cp_scale_sd is None else float(cp_scale_sd),
+        cu_k_scale_mean=base.cu_k_scale_mean,
+        cu_k_scale_sd=base.cu_k_scale_sd,
+        cu_rrr_mean=base.cu_rrr_mean,
+        cu_rrr_sd=base.cu_rrr_sd,
+        contact_g20_w_per_k_mean=base.contact_g20_w_per_k_mean,
+        contact_g20_log_sd=base.contact_g20_log_sd,
+        contact_exp_mean=base.contact_exp_mean,
+        contact_exp_sd=base.contact_exp_sd,
+        heater_contact_w_per_k_mean=base.heater_contact_w_per_k_mean,
+        heater_contact_log_sd=base.heater_contact_log_sd,
+        fixture_mass_cu_kg_mean=base.fixture_mass_cu_kg_mean,
+        fixture_weighing_sd_kg=base.fixture_weighing_sd_kg,
+        stage2_mass_cu_kg_mean=(
+            base.stage2_mass_cu_kg_mean
+            if stage2_mass_mean_kg is None
+            else float(stage2_mass_mean_kg)
+        ),
+        stage2_mass_cu_kg_sd=(
+            base.stage2_mass_cu_kg_sd if stage2_mass_sd_kg is None else float(stage2_mass_sd_kg)
+        ),
+        background_b0_w_mean=base.background_b0_w_mean if b0_mean_w is None else float(b0_mean_w),
+        background_b0_w_sd=base.background_b0_w_sd if b0_sd_w is None else float(b0_sd_w),
+        bg_fix_frac_mean=base.bg_fix_frac_mean,
+        bg_fix_frac_sd=base.bg_fix_frac_sd,
+        rad_eps_a_m2_mean=(
+            base.rad_eps_a_m2_mean if rad_eps_a_mean_m2 is None else float(rad_eps_a_mean_m2)
+        ),
+        rad_eps_a_log_sd=(
+            base.rad_eps_a_log_sd if rad_eps_a_log_sd is None else float(rad_eps_a_log_sd)
+        ),
+        power_gain_mean=base.power_gain_mean,
+        power_gain_sd=base.power_gain_sd,
+        initial_heater_temp_sd_k=base.initial_heater_temp_sd_k,
+        q2_prior_rel_sd=base.q2_prior_rel_sd if q2_rel_sd is None else float(q2_rel_sd),
+        q2_prior_floor_w=base.q2_prior_floor_w if q2_min_sd_w is None else float(q2_min_sd_w),
+        q2_corr_length_log_t=(
+            base.q2_corr_length_log_t
+            if gp_lengthscale_log_t is None
+            else float(gp_lengthscale_log_t)
+        ),
+    )
+    return build_prior_from_assembly(spec, t_grid_k=t_grid_k)
+
+
+# ---------------------------------------------------------------------------
+# Sufficient statistics and result dataclasses
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PowerIntegralResult:
+    """Honest causal zero-order-hold power integral over [t_start, t_end]."""
+
+    power_avg_w: float
+    var_w2: float
+    covered_frac: float
+    unknown_duration_s: float
+    n_segments: int
+
+
+@dataclass(frozen=True)
+class WindowSummary:
+    """Compact sufficient statistics of one strictly non-overlapping enthalpy window."""
+
+    window_idx: int
+    t_start_s: float
+    t_end_s: float
+    t_mid_s: float
+    duration_s: float
+    n_t2: int
+    t2_start_k: float
+    t2_end_k: float
+    t2_mid_k: float
+    tf_top_mid_k: float
+    tf_mid_k: float
+    tf_bot_mid_k: float
+    t_screen_mid_k: float
+    power_avg_w: float
+    power_var_w2: float
+    power_covered_frac: float
+    dh_fixture_rate_w: float
+    dh_stage2_rate_w: float
+    dh_nom_rate_w: float  # (dH_fixture + dH_stage2) / L [W], negative during cooldown
+    y_obs_w: float  # -dh_nom_rate_w [W], positive during cooldown (pure LHS observation)
+    y_fix_w: float  # -dh_fixture_rate_w [W]
+    y_s2_w: float  # -dh_stage2_rate_w [W]
+    y_grad_k: float  # mean(Tf_top - Tf_bot) [K]
+    var_fix_w2: float
+    var_s2_w2: float
+    var_tot_w2: float
+    var_grad_k2: float
+    var_corr_w2: float
+    phi_bar: np.ndarray  # exact trapezoidal time-average of hat basis phi(T2(t))
+    rad_drive_w_per_m2: float  # trapezoidal mean SIGMA * (T_screen^4 - Tf^4)
+    rad_frac_top: float
+    rad_frac_bot: float
+    dt_contact_k: float  # mean(Tf_bot - T2) [K]
+    t34_mid_k: float  # mean(0.5 * (Tf_bot + T2)) [K]
+    t12_mid_k: float  # mean(0.5 * (Tf_top + Tf_mid)) [K]
+    t23_mid_k: float  # mean(0.5 * (Tf_mid + Tf_bot)) [K]
+    c_fix_nom_j_per_k: float
+    c_s2_cu_per_kg_j_per_k: float
+    c_s2_ss_nom_j_per_k: float
+    c_heater_nom_j_per_k: float
+    local_c_j_per_k: float
+    w_top_cap: float
+    w_bot_cap: float
+    has_fixture_sensor: bool
+    has_internal_grad: bool
+    in_q2_domain: bool
+    nominal_stage2_mass_cu_kg: float
+    tf_top_start_k: float = 0.0
+    tf_top_end_k: float = 0.0
+    gap_power_w: float | None = None
+    t1_mid_k: float | None = None
+    power_first_half_w: float | None = None
+    power_second_half_w: float | None = None
+
+
+@dataclass(frozen=True)
+class ColdTailEstimate:
+    """Local cold-tail operating summary restricted to narrow band near observed minimum T2."""
+
+    t2_min_measured_k: float | None
+    t_min_loaded_k: float | None
+    t_min_loaded_sd_k: float | None
+    slope_cold_w_per_k: float | None
+    slope_cold_sd_w_per_k: float | None
+    n_fit_windows: int
+    fit_band_k: float
+    net_4p2k_w: float | None
+    net_4p2k_sd_w: float | None
+    q2_4p2k_w: float | None
+    q2_4p2k_sd_w: float | None
+    has_4p2k_support: bool
+    t1_mean_k: float | None
+    t_screen_mean_k: float | None
+    note: str = ""
+
+
+@dataclass(frozen=True)
+class MapLaplaceResult:
+    """Full MAP + Laplace posterior result for both online relin and retrospective batch."""
+
+    theta_map: np.ndarray
+    cov: np.ndarray
+    R_factor: np.ndarray
+    nis_chi2: float
+    miscalibration_flag: bool
+    covariance_inflated: bool
+    inflation_factor: float
+    discrepancy_sd_w: float
+    relin_iters: int
+    n_windows: int
+    visited_mask: tuple[bool, ...]
+    snapshot: BeliefSnapshot
+
+
+@dataclass(frozen=True)
+class PredictedGain:
+    """Non-mutating lookahead forecast for a candidate power action over a horizon."""
+
+    predicted_q2_sd_w: tuple[float, ...]
+    predicted_rms_sd_w: float
+    predicted_max_sd_w: float
+    sd_reduction_rms_w: float
+    sd_reduction_max_w: float
+    predicted_cooling_rate_k_per_s: float
+    predicted_t2_end_k: float
+    predicted_span_k: float
+    predicted_visited_mask: tuple[bool, ...]
+    predicted_window_s: float
+
+
+# ---------------------------------------------------------------------------
+# Causal channel normalization, ZOH power integration, and noise covariance
+# ---------------------------------------------------------------------------
+
+
+def _normalize_channel(channel: str) -> str:
+    c = channel.strip().lower()
+    if c in ("t2", "stage2", "stage2_k", "t_stage2", "t2_k"):
+        return "t2"
+    if c in ("t1", "stage1", "stage1_k", "t_stage1", "t1_k"):
+        return "t1"
+    if c in ("tf_top", "tf_hot", "tf1"):
+        return "tf_top"
+    if c in ("tf_mid", "tf2", "tf", "t_fixture", "tf_k"):
+        return "tf_mid"
+    if c in ("tf_bot", "tf_tail", "tf3"):
+        return "tf_bot"
+    if c == "t_screen" or c.startswith("t_screen_") or c in ("screen", "screen_k", "t_shield"):
+        return "t_screen"
+    if c in ("p_h", "p_total", "power", "power_w", "p_heater", "heater_w"):
+        return "power_total"
+    if c in ("p_a", "power_a", "power_a_w", "smua_p", "branch_a_w"):
+        return "power_a"
+    if c in ("p_b", "power_b", "power_b_w", "smub_p", "branch_b_w"):
+        return "power_b"
+    return c
+
+
+def integrate_power_zoh(
+    times: Sequence[float],
+    vals: Sequence[float],
+    t_start: float,
+    t_end: float,
+    *,
+    power_noise_w: float = 0.008,
+    power_rel_noise: float = 0.002,
+    max_hold_gap_s: float = 5.0,
+    unknown_power_scale_w: float | None = None,
+) -> PowerIntegralResult:
+    """Honest causal zero-order-hold power integral over `[t_start, t_end]`.
+
+    Rules:
+    - NEVER extrapolates a later sample backwards to `t_start` before the first sample.
+    - Tracks uncovered leading intervals and dropout gaps exceeding `max_hold_gap_s`.
+    - Computes exact weighted variance `sum_i (dt_i / L)^2 * sigma_i^2` (`w^T Sigma w`)
+      for independent conversions plus explicit uncertainty for any uncovered segments.
+    """
+    duration = float(t_end - t_start)
+    if duration <= 1e-12:
+        return PowerIntegralResult(0.0, 0.0, 0.0, 0.0, 0)
+
+    n = len(times)
+    if n == 0:
+        scale = 1.0 if unknown_power_scale_w is None else max(float(unknown_power_scale_w), 0.1)
+        return PowerIntegralResult(0.0, scale * scale, 0.0, duration, 0)
+
+    # Collect indices up to t_end using linear backward scan (fast at tail)
+    last_before = -1
+    for i in range(n - 1, -1, -1):
+        if times[i] <= t_start + 1e-9:
+            last_before = i
+            break
+
+    energy = 0.0
+    var_w2 = 0.0
+    covered = 0.0
+    unknown = 0.0
+    n_seg = 0
+    max_p_seen = 0.0
+
+    # Handle leading segment before first available sample
+    if last_before >= 0:
+        cur_t = float(t_start)
+        cur_p = float(vals[last_before])
+        cur_sample_t = float(times[last_before])
+        idx = last_before + 1
+        max_p_seen = max(max_p_seen, abs(cur_p))
+    else:
+        # First sample arrives strictly AFTER t_start -> leading segment is UNKNOWN!
+        first_t = float(times[0])
+        if first_t >= t_end - 1e-9:
+            scale = (
+                max(abs(float(vals[0])), 1.0)
+                if unknown_power_scale_w is None
+                else max(float(unknown_power_scale_w), 0.1)
+            )
+            return PowerIntegralResult(0.0, scale * scale, 0.0, duration, 0)
+        unknown += first_t - float(t_start)
+        cur_t = first_t
+        cur_p = float(vals[0])
+        cur_sample_t = first_t
+        idx = 1
+        max_p_seen = max(max_p_seen, abs(cur_p))
+
+    def _accumulate(seg_lo: float, seg_hi: float, p_val: float, sample_age_s: float) -> None:
+        nonlocal energy, var_w2, covered, unknown, n_seg, max_p_seen
+        dt = seg_hi - seg_lo
+        if dt <= 1e-12:
+            return
+        max_p_seen = max(max_p_seen, abs(p_val))
+        # Check if this hold extends past max_hold_gap_s (dropout gap)
+        hold_limit = cur_sample_t + max_hold_gap_s
+        if max_hold_gap_s > 0.0 and seg_hi > hold_limit + 1e-9:
+            cov_hi = max(seg_lo, min(seg_hi, hold_limit))
+            dt_cov = cov_hi - seg_lo
+            dt_unk = seg_hi - cov_hi
+            if dt_cov > 1e-12:
+                energy += p_val * dt_cov
+                w = dt_cov / duration
+                sig = power_noise_w + power_rel_noise * abs(p_val)
+                var_w2 += (w * sig) ** 2
+                covered += dt_cov
+                n_seg += 1
+            if dt_unk > 1e-12:
+                # Hold last known value as point estimate during dropout, but inflate variance
+                energy += p_val * dt_unk
+                unknown += dt_unk
+        else:
+            energy += p_val * dt
+            w = dt / duration
+            sig = power_noise_w + power_rel_noise * abs(p_val)
+            var_w2 += (w * sig) ** 2
+            covered += dt
+            n_seg += 1
+        _ = sample_age_s
+
+    while idx < n and times[idx] < t_end - 1e-9:
+        nxt_t = float(times[idx])
+        if nxt_t > cur_t:
+            _accumulate(cur_t, nxt_t, cur_p, cur_t - cur_sample_t)
+            cur_t = nxt_t
+        cur_p = float(vals[idx])
+        cur_sample_t = nxt_t
+        idx += 1
+
+    if t_end > cur_t:
+        _accumulate(cur_t, float(t_end), cur_p, cur_t - cur_sample_t)
+
+    if unknown > 1e-12:
+        scale = (
+            max(max_p_seen, 1.0)
+            if unknown_power_scale_w is None
+            else max(float(unknown_power_scale_w), 0.1)
+        )
+        var_w2 += ((unknown / duration) * scale) ** 2
+
+    return PowerIntegralResult(
+        power_avg_w=float(energy / duration),
+        var_w2=float(max(var_w2, 1e-12)),
+        covered_frac=float(min(max(covered / duration, 0.0), 1.0)),
+        unknown_duration_s=float(unknown),
+        n_segments=int(n_seg),
+    )
+
+
+def _weighted_temp_noise_var(
+    times: np.ndarray,
+    weights: np.ndarray,
+    noise: NoiseModelConfig,
+    *,
+    ripple_weight: float = 1.0,
+) -> float:
+    """Exact quadratic form w^T (K_white + K_ou + K_gm) w for any linear combination of T(t)."""
+    if times.size == 0 or float(np.dot(weights, weights)) <= 0.0:
+        return 0.0
+    var_w = (noise.white_k**2) * float(np.dot(weights, weights))
+    if noise.ou_k > 0.0 and noise.ou_tau_s > 0.0:
+        diff = np.abs(times[:, None] - times[None, :])
+        k_ou = np.exp(-diff / noise.ou_tau_s)
+        var_ou = (noise.ou_k**2) * float(weights @ (k_ou @ weights))
+    else:
+        var_ou = 0.0
+    gm_amp = noise.gm_ripple_k * ripple_weight
+    if gm_amp > 0.0 and noise.gm_ripple_hz > 0.0:
+        omega = 2.0 * math.pi * noise.gm_ripple_hz
+        c_proj = float(np.dot(weights, np.cos(omega * times)))
+        s_proj = float(np.dot(weights, np.sin(omega * times)))
+        var_gm = 0.5 * (gm_amp**2) * (c_proj * c_proj + s_proj * s_proj)
+    else:
+        var_gm = 0.0
+    return max(var_w + var_ou + var_gm, 1e-14)
+
+
+def _ols_trend_and_weights(
+    times: np.ndarray,
+    values: np.ndarray,
+) -> tuple[float, float, float, np.ndarray]:
+    """Return (t_mid, v_mid, slope, slope_weights) via OLS over window samples."""
+    t_bar = float(np.mean(times))
+    dt = times - t_bar
+    s_tt = float(np.dot(dt, dt))
+    v_bar = float(np.mean(values))
+    if s_tt <= 1e-18:
+        return t_bar, v_bar, 0.0, np.zeros_like(times)
+    w = dt / s_tt
+    slope = float(np.dot(w, values - v_bar))
+    return t_bar, v_bar, slope, w
+
+
+# ---------------------------------------------------------------------------
+# Causal Window Builder with common-boundary alignment & honest power ZOH
+# ---------------------------------------------------------------------------
+
+
+def _interp_to_boundary(
+    times: list[float],
+    vals: list[float],
+    t_target: float,
+) -> tuple[float, list[tuple[float, float]], float]:
+    """Linearly interpolate a chronological channel to `t_target`.
+
+    Returns `(value, [(t_i, weight_i), ...], desync_s)` where `desync_s == 0.0` when
+    strictly bracketed by `[t_lo, t_hi]`, or `|t_target - t_nearest|` if unbracketed.
+    """
+    n = len(times)
+    if n == 0:
+        return float("nan"), [], math.inf
+    # Binary search for first index with times[hi] >= t_target
+    lo_b = 0
+    hi_b = n
+    while lo_b < hi_b:
+        mid = (lo_b + hi_b) // 2
+        if times[mid] < t_target:
+            lo_b = mid + 1
+        else:
+            hi_b = mid
+    if lo_b == 0:
+        dt_err = abs(times[0] - t_target)
+        return float(vals[0]), [(float(times[0]), 1.0)], dt_err
+    if lo_b >= n:
+        dt_err = abs(t_target - times[-1])
+        return float(vals[-1]), [(float(times[-1]), 1.0)], dt_err
+    t1 = float(times[lo_b])
+    v1 = float(vals[lo_b])
+    if abs(t1 - t_target) <= 1e-12:
+        return v1, [(t1, 1.0)], 0.0
+    t0 = float(times[lo_b - 1])
+    v0 = float(vals[lo_b - 1])
+    span = t1 - t0
+    if span <= 1e-12:
+        return 0.5 * (v0 + v1), [(t0, 0.5), (t1, 0.5)], 0.0
+    alpha = (t_target - t0) / span
+    val = (1.0 - alpha) * v0 + alpha * v1
+    return val, [(t0, 1.0 - alpha), (t1, alpha)], 0.0
+
+
+class _CausalWindowBuilder:
+    """Partitions unique causal events into strictly non-overlapping enthalpy windows."""
+
+    def __init__(
+        self,
+        config: PlantConfig,
+        noise: NoiseModelConfig,
+        t_grid_k: tuple[float, ...] = DEFAULT_T_GRID_K,
+    ) -> None:
+        self._config = config
+        self._noise = noise
+        self._t_grid_k = t_grid_k
+        self._fixture = C1FixtureMasses.scaled_to_cu_mass(
+            config.assembly_prior.fixture_mass_cu_kg_mean,
+            ss304_kg=noise.ss304_fixture_kg,
+        )
+        fix_scale = max(config.assembly_prior.fixture_mass_cu_kg_mean, 1e-6) / 0.972
+        self._m_cu_htr: float = _HEATER_CU_KG * fix_scale
+        self._m_ss_htr: float = self._fixture.ss304_fasteners_kg
+        self._m_cu_top_node: float = max(self._fixture.cu_hot_kg - self._m_cu_htr, 1e-6)
+        self._t2_times: list[float] = []
+        self._t2_vals: list[float] = []
+        self._t1_times: list[float] = []
+        self._t1_vals: list[float] = []
+        self._tf_series: dict[str, tuple[list[float], list[float]]] = {
+            "tf_top": ([], []),
+            "tf_mid": ([], []),
+            "tf_bot": ([], []),
+        }
+        self._screen_times: list[float] = []
+        self._screen_vals: list[float] = []
+        # Separate independent power channels (never merge A and B!)
+        self._p_tot_times: list[float] = []
+        self._p_tot_vals: list[float] = []
+        self._p_a_times: list[float] = []
+        self._p_a_vals: list[float] = []
+        self._p_b_times: list[float] = []
+        self._p_b_vals: list[float] = []
+        self._state_power_times: list[float] = []
+        self._state_power_vals: list[float] = []
+        self._state_screen_last: float | None = None
+        self._bad_events: list[tuple[str, float]] = []
+        self._bad_seen: set[tuple[str, int]] = set()
+        self._last_sealed_t_end: float | None = None
+        self._cursor: int = 0
+        self._window_count: int = 0
+
+    @property
+    def all_t2_values(self) -> list[float]:
+        return self._t2_vals
+
+    def latest_cooling_rate_k_per_s(self) -> float:
+        """Estimate local cooling rate -dT2/dt [K/s] (positive during cooldown)."""
+        if len(self._t2_times) < 2:
+            return 0.0
+        k = min(len(self._t2_times), 8)
+        ts = np.asarray(self._t2_times[-k:], dtype=np.float64)
+        vs = np.asarray(self._t2_vals[-k:], dtype=np.float64)
+        _, _, slope, _ = _ols_trend_and_weights(ts, vs)
+        return float(-slope)
+
+    def push_state_context(self, state: PlantState) -> None:
+        if math.isfinite(state.last_applied_power_w):
+            if not self._state_power_times or state.now_s > self._state_power_times[-1] + 1e-12:
+                self._state_power_times.append(float(state.now_s))
+                self._state_power_vals.append(float(state.last_applied_power_w))
+            else:
+                self._state_power_vals[-1] = float(state.last_applied_power_w)
+        if state.t_screen_latest_k is not None and math.isfinite(state.t_screen_latest_k):
+            self._state_screen_last = float(state.t_screen_latest_k)
+
+    def _insert_chronological(self, times: list[float], vals: list[float], t: float, v: float) -> None:
+        if not times or t >= times[-1]:
+            times.append(t)
+            vals.append(v)
+            return
+        # Handle rare late-arriving out-of-order causal sample cleanly
+        idx = len(times)
+        while idx > 0 and times[idx - 1] > t:
+            idx -= 1
+        times.insert(idx, t)
+        vals.insert(idx, v)
+
+    def record_bad_events(self, bad_events: Sequence[tuple[str, float]]) -> None:
+        """Record bad-quality sample timestamps (normalized channels) for strict window gating."""
+        for ch_raw, t_bad in bad_events:
+            if not math.isfinite(t_bad):
+                continue
+            ch = _normalize_channel(ch_raw)
+            key = (ch, round(float(t_bad) * 1e6))
+            if key not in self._bad_seen:
+                self._bad_seen.add(key)
+                self._bad_events.append((ch, float(t_bad)))
+
+    def ingest_event(self, ev: InputEvent) -> None:
+        ch = _normalize_channel(ev.channel)
+        t = float(ev.sample_time_s)
+        v = float(ev.value)
+        if ch == "t2":
+            self._insert_chronological(self._t2_times, self._t2_vals, t, v)
+        elif ch == "t1":
+            self._insert_chronological(self._t1_times, self._t1_vals, t, v)
+        elif ch in self._tf_series:
+            ts, vs = self._tf_series[ch]
+            self._insert_chronological(ts, vs, t, v)
+        elif ch == "t_screen":
+            self._insert_chronological(self._screen_times, self._screen_vals, t, v)
+        elif ch == "power_total":
+            self._insert_chronological(self._p_tot_times, self._p_tot_vals, t, v)
+        elif ch == "power_a":
+            self._insert_chronological(self._p_a_times, self._p_a_vals, t, v)
+        elif ch == "power_b":
+            self._insert_chronological(self._p_b_times, self._p_b_vals, t, v)
+
+    def _window_power(self, t_start: float, t_end: float) -> PowerIntegralResult:
+        gap = max(5.0 * self._config.keithley_poll_interval_s, 3.0)
+        if self._p_tot_times:
+            return integrate_power_zoh(
+                self._p_tot_times,
+                self._p_tot_vals,
+                t_start,
+                t_end,
+                power_noise_w=self._noise.power_noise_w,
+                power_rel_noise=self._noise.power_rel_noise,
+                max_hold_gap_s=gap,
+            )
+        if self._p_a_times or self._p_b_times:
+            res_a = (
+                integrate_power_zoh(
+                    self._p_a_times,
+                    self._p_a_vals,
+                    t_start,
+                    t_end,
+                    power_noise_w=self._noise.power_noise_w * 0.7071,
+                    power_rel_noise=self._noise.power_rel_noise,
+                    max_hold_gap_s=gap,
+                )
+                if self._p_a_times
+                else PowerIntegralResult(0.0, 0.0, 1.0, 0.0, 0)
+            )
+            res_b = (
+                integrate_power_zoh(
+                    self._p_b_times,
+                    self._p_b_vals,
+                    t_start,
+                    t_end,
+                    power_noise_w=self._noise.power_noise_w * 0.7071,
+                    power_rel_noise=self._noise.power_rel_noise,
+                    max_hold_gap_s=gap,
+                )
+                if self._p_b_times
+                else PowerIntegralResult(0.0, 0.0, 1.0, 0.0, 0)
+            )
+            return PowerIntegralResult(
+                power_avg_w=res_a.power_avg_w + res_b.power_avg_w,
+                var_w2=res_a.var_w2 + res_b.var_w2,
+                covered_frac=min(res_a.covered_frac, res_b.covered_frac),
+                unknown_duration_s=max(res_a.unknown_duration_s, res_b.unknown_duration_s),
+                n_segments=res_a.n_segments + res_b.n_segments,
+            )
+        if self._state_power_times:
+            return integrate_power_zoh(
+                self._state_power_times,
+                self._state_power_vals,
+                t_start,
+                t_end,
+                power_noise_w=self._noise.power_noise_w,
+                power_rel_noise=self._noise.power_rel_noise,
+                max_hold_gap_s=gap,
+            )
+        return PowerIntegralResult(0.0, self._noise.power_noise_w**2, 1.0, 0.0, 1)
+
+    def _window_mean_in_interval(
+        self,
+        times: list[float],
+        vals: list[float],
+        t_start: float,
+        t_end: float,
+        fallback: float,
+    ) -> float:
+        if not times:
+            return fallback
+        selected: list[float] = []
+        for idx in range(len(times) - 1, -1, -1):
+            ti = times[idx]
+            if ti < t_start - 1e-9:
+                break
+            if ti <= t_end + 1e-9:
+                selected.append(vals[idx])
+        if selected:
+            return float(np.mean(selected))
+        for idx in range(len(times) - 1, -1, -1):
+            if times[idx] <= t_end + 1e-9:
+                return float(vals[idx])
+        return fallback
+
+    def _required_channels(self) -> set[str]:
+        req = {"t2"}
+        for zname, (ts, _) in self._tf_series.items():
+            if len(ts) >= 2:
+                req.add(zname)
+        if self._p_tot_times:
+            req.add("power_total")
+        if self._p_a_times:
+            req.add("power_a")
+        if self._p_b_times:
+            req.add("power_b")
+        return req
+
+    def _earliest_bad_or_gap(
+        self, start_idx: int, end_idx: int
+    ) -> tuple[float | None, int | None]:
+        """Return `(t_break_start, next_valid_cursor)` if [start_idx..end_idx] spans a bad/gap."""
+        max_gap = float(self._noise.max_gap_s)
+        t_a = self._t2_times[start_idx]
+        t_b = self._t2_times[end_idx]
+        earliest_t: float | None = None
+        next_cursor: int | None = None
+
+        # 1. Inter-sample T2 gaps > max_gap_s
+        if max_gap > 0.0:
+            for k in range(start_idx, end_idx):
+                if self._t2_times[k + 1] - self._t2_times[k] > max_gap + 1e-9:
+                    t_cut = self._t2_times[k]
+                    if earliest_t is None or t_cut < earliest_t:
+                        earliest_t = t_cut
+                        next_cursor = k + 1
+                    break
+
+        # 2. Bad records on required channels inside [t_a, t_b]
+        if self._bad_events:
+            req = self._required_channels()
+            for ch, t_bad in self._bad_events:
+                if (
+                    ch in req
+                    and (t_a - 1e-9) <= t_bad <= (t_b + 1e-9)
+                    and (earliest_t is None or t_bad < earliest_t)
+                ):
+                    earliest_t = t_bad
+                    next_cursor = bisect_right(self._t2_times, t_bad + 1e-9)
+
+        # 3. Active fixture channel gaps > max_gap_s overlapping [t_a, t_b]
+        if max_gap > 0.0:
+            for ts, _ in self._tf_series.values():
+                if len(ts) < 2:
+                    continue
+                i0 = max(0, bisect_left(ts, t_a - 1e-9) - 1)
+                i1 = min(len(ts) - 1, bisect_right(ts, t_b + 1e-9))
+                for k in range(i0, i1):
+                    if ts[k + 1] - ts[k] > max_gap + 1e-9 and ts[k + 1] >= t_a - 1e-9 and ts[k] <= t_b + 1e-9:
+                        t_cut = max(t_a, ts[k])
+                        if earliest_t is None or t_cut < earliest_t:
+                            earliest_t = t_cut
+                            next_cursor = bisect_left(self._t2_times, ts[k + 1] - 1e-9)
+                        break
+
+        return earliest_t, next_cursor
+
+    def _fixture_aligned_enthalpy(
+        self,
+        t_a: float,
+        t_b: float,
+        duration: float,
+        sl_t: np.ndarray,
+        sl_t2: np.ndarray,
+        k_edge: int,
+    ) -> tuple[float, float, float, float, float, float, float, float, float, bool, bool]:
+        """Compute common-boundary `[t_a, t_b]` aligned measured 3-zone copper body enthalpy rate.
+
+        Strictly excludes unmeasured Node 0 (heater cartridge) when 3-zone fixture sensors are
+        present so Channel 1 `y_fix = -dH_123 / L` has ZERO prior-T_h contamination.
+
+        Returns:
+            (dh_fix_rate, var_fix_dh, tf_top_start, tf_top_end, tf_top_mid, tf_mid_mid,
+             tf_bot_mid, dt_contact_k, dt_internal_k, has_fix, has_grad)
+        """
+        has_any_fix = any(len(ts) >= 2 for ts, _ in self._tf_series.values())
+        if not has_any_fix:
+            # Single-node fallback: fixture shares T2 temperature using identical k_edge endpoints!
+            h_a = float(
+                np.mean(
+                    [self._fixture.enthalpy_j(float(v), float(v), float(v)) for v in sl_t2[:k_edge]]
+                )
+            )
+            h_b = float(
+                np.mean(
+                    [self._fixture.enthalpy_j(float(v), float(v), float(v)) for v in sl_t2[-k_edge:]]
+                )
+            )
+            dh_fix_rate = (h_b - h_a) / duration
+            t2_a = float(np.mean(sl_t2[:k_edge]))
+            t2_b = float(np.mean(sl_t2[-k_edge:]))
+            t2_mid = float(np.mean(sl_t2))
+            w_h = np.zeros(sl_t.size, dtype=np.float64)
+            for i in range(k_edge):
+                w_h[i] = -self._fixture.heat_capacity_j_per_k(float(sl_t2[i])) / (k_edge * duration)
+            for i in range(sl_t.size - k_edge, sl_t.size):
+                w_h[i] = self._fixture.heat_capacity_j_per_k(float(sl_t2[i])) / (k_edge * duration)
+            var_dh = _weighted_temp_noise_var(sl_t, w_h, self._noise, ripple_weight=1.0)
+            return dh_fix_rate, var_dh, t2_a, t2_b, t2_mid, t2_mid, t2_mid, 0.0, 0.0, False, False
+
+        # Strictly measured 3-zone copper body nodes (0.120, 0.620, 0.180 kg Cu; 0 SS304)
+        # Unmeasured Node 0 (0.052 kg Cu + 0.020 kg SS304) is propagated in the forward model!
+        zone_specs = (
+            ("tf_top", self._m_cu_top_node, 0.0, 0.20),
+            ("tf_mid", self._fixture.cu_mid_kg, 0.0, 0.35),
+            ("tf_bot", self._fixture.cu_tail_kg, 0.0, 0.60),
+        )
+        zone_mids: dict[str, float] = {}
+        zone_bounds: dict[str, tuple[float, float]] = {}
+        dh_fix_total = 0.0
+        var_fix_total = 0.0
+        fallback_mid = float(np.mean(sl_t2))
+
+        for zname, m_cu, m_ss, rip_w in zone_specs:
+            ts, vs = self._tf_series[zname]
+            if len(ts) < 2:
+                ref_ts, ref_vs = self._tf_series["tf_mid"]
+                if len(ref_ts) >= 2:
+                    ts, vs = ref_ts, ref_vs
+                else:
+                    ts, vs = self._t2_times, self._t2_vals
+            va, wa_pts, desync_a = _interp_to_boundary(ts, vs, t_a)
+            vb, wb_pts, desync_b = _interp_to_boundary(ts, vs, t_b)
+            zone_bounds[zname] = (va, vb)
+            ha = m_cu * copper_enthalpy_j_per_kg(va) + (
+                m_ss * ss304_enthalpy_j_per_kg(va) if m_ss > 0.0 else 0.0
+            )
+            hb = m_cu * copper_enthalpy_j_per_kg(vb) + (
+                m_ss * ss304_enthalpy_j_per_kg(vb) if m_ss > 0.0 else 0.0
+            )
+            dh_zone = (hb - ha) / duration
+            dh_fix_total += dh_zone
+
+            ca = m_cu * copper_cp_j_per_kg_k(va) + (
+                m_ss * ss304_cp_j_per_kg_k(va) if m_ss > 0.0 else 0.0
+            )
+            cb = m_cu * copper_cp_j_per_kg_k(vb) + (
+                m_ss * ss304_cp_j_per_kg_k(vb) if m_ss > 0.0 else 0.0
+            )
+
+            pts_t: list[float] = []
+            pts_w: list[float] = []
+            for ti, wi in wa_pts:
+                pts_t.append(ti)
+                pts_w.append(-ca * wi / duration)
+            for ti, wi in wb_pts:
+                pts_t.append(ti)
+                pts_w.append(cb * wi / duration)
+            var_z = _weighted_temp_noise_var(
+                np.asarray(pts_t, dtype=np.float64),
+                np.asarray(pts_w, dtype=np.float64),
+                self._noise,
+                ripple_weight=rip_w,
+            )
+            if desync_a > 1e-6 or desync_b > 1e-6:
+                rate_est = abs(vb - va) / max(duration, 1e-3)
+                c_mid = 0.5 * (ca + cb)
+                dt_des = math.hypot(desync_a, desync_b)
+                var_z += (c_mid * rate_est * dt_des / duration) ** 2
+            var_fix_total += var_z
+            zone_mids[zname] = self._window_mean_in_interval(ts, vs, t_a, t_b, 0.5 * (va + vb))
+
+        tf_top_m = zone_mids.get("tf_top", fallback_mid)
+        tf_mid_m = zone_mids.get("tf_mid", fallback_mid)
+        tf_bot_m = zone_mids.get("tf_bot", fallback_mid)
+        tf_top_start, tf_top_end = zone_bounds.get("tf_top", (tf_top_m, tf_top_m))
+
+        # Weighing uncertainty on passport fixture copper mass (separate from cp_scale!)
+        m_fix_nom = max(self._config.assembly_prior.fixture_mass_cu_kg_mean, 1e-3)
+        weigh_rel = max(self._config.assembly_prior.fixture_weighing_sd_kg, 0.0) / m_fix_nom
+        var_fix_total += (weigh_rel * dh_fix_total) ** 2
+
+        dt_contact = tf_bot_m - float(np.mean(sl_t2))
+        has_grad = len(self._tf_series["tf_top"][0]) >= 2 and len(self._tf_series["tf_bot"][0]) >= 2
+        dt_internal = (tf_top_m - tf_bot_m) if has_grad else 0.0
+        return (
+            dh_fix_total,
+            var_fix_total,
+            tf_top_start,
+            tf_top_end,
+            tf_top_m,
+            tf_mid_m,
+            tf_bot_m,
+            dt_contact,
+            dt_internal,
+            True,
+            has_grad,
+        )
+
+    def _fixture_brackets_end(self, t_b: float) -> bool:
+        """Check whether active fixture channels causally bracket `t_b` (or dropout timeout passed)."""
+        max_wait = 2.0 * max(self._config.ls218_poll_interval_s, 0.5)
+        latest_t2 = self._t2_times[-1] if self._t2_times else t_b
+        if latest_t2 - t_b >= max_wait:
+            return True
+        for ts, _ in self._tf_series.values():
+            if len(ts) >= 2 and ts[-1] < t_b - 1e-9:
+                return False
+        return True
+
+    def try_seal_windows(
+        self,
+        target_duration_s: float | None = None,
+        *,
+        flush_final: bool = False,
+    ) -> list[WindowSummary]:
+        """Seal any complete non-overlapping windows from buffered unique T2 events."""
+        sealed: list[WindowSummary] = []
+        min_n = max(self._noise.min_window_samples, 4)
+        span_limit = min(self._noise.target_window_span_k, self._config.target_resolution_k)
+        l_target = (
+            float(target_duration_s)
+            if target_duration_s is not None and math.isfinite(target_duration_s)
+            else max(self._noise.min_window_s * 3.0, 10.0)
+        )
+        l_target = min(max(l_target, self._noise.min_window_s), self._noise.max_window_s)
+
+        m_s2_nom = max(self._config.assembly_prior.stage2_mass_cu_kg_mean, 0.02)
+        m_s2_ss = max(self._noise.ss304_stage2_kg, 0.0)
+
+        while len(self._t2_times) - self._cursor >= min_n:
+            t_start = self._t2_times[self._cursor]
+            seal_end_idx: int | None = None
+            for idx in range(self._cursor + min_n - 1, len(self._t2_times)):
+                dur = self._t2_times[idx] - t_start
+                t_span = abs(self._t2_vals[idx] - self._t2_vals[self._cursor])
+                if dur >= l_target or (dur >= self._noise.min_window_s and t_span >= span_limit):
+                    seal_end_idx = idx
+                    break
+            if seal_end_idx is None:
+                # Still check for a gap/bad inside the trailing buffer so cursor advances cleanly
+                t_brk, nxt_cur = self._earliest_bad_or_gap(self._cursor, len(self._t2_times) - 1)
+                if t_brk is None:
+                    break
+                pre_end = bisect_left(self._t2_times, t_brk - 1e-9) - 1
+                if (
+                    pre_end >= self._cursor + min_n - 1
+                    and (self._t2_times[pre_end] - t_start) >= self._noise.min_window_s
+                ):
+                    seal_end_idx = pre_end
+                    advance_to = max(int(nxt_cur or (pre_end + 1)), pre_end + 1)
+                else:
+                    self._cursor = max(int(nxt_cur or (self._cursor + 1)), self._cursor + 1)
+                    continue
+            else:
+                t_brk, nxt_cur = self._earliest_bad_or_gap(self._cursor, seal_end_idx)
+                if t_brk is not None:
+                    pre_end = bisect_left(self._t2_times, t_brk - 1e-9) - 1
+                    if (
+                        pre_end >= self._cursor + min_n - 1
+                        and (self._t2_times[pre_end] - t_start) >= self._noise.min_window_s
+                    ):
+                        seal_end_idx = pre_end
+                        advance_to = max(int(nxt_cur or (pre_end + 1)), pre_end + 1)
+                    else:
+                        self._cursor = max(int(nxt_cur or (self._cursor + 1)), self._cursor + 1)
+                        continue
+                else:
+                    advance_to = seal_end_idx + 1
+
+            t_b = float(self._t2_times[seal_end_idx])
+            # Wait 1 conversion cadence so 3-zone fixture channels causally bracket t_b cleanly
+            if not flush_final and not self._fixture_brackets_end(t_b):
+                break
+
+            sl_t = np.asarray(self._t2_times[self._cursor : seal_end_idx + 1], dtype=np.float64)
+            sl_v = np.asarray(self._t2_vals[self._cursor : seal_end_idx + 1], dtype=np.float64)
+            t_a = float(sl_t[0])
+            duration = float(sl_t[-1] - sl_t[0])
+            if duration <= 1e-6:
+                self._cursor = advance_to
+                continue
+
+            # Edge averaging (up to 3 samples when >= 10 samples) to damp 1.2 Hz GM ripple
+            k_edge = min(3, sl_t.size // 4) if sl_t.size >= 10 else 1
+            if k_edge > 1:
+                t_a_eff = float(np.mean(sl_t[:k_edge]))
+                t_b_eff = float(np.mean(sl_t[-k_edge:]))
+                dur_eff = t_b_eff - t_a_eff
+                if dur_eff <= 1e-6:
+                    k_edge = 1
+                    t_a_eff, t_b_eff, dur_eff = t_a, t_b, duration
+            else:
+                t_a_eff, t_b_eff, dur_eff = t_a, t_b, duration
+
+            t_mid = 0.5 * (t_a_eff + t_b_eff)
+            t2_mid = float(np.mean(sl_v))
+            t2_start_k = float(np.mean(sl_v[:k_edge]))
+            t2_end_k = float(np.mean(sl_v[-k_edge:]))
+            t2_min_win = float(min(t2_start_k, t2_end_k, float(np.min(sl_v))))
+            t2_max_win = float(max(t2_start_k, t2_end_k, float(np.max(sl_v))))
+
+            # Exact Stage-2 enthalpy change over [t_a_eff, t_b_eff] with exact noise weights
+            h_s2_start = float(
+                np.mean(
+                    [
+                        m_s2_nom * copper_enthalpy_j_per_kg(float(v))
+                        + (m_s2_ss * ss304_enthalpy_j_per_kg(float(v)) if m_s2_ss > 0.0 else 0.0)
+                        for v in sl_v[:k_edge]
+                    ]
+                )
+            )
+            h_s2_end = float(
+                np.mean(
+                    [
+                        m_s2_nom * copper_enthalpy_j_per_kg(float(v))
+                        + (m_s2_ss * ss304_enthalpy_j_per_kg(float(v)) if m_s2_ss > 0.0 else 0.0)
+                        for v in sl_v[-k_edge:]
+                    ]
+                )
+            )
+            dh_s2_rate = (h_s2_end - h_s2_start) / dur_eff
+
+            w_s2 = np.zeros(sl_t.size, dtype=np.float64)
+            for i in range(k_edge):
+                c_i = m_s2_nom * copper_cp_j_per_kg_k(float(sl_v[i])) + (
+                    m_s2_ss * ss304_cp_j_per_kg_k(float(sl_v[i])) if m_s2_ss > 0.0 else 0.0
+                )
+                w_s2[i] = -c_i / (k_edge * dur_eff)
+            for i in range(sl_t.size - k_edge, sl_t.size):
+                c_i = m_s2_nom * copper_cp_j_per_kg_k(float(sl_v[i])) + (
+                    m_s2_ss * ss304_cp_j_per_kg_k(float(sl_v[i])) if m_s2_ss > 0.0 else 0.0
+                )
+                w_s2[i] = c_i / (k_edge * dur_eff)
+            var_s2_dh = _weighted_temp_noise_var(sl_t, w_s2, self._noise, ripple_weight=1.0)
+
+            (
+                dh_fix_rate,
+                var_fix_dh,
+                tf_top_start_k,
+                tf_top_end_k,
+                tf_top_m,
+                tf_mid_m,
+                tf_bot_m,
+                dt_contact_k,
+                dt_internal_k,
+                has_fix,
+                has_grad,
+            ) = self._fixture_aligned_enthalpy(t_a_eff, t_b_eff, dur_eff, sl_t, sl_v, k_edge)
+
+            dh_nom_rate = dh_fix_rate + dh_s2_rate
+
+            # Honest causal ZOH power integration over [t_a_eff, t_b_eff], sub-halves, and gap
+            p_res = self._window_power(t_a_eff, t_b_eff)
+            p_h1 = float(self._window_power(t_a_eff, t_mid).power_avg_w) if dur_eff > 1e-6 else p_res.power_avg_w
+            p_h2 = float(self._window_power(t_mid, t_b_eff).power_avg_w) if dur_eff > 1e-6 else p_res.power_avg_w
+            gap_power_w: float | None = None
+            if self._last_sealed_t_end is not None and t_a_eff > self._last_sealed_t_end + 1e-9:
+                gap_power_w = float(self._window_power(self._last_sealed_t_end, t_a_eff).power_avg_w)
+
+            # Screen & Stage-1 temperatures and trapezoidal radiation drive
+            screen_fallback = (
+                self._state_screen_last
+                if self._state_screen_last is not None
+                else max(t2_mid, 80.0)
+            )
+            t_screen_mid = self._window_mean_in_interval(
+                self._screen_times, self._screen_vals, t_a_eff, t_b_eff, screen_fallback
+            )
+            t1_mid: float | None = (
+                self._window_mean_in_interval(
+                    self._t1_times, self._t1_vals, t_a_eff, t_b_eff, float("nan")
+                )
+                if self._t1_times
+                else None
+            )
+            if t1_mid is not None and not math.isfinite(t1_mid):
+                t1_mid = None
+
+            ts4 = max(t_screen_mid, 2.0) ** 4
+            if has_fix:
+                r_top = SIGMA_SB * (ts4 - max(tf_top_m, 2.0) ** 4)
+                r_mid = SIGMA_SB * (ts4 - max(tf_mid_m, 2.0) ** 4)
+                r_bot = SIGMA_SB * (ts4 - max(tf_bot_m, 2.0) ** 4)
+                rad_drive = 0.25 * r_top + 0.50 * r_mid + 0.25 * r_bot
+                rad_frac_top = 0.25 * r_top / rad_drive if abs(rad_drive) > 1e-12 else 0.25
+                rad_frac_bot = 0.25 * r_bot / rad_drive if abs(rad_drive) > 1e-12 else 0.25
+            else:
+                dt_seg = np.diff(sl_t)
+                r_pts = SIGMA_SB * (ts4 - np.maximum(sl_v, 2.0) ** 4)
+                rad_drive = float(np.sum(0.5 * (r_pts[:-1] + r_pts[1:]) * dt_seg) / duration)
+                rad_frac_top = 0.25
+                rad_frac_bot = 0.25
+
+            phi_bar = _trapezoidal_basis_weights(sl_t, sl_v, self._t_grid_k)
+
+            # Local deterministic heat capacities
+            if has_fix:
+                c_top_123 = self._m_cu_top_node * copper_cp_j_per_kg_k(tf_top_m)
+                c_mid_123 = self._fixture.cu_mid_kg * copper_cp_j_per_kg_k(tf_mid_m)
+                c_bot_123 = self._fixture.cu_tail_kg * copper_cp_j_per_kg_k(tf_bot_m)
+                c_123 = max(c_top_123 + c_mid_123 + c_bot_123, 1e-6)
+                c_heater_nom = (
+                    self._m_cu_htr * copper_cp_j_per_kg_k(tf_top_m)
+                    + self._m_ss_htr * ss304_cp_j_per_kg_k(tf_top_m)
+                )
+                c_fix_nom = max(c_123 + c_heater_nom, 1e-6)
+                w_top_cap = c_top_123 / c_123
+                w_bot_cap = c_bot_123 / c_123
+            else:
+                c_top_nom = (
+                    self._fixture.cu_hot_kg * copper_cp_j_per_kg_k(tf_top_m)
+                    + self._fixture.ss304_fasteners_kg * ss304_cp_j_per_kg_k(tf_top_m)
+                )
+                c_mid_nom = self._fixture.cu_mid_kg * copper_cp_j_per_kg_k(tf_mid_m)
+                c_bot_nom = self._fixture.cu_tail_kg * copper_cp_j_per_kg_k(tf_bot_m)
+                c_fix_nom = max(c_top_nom + c_mid_nom + c_bot_nom, 1e-6)
+                w_top_cap = c_top_nom / c_fix_nom
+                w_bot_cap = c_bot_nom / c_fix_nom
+                c_heater_nom = (
+                    self._m_cu_htr * copper_cp_j_per_kg_k(tf_top_m)
+                    + self._m_ss_htr * ss304_cp_j_per_kg_k(tf_top_m)
+                )
+
+            c_s2_cu_per_kg = copper_cp_j_per_kg_k(t2_mid)
+            c_s2_ss_nom = m_s2_ss * ss304_cp_j_per_kg_k(t2_mid) if m_s2_ss > 0.0 else 0.0
+            c_s2_nom = m_s2_nom * c_s2_cu_per_kg + c_s2_ss_nom
+            c_local = c_fix_nom + c_s2_nom
+
+            # Small second-order discretization curvature & contact-averaging variance over T span
+            t_span_fit = abs(t2_end_k - t2_start_k)
+            dc_dt_s2 = abs(copper_dcp_dt_j_per_kg_k2(t2_mid)) * m_s2_nom
+            dc_dt_fix = abs(copper_dcp_dt_j_per_kg_k2(tf_mid_m)) * (
+                self._m_cu_top_node + self._fixture.cu_mid_kg + self._fixture.cu_tail_kg
+            )
+            var_curv_s2 = (0.03 * dc_dt_s2 * (t_span_fit**2) / max(dur_eff, 1.0)) ** 2
+            var_curv_fix = (0.03 * dc_dt_fix * (t_span_fit**2) / max(dur_eff, 1.0)) ** 2
+
+            # Contact delta-T window-mean noise & nonlinear contact-quadrature variance
+            t34_m = max(0.5 * (tf_bot_m + t2_mid), 2.0)
+            g_prior = max(self._config.assembly_prior.contact_g20_w_per_k_mean, 0.1) * (
+                (t34_m / 20.0) ** self._config.assembly_prior.contact_exp_mean
+            )
+            q_c_approx = abs(g_prior * dt_contact_k)
+            w_mean = np.full(sl_t.size, 1.0 / sl_t.size, dtype=np.float64)
+            var_dt_mean = 2.0 * _weighted_temp_noise_var(sl_t, w_mean, self._noise, ripple_weight=0.8)
+            var_contact_dt_w2 = (g_prior**2) * var_dt_mean if has_fix else 0.0
+            var_qc_quad = (
+                (0.015 * q_c_approx * min(t_span_fit / max(t34_m, 4.0), 1.0)) ** 2
+                if has_fix
+                else 0.0
+            )
+
+            # Note: bg_fix_frac is a shared latent parameter and Node 0 is propagated exactly
+            # with initial T_h0 variance added dynamically; add tiny intra-half power step variance.
+            var_p_intra = (0.03 * abs(p_h2 - p_h1)) ** 2 if has_fix else 0.0
+            var_fix = max(
+                var_fix_dh + p_res.var_w2 + var_p_intra + var_curv_fix + var_contact_dt_w2 + var_qc_quad,
+                1e-8,
+            )
+            var_s2 = max(
+                var_s2_dh + var_curv_s2 + var_contact_dt_w2 + var_qc_quad,
+                1e-8,
+            )
+            if has_fix:
+                var_tot = max(
+                    var_fix_dh + var_s2_dh + p_res.var_w2 + var_curv_fix + var_curv_s2,
+                    1e-8,
+                )
+            else:
+                w_tot = np.zeros(sl_t.size, dtype=np.float64)
+                for i in range(k_edge):
+                    c_i = (
+                        self._fixture.heat_capacity_j_per_k(float(sl_v[i]))
+                        + m_s2_nom * copper_cp_j_per_kg_k(float(sl_v[i]))
+                        + (m_s2_ss * ss304_cp_j_per_kg_k(float(sl_v[i])) if m_s2_ss > 0.0 else 0.0)
+                    )
+                    w_tot[i] = -c_i / (k_edge * dur_eff)
+                for i in range(sl_t.size - k_edge, sl_t.size):
+                    c_i = (
+                        self._fixture.heat_capacity_j_per_k(float(sl_v[i]))
+                        + m_s2_nom * copper_cp_j_per_kg_k(float(sl_v[i]))
+                        + (m_s2_ss * ss304_cp_j_per_kg_k(float(sl_v[i])) if m_s2_ss > 0.0 else 0.0)
+                    )
+                    w_tot[i] = c_i / (k_edge * dur_eff)
+                var_dh_tot = _weighted_temp_noise_var(sl_t, w_tot, self._noise, ripple_weight=1.0)
+                var_tot = max(var_dh_tot + p_res.var_w2 + var_curv_s2 + var_curv_fix, 1e-8)
+
+            var_grad = max(
+                var_dt_mean
+                + (self._noise.grad_model_floor_k + self._noise.grad_rel_floor * abs(dt_internal_k))
+                ** 2,
+                1e-6,
+            )
+
+            # Strict full-interval [t_a, t_b] domain check: exclude flat-clamped 4.2 K & cold cliffs!
+            in_q2_domain = bool(
+                t2_min_win >= self._t_grid_k[0] - 0.10
+                and t2_max_win <= self._t_grid_k[-1] + 20.0
+            )
+
+            summary = WindowSummary(
+                window_idx=self._window_count,
+                t_start_s=t_a_eff,
+                t_end_s=t_b_eff,
+                t_mid_s=t_mid,
+                duration_s=dur_eff,
+                n_t2=int(sl_t.size),
+                t2_start_k=t2_start_k,
+                t2_end_k=t2_end_k,
+                t2_mid_k=t2_mid,
+                tf_top_mid_k=tf_top_m,
+                tf_mid_k=tf_mid_m,
+                tf_bot_mid_k=tf_bot_m,
+                t_screen_mid_k=t_screen_mid,
+                power_avg_w=p_res.power_avg_w,
+                power_var_w2=p_res.var_w2,
+                power_covered_frac=p_res.covered_frac,
+                dh_fixture_rate_w=dh_fix_rate,
+                dh_stage2_rate_w=dh_s2_rate,
+                dh_nom_rate_w=dh_nom_rate,
+                y_obs_w=-dh_nom_rate,
+                y_fix_w=-dh_fix_rate,
+                y_s2_w=-dh_s2_rate,
+                y_grad_k=dt_internal_k,
+                var_fix_w2=var_fix,
+                var_s2_w2=var_s2,
+                var_tot_w2=var_tot,
+                var_grad_k2=var_grad,
+                var_corr_w2=self._noise.corr_residual_w**2,
+                phi_bar=phi_bar,
+                rad_drive_w_per_m2=rad_drive,
+                rad_frac_top=rad_frac_top,
+                rad_frac_bot=rad_frac_bot,
+                dt_contact_k=dt_contact_k,
+                t34_mid_k=max(0.5 * (tf_bot_m + t2_mid), 2.0),
+                t12_mid_k=max(0.5 * (tf_top_m + tf_mid_m), 2.0),
+                t23_mid_k=max(0.5 * (tf_mid_m + tf_bot_m), 2.0),
+                c_fix_nom_j_per_k=max(c_fix_nom, 1e-6),
+                c_s2_cu_per_kg_j_per_k=max(c_s2_cu_per_kg, 1e-6),
+                c_s2_ss_nom_j_per_k=c_s2_ss_nom,
+                c_heater_nom_j_per_k=max(c_heater_nom, 1e-6),
+                local_c_j_per_k=max(c_local, 1e-6),
+                w_top_cap=float(w_top_cap),
+                w_bot_cap=float(w_bot_cap),
+                has_fixture_sensor=has_fix,
+                has_internal_grad=has_grad,
+                in_q2_domain=in_q2_domain,
+                nominal_stage2_mass_cu_kg=m_s2_nom,
+                tf_top_start_k=float(tf_top_start_k),
+                tf_top_end_k=float(tf_top_end_k),
+                gap_power_w=gap_power_w,
+                t1_mid_k=t1_mid,
+                power_first_half_w=p_h1,
+                power_second_half_w=p_h2,
+            )
+            sealed.append(summary)
+            self._last_sealed_t_end = t_b_eff
+            self._window_count += 1
+            self._cursor = advance_to
+
+        return sealed
+
+
+# ---------------------------------------------------------------------------
+# Multi-channel zero-EIV forward model & exact analytical Jacobians
+# ---------------------------------------------------------------------------
+
+
+def _forward_window_channels(
+    theta: np.ndarray,
+    window: WindowSummary,
+    n_knots: int,
+    cart_state: UnifiedCartridgeState,
+    *,
+    sigma_th0_k: float = 0.5,
+    table: FastNode0EnthalpyTable = _DEFAULT_NODE0_TABLE,
+) -> list[tuple[str, float, float, np.ndarray, float, float]]:
+    """Evaluate all independent zero-EIV observation channels for one window.
+
+    Returns list of `(channel_tag, y_obs, y_pred, jac, var_ind, var_corr)`.
+    - Multi-node (`has_fixture_sensor == True`):
+        * `fix`: measured copper body Nodes 1+2+3 (`y_fix = -dH_123 / L`) with Unified
+          L-stable Backward-Euler Node-0 cartridge flux `q01_bar(s_cp, ln_gh, ln_pg)` and
+          exact `sigma_th0_k` startup variance propagation.
+        * `s2`: Stage-2 enthalpy balance (`y_s2 = -dH_s2 / L`), strictly gated by `in_q2_domain`.
+        * `grad`: internal copper conduction drop `Tf_top - Tf_bot` via `.physics.copper_conductivity_and_drrr`.
+    - Single-node (`has_fixture_sensor == False`):
+        * `tot`: total balance (`y_obs = -dH_tot / L`) with Watt-reference gain `exp(ln_pg)`.
+    """
+    dim = int(theta.size)
+    q2 = theta[:n_knots]
+    b0 = float(theta[n_knots + IDX_B0])
+    ln_rad = float(np.clip(theta[n_knots + IDX_LN_RAD], -14.0, 0.0))
+    eps_a = math.exp(ln_rad)
+    s_cp = max(float(theta[n_knots + IDX_CP_SCALE]), 0.25)
+    m_s2 = max(float(theta[n_knots + IDX_STAGE2_MASS]), 0.02)
+    ln_g20 = float(np.clip(theta[n_knots + IDX_LN_G20], -4.0, 4.0))
+    g20 = math.exp(ln_g20)
+    c_exp = float(np.clip(theta[n_knots + IDX_CONTACT_EXP], -0.5, 2.5))
+    ln_k_scale = float(np.clip(theta[n_knots + IDX_LN_K_SCALE], -3.0, 3.0))
+    k_scale = math.exp(ln_k_scale)
+    cu_rrr = float(np.clip(theta[n_knots + IDX_CU_RRR], 10.0, 500.0))
+    ln_gh = float(np.clip(theta[n_knots + IDX_LN_HEATER_G], -4.0, 4.0))
+    raw_fbg = float(theta[n_knots + IDX_BG_FIX_FRAC])
+    f_bg = float(np.clip(raw_fbg, 0.05, 0.95))
+    df_bg = 1.0 if 0.05 < raw_fbg < 0.95 else 0.0
+    ln_pg = float(np.clip(theta[n_knots + IDX_LN_POWER_GAIN], -0.10, 0.10))
+    g_p = math.exp(ln_pg)
+
+    phi = window.phi_bar
+    q2_val = float(np.dot(phi, q2))
+    q_rad = eps_a * window.rad_drive_w_per_m2
+    c_s2_nom = (
+        window.nominal_stage2_mass_cu_kg * window.c_s2_cu_per_kg_j_per_k
+        + window.c_s2_ss_nom_j_per_k
+    )
+    c_s2_true = m_s2 * window.c_s2_cu_per_kg_j_per_k + s_cp * window.c_s2_ss_nom_j_per_k
+    kappa_s2 = max(c_s2_true / max(c_s2_nom, 1e-6), 0.1)
+    dk_s2_dms2 = window.c_s2_cu_per_kg_j_per_k / max(c_s2_nom, 1e-6)
+    dk_s2_dcp = window.c_s2_ss_nom_j_per_k / max(c_s2_nom, 1e-6)
+
+    if not window.has_fixture_sensor:
+        if not window.in_q2_domain:
+            return []
+        p_in = g_p * float(window.power_avg_w)
+        c_tot_nom = window.c_fix_nom_j_per_k + c_s2_nom
+        c_tot_true = s_cp * window.c_fix_nom_j_per_k + c_s2_true
+        kappa_tot = max(c_tot_true / max(c_tot_nom, 1e-6), 0.1)
+        dk_tot_dcp = (window.c_fix_nom_j_per_k + window.c_s2_ss_nom_j_per_k) / max(c_tot_nom, 1e-6)
+        dk_tot_dms2 = window.c_s2_cu_per_kg_j_per_k / max(c_tot_nom, 1e-6)
+
+        num = q2_val - b0 - q_rad - p_in
+        pred = num / kappa_tot
+        jac = np.zeros(dim, dtype=np.float64)
+        inv_k = 1.0 / kappa_tot
+        jac[:n_knots] = phi * inv_k
+        jac[n_knots + IDX_B0] = -inv_k
+        jac[n_knots + IDX_LN_RAD] = -q_rad * inv_k
+        jac[n_knots + IDX_LN_POWER_GAIN] = -p_in * inv_k
+        jac[n_knots + IDX_CP_SCALE] -= pred * dk_tot_dcp * inv_k
+        jac[n_knots + IDX_STAGE2_MASS] -= pred * dk_tot_dms2 * inv_k
+        return [("tot", window.y_obs_w, float(pred), jac, window.var_tot_w2, window.var_corr_w2)]
+
+    # Multi-node: propagate Node-0 heater cartridge with exact L-stable Backward Euler + IFT
+    cart_out = propagate_cartridge_window(
+        cart_state,
+        CartridgeWindowInput(
+            t_start_s=window.t_start_s,
+            t_end_s=window.t_end_s,
+            tf_top_start_k=window.tf_top_start_k,
+            tf_top_end_k=window.tf_top_end_k,
+            power_avg_w=window.power_avg_w,
+            gap_power_w=window.gap_power_w,
+            power_first_half_w=window.power_first_half_w,
+            power_second_half_w=window.power_second_half_w,
+        ),
+        s_cp,
+        ln_gh,
+        ln_pg,
+        table=table,
+    )
+    q01_bar = cart_out.q01_bar_w
+
+    t34_ratio = max(window.t34_mid_k / 20.0, 0.05)
+    ln_t34 = math.log(t34_ratio)
+    g_contact = g20 * (t34_ratio**c_exp)
+    q_c = g_contact * window.dt_contact_k
+    dqc_dlng20 = q_c
+    dqc_dexp = q_c * ln_t34
+
+    # Channel 1: Measured copper body Nodes 1+2+3 balance:
+    # y_fix = -dH_123/L = (q_c - f_bg*B0 - q_rad - q01_bar) / s_cp
+    inv_scp = 1.0 / s_cp
+    num_fix = q_c - f_bg * b0 - q_rad - q01_bar
+    pred_fix = num_fix * inv_scp
+    jac_fix = np.zeros(dim, dtype=np.float64)
+    jac_fix[n_knots + IDX_B0] = -f_bg * inv_scp
+    jac_fix[n_knots + IDX_BG_FIX_FRAC] = -b0 * df_bg * inv_scp
+    jac_fix[n_knots + IDX_LN_RAD] = -q_rad * inv_scp
+    jac_fix[n_knots + IDX_LN_G20] = dqc_dlng20 * inv_scp
+    jac_fix[n_knots + IDX_CONTACT_EXP] = dqc_dexp * inv_scp
+    jac_fix[n_knots + IDX_LN_HEATER_G] = -cart_out.dq01_dln_gh * inv_scp
+    jac_fix[n_knots + IDX_LN_POWER_GAIN] = -cart_out.dq01_dln_pg * inv_scp
+    jac_fix[n_knots + IDX_CP_SCALE] = (-cart_out.dq01_ds_cp - pred_fix) * inv_scp
+
+    # Startup initial heater temperature uncertainty propagation via w = dT_h / dT_h0
+    var_th0_w2 = ((cart_out.dq01_dth0 * inv_scp) * max(float(sigma_th0_k), 0.0)) ** 2
+    var_fix_eff = window.var_fix_w2 + var_th0_w2
+
+    out: list[tuple[str, float, float, np.ndarray, float, float]] = [
+        ("fix", window.y_fix_w, float(pred_fix), jac_fix, var_fix_eff, 0.25 * window.var_corr_w2),
+    ]
+
+    # Channel 2: Stage-2 enthalpy balance ONLY when full [t_a, t_b] is inside declared Q2 domain
+    if window.in_q2_domain:
+        f_s2 = 1.0 - f_bg
+        num_s2 = q2_val - f_s2 * b0 - q_c
+        pred_s2 = num_s2 / kappa_s2
+        inv_ks2 = 1.0 / kappa_s2
+        jac_s2 = np.zeros(dim, dtype=np.float64)
+        jac_s2[:n_knots] = phi * inv_ks2
+        jac_s2[n_knots + IDX_B0] = -f_s2 * inv_ks2
+        jac_s2[n_knots + IDX_BG_FIX_FRAC] = b0 * df_bg * inv_ks2
+        jac_s2[n_knots + IDX_LN_G20] = -dqc_dlng20 * inv_ks2
+        jac_s2[n_knots + IDX_CONTACT_EXP] = -dqc_dexp * inv_ks2
+        jac_s2[n_knots + IDX_STAGE2_MASS] = -pred_s2 * dk_s2_dms2 * inv_ks2
+        jac_s2[n_knots + IDX_CP_SCALE] = -pred_s2 * dk_s2_dcp * inv_ks2
+        out.append(("s2", window.y_s2_w, float(pred_s2), jac_s2, window.var_s2_w2, window.var_corr_w2))
+
+    # Channel 3: Internal copper bar conduction drop y_grad = mean(Tf_top - Tf_bot)
+    if window.has_internal_grad:
+        w_top = window.w_top_cap
+        w_bot = window.w_bot_cap
+        q_net_123 = q_c - f_bg * b0 - q_rad - q01_bar
+        q12 = q01_bar + (_BG1_REL * f_bg) * b0 + window.rad_frac_top * q_rad + w_top * q_net_123
+        q23 = q_c - (_BG3_REL * f_bg) * b0 - window.rad_frac_bot * q_rad - w_bot * q_net_123
+
+        k12_base, dk12_drrr = copper_conductivity_and_drrr(window.t12_mid_k, cu_rrr)
+        k23_base, dk23_drrr = copper_conductivity_and_drrr(window.t23_mid_k, cu_rrr)
+        g12 = _G12_GEOM_M * k_scale * k12_base
+        g23 = _G23_GEOM_M * k_scale * k23_base
+        inv_g12 = 1.0 / max(g12, 1e-6)
+        inv_g23 = 1.0 / max(g23, 1e-6)
+        dt12 = q12 * inv_g12
+        dt23 = q23 * inv_g23
+        pred_grad = dt12 + dt23
+
+        c_net = w_top * inv_g12 - w_bot * inv_g23
+        c_q01 = inv_g12 - c_net
+        c_bg = _BG1_REL * inv_g12 - _BG3_REL * inv_g23 - c_net
+
+        jac_grad = np.zeros(dim, dtype=np.float64)
+        jac_grad[n_knots + IDX_B0] = c_bg * f_bg
+        jac_grad[n_knots + IDX_BG_FIX_FRAC] = c_bg * b0 * df_bg
+        jac_grad[n_knots + IDX_LN_RAD] = (
+            window.rad_frac_top * inv_g12 - window.rad_frac_bot * inv_g23 - c_net
+        ) * q_rad
+        jac_grad[n_knots + IDX_LN_G20] = (inv_g23 + c_net) * dqc_dlng20
+        jac_grad[n_knots + IDX_CONTACT_EXP] = (inv_g23 + c_net) * dqc_dexp
+        jac_grad[n_knots + IDX_CP_SCALE] = c_q01 * cart_out.dq01_ds_cp
+        jac_grad[n_knots + IDX_LN_HEATER_G] = c_q01 * cart_out.dq01_dln_gh
+        jac_grad[n_knots + IDX_LN_POWER_GAIN] = c_q01 * cart_out.dq01_dln_pg
+        jac_grad[n_knots + IDX_LN_K_SCALE] = -pred_grad
+        jac_grad[n_knots + IDX_CU_RRR] = -(
+            dt12 * (dk12_drrr / max(k12_base, 1e-9)) + dt23 * (dk23_drrr / max(k23_base, 1e-9))
+        )
+        out.append(("grad", window.y_grad_k, float(pred_grad), jac_grad, window.var_grad_k2, 0.0))
+
+    return out
+
+
+def forward_window_model_and_jac(
+    theta: np.ndarray,
+    window: WindowSummary,
+    t_grid_k: Sequence[float],
+) -> tuple[float, np.ndarray]:
+    """Evaluate total-balance forward readout [W] and exact Jacobian for a single window."""
+    _ = t_grid_k
+    n_knots = window.phi_bar.size
+    cart = UnifiedCartridgeState()
+    if not window.has_fixture_sensor:
+        _, _, pred, jac, _, _ = _forward_window_channels(theta, window, n_knots, cart)[0]
+        return pred, jac
+    chans = _forward_window_channels(theta, window, n_knots, cart)
+    for tag, _, pred, jac, _, _ in chans:
+        if tag == "s2":
+            return pred, jac
+    return chans[0][2], chans[0][3]
+
+
+# ---------------------------------------------------------------------------
+# Causal OU whitener & Square-Root QR Information Filter (SRIF)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _OuWhitenerState:
+    """Causal scalar AR(1)/OU innovations whitener across non-overlapping windows."""
+
+    initialized: bool = False
+    filt_var: float = 0.0
+    filt_r: float = 0.0
+    filt_j: np.ndarray | None = None
+    prev_var_corr: float = 0.0
+    last_t_s: float = 0.0
+
+    def step(
+        self,
+        t_mid_s: float,
+        raw_resid: float,
+        jac: np.ndarray,
+        var_ind: float,
+        var_corr: float,
+        tau_s: float,
+    ) -> tuple[float, np.ndarray, float]:
+        """Return (whitened_z, whitened_g, innovation_var_S)."""
+        v_ind = max(float(var_ind), 1e-10)
+        v_corr = max(float(var_corr), 0.0)
+        if v_corr <= 1e-16 or tau_s <= 0.0:
+            s_var = v_ind
+            inv_s = 1.0 / math.sqrt(s_var)
+            return raw_resid * inv_s, jac * inv_s, s_var
+
+        if not self.initialized:
+            pred_var = v_corr
+            pred_r = 0.0
+            pred_j = np.zeros_like(jac)
+        else:
+            dt = max(float(t_mid_s) - self.last_t_s, 1e-6)
+            rho = math.exp(-dt / tau_s)
+            scale = math.sqrt(v_corr / max(self.prev_var_corr, 1e-18))
+            a = rho * scale
+            pred_var = (a * a) * self.filt_var + v_corr * (1.0 - rho * rho)
+            pred_r = a * self.filt_r
+            pred_j = a * (self.filt_j if self.filt_j is not None else np.zeros_like(jac))
+
+        s_var = pred_var + v_ind
+        inv_s = 1.0 / math.sqrt(s_var)
+        z_white = (raw_resid - pred_r) * inv_s
+        g_white = (jac - pred_j) * inv_s
+
+        gain = pred_var / s_var
+        w_frac = v_ind / s_var
+        self.initialized = True
+        self.filt_var = pred_var * w_frac
+        self.filt_r = w_frac * pred_r + gain * raw_resid
+        self.filt_j = w_frac * pred_j + gain * jac
+        self.prev_var_corr = v_corr
+        self.last_t_s = float(t_mid_s)
+        return z_white, g_white, s_var
+
+
+def _srif_qr_update(
+    R_prev: np.ndarray,
+    rhs_prev: np.ndarray,
+    g_row: np.ndarray,
+    d_scalar: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact square-root QR information update preserving upper-triangular R and PSD."""
+    dim = R_prev.shape[0]
+    aug = np.zeros((dim + 1, dim + 1), dtype=np.float64)
+    aug[:dim, :dim] = R_prev
+    aug[:dim, dim] = rhs_prev
+    aug[dim, :dim] = g_row
+    aug[dim, dim] = d_scalar
+    _, r_aug = np.linalg.qr(aug, mode="reduced")
+    r_new = r_aug[:dim, :dim]
+    rhs_new = r_aug[:dim, dim]
+    signs = np.where(np.diag(r_new) >= 0.0, 1.0, -1.0)
+    r_new = signs[:, None] * r_new
+    rhs_new = signs * rhs_new
+    return r_new, rhs_new
+
+
+def _cov_from_r(R_mat: np.ndarray) -> np.ndarray:
+    """Compute strictly symmetric positive-definite covariance (R^T R)^{-1} from upper R."""
+    dim = R_mat.shape[0]
+    inv_r = solve_triangular(R_mat, np.eye(dim, dtype=np.float64), lower=False)
+    cov = inv_r @ inv_r.T
+    return 0.5 * (cov + cov.T)
+
+
+def _inflated_spd_cov(
+    raw_cov: np.ndarray,
+    prior: PriorSpec,
+    visited_mask: tuple[bool, ...],
+    inflation_factor: float,
+    discrepancy_sd_w: float,
+) -> np.ndarray:
+    """Compute strictly symmetric positive-definite inflated covariance via likelihood tempering."""
+    if inflation_factor <= 1.0 + 1e-12 and discrepancy_sd_w <= 0.0:
+        return 0.5 * (raw_cov + raw_cov.T)
+
+    dim = prior.dim
+    infl = max(float(inflation_factor), 1.0)
+    if infl > 1.0 + 1e-12:
+        h_prior = prior.R_prior.T @ prior.R_prior
+        h_prior = 0.5 * (h_prior + h_prior.T)
+        c_raw = cho_factor(0.5 * (raw_cov + raw_cov.T) + 1e-12 * np.eye(dim), lower=True)
+        h_raw = cho_solve(c_raw, np.eye(dim, dtype=np.float64))
+        h_data = 0.5 * ((h_raw - h_prior) + (h_raw - h_prior).T)
+        eigvals, eigvecs = np.linalg.eigh(h_data)
+        h_data_psd = (eigvecs * np.maximum(eigvals, 0.0)) @ eigvecs.T
+        h_eff = h_prior + (1.0 / infl) * h_data_psd
+        h_eff = 0.5 * (h_eff + h_eff.T)
+        c_eff = cho_factor(h_eff, lower=True)
+        cov_eff = cho_solve(c_eff, np.eye(dim, dtype=np.float64))
+        cov_eff = 0.5 * (cov_eff + cov_eff.T)
+    else:
+        cov_eff = 0.5 * (raw_cov + raw_cov.T).copy()
+
+    if discrepancy_sd_w > 0.0:
+        cov_eff = cov_eff.copy()
+        disc_var = float(discrepancy_sd_w) ** 2
+        for i in range(prior.n_knots):
+            if visited_mask[i]:
+                add_var = min(disc_var, float(prior.cov[i, i]))
+                cov_eff[i, i] += add_var
+    return 0.5 * (cov_eff + cov_eff.T)
+
+
+def _compute_visited_mask(
+    t_grid_k: Sequence[float],
+    windows: Sequence[WindowSummary],
+    t2_samples_k: Sequence[float],
+    target_resolution_k: float,
+) -> tuple[bool, ...]:
+    """Strict coverage mask: a knot is visited only if T2 passed near it with readout support."""
+    n = len(t_grid_k)
+    if not windows or not t2_samples_k:
+        return tuple(False for _ in range(n))
+
+    t_arr = np.asarray(t2_samples_k, dtype=np.float64)
+    grid = np.asarray(t_grid_k, dtype=np.float64)
+    visited = [False] * n
+
+    basis_support = np.zeros(n, dtype=np.float64)
+    for w in windows:
+        if w.in_q2_domain:
+            basis_support += np.maximum(w.phi_bar, 0.0)
+
+    for i, tk in enumerate(grid):
+        left_gap = (tk - grid[i - 1]) if i > 0 else (grid[1] - grid[0])
+        right_gap = (grid[i + 1] - tk) if i + 1 < n else (grid[-1] - grid[-2])
+        local_half_gap = 0.5 * min(left_gap, right_gap)
+        tol = max(0.65, min(0.5 * target_resolution_k, max(0.55, 0.55 * local_half_gap)))
+
+        near_sample = bool(np.any(np.abs(t_arr - tk) <= tol))
+        spanned_window = False
+        for w in windows:
+            lo = min(w.t2_start_k, w.t2_end_k)
+            hi = max(w.t2_start_k, w.t2_end_k)
+            if (lo - 0.25 * tol) <= tk <= (hi + 0.25 * tol) and (hi - lo) <= max(
+                2.5 * target_resolution_k, 10.0
+            ):
+                spanned_window = True
+                break
+        if (near_sample or spanned_window) and basis_support[i] >= 0.15:
+            visited[i] = True
+    return tuple(visited)
+
+
+def _evaluate_miscalibration(
+    whitened_resids: np.ndarray,
+    raw_resids_w: np.ndarray,
+    var_totals_w2: np.ndarray,
+    n_obs: int,
+    rolling_nis: float,
+) -> tuple[float, bool, bool, float, float]:
+    """Compute NIS chi-square, miscalibration flag, covariance inflation & discrepancy SD."""
+    if n_obs < 3 or whitened_resids.size == 0:
+        return max(rolling_nis, 0.0), False, False, 1.0, 0.0
+
+    reduced_chi2 = float(np.mean(whitened_resids**2))
+    nis_chi2 = max(reduced_chi2, rolling_nis) if n_obs >= 4 else reduced_chi2
+
+    threshold = max(2.2, 1.0 + 3.0 * math.sqrt(2.0 / max(float(n_obs), 4.0)))
+    if nis_chi2 <= threshold:
+        return nis_chi2, False, False, 1.0, 0.0
+
+    inflation = max(1.0, nis_chi2)
+    rms_resid_sq = float(np.mean(raw_resids_w**2))
+    mean_noise_var = float(np.mean(var_totals_w2))
+    excess_var = max(0.0, rms_resid_sq - mean_noise_var)
+    discrepancy_sd = math.sqrt(excess_var)
+    return nis_chi2, True, True, inflation, discrepancy_sd
+
+
+def _schur_conditional_sd_gain_mw(
+    cov_eff: np.ndarray,
+    n_knots: int,
+    group_indices: Sequence[int],
+    visited_mask: tuple[bool, ...],
+) -> float:
+    """Exact Schur conditional SD reduction [mW]: sqrt(Sigma_QQ) - sqrt(Sigma_QQ - D_g).
+
+    Uses eigendecomposition with explicit numerical rank check for `pinv(Sigma_gg)`.
+    NOTE: Conditional SD gains across correlated groups overlap and are NOT additive!
+    """
+    if not group_indices:
+        return 0.0
+    g_idx = [n_knots + j for j in group_indices]
+    sigma_gg = cov_eff[np.ix_(g_idx, g_idx)]
+    sigma_gg = 0.5 * (sigma_gg + sigma_gg.T)
+    eigvals, eigvecs = np.linalg.eigh(sigma_gg)
+    max_ev = float(np.max(eigvals)) if eigvals.size > 0 else 0.0
+    if max_ev <= 1e-18:
+        return 0.0
+    rank_tol = 1e-12 * max_ev
+    inv_eigs = np.where(eigvals > rank_tol, 1.0 / np.maximum(eigvals, rank_tol), 0.0)
+    pinv_gg = (eigvecs * inv_eigs) @ eigvecs.T
+
+    sigma_qg = cov_eff[:n_knots, g_idx]
+    # Diagonal of D_g = Sigma_Qg @ pinv(Sigma_gg) @ Sigma_gQ
+    d_diag = np.einsum("ij,jk,ik->i", sigma_qg, pinv_gg, sigma_qg)
+    q_var = np.maximum(np.diag(cov_eff[:n_knots, :n_knots]), 1e-16)
+    d_diag = np.clip(d_diag, 0.0, q_var)
+    sd_before = np.sqrt(q_var)
+    sd_after = np.sqrt(np.maximum(q_var - d_diag, 0.0))
+    gains_w = sd_before - sd_after
+
+    vis_idx = [i for i, v in enumerate(visited_mask) if v]
+    if vis_idx:
+        return float(1000.0 * np.mean(gains_w[vis_idx]))
+    return float(1000.0 * np.mean(gains_w))
+
+
+def _top_posterior_correlations(
+    cov_eff: np.ndarray,
+    prior: PriorSpec,
+    max_pairs: int = 8,
+) -> tuple[tuple[str, str, float], ...]:
+    """Extract top |corr| pairs across assembly-assembly and Q2-assembly blocks."""
+    n = prior.n_knots
+    dim = prior.dim
+    sd = np.sqrt(np.maximum(np.diag(cov_eff), 1e-16))
+    corr = cov_eff / np.outer(sd, sd)
+    labels = [f"Q2({tk:g}K)" for tk in prior.t_grid_k] + list(ASSEMBLY_PARAM_NAMES)
+
+    pairs: list[tuple[str, str, float]] = []
+    # Assembly-assembly pairs and strongest Q2-assembly cross-correlations
+    for i in range(dim):
+        for j in range(max(i + 1, n), dim):
+            c_ij = float(np.clip(corr[i, j], -1.0, 1.0))
+            if abs(c_ij) >= 0.05:
+                pairs.append((labels[i], labels[j], c_ij))
+    pairs.sort(key=lambda item: abs(item[2]), reverse=True)
+    return tuple(pairs[:max_pairs])
+
+
+def _make_belief_snapshot(
+    now_s: float,
+    unique_conversions: int,
+    prior: PriorSpec,
+    theta: np.ndarray,
+    raw_cov: np.ndarray,
+    visited_mask: tuple[bool, ...],
+    nis_chi2: float,
+    miscalibration_flag: bool,
+    covariance_inflated: bool,
+    inflation_factor: float,
+    discrepancy_sd_w: float,
+    relin_count: int,
+    last_map_relin_s: float,
+    latest_window: WindowSummary | None,
+    *,
+    latest_q01_bar_w: float | None = None,
+) -> BeliefSnapshot:
+    """Build immutable BeliefSnapshot with full prior-vs-posterior assembly & Schur summary."""
+    n = prior.n_knots
+    cov_eff = _inflated_spd_cov(
+        raw_cov=raw_cov,
+        prior=prior,
+        visited_mask=visited_mask,
+        inflation_factor=inflation_factor,
+        discrepancy_sd_w=discrepancy_sd_w,
+    )
+
+    q2_mean = tuple(float(x) for x in theta[:n])
+    raw_q2_sd = np.sqrt(np.maximum(np.diag(cov_eff[:n, :n]), 1e-16))
+    # Strict unvisited rule: unvisited knots keep at least full prior SD
+    q2_sd = tuple(
+        float(raw_q2_sd[i]) if visited_mask[i] else float(max(raw_q2_sd[i], prior.q2_prior_sd[i]))
+        for i in range(n)
+    )
+
+    bg_mean = float(theta[n + IDX_B0])
+    bg_sd = float(math.sqrt(max(cov_eff[n + IDX_B0, n + IDX_B0], 1e-16)))
+
+    # Distinct physical targets: N = Q2 - B0 - epsA*R (gauge-invariant) vs q_c (contact flow)
+    if latest_window is not None:
+        phi = latest_window.phi_bar
+        ln_rad = float(np.clip(theta[n + IDX_LN_RAD], -14.0, 0.0))
+        eps_a = math.exp(ln_rad)
+        q_rad = eps_a * latest_window.rad_drive_w_per_m2
+        raw_fbg = float(theta[n + IDX_BG_FIX_FRAC])
+        f_bg = float(np.clip(raw_fbg, 0.05, 0.95))
+        df_bg = 1.0 if 0.05 < raw_fbg < 0.95 else 0.0
+        g_p = math.exp(float(np.clip(theta[n + IDX_LN_POWER_GAIN], -0.10, 0.10)))
+        m_s2 = max(float(theta[n + IDX_STAGE2_MASS]), 0.02)
+        s_cp = max(float(theta[n + IDX_CP_SCALE]), 0.25)
+        c_s2_nom = (
+            latest_window.nominal_stage2_mass_cu_kg * latest_window.c_s2_cu_per_kg_j_per_k
+            + latest_window.c_s2_ss_nom_j_per_k
+        )
+        kappa_s2 = (
+            m_s2 * latest_window.c_s2_cu_per_kg_j_per_k
+            + s_cp * latest_window.c_s2_ss_nom_j_per_k
+        ) / max(c_s2_nom, 1e-6)
+
+        if latest_window.in_q2_domain:
+            g_net = np.zeros(prior.dim, dtype=np.float64)
+            g_net[:n] = phi
+            g_net[n + IDX_B0] = -1.0
+            g_net[n + IDX_LN_RAD] = -q_rad
+            net_mean = float(np.dot(phi, theta[:n]) - bg_mean - q_rad)
+            net_var = float(g_net @ (cov_eff @ g_net)) + discrepancy_sd_w**2
+            net_sd = math.sqrt(max(net_var, 1e-16))
+        else:
+            # Below Q2 spline domain (e.g. settled ~2.9 K): compute empirical window enthalpy
+            # balance directly instead of clamping onto Q2(4.5 K) - B0!
+            p_in_eff = (
+                float(latest_q01_bar_w)
+                if (latest_window.has_fixture_sensor and latest_q01_bar_w is not None)
+                else g_p * float(latest_window.power_avg_w)
+            )
+            net_mean = float(
+                p_in_eff
+                - s_cp * latest_window.dh_fixture_rate_w
+                - kappa_s2 * latest_window.dh_stage2_rate_w
+            )
+            g_net = np.zeros(prior.dim, dtype=np.float64)
+            g_net[n + IDX_LN_POWER_GAIN] = g_p * float(latest_window.power_avg_w)
+            g_net[n + IDX_CP_SCALE] = (
+                -latest_window.dh_fixture_rate_w
+                - latest_window.dh_stage2_rate_w
+                * latest_window.c_s2_ss_nom_j_per_k
+                / max(c_s2_nom, 1e-6)
+            )
+            g_net[n + IDX_STAGE2_MASS] = (
+                -latest_window.dh_stage2_rate_w
+                * latest_window.c_s2_cu_per_kg_j_per_k
+                / max(c_s2_nom, 1e-6)
+            )
+            net_var = (
+                float(g_net @ (cov_eff @ g_net))
+                + latest_window.var_tot_w2
+                + discrepancy_sd_w**2
+            )
+            net_sd = math.sqrt(max(net_var, 1e-16))
+
+        if latest_window.has_fixture_sensor:
+            ln_g20 = float(np.clip(theta[n + IDX_LN_G20], -4.0, 4.0))
+            c_exp = float(np.clip(theta[n + IDX_CONTACT_EXP], -0.5, 2.5))
+            t34_ratio = max(latest_window.t34_mid_k / 20.0, 0.05)
+            q_c_val = math.exp(ln_g20) * (t34_ratio**c_exp) * latest_window.dt_contact_k
+            g_qc = np.zeros(prior.dim, dtype=np.float64)
+            g_qc[n + IDX_LN_G20] = q_c_val
+            g_qc[n + IDX_CONTACT_EXP] = q_c_val * math.log(t34_ratio)
+            qc_mean = float(q_c_val)
+            qc_var = float(g_qc @ (cov_eff @ g_qc)) + discrepancy_sd_w**2
+            qc_sd = math.sqrt(max(qc_var, 1e-16))
+        else:
+            # Single-node: q_c = N + f_bg * B0 + Q_rad + C_s2 * dT2/dt
+            qc_mean = float(
+                net_mean + f_bg * bg_mean + q_rad + kappa_s2 * latest_window.dh_stage2_rate_w
+            )
+            g_qc = g_net.copy()
+            g_qc[n + IDX_B0] += f_bg
+            g_qc[n + IDX_BG_FIX_FRAC] += bg_mean * df_bg
+            g_qc[n + IDX_LN_RAD] += q_rad
+            g_qc[n + IDX_STAGE2_MASS] += (
+                latest_window.dh_stage2_rate_w
+                * latest_window.c_s2_cu_per_kg_j_per_k
+                / max(c_s2_nom, 1e-6)
+            )
+            g_qc[n + IDX_CP_SCALE] += (
+                latest_window.dh_stage2_rate_w
+                * latest_window.c_s2_ss_nom_j_per_k
+                / max(c_s2_nom, 1e-6)
+            )
+            qc_var = float(g_qc @ (cov_eff @ g_qc)) + discrepancy_sd_w**2
+            if not latest_window.in_q2_domain:
+                qc_var += latest_window.var_tot_w2
+            qc_sd = math.sqrt(max(qc_var, 1e-16))
+    else:
+        net_mean = float(theta[n - 1] - bg_mean)
+        net_sd = float(max(q2_sd[-1], bg_sd))
+        qc_mean = net_mean
+        qc_sd = net_sd
+
+    # Assembly prior-vs-posterior summary
+    prior_diag_sd = np.sqrt(np.maximum(np.diag(prior.cov), 1e-16))
+    post_diag_sd = np.sqrt(np.maximum(np.diag(cov_eff), 1e-16))
+
+    p_prior_mean = tuple(float(prior.mean[n + j]) for j in range(N_ASSEMBLY_PARAMS))
+    p_prior_sd = tuple(float(prior_diag_sd[n + j]) for j in range(N_ASSEMBLY_PARAMS))
+    p_post_mean = tuple(float(theta[n + j]) for j in range(N_ASSEMBLY_PARAMS))
+    p_post_sd = tuple(float(post_diag_sd[n + j]) for j in range(N_ASSEMBLY_PARAMS))
+    p_sd_ratio = tuple(
+        float(p_post_sd[j] / max(p_prior_sd[j], 1e-12)) for j in range(N_ASSEMBLY_PARAMS)
+    )
+
+    prior_dominated = tuple(
+        ASSEMBLY_PARAM_NAMES[j] for j in range(N_ASSEMBLY_PARAMS) if p_sd_ratio[j] >= 0.85
+    )
+
+    # Identifiability check: sd_ratio >= 0.85 OR normalized data Fisher diagonal < 1.0
+    unidentifiable: list[str] = []
+    for j, pname in enumerate(ASSEMBLY_PARAM_NAMES):
+        # Normalized precision gain: (prior_var / post_var) - 1; < 0.35 means prior-dominated
+        prec_ratio = (p_prior_sd[j] / max(p_post_sd[j], 1e-12)) ** 2 - 1.0
+        if p_sd_ratio[j] >= 0.85 or prec_ratio < 0.35:
+            unidentifiable.append(pname)
+
+    # Exact Schur conditional SD gain [mW] per single parameter and per physical group
+    q2_sens_by_param = {
+        pname: _schur_conditional_sd_gain_mw(cov_eff, n, (j,), visited_mask)
+        for j, pname in enumerate(ASSEMBLY_PARAM_NAMES)
+    }
+    q2_gain_by_group_mw = {
+        gname: _schur_conditional_sd_gain_mw(cov_eff, n, idxs, visited_mask)
+        for gname, idxs in ASSEMBLY_PARAM_GROUPS.items()
+    }
+    corr_top = _top_posterior_correlations(cov_eff, prior, max_pairs=8)
+
+    # Physical scalar posteriors (log-normal exact moments for G_c,20)
+    mu_lg20 = float(np.clip(theta[n + IDX_LN_G20], -4.0, 4.0))
+    var_lg20 = float(min(cov_eff[n + IDX_LN_G20, n + IDX_LN_G20], 4.0))
+    g20_mean = math.exp(mu_lg20 + 0.5 * var_lg20)
+    g20_sd = g20_mean * math.sqrt(max(math.expm1(var_lg20), 0.0))
+
+    rrr_mean = float(np.clip(theta[n + IDX_CU_RRR], 10.0, 500.0))
+    rrr_sd = float(post_diag_sd[n + IDX_CU_RRR])
+    s2_mass_mean = float(max(theta[n + IDX_STAGE2_MASS], 0.02))
+    s2_mass_sd = float(post_diag_sd[n + IDX_STAGE2_MASS])
+
+    return BeliefSnapshot(
+        now_s=float(now_s),
+        unique_conversions=int(unique_conversions),
+        t_grid_k=prior.t_grid_k,
+        q2_mean_w=q2_mean,
+        q2_sd_w=q2_sd,
+        qc_latest_mean_w=float(qc_mean),
+        qc_latest_sd_w=float(qc_sd),
+        net_latest_mean_w=float(net_mean),
+        net_latest_sd_w=float(net_sd),
+        background_mean_w=bg_mean,
+        background_sd_w=bg_sd,
+        visited_mask=visited_mask,
+        nis_chi2=float(nis_chi2),
+        miscalibration_flag=bool(miscalibration_flag),
+        covariance_inflated=bool(covariance_inflated),
+        relin_count=int(relin_count),
+        last_map_relin_s=float(last_map_relin_s),
+        prior_dominated_params=prior_dominated,
+        param_names=ASSEMBLY_PARAM_NAMES,
+        param_prior_mean=p_prior_mean,
+        param_prior_sd=p_prior_sd,
+        param_post_mean=p_post_mean,
+        param_post_sd=p_post_sd,
+        param_sd_ratio=p_sd_ratio,
+        param_corr_top=corr_top,
+        q2_sensitivity_by_param=q2_sens_by_param,
+        q2_conditional_sd_gain_by_group_mw=q2_gain_by_group_mw,
+        unidentifiable_params=tuple(unidentifiable),
+        contact_g20_post_mean_w_per_k=float(g20_mean),
+        contact_g20_post_sd_w_per_k=float(g20_sd),
+        cu_rrr_post_mean=rrr_mean,
+        cu_rrr_post_sd=rrr_sd,
+        stage2_mass_post_mean_kg=s2_mass_mean,
+        stage2_mass_post_sd_kg=s2_mass_sd,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Fast exact damped Gauss-Newton MAP + Laplace solver (adds prior ONCE)
+# ---------------------------------------------------------------------------
+
+
+def _clip_physical_theta(cand: np.ndarray, n_knots: int) -> None:
+    cand[n_knots + IDX_LN_RAD] = float(np.clip(cand[n_knots + IDX_LN_RAD], -14.0, 0.0))
+    cand[n_knots + IDX_CP_SCALE] = float(np.clip(cand[n_knots + IDX_CP_SCALE], 0.35, 2.0))
+    cand[n_knots + IDX_STAGE2_MASS] = float(np.clip(cand[n_knots + IDX_STAGE2_MASS], 0.05, 3.0))
+    cand[n_knots + IDX_LN_G20] = float(np.clip(cand[n_knots + IDX_LN_G20], -3.5, 3.5))
+    cand[n_knots + IDX_CONTACT_EXP] = float(np.clip(cand[n_knots + IDX_CONTACT_EXP], -0.4, 2.2))
+    cand[n_knots + IDX_LN_K_SCALE] = float(np.clip(cand[n_knots + IDX_LN_K_SCALE], -2.5, 2.5))
+    cand[n_knots + IDX_CU_RRR] = float(np.clip(cand[n_knots + IDX_CU_RRR], 10.0, 500.0))
+    cand[n_knots + IDX_LN_HEATER_G] = float(np.clip(cand[n_knots + IDX_LN_HEATER_G], -3.5, 3.5))
+    cand[n_knots + IDX_BG_FIX_FRAC] = float(np.clip(cand[n_knots + IDX_BG_FIX_FRAC], 0.05, 0.95))
+    cand[n_knots + IDX_LN_POWER_GAIN] = float(np.clip(cand[n_knots + IDX_LN_POWER_GAIN], -0.10, 0.10))
+
+
+def solve_map_laplace(
+    windows: Sequence[WindowSummary],
+    prior: PriorSpec,
+    noise: NoiseModelConfig,
+    *,
+    t2_samples_k: Sequence[float] = (),
+    target_resolution_k: float = 5.0,
+    now_s: float = 0.0,
+    unique_conversions: int = 0,
+    theta_init: np.ndarray | None = None,
+    max_iters: int = 14,
+    tol: float = 1e-7,
+    relin_count: int = 1,
+) -> MapLaplaceResult:
+    """Exact damped Gauss-Newton MAP + Laplace with square-root QR factor.
+
+    Adds `prior.R_prior` EXACTLY ONCE and every window observation EXACTLY ONCE.
+    """
+    n_knots = prior.n_knots
+    theta = (
+        prior.mean.copy()
+        if theta_init is None
+        else np.asarray(theta_init, dtype=np.float64).copy()
+    )
+    _clip_physical_theta(theta, n_knots)
+    visited = _compute_visited_mask(prior.t_grid_k, windows, t2_samples_k, target_resolution_k)
+
+    if not windows:
+        cov = _cov_from_r(prior.R_prior)
+        snap = _make_belief_snapshot(
+            now_s=now_s,
+            unique_conversions=unique_conversions,
+            prior=prior,
+            theta=theta,
+            raw_cov=cov,
+            visited_mask=visited,
+            nis_chi2=0.0,
+            miscalibration_flag=False,
+            covariance_inflated=False,
+            inflation_factor=1.0,
+            discrepancy_sd_w=0.0,
+            relin_count=0,
+            last_map_relin_s=now_s,
+            latest_window=None,
+        )
+        return MapLaplaceResult(
+            theta_map=theta,
+            cov=cov,
+            R_factor=prior.R_prior.copy(),
+            nis_chi2=0.0,
+            miscalibration_flag=False,
+            covariance_inflated=False,
+            inflation_factor=1.0,
+            discrepancy_sd_w=0.0,
+            relin_iters=0,
+            n_windows=0,
+            visited_mask=visited,
+            snapshot=snap,
+        )
+
+    # Pre-stack window arrays ONCE before Gauss-Newton iterations for fast vectorized eval
+    m_win = len(windows)
+    dim = prior.dim
+    t_mid_arr = np.array([w.t_mid_s for w in windows], dtype=np.float64)
+    p_avg_arr = np.array([w.power_avg_w for w in windows], dtype=np.float64)
+    phi_mat = np.vstack([w.phi_bar for w in windows])
+    rad_arr = np.array([w.rad_drive_w_per_m2 for w in windows], dtype=np.float64)
+    rad_ft_arr = np.array([w.rad_frac_top for w in windows], dtype=np.float64)
+    rad_fb_arr = np.array([w.rad_frac_bot for w in windows], dtype=np.float64)
+    dt_c_arr = np.array([w.dt_contact_k for w in windows], dtype=np.float64)
+    t34_ratio_arr = np.maximum(np.array([w.t34_mid_k for w in windows], dtype=np.float64) / 20.0, 0.05)
+    ln_t34_arr = np.log(t34_ratio_arr)
+    t12_arr = np.clip(np.array([w.t12_mid_k for w in windows], dtype=np.float64), 2.0, 320.0)
+    t23_arr = np.clip(np.array([w.t23_mid_k for w in windows], dtype=np.float64), 2.0, 320.0)
+    c_fix_arr = np.array([w.c_fix_nom_j_per_k for w in windows], dtype=np.float64)
+    c_s2_cu_arr = np.array([w.c_s2_cu_per_kg_j_per_k for w in windows], dtype=np.float64)
+    c_s2_ss_arr = np.array([w.c_s2_ss_nom_j_per_k for w in windows], dtype=np.float64)
+    m_s2_nom_arr = np.array([w.nominal_stage2_mass_cu_kg for w in windows], dtype=np.float64)
+    c_s2_nom_arr = np.maximum(m_s2_nom_arr * c_s2_cu_arr + c_s2_ss_arr, 1e-6)
+    w_top_arr = np.array([w.w_top_cap for w in windows], dtype=np.float64)
+    w_bot_arr = np.array([w.w_bot_cap for w in windows], dtype=np.float64)
+    y_obs_arr = np.array([w.y_obs_w for w in windows], dtype=np.float64)
+    y_fix_arr = np.array([w.y_fix_w for w in windows], dtype=np.float64)
+    y_s2_arr = np.array([w.y_s2_w for w in windows], dtype=np.float64)
+    y_grad_arr = np.array([w.y_grad_k for w in windows], dtype=np.float64)
+    var_tot_arr = np.array([w.var_tot_w2 for w in windows], dtype=np.float64)
+    var_fix_arr = np.array([w.var_fix_w2 for w in windows], dtype=np.float64)
+    var_s2_arr = np.array([w.var_s2_w2 for w in windows], dtype=np.float64)
+    var_grad_arr = np.array([w.var_grad_k2 for w in windows], dtype=np.float64)
+    var_corr_arr = np.array([w.var_corr_w2 for w in windows], dtype=np.float64)
+    has_fix_arr = np.array([w.has_fixture_sensor for w in windows], dtype=bool)
+    has_grad_arr = np.array([w.has_internal_grad for w in windows], dtype=bool)
+    in_dom_arr = np.array([w.in_q2_domain for w in windows], dtype=bool)
+
+    idx_tot = np.flatnonzero((~has_fix_arr) & in_dom_arr)
+    idx_fix = np.flatnonzero(has_fix_arr)
+    idx_s2 = np.flatnonzero(has_fix_arr & in_dom_arr)
+    idx_grad = np.flatnonzero(has_fix_arr & has_grad_arr)
+
+    fix_scale = max(float(prior.assembly_prior.fixture_mass_cu_kg_mean), 1e-6) / 0.972
+    node0_table = _get_node0_table(_HEATER_CU_KG * fix_scale, noise.ss304_fixture_kg)
+    sigma_th0_k = max(float(prior.assembly_prior.initial_heater_temp_sd_k), 0.0)
+    cart_inputs = [
+        CartridgeWindowInput(
+            t_start_s=w.t_start_s,
+            t_end_s=w.t_end_s,
+            tf_top_start_k=w.tf_top_start_k,
+            tf_top_end_k=w.tf_top_end_k,
+            power_avg_w=w.power_avg_w,
+            gap_power_w=w.gap_power_w,
+            power_first_half_w=w.power_first_half_w,
+            power_second_half_w=w.power_second_half_w,
+        )
+        for w in windows
+    ]
+    last_q01_box: list[float | None] = [None]
+
+    def _whiten_channel(
+        idxs: np.ndarray,
+        raw_r: np.ndarray,
+        jac_m: np.ndarray,
+        v_ind_a: np.ndarray,
+        v_corr_a: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        k_n = idxs.size
+        tau_c = noise.corr_residual_tau_s
+        if k_n == 0:
+            return (
+                np.zeros(0, dtype=np.float64),
+                np.zeros((0, dim), dtype=np.float64),
+                np.zeros(0, dtype=np.float64),
+            )
+        if tau_c <= 0.0 or float(np.max(v_corr_a)) <= 1e-16:
+            s_a = np.maximum(v_ind_a, 1e-10)
+            inv_s = 1.0 / np.sqrt(s_a)
+            return raw_r * inv_s, jac_m * inv_s[:, None], s_a
+
+        z_out = np.empty(k_n, dtype=np.float64)
+        g_out = np.empty((k_n, dim), dtype=np.float64)
+        s_out = np.empty(k_n, dtype=np.float64)
+        filt_var = 0.0
+        filt_r = 0.0
+        filt_j = np.zeros(dim, dtype=np.float64)
+        prev_vc = 0.0
+        last_t = 0.0
+        t_ch = t_mid_arr[idxs]
+        for i in range(k_n):
+            vi = max(float(v_ind_a[i]), 1e-10)
+            vc = max(float(v_corr_a[i]), 0.0)
+            if i == 0:
+                p_var = vc
+                p_r = 0.0
+                p_j = np.zeros(dim, dtype=np.float64)
+            else:
+                dt = max(float(t_ch[i] - last_t), 1e-6)
+                rho = math.exp(-dt / tau_c)
+                a = rho * math.sqrt(vc / max(prev_vc, 1e-18))
+                p_var = (a * a) * filt_var + vc * (1.0 - rho * rho)
+                p_r = a * filt_r
+                p_j = a * filt_j
+            sv = p_var + vi
+            inv_s = 1.0 / math.sqrt(sv)
+            z_out[i] = (raw_r[i] - p_r) * inv_s
+            g_out[i] = (jac_m[i] - p_j) * inv_s
+            s_out[i] = sv
+            gain = p_var / sv
+            wf = vi / sv
+            filt_var = p_var * wf
+            filt_r = wf * p_r + gain * raw_r[i]
+            filt_j = wf * p_j + gain * jac_m[i]
+            prev_vc = vc
+            last_t = float(t_ch[i])
+        return z_out, g_out, s_out
+
+    def _eval_whitened(
+        theta_cur: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        q2 = theta_cur[:n_knots]
+        b0 = float(theta_cur[n_knots + IDX_B0])
+        eps_a = math.exp(float(np.clip(theta_cur[n_knots + IDX_LN_RAD], -14.0, 0.0)))
+        s_cp = max(float(theta_cur[n_knots + IDX_CP_SCALE]), 0.25)
+        m_s2 = max(float(theta_cur[n_knots + IDX_STAGE2_MASS]), 0.02)
+        g20 = math.exp(float(np.clip(theta_cur[n_knots + IDX_LN_G20], -4.0, 4.0)))
+        c_exp = float(np.clip(theta_cur[n_knots + IDX_CONTACT_EXP], -0.5, 2.5))
+        k_scale = math.exp(float(np.clip(theta_cur[n_knots + IDX_LN_K_SCALE], -3.0, 3.0)))
+        cu_rrr = float(np.clip(theta_cur[n_knots + IDX_CU_RRR], 10.0, 500.0))
+        ln_gh = float(np.clip(theta_cur[n_knots + IDX_LN_HEATER_G], -4.0, 4.0))
+        raw_fbg = float(theta_cur[n_knots + IDX_BG_FIX_FRAC])
+        f_bg = float(np.clip(raw_fbg, 0.05, 0.95))
+        df_bg = 1.0 if 0.05 < raw_fbg < 0.95 else 0.0
+        ln_pg = float(np.clip(theta_cur[n_knots + IDX_LN_POWER_GAIN], -0.10, 0.10))
+        g_p = math.exp(ln_pg)
+
+        q2_vals = phi_mat @ q2
+        q_rad_arr = eps_a * rad_arr
+        c_s2_true = m_s2 * c_s2_cu_arr + s_cp * c_s2_ss_arr
+        kappa_s2 = np.maximum(c_s2_true / c_s2_nom_arr, 0.1)
+        dk_s2_dms2 = c_s2_cu_arr / c_s2_nom_arr
+        dk_s2_dcp = c_s2_ss_arr / c_s2_nom_arr
+
+        g_blocks: list[np.ndarray] = []
+        z_blocks: list[np.ndarray] = []
+        nis_z_blocks: list[np.ndarray] = []
+        nis_r_blocks: list[np.ndarray] = []
+        nis_s_blocks: list[np.ndarray] = []
+
+        if idx_tot.size > 0:
+            i = idx_tot
+            p_in_i = g_p * p_avg_arr[i]
+            c_tot_nom = c_fix_arr[i] + c_s2_nom_arr[i]
+            c_tot_true = s_cp * c_fix_arr[i] + c_s2_true[i]
+            kappa_tot = np.maximum(c_tot_true / np.maximum(c_tot_nom, 1e-6), 0.1)
+            inv_k = 1.0 / kappa_tot
+            pred_tot = (q2_vals[i] - b0 - q_rad_arr[i] - p_in_i) * inv_k
+            jac_tot = np.zeros((i.size, dim), dtype=np.float64)
+            jac_tot[:, :n_knots] = phi_mat[i] * inv_k[:, None]
+            jac_tot[:, n_knots + IDX_B0] = -inv_k
+            jac_tot[:, n_knots + IDX_LN_RAD] = -q_rad_arr[i] * inv_k
+            jac_tot[:, n_knots + IDX_LN_POWER_GAIN] = -p_in_i * inv_k
+            jac_tot[:, n_knots + IDX_CP_SCALE] = (
+                -pred_tot * ((c_fix_arr[i] + c_s2_ss_arr[i]) / np.maximum(c_tot_nom, 1e-6)) * inv_k
+            )
+            jac_tot[:, n_knots + IDX_STAGE2_MASS] = (
+                -pred_tot * (c_s2_cu_arr[i] / np.maximum(c_tot_nom, 1e-6)) * inv_k
+            )
+            r_tot = y_obs_arr[i] - pred_tot
+            zt, gt, st = _whiten_channel(i, r_tot, jac_tot, var_tot_arr[i], var_corr_arr[i])
+            g_blocks.append(gt)
+            z_blocks.append(zt)
+            nis_z_blocks.append(zt)
+            nis_r_blocks.append(r_tot)
+            nis_s_blocks.append(st)
+
+        if idx_fix.size > 0:
+            # Propagate Unified L-stable Backward-Euler Node-0 cartridge from scratch over all fix windows
+            cart_st = UnifiedCartridgeState()
+            q01_all = np.zeros(m_win, dtype=np.float64)
+            dq01_dcp_all = np.zeros(m_win, dtype=np.float64)
+            dq01_dgh_all = np.zeros(m_win, dtype=np.float64)
+            dq01_dpg_all = np.zeros(m_win, dtype=np.float64)
+            dq01_dth0_all = np.zeros(m_win, dtype=np.float64)
+            for k in idx_fix:
+                co = propagate_cartridge_window(
+                    cart_st, cart_inputs[int(k)], s_cp, ln_gh, ln_pg, table=node0_table
+                )
+                q01_all[k] = co.q01_bar_w
+                dq01_dcp_all[k] = co.dq01_ds_cp
+                dq01_dgh_all[k] = co.dq01_dln_gh
+                dq01_dpg_all[k] = co.dq01_dln_pg
+                dq01_dth0_all[k] = co.dq01_dth0
+            last_q01_box[0] = float(q01_all[idx_fix[-1]])
+
+            q_c_all = g20 * (t34_ratio_arr**c_exp) * dt_c_arr
+            dqc_dexp_all = q_c_all * ln_t34_arr
+
+            i = idx_fix
+            inv_scp = 1.0 / s_cp
+            pred_fix = (q_c_all[i] - f_bg * b0 - q_rad_arr[i] - q01_all[i]) * inv_scp
+            jac_fix = np.zeros((i.size, dim), dtype=np.float64)
+            jac_fix[:, n_knots + IDX_B0] = -f_bg * inv_scp
+            jac_fix[:, n_knots + IDX_BG_FIX_FRAC] = -b0 * df_bg * inv_scp
+            jac_fix[:, n_knots + IDX_LN_RAD] = -q_rad_arr[i] * inv_scp
+            jac_fix[:, n_knots + IDX_LN_G20] = q_c_all[i] * inv_scp
+            jac_fix[:, n_knots + IDX_CONTACT_EXP] = dqc_dexp_all[i] * inv_scp
+            jac_fix[:, n_knots + IDX_LN_HEATER_G] = -dq01_dgh_all[i] * inv_scp
+            jac_fix[:, n_knots + IDX_LN_POWER_GAIN] = -dq01_dpg_all[i] * inv_scp
+            jac_fix[:, n_knots + IDX_CP_SCALE] = (-dq01_dcp_all[i] - pred_fix) * inv_scp
+            r_fix = y_fix_arr[i] - pred_fix
+            var_fix_eff = var_fix_arr[i] + ((dq01_dth0_all[i] * inv_scp) * sigma_th0_k) ** 2
+            zf, gf, _ = _whiten_channel(i, r_fix, jac_fix, var_fix_eff, 0.25 * var_corr_arr[i])
+            g_blocks.append(gf)
+            z_blocks.append(zf)
+
+            if idx_s2.size > 0:
+                j = idx_s2
+                f_s2 = 1.0 - f_bg
+                inv_ks2 = 1.0 / kappa_s2[j]
+                pred_s2 = (q2_vals[j] - f_s2 * b0 - q_c_all[j]) * inv_ks2
+                jac_s2 = np.zeros((j.size, dim), dtype=np.float64)
+                jac_s2[:, :n_knots] = phi_mat[j] * inv_ks2[:, None]
+                jac_s2[:, n_knots + IDX_B0] = -f_s2 * inv_ks2
+                jac_s2[:, n_knots + IDX_BG_FIX_FRAC] = b0 * df_bg * inv_ks2
+                jac_s2[:, n_knots + IDX_LN_G20] = -q_c_all[j] * inv_ks2
+                jac_s2[:, n_knots + IDX_CONTACT_EXP] = -dqc_dexp_all[j] * inv_ks2
+                jac_s2[:, n_knots + IDX_STAGE2_MASS] = -pred_s2 * dk_s2_dms2[j] * inv_ks2
+                jac_s2[:, n_knots + IDX_CP_SCALE] = -pred_s2 * dk_s2_dcp[j] * inv_ks2
+                r_s2 = y_s2_arr[j] - pred_s2
+                zs, gs, ss = _whiten_channel(j, r_s2, jac_s2, var_s2_arr[j], var_corr_arr[j])
+                g_blocks.append(gs)
+                z_blocks.append(zs)
+                nis_z_blocks.append(zs)
+                nis_r_blocks.append(r_s2)
+                nis_s_blocks.append(ss)
+
+            if idx_grad.size > 0:
+                g = idx_grad
+                q01_g = q01_all[g]
+                q_net = q_c_all[g] - f_bg * b0 - q_rad_arr[g] - q01_g
+                q12 = q01_g + (_BG1_REL * f_bg) * b0 + rad_ft_arr[g] * q_rad_arr[g] + w_top_arr[g] * q_net
+                q23 = q_c_all[g] - (_BG3_REL * f_bg) * b0 - rad_fb_arr[g] * q_rad_arr[g] - w_bot_arr[g] * q_net
+
+                # Single source of truth: vectorized Monograph-177 conductivity from .physics
+                k12_b, dk12 = copper_conductivity_and_drrr(t12_arr[g], cu_rrr)
+                k23_b, dk23 = copper_conductivity_and_drrr(t23_arr[g], cu_rrr)
+
+                inv_g12 = 1.0 / np.maximum(_G12_GEOM_M * k_scale * k12_b, 1e-6)
+                inv_g23 = 1.0 / np.maximum(_G23_GEOM_M * k_scale * k23_b, 1e-6)
+                dt12 = q12 * inv_g12
+                dt23 = q23 * inv_g23
+                pred_g = dt12 + dt23
+
+                c_net = w_top_arr[g] * inv_g12 - w_bot_arr[g] * inv_g23
+                c_q01 = inv_g12 - c_net
+                c_bg = _BG1_REL * inv_g12 - _BG3_REL * inv_g23 - c_net
+
+                jac_g = np.zeros((g.size, dim), dtype=np.float64)
+                jac_g[:, n_knots + IDX_B0] = c_bg * f_bg
+                jac_g[:, n_knots + IDX_BG_FIX_FRAC] = c_bg * b0 * df_bg
+                jac_g[:, n_knots + IDX_LN_RAD] = (
+                    rad_ft_arr[g] * inv_g12 - rad_fb_arr[g] * inv_g23 - c_net
+                ) * q_rad_arr[g]
+                jac_g[:, n_knots + IDX_LN_G20] = (inv_g23 + c_net) * q_c_all[g]
+                jac_g[:, n_knots + IDX_CONTACT_EXP] = (inv_g23 + c_net) * dqc_dexp_all[g]
+                jac_g[:, n_knots + IDX_CP_SCALE] = c_q01 * dq01_dcp_all[g]
+                jac_g[:, n_knots + IDX_LN_HEATER_G] = c_q01 * dq01_dgh_all[g]
+                jac_g[:, n_knots + IDX_LN_POWER_GAIN] = c_q01 * dq01_dpg_all[g]
+                jac_g[:, n_knots + IDX_LN_K_SCALE] = -pred_g
+                jac_g[:, n_knots + IDX_CU_RRR] = -(
+                    dt12 * (dk12 / np.maximum(k12_b, 1e-9))
+                    + dt23 * (dk23 / np.maximum(k23_b, 1e-9))
+                )
+                inv_sg = 1.0 / np.sqrt(np.maximum(var_grad_arr[g], 1e-10))
+                z_blocks.append((y_grad_arr[g] - pred_g) * inv_sg)
+                g_blocks.append(jac_g * inv_sg[:, None])
+
+        if not g_blocks:
+            return (
+                np.zeros((0, dim), dtype=np.float64),
+                np.zeros(0, dtype=np.float64),
+                np.zeros(0, dtype=np.float64),
+                np.zeros(0, dtype=np.float64),
+                np.zeros(0, dtype=np.float64),
+            )
+        return (
+            np.vstack(g_blocks),
+            np.concatenate(z_blocks),
+            np.concatenate(nis_z_blocks) if nis_z_blocks else np.zeros(0, dtype=np.float64),
+            np.concatenate(nis_r_blocks) if nis_r_blocks else np.zeros(0, dtype=np.float64),
+            np.concatenate(nis_s_blocks) if nis_s_blocks else np.zeros(0, dtype=np.float64),
+        )
+
+    def _objective(theta_cur: np.ndarray, z_vec: np.ndarray) -> float:
+        p_diff = prior.R_prior @ (theta_cur - prior.mean)
+        return 0.5 * (float(np.dot(p_diff, p_diff)) + float(np.dot(z_vec, z_vec)))
+
+    G_mat, z_vec, nis_z, nis_raw, nis_vars = _eval_whitened(theta)
+    obj_cur = _objective(theta, z_vec)
+    iters = 0
+
+    for it in range(1, max_iters + 1):
+        iters = it
+        A_stack = np.vstack([prior.R_prior, G_mat])
+        rhs_stack = np.concatenate([-prior.R_prior @ (theta - prior.mean), z_vec])
+        q_mat, r_mat = np.linalg.qr(A_stack, mode="reduced")
+        step = solve_triangular(r_mat, q_mat.T @ rhs_stack, lower=False)
+
+        alpha = 1.0
+        accepted = False
+        for _ in range(8):
+            cand = theta + alpha * step
+            _clip_physical_theta(cand, n_knots)
+            G_new, z_new, nz_new, nr_new, nv_new = _eval_whitened(cand)
+            obj_new = _objective(cand, z_new)
+            if obj_new <= obj_cur + 1e-12:
+                theta = cand
+                G_mat, z_vec, nis_z, nis_raw, nis_vars = G_new, z_new, nz_new, nr_new, nv_new
+                obj_cur = obj_new
+                accepted = True
+                break
+            alpha *= 0.5
+
+        step_norm = float(np.linalg.norm(prior.R_prior @ (alpha * step)))
+        if not accepted or step_norm < tol:
+            break
+
+    A_final = np.vstack([prior.R_prior, G_mat])
+    _, R_final = np.linalg.qr(A_final, mode="reduced")
+    signs = np.where(np.diag(R_final) >= 0.0, 1.0, -1.0)
+    R_final = signs[:, None] * R_final
+    cov_raw = _cov_from_r(R_final)
+
+    nis_chi2, miscal, inflated, infl_factor, disc_sd = _evaluate_miscalibration(
+        nis_z,
+        nis_raw,
+        nis_vars,
+        int(nis_z.size),
+        float(np.mean(nis_z**2)) if nis_z.size > 0 else 0.0,
+    )
+
+    snap = _make_belief_snapshot(
+        now_s=now_s,
+        unique_conversions=unique_conversions,
+        prior=prior,
+        theta=theta,
+        raw_cov=cov_raw,
+        visited_mask=visited,
+        nis_chi2=nis_chi2,
+        miscalibration_flag=miscal,
+        covariance_inflated=inflated,
+        inflation_factor=infl_factor,
+        discrepancy_sd_w=disc_sd,
+        relin_count=relin_count,
+        last_map_relin_s=now_s,
+        latest_window=windows[-1],
+        latest_q01_bar_w=last_q01_box[0],
+    )
+    return MapLaplaceResult(
+        theta_map=theta,
+        cov=cov_raw,
+        R_factor=R_final,
+        nis_chi2=nis_chi2,
+        miscalibration_flag=miscal,
+        covariance_inflated=inflated,
+        inflation_factor=infl_factor,
+        discrepancy_sd_w=disc_sd,
+        relin_iters=iters,
+        n_windows=len(windows),
+        visited_mask=visited,
+        snapshot=snap,
+    )
+
+
+def batch_map_laplace(
+    ledger: ObservationLedger,
+    config: PlantConfig,
+    *,
+    prior: PriorSpec | None = None,
+    noise: NoiseModelConfig | None = None,
+    target_window_s: float | None = None,
+    now_s: float | None = None,
+) -> MapLaplaceResult:
+    """Offline retrospective exact batch MAP + Laplace on a recorded ObservationLedger.
+
+    Uses `prior` ONCE and every causal observation ONCE (never double-counts prior).
+    When `now_s` is provided, strictly filters `ledger.events` and `ledger.bad_events`
+    to `available_time_s <= now_s` (causality prefix).
+    """
+    pr = prior if prior is not None else build_prior_from_assembly(config.assembly_prior)
+    nm = noise if noise is not None else NoiseModelConfig(
+        target_window_span_k=config.target_resolution_k
+    )
+    builder = _CausalWindowBuilder(config, nm, t_grid_k=pr.t_grid_k)
+    if now_s is not None:
+        if not math.isfinite(now_s):
+            raise ValueError(f"now_s must be finite, got {now_s}")
+        cutoff = float(now_s)
+        events = tuple(ev for ev in ledger.events if ev.available_time_s <= cutoff + 1e-12)
+        bad_ev = tuple((ch, t_b) for ch, t_b in ledger.bad_events if t_b <= cutoff + 1e-12)
+        t_now = cutoff
+        n_unique = len(events)
+    else:
+        events = ledger.events
+        bad_ev = ledger.bad_events
+        t_now = float(events[-1].available_time_s) if events else 0.0
+        n_unique = ledger.unique_count
+
+    if bad_ev:
+        builder.record_bad_events(bad_ev)
+
+    windows: list[WindowSummary] = []
+    idx = 0
+    n_ev = len(events)
+    while idx < n_ev:
+        t_avail = events[idx].available_time_s
+        while idx < n_ev and abs(events[idx].available_time_s - t_avail) <= 1e-12:
+            builder.ingest_event(events[idx])
+            idx += 1
+        windows.extend(builder.try_seal_windows(target_duration_s=target_window_s))
+    # Flush any final bracket-waiting window at ledger end
+    windows.extend(builder.try_seal_windows(target_duration_s=target_window_s, flush_final=True))
+
+    return solve_map_laplace(
+        windows=windows,
+        prior=pr,
+        noise=nm,
+        t2_samples_k=builder.all_t2_values,
+        target_resolution_k=config.target_resolution_k,
+        now_s=t_now,
+        unique_conversions=n_unique,
+        relin_count=1 if windows else 0,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Online Sequential Bayesian Estimator (implements BeliefEstimatorProtocol)
+# ---------------------------------------------------------------------------
+
+
+class SequentialBayesianEstimator:
+    """Fast online joint sequential Bayesian estimator (SRIF + periodic MAP relin).
+
+    Implements `BeliefEstimatorProtocol`:
+    - `reset(config: PlantConfig | None = None) -> None`
+    - `update(state, new_events, ledger=None, *, target_window_s=None) -> BeliefSnapshot`
+    - `snapshot() -> BeliefSnapshot`
+    - `retrospective_map(now_s=None) -> MapLaplaceResult`
+
+    Guarantees:
+    - Reads `config.assembly_prior` on `reset(config)` unless an explicit `prior` was injected.
+    - Fixed joint dimension `len(t_grid_k) + 9 = 22` with full cross-covariance.
+    - Strict causality check (`ev.available_time_s <= state.now_s`) & exact deduplication.
+    - Symmetric strictly positive-definite covariance via square-root QR updates.
+    - Honest NIS miscalibration detection with SPD covariance inflation & discrepancy floor.
+    """
+
+    def __init__(
+        self,
+        config: PlantConfig | None = None,
+        *,
+        prior: PriorSpec | None = None,
+        noise: NoiseModelConfig | None = None,
+        relin_every_windows: int = 24,
+        relin_step_tol: float = 0.85,
+        target_window_s: float | None = None,
+    ) -> None:
+        self._explicit_prior = prior
+        self._explicit_noise = noise
+        self._config = config if config is not None else PlantConfig()
+        self._relin_every = max(int(relin_every_windows), 1)
+        self._relin_step_tol = float(relin_step_tol)
+        self._target_window_s = target_window_s
+        self.reset(self._config)
+
+    def reset(self, config: PlantConfig | None = None) -> None:
+        if config is not None:
+            self._config = config
+        self._prior = (
+            self._explicit_prior
+            if self._explicit_prior is not None
+            else build_prior_from_assembly(self._config.assembly_prior)
+        )
+        self._noise = (
+            self._explicit_noise
+            if self._explicit_noise is not None
+            else NoiseModelConfig(target_window_span_k=self._config.target_resolution_k)
+        )
+        dim = self._prior.dim
+        self._seen_keys: set[tuple[str, int]] = set()
+        self._unique_count: int = 0
+        self._builder = _CausalWindowBuilder(
+            self._config, self._noise, t_grid_k=self._prior.t_grid_k
+        )
+        self._windows: list[WindowSummary] = []
+        self._whiteners: dict[str, _OuWhitenerState] = {
+            "tot": _OuWhitenerState(),
+            "fix": _OuWhitenerState(),
+            "s2": _OuWhitenerState(),
+            "grad": _OuWhitenerState(),
+        }
+        fix_scale = max(float(self._prior.assembly_prior.fixture_mass_cu_kg_mean), 1e-6) / 0.972
+        self._node0_table: FastNode0EnthalpyTable = _get_node0_table(
+            _HEATER_CU_KG * fix_scale, self._noise.ss304_fixture_kg
+        )
+        self._sigma_th0_k: float = max(float(self._prior.assembly_prior.initial_heater_temp_sd_k), 0.0)
+        self._cart_state: UnifiedCartridgeState = UnifiedCartridgeState()
+        self._latest_q01_bar_w: float | None = None
+
+        # Square-root information state for delta = theta - prior.mean
+        self._R: np.ndarray = self._prior.R_prior.copy()
+        self._rhs: np.ndarray = np.zeros(dim, dtype=np.float64)
+        self._theta_lin: np.ndarray = self._prior.mean.copy()
+        self._theta_mean: np.ndarray = self._prior.mean.copy()
+        self._cov_raw: np.ndarray = _cov_from_r(self._R)
+
+        self._nis_history: list[float] = []
+        self._raw_resids: list[float] = []
+        self._var_totals: list[float] = []
+        self._nis_chi2: float = 0.0
+        self._miscalibration_flag: bool = False
+        self._covariance_inflated: bool = False
+        self._inflation_factor: float = 1.0
+        self._discrepancy_sd_w: float = 0.0
+        self._relin_count: int = 0
+        self._last_relin_s: float = 0.0
+        self._windows_since_relin: int = 0
+        self._now_s: float = 0.0
+        self._visited_mask: tuple[bool, ...] = tuple(False for _ in self._prior.t_grid_k)
+        self._cached_snapshot: BeliefSnapshot = self._build_snapshot()
+
+    @property
+    def prior(self) -> PriorSpec:
+        return self._prior
+
+    @property
+    def noise(self) -> NoiseModelConfig:
+        return self._noise
+
+    @property
+    def posterior_mean(self) -> np.ndarray:
+        return self._theta_mean.copy()
+
+    @property
+    def posterior_cov(self) -> np.ndarray:
+        return _inflated_spd_cov(
+            raw_cov=self._cov_raw,
+            prior=self._prior,
+            visited_mask=self._visited_mask,
+            inflation_factor=self._inflation_factor,
+            discrepancy_sd_w=self._discrepancy_sd_w,
+        )
+
+    @property
+    def raw_posterior_cov(self) -> np.ndarray:
+        return self._cov_raw.copy()
+
+    @property
+    def windows(self) -> tuple[WindowSummary, ...]:
+        return tuple(self._windows)
+
+    @property
+    def latest_cooling_rate_k_per_s(self) -> float:
+        return self._builder.latest_cooling_rate_k_per_s()
+
+    def _build_snapshot(self) -> BeliefSnapshot:
+        return _make_belief_snapshot(
+            now_s=self._now_s,
+            unique_conversions=self._unique_count,
+            prior=self._prior,
+            theta=self._theta_mean,
+            raw_cov=self._cov_raw,
+            visited_mask=self._visited_mask,
+            nis_chi2=self._nis_chi2,
+            miscalibration_flag=self._miscalibration_flag,
+            covariance_inflated=self._covariance_inflated,
+            inflation_factor=self._inflation_factor,
+            discrepancy_sd_w=self._discrepancy_sd_w,
+            relin_count=self._relin_count,
+            last_map_relin_s=self._last_relin_s,
+            latest_window=self._windows[-1] if self._windows else None,
+            latest_q01_bar_w=self._latest_q01_bar_w,
+        )
+
+    def snapshot(self) -> BeliefSnapshot:
+        return self._cached_snapshot
+
+    def retrospective_map(self, now_s: float | None = None) -> MapLaplaceResult:
+        """Compute exact retrospective full-record MAP + Laplace (uses prior ONCE)."""
+        t_now = float(now_s) if now_s is not None else self._now_s
+        extra = self._builder.try_seal_windows(
+            target_duration_s=self._target_window_s, flush_final=True
+        )
+        all_windows = list(self._windows) + extra
+        return solve_map_laplace(
+            windows=all_windows,
+            prior=self._prior,
+            noise=self._noise,
+            t2_samples_k=self._builder.all_t2_values,
+            target_resolution_k=self._config.target_resolution_k,
+            now_s=t_now,
+            unique_conversions=self._unique_count,
+            theta_init=self._theta_mean,
+            relin_count=max(self._relin_count, 1) if all_windows else 0,
+        )
+
+    def relinearize(
+        self,
+        now_s: float | None = None,
+        *,
+        max_iters: int = 6,
+        tol: float = 1e-6,
+    ) -> BeliefSnapshot:
+        """Run exact damped Gauss-Newton MAP re-linearization without double-counting prior."""
+        if not self._windows:
+            return self._cached_snapshot
+        t_now = float(now_s) if now_s is not None else self._now_s
+        res = solve_map_laplace(
+            windows=self._windows,
+            prior=self._prior,
+            noise=self._noise,
+            t2_samples_k=self._builder.all_t2_values,
+            target_resolution_k=self._config.target_resolution_k,
+            now_s=t_now,
+            unique_conversions=self._unique_count,
+            theta_init=self._theta_mean,
+            max_iters=max_iters,
+            tol=tol,
+            relin_count=self._relin_count + 1,
+        )
+        self._theta_mean = res.theta_map.copy()
+        self._theta_lin = res.theta_map.copy()
+        self._R = res.R_factor.copy()
+        self._rhs = self._R @ (self._theta_mean - self._prior.mean)
+        self._cov_raw = res.cov.copy()
+        self._visited_mask = res.visited_mask
+        self._nis_chi2 = res.nis_chi2
+        self._miscalibration_flag = res.miscalibration_flag
+        self._covariance_inflated = res.covariance_inflated
+        self._inflation_factor = res.inflation_factor
+        self._discrepancy_sd_w = res.discrepancy_sd_w
+        self._relin_count += 1
+        self._last_relin_s = t_now
+        self._windows_since_relin = 0
+
+        # Synchronize online whiteners & unified cartridge state to the relinearized trajectory
+        whiteners: dict[str, _OuWhitenerState] = {
+            "tot": _OuWhitenerState(),
+            "fix": _OuWhitenerState(),
+            "s2": _OuWhitenerState(),
+            "grad": _OuWhitenerState(),
+        }
+        cart_state = UnifiedCartridgeState()
+        self._nis_history.clear()
+        self._raw_resids.clear()
+        self._var_totals.clear()
+        n_knots = self._prior.n_knots
+        for w in self._windows:
+            chans = _forward_window_channels(
+                self._theta_lin,
+                w,
+                n_knots,
+                cart_state,
+                sigma_th0_k=self._sigma_th0_k,
+                table=self._node0_table,
+            )
+            for tag, y_obs, y_pred, jac, v_ind, v_corr in chans:
+                r_raw = y_obs - y_pred
+                z_k, _, s_k = whiteners[tag].step(
+                    w.t_mid_s,
+                    r_raw,
+                    jac,
+                    v_ind,
+                    v_corr,
+                    self._noise.corr_residual_tau_s,
+                )
+                if tag in ("tot", "s2"):
+                    self._nis_history.append(z_k * z_k)
+                    self._raw_resids.append(r_raw)
+                    self._var_totals.append(s_k)
+        self._whiteners = whiteners
+        self._cart_state = cart_state
+        self._cached_snapshot = res.snapshot
+        return self._cached_snapshot
+
+    def update(
+        self,
+        state: PlantState,
+        new_events: Sequence[InputEvent],
+        ledger: ObservationLedger | None = None,
+        *,
+        target_window_s: float | None = None,
+    ) -> BeliefSnapshot:
+        """Process strictly causal, unseen good InputEvents; duplicates leave posterior unchanged."""
+        if not math.isfinite(state.now_s):
+            raise ValueError(f"state.now_s must be finite, got {state.now_s}")
+
+        # Phase 1: atomic causality validation BEFORE any state mutation
+        for ev in new_events:
+            if not (math.isfinite(ev.available_time_s) and math.isfinite(ev.sample_time_s)):
+                raise ValueError(f"non-finite timestamp in event {ev.channel}#{ev.conversion_id}")
+            if ev.available_time_s > state.now_s + 1e-12:
+                raise ValueError(
+                    f"future leakage detected: event {ev.channel}#{ev.conversion_id} "
+                    f"available at {ev.available_time_s} > now {state.now_s}"
+                )
+
+        # Phase 2: strict deduplication & quality filtering (recording bad timestamps!)
+        fresh: list[InputEvent] = []
+        inline_bad: list[tuple[str, float]] = []
+        for ev in new_events:
+            key = (ev.channel, ev.conversion_id)
+            if key in self._seen_keys:
+                continue
+            if ev.quality != "good" or not math.isfinite(ev.value):
+                self._seen_keys.add(key)
+                inline_bad.append((ev.channel, float(ev.sample_time_s)))
+                continue
+            self._seen_keys.add(key)
+            fresh.append(ev)
+
+        if ledger is not None and ledger.bad_events:
+            self._builder.record_bad_events(ledger.bad_events)
+        if inline_bad:
+            self._builder.record_bad_events(inline_bad)
+
+        if not fresh:
+            return self._cached_snapshot
+
+        self._now_s = float(state.now_s)
+        self._builder.push_state_context(state)
+        fresh.sort(key=lambda e: (e.sample_time_s, e.available_time_s, e.channel, e.conversion_id))
+        for ev in fresh:
+            self._builder.ingest_event(ev)
+        self._unique_count += len(fresh)
+
+        w_dur = target_window_s if target_window_s is not None else self._target_window_s
+        new_windows = self._builder.try_seal_windows(target_duration_s=w_dur)
+        if not new_windows:
+            self._cached_snapshot = self._build_snapshot()
+            return self._cached_snapshot
+
+        prior_mu = self._prior.mean
+        n_knots = self._prior.n_knots
+        need_relin = False
+
+        for w in new_windows:
+            self._windows.append(w)
+            t_h_before = self._cart_state.t_h_k if self._cart_state.initialized else w.tf_top_start_k
+            chans = _forward_window_channels(
+                self._theta_lin,
+                w,
+                n_knots,
+                self._cart_state,
+                sigma_th0_k=self._sigma_th0_k,
+                table=self._node0_table,
+            )
+            if w.has_fixture_sensor and w.duration_s > 1e-12:
+                h_a, _ = self._node0_table.eval_h_and_c(t_h_before)
+                h_b, _ = self._node0_table.eval_h_and_c(self._cart_state.t_h_k)
+                s_cp_lin = max(float(self._theta_lin[n_knots + IDX_CP_SCALE]), 0.25)
+                gp_lin = math.exp(float(np.clip(self._theta_lin[n_knots + IDX_LN_POWER_GAIN], -0.10, 0.10)))
+                self._latest_q01_bar_w = gp_lin * w.power_avg_w - s_cp_lin * (h_b - h_a) / w.duration_s
+            for tag, y_obs, pred_lin, jac, v_ind, v_corr in chans:
+                r_lin = y_obs - pred_lin
+                z_k, g_k, s_k = self._whiteners[tag].step(
+                    w.t_mid_s,
+                    r_lin,
+                    jac,
+                    v_ind,
+                    v_corr,
+                    self._noise.corr_residual_tau_s,
+                )
+                if tag in ("tot", "s2"):
+                    delta_cur = self._theta_mean - self._theta_lin
+                    innov_pred = z_k - float(np.dot(g_k, delta_cur))
+                    pred_var_norm = 1.0 + float(g_k @ (self._cov_raw @ g_k))
+                    nis_k = (innov_pred * innov_pred) / max(pred_var_norm, 1e-12)
+                    self._nis_history.append(nis_k)
+                    self._raw_resids.append(r_lin - float(np.dot(jac, delta_cur)))
+                    self._var_totals.append(s_k)
+
+                d_k = z_k + float(np.dot(g_k, self._theta_lin - prior_mu))
+                self._R, self._rhs = _srif_qr_update(self._R, self._rhs, g_k, d_k)
+
+            delta_hat = solve_triangular(self._R, self._rhs, lower=False)
+            self._theta_mean = prior_mu + delta_hat
+            _clip_physical_theta(self._theta_mean, n_knots)
+            self._cov_raw = _cov_from_r(self._R)
+            self._windows_since_relin += 1
+
+            # Check drift specifically on the nonlinear assembly parameters
+            nl_diff = self._theta_mean[n_knots:] - self._theta_lin[n_knots:]
+            nl_sd = np.sqrt(np.maximum(np.diag(self._prior.cov[n_knots:, n_knots:]), 1e-12))
+            nonlin_drift = float(np.linalg.norm(nl_diff / nl_sd))
+            if (
+                nonlin_drift >= self._relin_step_tol
+                or self._windows_since_relin >= self._relin_every
+            ):
+                need_relin = True
+
+        self._visited_mask = _compute_visited_mask(
+            self._prior.t_grid_k,
+            self._windows,
+            self._builder.all_t2_values,
+            self._config.target_resolution_k,
+        )
+
+        recent_n = min(len(self._nis_history), 16)
+        rolling_nis = float(np.mean(self._nis_history[-recent_n:])) if recent_n > 0 else 0.0
+        nis_all = np.sqrt(np.asarray(self._nis_history, dtype=np.float64))
+        raw_arr = np.asarray(self._raw_resids, dtype=np.float64)
+        var_arr = np.asarray(self._var_totals, dtype=np.float64)
+        (
+            self._nis_chi2,
+            self._miscalibration_flag,
+            self._covariance_inflated,
+            self._inflation_factor,
+            self._discrepancy_sd_w,
+        ) = _evaluate_miscalibration(
+            nis_all,
+            raw_arr,
+            var_arr,
+            len(self._nis_history),
+            rolling_nis,
+        )
+
+        if need_relin or (self._miscalibration_flag and self._windows_since_relin >= 12):
+            return self.relinearize(now_s=self._now_s)
+
+        self._cached_snapshot = self._build_snapshot()
+        return self._cached_snapshot
+
+
+# ---------------------------------------------------------------------------
+# Fast non-mutating predictive lookahead for M4 OED2 planner
+# ---------------------------------------------------------------------------
+
+
+def predict_information_gain(
+    belief: BeliefSnapshot,
+    candidate_power_w: float,
+    horizon_s: float,
+    local_state: PlantState,
+    *,
+    config: PlantConfig | None = None,
+    posterior_cov: np.ndarray | None = None,
+    posterior_mean: np.ndarray | None = None,
+    prior: PriorSpec | None = None,
+    window_duration_s: float | None = None,
+    noise_params: NoiseModelConfig | None = None,
+    prev_dh_rate_w: float | None = None,
+    has_fixture_sensor: bool = True,
+    precomputed_h_mat: np.ndarray | None = None,
+) -> PredictedGain:
+    """Fast non-mutating predictive posterior gain over `horizon_s` for a candidate power.
+
+    Uses the UPDATED posterior assembly parameters (`cu_cp_scale`, `stage2_mass_cu_kg`,
+    `G_c`, `cu_rrr`, `B_0`, `epsA`, `G_h-f`) and FULL `22x22` posterior covariance so the
+    planner evaluates how reducing assembly uncertainty improves `Q2(T)` uncertainty!
+    """
+    _ = prev_dh_rate_w
+    cfg = config if config is not None else PlantConfig()
+    pr = prior if prior is not None else build_prior_from_assembly(cfg.assembly_prior, belief.t_grid_k)
+    nm = noise_params if noise_params is not None else NoiseModelConfig(
+        target_window_span_k=cfg.target_resolution_k
+    )
+    n = pr.n_knots
+    dim = pr.dim
+
+    # Current full parameter mean vector (uses updated posterior assembly parameters!)
+    if posterior_mean is not None and posterior_mean.shape == (dim,):
+        theta_cur = posterior_mean.copy()
+    else:
+        theta_cur = pr.mean.copy()
+        theta_cur[:n] = np.asarray(belief.q2_mean_w, dtype=np.float64)
+        if len(belief.param_post_mean) == N_ASSEMBLY_PARAMS:
+            theta_cur[n:] = np.asarray(belief.param_post_mean, dtype=np.float64)
+        else:
+            theta_cur[n + IDX_B0] = float(belief.background_mean_w)
+
+    # Current information matrix H = cov_curr^{-1}
+    if precomputed_h_mat is not None and precomputed_h_mat.shape == (dim, dim):
+        h_mat = precomputed_h_mat.copy()
+    else:
+        if posterior_cov is not None and posterior_cov.shape == (dim, dim):
+            cov_curr = 0.5 * (posterior_cov + posterior_cov.T)
+        else:
+            cov_curr = pr.cov.copy()
+            q2_sd_arr = np.asarray(belief.q2_sd_w, dtype=np.float64)
+            scale_q2 = np.clip(q2_sd_arr / np.maximum(pr.q2_prior_sd, 1e-6), 0.02, 2.0)
+            cov_curr[:n, :n] = (scale_q2[:, None] * pr.cov[:n, :n]) * scale_q2[None, :]
+            if len(belief.param_post_sd) == N_ASSEMBLY_PARAMS:
+                for j in range(N_ASSEMBLY_PARAMS):
+                    cov_curr[n + j, n + j] = max(belief.param_post_sd[j] ** 2, 1e-12)
+            else:
+                cov_curr[n + IDX_B0, n + IDX_B0] = max(belief.background_sd_w**2, 1e-12)
+        c_fac = cho_factor(cov_curr + 1e-10 * np.eye(dim, dtype=np.float64), lower=True)
+        h_mat = cho_solve(c_fac, np.eye(dim, dtype=np.float64))
+        h_mat = 0.5 * (h_mat + h_mat.T)
+
+    # Extract updated assembly parameters from posterior
+    q2_vals = theta_cur[:n]
+    b0_est = float(theta_cur[n + IDX_B0])
+    eps_a_est = math.exp(float(np.clip(theta_cur[n + IDX_LN_RAD], -14.0, 0.0)))
+    s_cp = max(float(theta_cur[n + IDX_CP_SCALE]), 0.25)
+    m_s2 = max(float(theta_cur[n + IDX_STAGE2_MASS]), 0.02)
+    g20_est = math.exp(float(np.clip(theta_cur[n + IDX_LN_G20], -4.0, 4.0)))
+    c_exp_est = float(np.clip(theta_cur[n + IDX_CONTACT_EXP], -0.5, 2.5))
+    k_scale_est = math.exp(float(np.clip(theta_cur[n + IDX_LN_K_SCALE], -3.0, 3.0)))
+    rrr_est = float(np.clip(theta_cur[n + IDX_CU_RRR], 10.0, 500.0))
+    ln_gh_est = float(np.clip(theta_cur[n + IDX_LN_HEATER_G], -4.0, 4.0))
+    f_bg_est = float(np.clip(theta_cur[n + IDX_BG_FIX_FRAC], 0.05, 0.95))
+    f_s2_est = 1.0 - f_bg_est
+    ln_pg_est = float(np.clip(theta_cur[n + IDX_LN_POWER_GAIN], -0.10, 0.10))
+    gp_est = math.exp(ln_pg_est)
+
+    fixture = C1FixtureMasses.scaled_to_cu_mass(
+        cfg.assembly_prior.fixture_mass_cu_kg_mean,
+        ss304_kg=nm.ss304_fixture_kg,
+    )
+    fix_scale = max(float(cfg.assembly_prior.fixture_mass_cu_kg_mean), 1e-6) / 0.972
+    node0_table = _get_node0_table(_HEATER_CU_KG * fix_scale, nm.ss304_fixture_kg)
+    m_s2_nom = max(cfg.assembly_prior.stage2_mass_cu_kg_mean, 0.02)
+
+    t_cur = (
+        float(local_state.t2_latest_k)
+        if local_state.t2_latest_k is not None and math.isfinite(local_state.t2_latest_k)
+        else float(cfg.t_init_k)
+    )
+    t_screen = (
+        float(local_state.t_screen_latest_k)
+        if local_state.t_screen_latest_k is not None
+        and math.isfinite(local_state.t_screen_latest_k)
+        else max(t_cur * 0.5, 80.0)
+    )
+    p_cand = max(0.0, float(candidate_power_w))
+    h_rem = max(float(horizon_s), 1.0)
+
+    win_s = (
+        float(window_duration_s)
+        if window_duration_s is not None and window_duration_s >= nm.min_window_s
+        else min(max(nm.min_window_s * 3.0, 9.0), h_rem)
+    )
+    n_steps = max(1, min(8, math.ceil(h_rem / max(win_s, 1.0))))
+    dt_step = h_rem / float(n_steps)
+
+    t_start = t_cur
+    rates: list[float] = []
+    pred_visited = list(belief.visited_mask)
+    grid, _, _ = _cached_log_grid(pr.t_grid_k)
+    max_span_res = max(2.5 * cfg.target_resolution_k, 10.0)
+
+    rho_step = math.exp(-dt_step / max(nm.corr_residual_tau_s, 1.0))
+    ou_eff_factor = 1.0 - 0.5 * rho_step if n_steps > 1 else 1.0
+
+    use_fix = bool(has_fixture_sensor and local_state.tf_bot_latest_k is not None)
+    tf_top_init = (
+        float(local_state.tf_top_latest_k)
+        if local_state.tf_top_latest_k is not None and math.isfinite(local_state.tf_top_latest_k)
+        else t_cur
+    )
+    t_h_init = (
+        float(local_state.heater_temp_est_k)
+        if local_state.heater_temp_est_k is not None and math.isfinite(local_state.heater_temp_est_k)
+        else tf_top_init + float(local_state.last_applied_power_w) / max(math.exp(ln_gh_est), 0.1)
+    )
+    cart_pred = UnifiedCartridgeState(
+        t_s=float(local_state.now_s),
+        t_h_k=t_h_init,
+        tf_top_k=tf_top_init,
+        w_dth0=0.0,
+        initialized=True,
+    )
+    t_clock = float(local_state.now_s)
+
+    for step_idx in range(n_steps):
+        # Substep temperature evolution (6 substeps) so cold-end small C(T) stays accurate
+        t_step_start = t_cur
+        n_sub = 6
+        dt_sub = dt_step / n_sub
+        for _ in range(n_sub):
+            phi_s = q2_basis_weights(t_cur, pr.t_grid_k)
+            q2_s = float(np.dot(phi_s, q2_vals))
+            rad_s = SIGMA_SB * (max(t_screen, 2.0) ** 4 - max(t_cur, 2.0) ** 4)
+            net_cool_s = q2_s - b0_est - eps_a_est * rad_s - gp_est * p_cand
+            c_fix_s = s_cp * fixture.heat_capacity_j_per_k(t_cur)
+            c_s2_s = m_s2 * copper_cp_j_per_kg_k(t_cur) + s_cp * nm.ss304_stage2_kg * ss304_cp_j_per_kg_k(t_cur)
+            c_tot_s = max(c_fix_s + c_s2_s, 0.08)
+            rate_s = net_cool_s / c_tot_s
+            t_cur = min(max(t_cur - rate_s * dt_sub, 2.9), cfg.t_max_safe_k)
+
+        t_step_end = t_cur
+        t_mid = 0.5 * (t_step_start + t_step_end)
+        step_span = abs(t_step_start - t_step_end)
+        rates.append((t_step_start - t_step_end) / dt_step)
+        t_step_clock_end = t_clock + dt_step
+        # Strict full-interval [t_step_start, t_step_end] domain check
+        if min(t_step_start, t_step_end) < float(pr.t_grid_k[0]) - 0.10:
+            t_clock = t_step_clock_end
+            continue
+
+        phi_mid = q2_basis_weights(t_mid, pr.t_grid_k)
+        q2_mid = float(np.dot(phi_mid, q2_vals))
+        rad_drive = SIGMA_SB * (max(t_screen, 2.0) ** 4 - max(t_mid, 2.0) ** 4)
+        q_rad = eps_a_est * rad_drive
+        c_fix_nom = fixture.heat_capacity_j_per_k(t_mid)
+        c_s2_cu = copper_cp_j_per_kg_k(t_mid)
+        c_s2_ss = nm.ss304_stage2_kg * ss304_cp_j_per_kg_k(t_mid)
+        c_s2_nom = m_s2_nom * c_s2_cu + c_s2_ss
+
+        # Predict realistic endpoint enthalpy noise variance for this step
+        n_samp = max(
+            nm.min_window_samples,
+            round(dt_step / max(cfg.ls218_poll_interval_s, 0.2)) + 1,
+        )
+        ts_syn = np.linspace(0.0, dt_step, n_samp, dtype=np.float64)
+        k_edge = min(3, n_samp // 4) if n_samp >= 10 else 1
+        w_unit = np.zeros(n_samp, dtype=np.float64)
+        w_unit[:k_edge] = -1.0 / (k_edge * dt_step)
+        w_unit[-k_edge:] = 1.0 / (k_edge * dt_step)
+        var_slope = _weighted_temp_noise_var(ts_syn, w_unit, nm, ripple_weight=1.0)
+        sigma_p = nm.power_noise_w + nm.power_rel_noise * abs(p_cand)
+        var_p = (sigma_p**2) / max(1.0, dt_step / max(cfg.keithley_poll_interval_s, 0.2))
+
+        weight = ou_eff_factor if step_idx > 0 else 1.0
+
+        if use_fix:
+            t34_ratio = max(t_mid / 20.0, 0.05)
+            g_c = g20_est * (t34_ratio**c_exp_est)
+            net_tot = q2_mid - b0_est - q_rad - gp_est * p_cand
+            c_tot_true = s_cp * c_fix_nom + m_s2 * c_s2_cu + s_cp * c_s2_ss
+            frac_fix = (s_cp * c_fix_nom) / max(c_tot_true, 1e-6)
+            q_c_pred = gp_est * p_cand + f_bg_est * b0_est + q_rad + frac_fix * net_tot
+            dt_c = q_c_pred / max(g_c, 0.02)
+            ln_t34 = math.log(t34_ratio)
+
+            co = propagate_cartridge_window(
+                cart_pred,
+                CartridgeWindowInput(
+                    t_start_s=t_clock,
+                    t_end_s=t_step_clock_end,
+                    tf_top_start_k=t_step_start + dt_c,
+                    tf_top_end_k=t_step_end + dt_c,
+                    power_avg_w=p_cand,
+                ),
+                s_cp,
+                ln_gh_est,
+                ln_pg_est,
+                table=node0_table,
+            )
+            q01_bar = co.q01_bar_w
+
+            # Channel 1: measured copper body fixture
+            inv_scp = 1.0 / s_cp
+            pred_fix = (q_c_pred - f_bg_est * b0_est - q_rad - q01_bar) * inv_scp
+            jac_fix = np.zeros(dim, dtype=np.float64)
+            jac_fix[n + IDX_B0] = -f_bg_est * inv_scp
+            jac_fix[n + IDX_BG_FIX_FRAC] = -b0_est * inv_scp
+            jac_fix[n + IDX_LN_RAD] = -q_rad * inv_scp
+            jac_fix[n + IDX_LN_G20] = q_c_pred * inv_scp
+            jac_fix[n + IDX_CONTACT_EXP] = q_c_pred * ln_t34 * inv_scp
+            jac_fix[n + IDX_LN_HEATER_G] = -co.dq01_dln_gh * inv_scp
+            jac_fix[n + IDX_LN_POWER_GAIN] = -co.dq01_dln_pg * inv_scp
+            jac_fix[n + IDX_CP_SCALE] = (-co.dq01_ds_cp - pred_fix) * inv_scp
+            var_fix = max((c_fix_nom**2) * var_slope * 0.4 + var_p + 0.25 * nm.corr_residual_w**2, 1e-6)
+            h_mat += (weight / var_fix) * np.outer(jac_fix, jac_fix)
+
+            # Channel 2: Stage-2
+            c_s2_true = m_s2 * c_s2_cu + s_cp * c_s2_ss
+            kappa_s2 = max(c_s2_true / max(c_s2_nom, 1e-6), 0.1)
+            inv_ks2 = 1.0 / kappa_s2
+            pred_s2 = (q2_mid - f_s2_est * b0_est - q_c_pred) * inv_ks2
+            jac_s2 = np.zeros(dim, dtype=np.float64)
+            jac_s2[:n] = phi_mid * inv_ks2
+            jac_s2[n + IDX_B0] = -f_s2_est * inv_ks2
+            jac_s2[n + IDX_BG_FIX_FRAC] = b0_est * inv_ks2
+            jac_s2[n + IDX_LN_G20] = -q_c_pred * inv_ks2
+            jac_s2[n + IDX_CONTACT_EXP] = -q_c_pred * ln_t34 * inv_ks2
+            jac_s2[n + IDX_STAGE2_MASS] = -pred_s2 * (c_s2_cu / max(c_s2_nom, 1e-6)) * inv_ks2
+            jac_s2[n + IDX_CP_SCALE] = -pred_s2 * (c_s2_ss / max(c_s2_nom, 1e-6)) * inv_ks2
+            var_s2 = max((c_s2_nom**2) * var_slope + nm.corr_residual_w**2, 1e-6)
+            h_mat += (weight / var_s2) * np.outer(jac_s2, jac_s2)
+
+            # Channel 3: internal gradient (informs k_scale & RRR via .physics)
+            k_base, dk_drrr = copper_conductivity_and_drrr(t_mid, rrr_est)
+            g_int = 0.015 * k_scale_est * k_base
+            q_int = 0.5 * (q01_bar + q_c_pred)
+            dt_int = q_int / max(g_int, 1e-4)
+            jac_grad = np.zeros(dim, dtype=np.float64)
+            jac_grad[n + IDX_LN_K_SCALE] = -dt_int
+            jac_grad[n + IDX_CU_RRR] = -dt_int * (dk_drrr / max(k_base, 1e-9))
+            var_grad = max((nm.grad_model_floor_k + nm.grad_rel_floor * abs(dt_int)) ** 2, 1e-4)
+            h_mat += (weight / var_grad) * np.outer(jac_grad, jac_grad)
+        else:
+            p_in = gp_est * p_cand
+            c_tot_nom = c_fix_nom + c_s2_nom
+            c_tot_true = s_cp * c_fix_nom + m_s2 * c_s2_cu + s_cp * c_s2_ss
+            kappa_tot = max(c_tot_true / max(c_tot_nom, 1e-6), 0.1)
+            inv_k = 1.0 / kappa_tot
+            pred_tot = (q2_mid - b0_est - q_rad - p_in) * inv_k
+            jac = np.zeros(dim, dtype=np.float64)
+            jac[:n] = phi_mid * inv_k
+            jac[n + IDX_B0] = -inv_k
+            jac[n + IDX_LN_RAD] = -q_rad * inv_k
+            jac[n + IDX_LN_POWER_GAIN] = -p_in * inv_k
+            jac[n + IDX_CP_SCALE] -= pred_tot * ((c_fix_nom + c_s2_ss) / max(c_tot_nom, 1e-6)) * inv_k
+            jac[n + IDX_STAGE2_MASS] -= pred_tot * (c_s2_cu / max(c_tot_nom, 1e-6)) * inv_k
+            var_tot = max((c_tot_nom**2) * var_slope + var_p + nm.corr_residual_w**2, 1e-6)
+            h_mat += (weight / var_tot) * np.outer(jac, jac)
+
+        t_clock = t_step_clock_end
+
+        # Only mark a knot visited if the step satisfies resolution span bound!
+        if step_span <= max_span_res:
+            lo_t, hi_t = min(t_step_start, t_step_end), max(t_step_start, t_step_end)
+            for i, tk in enumerate(grid):
+                if not pred_visited[i] and (lo_t - 0.65) <= tk <= (hi_t + 0.65):
+                    pred_visited[i] = True
+
+    h_mat = 0.5 * (h_mat + h_mat.T)
+    h_fac = cho_factor(h_mat, lower=True)
+    cov_pred = cho_solve(h_fac, np.eye(dim, dtype=np.float64))
+    cov_pred = 0.5 * (cov_pred + cov_pred.T)
+
+    curr_sd = np.asarray(belief.q2_sd_w, dtype=np.float64)
+    raw_pred_sd = np.sqrt(np.maximum(np.diag(cov_pred[:n, :n]), 1e-16))
+    pred_sd = np.array(
+        [
+            float(raw_pred_sd[i]) if pred_visited[i] else float(max(raw_pred_sd[i], pr.q2_prior_sd[i]))
+            for i in range(n)
+        ],
+        dtype=np.float64,
+    )
+
+    curr_rms = float(np.sqrt(np.mean(curr_sd**2)))
+    pred_rms = float(np.sqrt(np.mean(pred_sd**2)))
+    curr_max = float(np.max(curr_sd))
+    pred_max = float(np.max(pred_sd))
+
+    return PredictedGain(
+        predicted_q2_sd_w=tuple(float(x) for x in pred_sd),
+        predicted_rms_sd_w=pred_rms,
+        predicted_max_sd_w=pred_max,
+        sd_reduction_rms_w=max(0.0, curr_rms - pred_rms),
+        sd_reduction_max_w=max(0.0, curr_max - pred_max),
+        predicted_cooling_rate_k_per_s=float(np.mean(rates)),
+        predicted_t2_end_k=float(t_cur),
+        predicted_span_k=abs(t_cur - t_start),
+        predicted_visited_mask=tuple(pred_visited),
+        predicted_window_s=float(dt_step),
+    )
+
+
+def estimate_local_cold_tail(
+    windows: Sequence[WindowSummary],
+    belief: BeliefSnapshot,
+    *,
+    band_k: float = 0.35,
+    t_ref_k: float = 4.2,
+    support_half_width_k: float = 0.45,
+) -> ColdTailEstimate:
+    """Estimate local cold-tail operating summary strictly from narrow-band empirical support.
+
+    Honors Astra's cold-tail linearity bound: fits `N(T) = s_cold * (T - T_min_loaded)` ONLY
+    over windows within `band_k` (default `0.35 K`) of the observed finite-time minimum `T2`,
+    reports `N(4.2 K)` / `Q2(4.2 K)` ONLY when actual window support exists near `4.2 K`, and
+    records concurrent environmental `(T1, T_screen)` state.
+    """
+    if not windows:
+        return ColdTailEstimate(
+            t2_min_measured_k=None,
+            t_min_loaded_k=None,
+            t_min_loaded_sd_k=None,
+            slope_cold_w_per_k=None,
+            slope_cold_sd_w_per_k=None,
+            n_fit_windows=0,
+            fit_band_k=float(band_k),
+            net_4p2k_w=None,
+            net_4p2k_sd_w=None,
+            q2_4p2k_w=None,
+            q2_4p2k_sd_w=None,
+            has_4p2k_support=False,
+            t1_mean_k=None,
+            t_screen_mean_k=None,
+            note="no_windows_available",
+        )
+
+    s_cp = (
+        max(float(belief.param_post_mean[IDX_CP_SCALE]), 0.25)
+        if len(belief.param_post_mean) > IDX_CP_SCALE
+        else 1.0
+    )
+    m_s2 = (
+        max(float(belief.stage2_mass_post_mean_kg), 0.02)
+        if belief.stage2_mass_post_mean_kg is not None
+        else float(windows[0].nominal_stage2_mass_cu_kg)
+    )
+    g_p = (
+        math.exp(float(np.clip(belief.param_post_mean[IDX_LN_POWER_GAIN], -0.10, 0.10)))
+        if len(belief.param_post_mean) > IDX_LN_POWER_GAIN
+        else 1.0
+    )
+    eps_a = (
+        math.exp(float(np.clip(belief.param_post_mean[IDX_LN_RAD], -14.0, 0.0)))
+        if len(belief.param_post_mean) > IDX_LN_RAD
+        else 0.008
+    )
+
+    def _window_empirical_net(w: WindowSummary) -> tuple[float, float]:
+        c_s2_nom = (
+            w.nominal_stage2_mass_cu_kg * w.c_s2_cu_per_kg_j_per_k + w.c_s2_ss_nom_j_per_k
+        )
+        kappa_s2 = (
+            m_s2 * w.c_s2_cu_per_kg_j_per_k + s_cp * w.c_s2_ss_nom_j_per_k
+        ) / max(c_s2_nom, 1e-6)
+        n_w = g_p * w.power_avg_w - s_cp * w.dh_fixture_rate_w - kappa_s2 * w.dh_stage2_rate_w
+        v_w = max(w.var_tot_w2 + w.var_corr_w2, 1e-8)
+        return float(n_w), float(v_w)
+
+    t2_min_meas = min(
+        min(float(w.t2_start_k), float(w.t2_end_k), float(w.t2_mid_k)) for w in windows
+    )
+    band = max(float(band_k), 0.05)
+    tail_wins = [w for w in windows if float(w.t2_mid_k) <= t2_min_meas + band]
+
+    t1_vals = [float(w.t1_mid_k) for w in tail_wins if w.t1_mid_k is not None and math.isfinite(w.t1_mid_k)]
+    if not t1_vals:
+        t1_vals = [float(w.t1_mid_k) for w in windows if w.t1_mid_k is not None and math.isfinite(w.t1_mid_k)]
+    t1_mean = float(np.mean(t1_vals)) if t1_vals else None
+    t_scr_src = tail_wins if tail_wins else list(windows)
+    t_scr_mean = float(np.mean([float(w.t_screen_mid_k) for w in t_scr_src]))
+
+    # Local weighted linear fit N(T) = a + s_cold * (T - t_bar) inside [t2_min, t2_min + band_k]
+    t_min_loaded: float | None = None
+    t_min_loaded_sd: float | None = None
+    slope_cold: float | None = None
+    slope_cold_sd: float | None = None
+    note = "narrow_band_linear_fit"
+
+    if len(tail_wins) >= 2:
+        ts = np.array([float(w.t2_mid_k) for w in tail_wins], dtype=np.float64)
+        ns_vs = [_window_empirical_net(w) for w in tail_wins]
+        ys = np.array([x[0] for x in ns_vs], dtype=np.float64)
+        ws = np.array([1.0 / x[1] for x in ns_vs], dtype=np.float64)
+        t_span = float(np.max(ts) - np.min(ts))
+        w_sum = float(np.sum(ws))
+        t_bar = float(np.sum(ws * ts) / max(w_sum, 1e-18))
+        y_bar = float(np.sum(ws * ys) / max(w_sum, 1e-18))
+        if t_span >= 0.02:
+            dt = ts - t_bar
+            s_tt = float(np.sum(ws * dt * dt))
+            if s_tt > 1e-12:
+                s_hat = float(np.sum(ws * dt * (ys - y_bar)) / s_tt)
+                var_a = 1.0 / max(w_sum, 1e-18)
+                var_s = 1.0 / s_tt
+                slope_cold = s_hat
+                slope_cold_sd = math.sqrt(var_s)
+                if s_hat > 1e-3:
+                    t_min_loaded = float(t_bar - y_bar / s_hat)
+                    # Delta-method SD for T_min = t_bar - a / s (a and s orthogonal at weighted t_bar)
+                    var_tmin = var_a / (s_hat * s_hat) + ((y_bar / (s_hat * s_hat)) ** 2) * var_s
+                    t_min_loaded_sd = math.sqrt(max(var_tmin, 1e-12))
+                else:
+                    note = "flat_or_nonpositive_cold_slope"
+        else:
+            note = "settled_narrow_span_no_slope"
+            if abs(y_bar) <= 0.05:
+                t_min_loaded = t_bar
+                t_min_loaded_sd = max(0.02, 0.5 * t_span)
+    elif len(tail_wins) == 1:
+        note = "single_cold_window"
+        y0, _ = _window_empirical_net(tail_wins[0])
+        if abs(y0) <= 0.05:
+            t_min_loaded = float(tail_wins[0].t2_mid_k)
+            t_min_loaded_sd = 0.05
+
+    # Conditional 4.2 K readout ONLY when actual windows support [t_ref - hw, t_ref + hw]
+    near_4p2 = [
+        w
+        for w in windows
+        if (
+            abs(float(w.t2_mid_k) - t_ref_k) <= support_half_width_k
+            or (
+                min(float(w.t2_start_k), float(w.t2_end_k)) - 0.15
+                <= t_ref_k
+                <= max(float(w.t2_start_k), float(w.t2_end_k)) + 0.15
+            )
+        )
+    ]
+    has_4p2 = len(near_4p2) >= 1
+    net_4p2: float | None = None
+    net_4p2_sd: float | None = None
+    q2_4p2: float | None = None
+    q2_4p2_sd: float | None = None
+
+    if has_4p2:
+        ts4 = np.array([float(w.t2_mid_k) for w in near_4p2], dtype=np.float64)
+        nv4 = [_window_empirical_net(w) for w in near_4p2]
+        ys4 = np.array([x[0] for x in nv4], dtype=np.float64)
+        ws4 = np.array([1.0 / x[1] for x in nv4], dtype=np.float64)
+        if len(near_4p2) >= 2 and float(np.max(ts4) - np.min(ts4)) >= 0.05:
+            # Local weighted linear interpolation/evaluation at t_ref_k
+            dx = ts4 - t_ref_k
+            w00 = float(np.sum(ws4))
+            w01 = float(np.sum(ws4 * dx))
+            w11 = float(np.sum(ws4 * dx * dx))
+            det = w00 * w11 - w01 * w01
+            if det > 1e-18:
+                b0_rhs = float(np.sum(ws4 * ys4))
+                b1_rhs = float(np.sum(ws4 * dx * ys4))
+                net_4p2 = float((w11 * b0_rhs - w01 * b1_rhs) / det)
+                net_4p2_sd = math.sqrt(max(w11 / det, 1e-12))
+            else:
+                net_4p2 = float(np.sum(ws4 * ys4) / max(w00, 1e-18))
+                net_4p2_sd = math.sqrt(1.0 / max(w00, 1e-18))
+        else:
+            w00 = float(np.sum(ws4))
+            net_4p2 = float(np.sum(ws4 * ys4) / max(w00, 1e-18))
+            net_4p2_sd = math.sqrt(1.0 / max(w00, 1e-18))
+
+        rad_4p2 = float(np.mean([w.rad_drive_w_per_m2 for w in near_4p2])) * eps_a
+        q2_4p2 = float(net_4p2 + belief.background_mean_w + rad_4p2)
+        q2_4p2_sd = math.hypot(float(net_4p2_sd), float(belief.background_sd_w))
+
+    return ColdTailEstimate(
+        t2_min_measured_k=float(t2_min_meas),
+        t_min_loaded_k=t_min_loaded,
+        t_min_loaded_sd_k=t_min_loaded_sd,
+        slope_cold_w_per_k=slope_cold,
+        slope_cold_sd_w_per_k=slope_cold_sd,
+        n_fit_windows=len(tail_wins),
+        fit_band_k=band,
+        net_4p2k_w=net_4p2,
+        net_4p2k_sd_w=net_4p2_sd,
+        q2_4p2k_w=q2_4p2,
+        q2_4p2k_sd_w=q2_4p2_sd,
+        has_4p2k_support=has_4p2,
+        t1_mean_k=t1_mean,
+        t_screen_mean_k=t_scr_mean,
+        note=note,
+    )
+
+
+__all__ = [
+    "ASSEMBLY_PARAM_GROUPS",
+    "ASSEMBLY_PARAM_NAMES",
+    "DEFAULT_Q2_PRIOR_MEAN_W",
+    "DEFAULT_T_GRID_K",
+    "IDX_B0",
+    "IDX_BG_FIX_FRAC",
+    "IDX_CONTACT_EXP",
+    "IDX_CP_SCALE",
+    "IDX_CU_RRR",
+    "IDX_LN_G20",
+    "IDX_LN_HEATER_G",
+    "IDX_LN_K_SCALE",
+    "IDX_LN_POWER_GAIN",
+    "IDX_LN_RAD",
+    "IDX_STAGE2_MASS",
+    "NUISANCE_NAMES",
+    "N_ASSEMBLY_PARAMS",
+    "SIGMA_SB",
+    "CartridgeWindowInput",
+    "CartridgeWindowOutput",
+    "ColdTailEstimate",
+    "FastNode0EnthalpyTable",
+    "MapLaplaceResult",
+    "NoiseModelConfig",
+    "PowerIntegralResult",
+    "PredictedGain",
+    "PriorSpec",
+    "SequentialBayesianEstimator",
+    "UnifiedCartridgeState",
+    "WindowSummary",
+    "_lag_transfer_and_deriv",
+    "batch_map_laplace",
+    "build_default_prior",
+    "build_prior_from_assembly",
+    "copper_cp_j_per_kg_k",
+    "copper_dcp_dt_j_per_kg_k2",
+    "copper_enthalpy_j_per_kg",
+    "estimate_local_cold_tail",
+    "eval_q2_smooth_and_slope",
+    "forward_window_model_and_jac",
+    "integrate_power_zoh",
+    "predict_information_gain",
+    "propagate_cartridge_trajectory",
+    "propagate_cartridge_window",
+    "q2_basis_weights",
+    "q2_prior_curve_w",
+    "solve_map_laplace",
+    "ss304_cp_j_per_kg_k",
+    "ss304_enthalpy_j_per_kg",
+]

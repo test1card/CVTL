@@ -1,0 +1,1808 @@
+"""Coupled 5-Node Simulation-Based Calibration (SBC) Engine for OED2.
+
+Implements exact matched 5-node prior-predictive Simulation-Based Calibration
+(Talts et al. 2018; Modrak et al. 2023) over the full joint Bayesian posterior
+`theta = [q2_knots (13), assembly_params (9+)]`:
+
+- Draws full joint parameter vectors `theta_true ~ N(mu_0, Sigma_0)` directly
+  from `build_prior_from_assembly(config.assembly_prior)` (full 13-D correlated
+  Matern-3/2 GP spline `Q2(T)` + all assembly/background parameters, treating
+  `background_b0_w` explicitly as an untruncated signed differential offset
+  `Delta_B = B - B_ref` with 0.0% truncation, and dynamically supporting
+  optional `bg_fix_frac` and `power_gain` / `ln_power_gain` if present).
+- Integrates the exact 5-node coupled thermal ODE (`T_heater`, `T_cu_top`,
+  `T_cu_mid`, `T_cu_bot`, `T2`, plus `T1`, `T_screen`, and sensor apertures /
+  delays / white + OU + GM ripple noise) using common random numbers across
+  policies (`free`, `continuous_vb`, `snodgrass_deriv`, `b3_oed2`).
+- Strict anti-leakage boundary: `theta_true` is NEVER passed to any controller
+  or estimator; all SBC ranks, coverage CIs, and Mahalanobis chi-squared tests
+  are computed strictly post-hoc at both a fixed checkpoint time and stopping
+  time, counting 1 trial = 1 independent replicate.
+
+CLI:
+    PYTHONPATH=".:python/src" OPENBLAS_NUM_THREADS=1 python -m formal.adaptive_oed.sbc_coupled \
+        --n-trials 200 --workers 16 --policy continuous_vb --output <dir>
+"""
+
+from __future__ import annotations
+
+import os
+
+for _env_k in (
+    "OPENBLAS_NUM_THREADS",
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+):
+    os.environ.setdefault(_env_k, "1")
+
+import argparse
+import csv
+import json
+import math
+import subprocess
+import sys
+import time
+from collections import deque
+from collections.abc import Sequence
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from scipy.linalg import cho_factor, cho_solve
+from scipy.stats import beta as beta_dist
+from scipy.stats import chi2 as chi2_dist
+from scipy.stats import chisquare, kstest
+from scipy.stats import norm as norm_dist
+
+from .baselines import B1FreeCooldownController
+from .contracts import (
+    ActionMode,
+    BeliefSnapshot,
+    BenchmarkScenario,
+    ControlAction,
+    ControllerProtocol,
+    InputEvent,
+    ObservationLedger,
+    PlantConfig,
+    PlantState,
+    StoppingDecision,
+)
+from .inference import (
+    NoiseModelConfig,
+    PriorSpec,
+    SequentialBayesianEstimator,
+    build_prior_from_assembly,
+    predict_information_gain,
+    q2_basis_weights,
+)
+from .physics import (
+    DEFAULT_T_GRID_K,
+    SIGMA_SB,
+    T_MAX_K,
+    T_MIN_K,
+    BridgeModel,
+    VirtualBody,
+    copper_conductivity_w_m_k,
+    effective_heat_capacity_j_per_k,
+)
+from .planner import (
+    Oed2Planner,
+    PlannerConfig,
+    apply_physical_guards,
+    evaluate_stopping_rule,
+)
+from .plant import CoupledCryoPlant
+
+Z_90: float = float(norm_dist.ppf(0.95))
+VALID_POLICIES: tuple[str, ...] = ("free", "continuous_vb", "snodgrass_deriv", "b3_oed2")
+_SCREEN_REF_K: float = 82.0
+
+
+def _init_worker() -> None:
+    """Force single-threaded BLAS/OpenMP inside every worker process."""
+    for key in (
+        "OPENBLAS_NUM_THREADS",
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ):
+        os.environ[key] = "1"
+
+
+# ---------------------------------------------------------------------------
+# Prior-Predictive Parameter Draw & Exact Matched 5-Node Coupled Plant
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PriorDrawRecord:
+    """One draw `theta_true ~ N(mu_0, Sigma_0)` with explicit truncation accounting."""
+
+    theta_true: np.ndarray
+    param_names: tuple[str, ...]
+    q2_knots_w: tuple[float, ...]
+    background_b0_w: float
+    rad_eps_a_m2: float
+    cu_cp_scale: float
+    stage2_mass_cu_kg: float
+    contact_g20_w_per_k: float
+    contact_exp: float
+    cu_k_scale: float
+    cu_rrr: float
+    heater_contact_w_per_k: float
+    bg_fix_frac: float
+    power_gain: float
+    b0_truncated: bool
+    any_physical_clipped: bool
+    clipped_fields: tuple[str, ...]
+
+
+def _param_index(names: tuple[str, ...], *candidates: str) -> int | None:
+    for cand in candidates:
+        if cand in names:
+            return names.index(cand)
+    return None
+
+
+def draw_prior_theta(
+    prior: PriorSpec,
+    rng: np.random.Generator,
+) -> PriorDrawRecord:
+    """Draw unconstrained `theta_true ~ N(mu_0, Sigma_0)` from `prior`.
+
+    `background_b0_w` is treated strictly as an untruncated signed differential
+    offset `Delta_B = B - B_ref` (0.0% truncation). Physical-positivity guards
+    for ODE integration (if extreme >4-sigma tail draws occur) are tracked
+    explicitly in `clipped_fields` without mutating `theta_true`.
+    """
+    raw = rng.multivariate_normal(prior.mean, prior.cov)
+    n = prior.n_knots
+    names = tuple(prior.param_names)
+    asm = raw[n:]
+
+    def _get(default: float, *candidates: str) -> float:
+        idx = _param_index(names, *candidates)
+        return float(asm[idx]) if idx is not None else float(default)
+
+    clipped: list[str] = []
+
+    b0_val = _get(0.08, "background_b0_w")
+    ln_rad = _get(math.log(0.008), "ln_rad_eps_a")
+    rad_eps_a = math.exp(float(np.clip(ln_rad, -14.0, 0.0)))
+    if not (-14.0 <= ln_rad <= 0.0):
+        clipped.append("ln_rad_eps_a")
+
+    cp_raw = _get(1.0, "cu_cp_scale")
+    cp_scale = max(cp_raw, 0.25)
+    if cp_raw < 0.25:
+        clipped.append("cu_cp_scale")
+
+    m_s2_raw = _get(0.65, "stage2_mass_cu_kg")
+    m_s2 = max(m_s2_raw, 0.05)
+    if m_s2_raw < 0.05:
+        clipped.append("stage2_mass_cu_kg")
+
+    ln_g20 = _get(math.log(1.15), "ln_contact_g20")
+    g20 = math.exp(float(np.clip(ln_g20, -4.0, 4.0)))
+    if not (-4.0 <= ln_g20 <= 4.0):
+        clipped.append("ln_contact_g20")
+
+    c_exp_raw = _get(0.35, "contact_exp")
+    c_exp = float(np.clip(c_exp_raw, -0.5, 2.5))
+    if not (-0.5 <= c_exp_raw <= 2.5):
+        clipped.append("contact_exp")
+
+    ln_k_scale = _get(0.0, "ln_cu_k_scale")
+    k_scale = math.exp(float(np.clip(ln_k_scale, -3.0, 3.0)))
+    if not (-3.0 <= ln_k_scale <= 3.0):
+        clipped.append("ln_cu_k_scale")
+
+    rrr_raw = _get(100.0, "cu_rrr")
+    rrr = float(np.clip(rrr_raw, 10.0, 500.0))
+    if not (10.0 <= rrr_raw <= 500.0):
+        clipped.append("cu_rrr")
+
+    ln_gh = _get(math.log(0.85), "ln_heater_contact")
+    gh = math.exp(float(np.clip(ln_gh, -4.0, 4.0)))
+    if not (-4.0 <= ln_gh <= 4.0):
+        clipped.append("ln_heater_contact")
+
+    # Dynamically honor optional Worker B parameters if present in PriorSpec
+    bg_fix_raw = _get(0.45, "bg_fix_frac", "background_fix_frac")
+    bg_fix_frac = float(np.clip(bg_fix_raw, 0.05, 0.95))
+    if _param_index(names, "bg_fix_frac", "background_fix_frac") is not None and not (
+        0.05 <= bg_fix_raw <= 0.95
+    ):
+        clipped.append("bg_fix_frac")
+
+    if _param_index(names, "ln_power_gain") is not None:
+        ln_pg = _get(0.0, "ln_power_gain")
+        power_gain = math.exp(float(np.clip(ln_pg, -1.0, 1.0)))
+        if not (-1.0 <= ln_pg <= 1.0):
+            clipped.append("ln_power_gain")
+    else:
+        pg_raw = _get(1.0, "power_gain")
+        power_gain = float(np.clip(pg_raw, 0.5, 1.5))
+        if _param_index(names, "power_gain") is not None and not (0.5 <= pg_raw <= 1.5):
+            clipped.append("power_gain")
+
+    q2_knots = tuple(float(x) for x in raw[:n])
+    if any(x < 0.05 for x in q2_knots):
+        clipped.append("q2_knots_cold_floor")
+
+    return PriorDrawRecord(
+        theta_true=raw.astype(np.float64),
+        param_names=names,
+        q2_knots_w=q2_knots,
+        background_b0_w=b0_val,
+        rad_eps_a_m2=rad_eps_a,
+        cu_cp_scale=cp_scale,
+        stage2_mass_cu_kg=m_s2,
+        contact_g20_w_per_k=g20,
+        contact_exp=c_exp,
+        cu_k_scale=k_scale,
+        cu_rrr=rrr,
+        heater_contact_w_per_k=gh,
+        bg_fix_frac=bg_fix_frac,
+        power_gain=power_gain,
+        b0_truncated=False,
+        any_physical_clipped=bool(clipped),
+        clipped_fields=tuple(clipped),
+    )
+
+
+class PriorPredictivePlant(CoupledCryoPlant):
+    """Exact 5-node coupled thermal plant driven directly by a full prior draw `theta_true`.
+
+    Matches `SequentialBayesianEstimator`'s 5-node physical parameterization identically:
+    - Arbitrary 13-knot cubic-spline `Q2(T2)` from `theta_true[:n_knots]` via
+      `q2_basis_weights` inside `[4.5, 280] K` with smooth roll-off below `4.5 K` to `2.8 K`.
+    - Fixture masses scaled by `cu_cp_scale` (`0.972 kg Cu + 0.020 kg SS304`);
+      Stage-2 copper mass set independently to `stage2_mass_cu_kg` (with `0.080 kg SS304`
+      scaled by `cu_cp_scale`, matching `inference.py`).
+    - Exact 3-zone radiation `(0.25, 0.50, 0.25) * rad_eps_a_m2 * SIGMA_SB * (T_scr^4 - Tf^4)`.
+    - Untruncated signed `background_b0_w` split `(bg_fix_frac, 1 - bg_fix_frac)`.
+    - Conductances `(g01, g12, g23, g34)` using drawn `(heater_contact, cu_k_scale, cu_rrr,
+      contact_g20, contact_exp)`.
+    - Optional `power_gain` scaling delivered heater power at Node 0 relative to telemetry.
+    """
+
+    def __init__(
+        self,
+        draw: PriorDrawRecord,
+        scenario: BenchmarkScenario,
+        config: PlantConfig,
+        t_grid_k: tuple[float, ...] = DEFAULT_T_GRID_K,
+    ) -> None:
+        self._draw = draw
+        self._t_grid_k = tuple(float(t) for t in t_grid_k)
+        self._q2_knots_arr = np.asarray(draw.q2_knots_w, dtype=np.float64)
+        super().__init__(scenario=scenario, config=config)
+
+    def reset(
+        self,
+        scenario: BenchmarkScenario,
+        config: PlantConfig | None = None,
+    ) -> PlantState:
+        state = super().reset(scenario, config)
+        cfg = self._config
+        d = self._draw
+
+        # Override masses to match `inference.py`'s exact joint parameterization:
+        # fixture Cu + SS scale by cu_cp_scale; Stage-2 Cu mass is independent parameter!
+        m_fix = max(float(cfg.nominal_fixture_mass_cu_kg), 0.05)
+        fix_fracs = (0.052 / 0.972, 0.120 / 0.972, 0.620 / 0.972, 0.180 / 0.972)
+        self._m_cu = [
+            m_fix * fix_fracs[0] * d.cu_cp_scale,
+            m_fix * fix_fracs[1] * d.cu_cp_scale,
+            m_fix * fix_fracs[2] * d.cu_cp_scale,
+            m_fix * fix_fracs[3] * d.cu_cp_scale,
+            d.stage2_mass_cu_kg,
+        ]
+        self._m_ss = [
+            0.020 * d.cu_cp_scale,
+            0.0,
+            0.0,
+            0.0,
+            0.080 * d.cu_cp_scale,
+        ]
+        t0 = self._temps[0]
+        self._enthalpies = [self._node_enthalpy_j(i, t0) for i in range(5)]
+        self._h_init_total_j = sum(self._enthalpies)
+        return state
+
+    def _link_conductances(
+        self, temps: list[float], sc: BenchmarkScenario
+    ) -> tuple[float, float, float, float]:
+        _ = sc
+        d = self._draw
+        t01 = min(max(0.5 * (temps[0] + temps[1]), T_MIN_K), T_MAX_K)
+        t12 = min(max(0.5 * (temps[1] + temps[2]), T_MIN_K), T_MAX_K)
+        t23 = min(max(0.5 * (temps[2] + temps[3]), T_MIN_K), T_MAX_K)
+        t34 = min(max(0.5 * (temps[3] + temps[4]), T_MIN_K), T_MAX_K)
+
+        g01 = max(0.05, d.heater_contact_w_per_k) * (0.70 + 0.30 * ((t01 / 200.0) ** 0.25))
+        g12 = 0.014 * d.cu_k_scale * copper_conductivity_w_m_k(t12, rrr=d.cu_rrr)
+        g23 = 0.016 * d.cu_k_scale * copper_conductivity_w_m_k(t23, rrr=d.cu_rrr)
+        g34 = max(0.05, d.contact_g20_w_per_k) * ((t34 / 20.0) ** d.contact_exp)
+        return (g01, g12, g23, g34)
+
+    def _q2_effective(
+        self, t2_k: float, t1_k: float, z_val: float, sc: BenchmarkScenario
+    ) -> float:
+        _ = (t1_k, z_val, sc)
+        t = float(t2_k)
+        t_lo = self._t_grid_k[0]
+        if t < t_lo:
+            # Below 4.5 K (outside the inference domain), continue linearly through the
+            # 2.8 K no-load equilibrium without hard-clamping at 0 W: if a signed
+            # differential background draw `b0 < 0` occurs, the cold head acts as a
+            # thermal sink/source around 2.8 K so temperatures never hit the 2.02 K ODE
+            # clamp and the 5-node enthalpy ledger remains exact (<= 1 uW).
+            q_lo = max(0.05, float(self._q2_knots_arr[0]))
+            slope = max(q_lo / max(t_lo - 2.8, 1e-6), 1.0)
+            return q_lo + slope * (t - t_lo)
+        phi = q2_basis_weights(t, self._t_grid_k)
+        q_val = float(np.dot(phi, self._q2_knots_arr))
+        return max(0.0, q_val)
+
+    def _integrate_substep(self, dt_sub: float, p_applied_w: float, sc: BenchmarkScenario) -> None:
+        # Scale absorbed physical power at Node 0 by `power_gain` while leaving Keithley
+        # P_a / P_b telemetry at indicated `p_applied_w`; keeps the plant enthalpy ledger exact.
+        super()._integrate_substep(dt_sub, self._draw.power_gain * p_applied_w, sc)
+
+    def _rhs_thermal(
+        self,
+        temps: list[float],
+        t1_k: float,
+        t_screen_k: float,
+        z_val: float,
+        p_applied_w: float,
+        sc: BenchmarkScenario,
+    ) -> tuple[list[float], float, float, float]:
+        d = self._draw
+        g01, g12, g23, g34 = self._link_conductances(temps, sc)
+        q01 = g01 * (temps[0] - temps[1])
+        q12 = g12 * (temps[1] - temps[2])
+        q23 = g23 * (temps[2] - temps[3])
+        q34 = g34 * (temps[3] - temps[4])
+
+        ts4 = t_screen_k**4
+        ea = d.rad_eps_a_m2
+        rad1 = (0.25 * ea) * SIGMA_SB * (ts4 - temps[1] ** 4)
+        rad2 = (0.50 * ea) * SIGMA_SB * (ts4 - temps[2] ** 4)
+        rad3 = (0.25 * ea) * SIGMA_SB * (ts4 - temps[3] ** 4)
+
+        b0 = d.background_b0_w
+        f_fix = d.bg_fix_frac
+        f_s2 = 1.0 - f_fix
+        bg1 = f_fix * (15.0 / 45.0) * b0 + rad1
+        bg2 = f_fix * (20.0 / 45.0) * b0 + rad2
+        bg3 = f_fix * (10.0 / 45.0) * b0 + rad3
+        bg4 = f_s2 * b0
+        q_bg_total = bg1 + bg2 + bg3 + bg4
+
+        q_cool = self._q2_effective(temps[4], t1_k, z_val, sc)
+
+        f = [
+            p_applied_w - q01,
+            q01 - q12 + bg1,
+            q12 - q23 + bg2,
+            q23 - q34 + bg3,
+            q34 + bg4 - q_cool,
+        ]
+        return f, q_bg_total, q_cool, q34
+
+
+# ---------------------------------------------------------------------------
+# Policies (Shared M2 Estimator, Zero Truth Leakage)
+# ---------------------------------------------------------------------------
+
+
+def _shared_stopping_check(
+    *,
+    state: PlantState,
+    belief: BeliefSnapshot,
+    estimator: SequentialBayesianEstimator,
+    config: PlantConfig,
+    planner_cfg: PlannerConfig,
+    candidate_power_w: float,
+    inner_finished: bool,
+) -> StoppingDecision:
+    rem_h = max(config.max_horizon_s - state.now_s, config.dt_control_s)
+    horizon_s = min(planner_cfg.plan_horizon_s, rem_h)
+    prev_dh = estimator.windows[-1].dh_nom_rate_w if estimator.windows else None
+    gain = predict_information_gain(
+        belief=belief,
+        candidate_power_w=candidate_power_w,
+        horizon_s=horizon_s,
+        local_state=state,
+        config=config,
+        posterior_cov=estimator.posterior_cov,
+        posterior_mean=estimator.posterior_mean,
+        prior=estimator.prior,
+        noise_params=estimator.noise,
+        prev_dh_rate_w=prev_dh,
+    )
+    marg_gain = gain.sd_reduction_rms_w / max(horizon_s / 3600.0, 1e-6)
+    has_improving = gain.sd_reduction_rms_w > 1e-7 or gain.predicted_span_k > 1e-4
+
+    stop_dec = evaluate_stopping_rule(
+        state=state,
+        belief=belief,
+        config=config,
+        planner_cfg=planner_cfg,
+        best_marginal_gain_w_per_hr=marg_gain,
+        has_improving_action=has_improving,
+        observed_cooling_rate_k_per_s=estimator.latest_cooling_rate_k_per_s,
+    )
+    if stop_dec.status == "continue" and inner_finished:
+        stop_dec = evaluate_stopping_rule(
+            state=replace(state, done=True),
+            belief=belief,
+            config=config,
+            planner_cfg=planner_cfg,
+            best_marginal_gain_w_per_hr=marg_gain,
+            has_improving_action=False,
+            observed_cooling_rate_k_per_s=estimator.latest_cooling_rate_k_per_s,
+        )
+    return stop_dec
+
+
+class _FreeCooldownPolicy(ControllerProtocol):
+    name: str = "free"
+
+    def __init__(self, noise: NoiseModelConfig, planner_cfg: PlannerConfig) -> None:
+        self._noise = noise
+        self._planner_cfg = planner_cfg
+        self._config = PlantConfig()
+        self._estimator = SequentialBayesianEstimator(self._config, noise=noise)
+        self._inner = B1FreeCooldownController(estimator=self._estimator)
+        self._last_check_s = -math.inf
+        self._last_win = 0
+        self._stop: StoppingDecision | None = None
+        self._stopped = False
+
+    def reset(self, config: PlantConfig) -> None:
+        self._config = config
+        self._estimator = SequentialBayesianEstimator(
+            config,
+            prior=build_prior_from_assembly(config.assembly_prior),
+            noise=self._noise,
+        )
+        self._inner = B1FreeCooldownController(estimator=self._estimator)
+        self._inner.reset(config)
+        self._last_check_s = -math.inf
+        self._last_win = 0
+        self._stop = None
+        self._stopped = False
+
+    def belief(self) -> BeliefSnapshot:
+        return self._estimator.snapshot()
+
+    def step(
+        self, state: PlantState, new_events: list[InputEvent], ledger: ObservationLedger
+    ) -> ControlAction:
+        inner_act = self._inner.step(state, new_events, ledger)
+        belief = self._estimator.snapshot()
+        if self._stopped:
+            return ControlAction(
+                power_w=0.0,
+                mode="stop",
+                reason="free_stopped",
+                menu_id="free_stop",
+                stopping_decision=self._stop,
+                evidence_event_count=ledger.unique_count,
+            )
+        inner_done = (
+            inner_act.stopping_decision is not None
+            and inner_act.stopping_decision.status != "continue"
+        )
+        n_win = len(self._estimator.windows)
+        if (
+            self._stop is None
+            or n_win > self._last_win
+            or (state.now_s - self._last_check_s) >= self._planner_cfg.decision_period_s - 1e-9
+            or state.done
+            or inner_done
+        ):
+            self._stop = _shared_stopping_check(
+                state=state,
+                belief=belief,
+                estimator=self._estimator,
+                config=self._config,
+                planner_cfg=self._planner_cfg,
+                candidate_power_w=0.0,
+                inner_finished=inner_done,
+            )
+            self._last_check_s = float(state.now_s)
+            self._last_win = n_win
+            if self._stop.status != "continue":
+                self._stopped = True
+                return ControlAction(
+                    power_w=0.0,
+                    mode="stop",
+                    reason=f"free_stop:{self._stop.status}",
+                    menu_id="free_stop",
+                    stopping_decision=self._stop,
+                    evidence_event_count=ledger.unique_count,
+                )
+        return ControlAction(
+            power_w=0.0,
+            mode="free",
+            reason="free_cooldown",
+            menu_id="free",
+            stopping_decision=self._stop,
+            evidence_event_count=ledger.unique_count,
+        )
+
+
+class _ContinuousVirtualBodyPolicy(ControllerProtocol):
+    """Smooth continuous VirtualBody heating (no pulses, no steps, no discrete shelves)."""
+
+    name: str = "continuous_vb"
+
+    def __init__(
+        self,
+        noise: NoiseModelConfig,
+        planner_cfg: PlannerConfig,
+        *,
+        body_mass_kg: float = 0.55,
+        bridge_g_w_per_k: float = 1.5,
+        min_c_j_per_k: float = 18.0,
+        t_engage_k: float = 195.0,
+        p_max_w: float = 24.0,
+    ) -> None:
+        self._noise = noise
+        self._planner_cfg = planner_cfg
+        self._mass_kg = float(body_mass_kg)
+        self._bridge_g = float(bridge_g_w_per_k)
+        self._min_c = float(min_c_j_per_k)
+        self._t_engage_k = float(t_engage_k)
+        self._p_max_w = float(p_max_w)
+        self._config = PlantConfig()
+        self._estimator = SequentialBayesianEstimator(self._config, noise=noise)
+        self._vb: VirtualBody | None = None
+        self._last_step_s = 0.0
+        self._last_check_s = -math.inf
+        self._last_win = 0
+        self._cold_settle_s = 0.0
+        self._stop: StoppingDecision | None = None
+        self._stopped = False
+
+    def reset(self, config: PlantConfig) -> None:
+        self._config = config
+        self._estimator = SequentialBayesianEstimator(
+            config,
+            prior=build_prior_from_assembly(config.assembly_prior),
+            noise=self._noise,
+        )
+        self._vb = None
+        self._last_step_s = 0.0
+        self._last_check_s = -math.inf
+        self._last_win = 0
+        self._cold_settle_s = 0.0
+        self._stop = None
+        self._stopped = False
+
+    def belief(self) -> BeliefSnapshot:
+        return self._estimator.snapshot()
+
+    def step(
+        self, state: PlantState, new_events: list[InputEvent], ledger: ObservationLedger
+    ) -> ControlAction:
+        belief = self._estimator.update(state, new_events, ledger)
+        dt_s = max(state.now_s - self._last_step_s, self._config.dt_control_s)
+        self._last_step_s = float(state.now_s)
+
+        if self._stopped:
+            return ControlAction(
+                power_w=0.0,
+                mode="stop",
+                reason="continuous_vb_stopped",
+                menu_id="continuous_vb_stop",
+                stopping_decision=self._stop,
+                evidence_event_count=ledger.unique_count,
+            )
+
+        t2 = state.t2_latest_k
+        raw_p = 0.0
+        mode: ActionMode = "free"
+        if t2 is not None and math.isfinite(t2):
+            if self._vb is None and t2 <= self._t_engage_k:
+                self._vb = VirtualBody(
+                    material="copper_ofhc",
+                    mass_kg=self._mass_kg,
+                    body_heat_w=0.0,
+                    bridge=BridgeModel.constant(self._bridge_g),
+                    initial_temp_k=t2,
+                    min_heat_capacity_j_per_k=self._min_c,
+                )
+            if self._vb is not None:
+                mode = "virtual_body"
+                raw_p = self._vb.step_bounded(t2, dt_s, q_min_w=0.0, q_max_w=self._p_max_w)
+            if t2 <= self._config.t_domain_min_k + 0.3 and abs(
+                self._estimator.latest_cooling_rate_k_per_s
+            ) <= 0.002:
+                self._cold_settle_s += dt_s
+            else:
+                self._cold_settle_s = 0.0
+
+        guard = apply_physical_guards(
+            raw_power_w=raw_p,
+            state=state,
+            belief=belief,
+            config=self._config,
+            mode=mode,
+            dt_s=dt_s,
+            observed_cooling_rate_k_per_s=self._estimator.latest_cooling_rate_k_per_s,
+            no_reversal_safety_factor=self._planner_cfg.no_reversal_safety_factor,
+            no_reversal_sigma_mult=self._planner_cfg.no_reversal_sigma_mult,
+        )
+        p_cmd = guard.power_w
+        inner_done = self._cold_settle_s >= 120.0
+        n_win = len(self._estimator.windows)
+        if (
+            self._stop is None
+            or n_win > self._last_win
+            or (state.now_s - self._last_check_s) >= self._planner_cfg.decision_period_s - 1e-9
+            or state.done
+            or inner_done
+        ):
+            self._stop = _shared_stopping_check(
+                state=state,
+                belief=belief,
+                estimator=self._estimator,
+                config=self._config,
+                planner_cfg=self._planner_cfg,
+                candidate_power_w=p_cmd,
+                inner_finished=inner_done,
+            )
+            self._last_check_s = float(state.now_s)
+            self._last_win = n_win
+            if self._stop.status != "continue":
+                self._stopped = True
+                return ControlAction(
+                    power_w=0.0,
+                    mode="stop",
+                    reason=f"continuous_vb_stop:{self._stop.status}",
+                    menu_id="continuous_vb_stop",
+                    no_reversal_capped=guard.no_reversal_capped,
+                    stopping_decision=self._stop,
+                    evidence_event_count=ledger.unique_count,
+                )
+        return ControlAction(
+            power_w=p_cmd,
+            mode=mode,
+            reason=f"continuous_vb:{guard.reason}",
+            menu_id="continuous_vb",
+            no_reversal_capped=guard.no_reversal_capped,
+            stopping_decision=self._stop,
+            evidence_event_count=ledger.unique_count,
+        )
+
+
+class _SnodgrassDerivPolicy(ControllerProtocol):
+    """Smooth continuous Snodgrass et al. (2024) Eq. S14 derivative virtual Cu mass."""
+
+    name: str = "snodgrass_deriv"
+
+    def __init__(
+        self,
+        noise: NoiseModelConfig,
+        planner_cfg: PlannerConfig,
+        *,
+        virtual_mass_kg: float = 0.55,
+        min_c_j_per_k: float = 18.0,
+        update_period_s: float = 2.0,
+        ols_window_s: float = 10.0,
+        t_engage_k: float = 195.0,
+        p_max_w: float = 24.0,
+    ) -> None:
+        self._noise = noise
+        self._planner_cfg = planner_cfg
+        self._m_v = float(virtual_mass_kg)
+        self._min_c = float(min_c_j_per_k)
+        self._update_period_s = float(update_period_s)
+        self._ols_window_s = float(ols_window_s)
+        self._t_engage_k = float(t_engage_k)
+        self._p_max_w = float(p_max_w)
+        self._config = PlantConfig()
+        self._estimator = SequentialBayesianEstimator(self._config, noise=noise)
+        self._t2_ring: deque[tuple[float, float]] = deque()
+        self._last_t2_s = -math.inf
+        self._engaged = False
+        self._last_upd_s = -math.inf
+        self._held_p = 0.0
+        self._prev_t_k: float | None = None
+        self._last_step_s = 0.0
+        self._last_check_s = -math.inf
+        self._last_win = 0
+        self._cold_settle_s = 0.0
+        self._stop: StoppingDecision | None = None
+        self._stopped = False
+
+    def reset(self, config: PlantConfig) -> None:
+        self._config = config
+        self._estimator = SequentialBayesianEstimator(
+            config,
+            prior=build_prior_from_assembly(config.assembly_prior),
+            noise=self._noise,
+        )
+        self._t2_ring = deque()
+        self._last_t2_s = -math.inf
+        self._engaged = False
+        self._last_upd_s = -math.inf
+        self._held_p = 0.0
+        self._prev_t_k = None
+        self._last_step_s = 0.0
+        self._last_check_s = -math.inf
+        self._last_win = 0
+        self._cold_settle_s = 0.0
+        self._stop = None
+        self._stopped = False
+
+    def belief(self) -> BeliefSnapshot:
+        return self._estimator.snapshot()
+
+    def _causal_slope(self, now_s: float) -> float:
+        pts = [(t, v) for t, v in self._t2_ring if t >= now_s - self._ols_window_s - 1e-9]
+        if len(pts) < 3:
+            pts = list(self._t2_ring)[-3:]
+        if len(pts) < 2 or (pts[-1][0] - pts[0][0]) <= 1e-6:
+            return 0.0
+        t0 = pts[0][0]
+        n = float(len(pts))
+        sx = sy = sxx = sxy = 0.0
+        for t, y in pts:
+            x = t - t0
+            sx += x
+            sy += y
+            sxx += x * x
+            sxy += x * y
+        denom = n * sxx - sx * sx
+        return (n * sxy - sx * sy) / denom if denom > 1e-12 else 0.0
+
+    def step(
+        self, state: PlantState, new_events: list[InputEvent], ledger: ObservationLedger
+    ) -> ControlAction:
+        for ev in sorted(
+            (e for e in new_events if e.channel == "T2" and e.quality == "good" and math.isfinite(e.value)),
+            key=lambda e: (e.sample_time_s, e.conversion_id),
+        ):
+            if ev.sample_time_s > self._last_t2_s + 1e-12:
+                self._last_t2_s = ev.sample_time_s
+                self._t2_ring.append((float(ev.sample_time_s), float(ev.value)))
+        if self._t2_ring:
+            cutoff = self._t2_ring[-1][0] - (self._ols_window_s + 5.0)
+            while len(self._t2_ring) > 4 and self._t2_ring[0][0] < cutoff:
+                self._t2_ring.popleft()
+
+        belief = self._estimator.update(state, new_events, ledger)
+        dt_s = max(state.now_s - self._last_step_s, self._config.dt_control_s)
+        self._last_step_s = float(state.now_s)
+
+        if self._stopped:
+            return ControlAction(
+                power_w=0.0,
+                mode="stop",
+                reason="snodgrass_stopped",
+                menu_id="snodgrass_stop",
+                stopping_decision=self._stop,
+                evidence_event_count=ledger.unique_count,
+            )
+
+        t2 = state.t2_latest_k
+        raw_p = 0.0
+        mode: ActionMode = "free"
+        if t2 is not None and math.isfinite(t2):
+            if not self._engaged and t2 <= self._t_engage_k:
+                self._engaged = True
+                self._prev_t_k = float(t2)
+            if self._engaged:
+                mode = "virtual_body"
+                if (state.now_s - self._last_upd_s) >= self._update_period_s - 1e-9:
+                    slope = self._causal_slope(state.now_s)
+                    t_ref = self._prev_t_k if self._prev_t_k is not None else float(t2)
+                    c_eff = effective_heat_capacity_j_per_k("copper_ofhc", self._m_v, self._min_c, t_ref)
+                    self._held_p = min(max(0.0, -c_eff * slope), self._p_max_w)
+                    self._prev_t_k = float(t2)
+                    self._last_upd_s = float(state.now_s)
+                raw_p = self._held_p
+            if t2 <= self._config.t_domain_min_k + 0.3 and abs(
+                self._estimator.latest_cooling_rate_k_per_s
+            ) <= 0.002:
+                self._cold_settle_s += dt_s
+            else:
+                self._cold_settle_s = 0.0
+
+        guard = apply_physical_guards(
+            raw_power_w=raw_p,
+            state=state,
+            belief=belief,
+            config=self._config,
+            mode=mode,
+            dt_s=dt_s,
+            observed_cooling_rate_k_per_s=self._estimator.latest_cooling_rate_k_per_s,
+            no_reversal_safety_factor=self._planner_cfg.no_reversal_safety_factor,
+            no_reversal_sigma_mult=self._planner_cfg.no_reversal_sigma_mult,
+        )
+        p_cmd = guard.power_w
+        inner_done = self._cold_settle_s >= 120.0
+        n_win = len(self._estimator.windows)
+        if (
+            self._stop is None
+            or n_win > self._last_win
+            or (state.now_s - self._last_check_s) >= self._planner_cfg.decision_period_s - 1e-9
+            or state.done
+            or inner_done
+        ):
+            self._stop = _shared_stopping_check(
+                state=state,
+                belief=belief,
+                estimator=self._estimator,
+                config=self._config,
+                planner_cfg=self._planner_cfg,
+                candidate_power_w=p_cmd,
+                inner_finished=inner_done,
+            )
+            self._last_check_s = float(state.now_s)
+            self._last_win = n_win
+            if self._stop.status != "continue":
+                self._stopped = True
+                return ControlAction(
+                    power_w=0.0,
+                    mode="stop",
+                    reason=f"snodgrass_stop:{self._stop.status}",
+                    menu_id="snodgrass_stop",
+                    no_reversal_capped=guard.no_reversal_capped,
+                    stopping_decision=self._stop,
+                    evidence_event_count=ledger.unique_count,
+                )
+        return ControlAction(
+            power_w=p_cmd,
+            mode=mode,
+            reason=f"snodgrass_deriv:{guard.reason}",
+            menu_id="snodgrass_deriv",
+            no_reversal_capped=guard.no_reversal_capped,
+            stopping_decision=self._stop,
+            evidence_event_count=ledger.unique_count,
+        )
+
+
+def _make_controller(
+    policy: str,
+    noise: NoiseModelConfig,
+    planner_cfg: PlannerConfig,
+) -> ControllerProtocol:
+    if policy == "free":
+        return _FreeCooldownPolicy(noise=noise, planner_cfg=planner_cfg)
+    if policy == "continuous_vb":
+        return _ContinuousVirtualBodyPolicy(noise=noise, planner_cfg=planner_cfg)
+    if policy == "snodgrass_deriv":
+        return _SnodgrassDerivPolicy(noise=noise, planner_cfg=planner_cfg)
+    if policy == "b3_oed2":
+        return Oed2Planner(
+            planner_config=planner_cfg,
+            noise_config=noise,
+            clock_fn=lambda: 0.0,
+        )
+    raise ValueError(f"Unsupported policy {policy!r}; expected one of {VALID_POLICIES}")
+
+
+# ---------------------------------------------------------------------------
+# Post-Hoc Exact SBC Statistics Helpers (Zero Truth Leakage)
+# ---------------------------------------------------------------------------
+
+
+def clopper_pearson_ci95(k: int, n: int) -> tuple[float, float]:
+    """Exact two-sided 95% Clopper-Pearson binomial confidence interval."""
+    if n <= 0:
+        return (float("nan"), float("nan"))
+    lo = 0.0 if k <= 0 else float(beta_dist.ppf(0.025, k, n - k + 1))
+    hi = 1.0 if k >= n else float(beta_dist.ppf(0.975, k + 1, n - k))
+    return (lo, hi)
+
+
+def _mahalanobis_chi2_rank(
+    diff: np.ndarray,
+    cov: np.ndarray,
+) -> tuple[float, float, int]:
+    """Compute Mahalanobis d^2 = diff^T cov^{-1} diff and exact chi^2_df CDF rank."""
+    df = int(diff.size)
+    if df == 0:
+        return (float("nan"), float("nan"), 0)
+    sym = 0.5 * (cov + cov.T)
+    jitter = 0.0
+    for _ in range(6):
+        try:
+            cf = cho_factor(sym + jitter * np.eye(df, dtype=np.float64), lower=True)
+            sol = cho_solve(cf, diff)
+            d2 = float(max(0.0, np.dot(diff, sol)))
+            rank = float(chi2_dist.cdf(d2, df=df))
+            return (d2, rank, df)
+        except np.linalg.LinAlgError:
+            jitter = 1e-12 if jitter == 0.0 else jitter * 10.0
+    # Eigendecomposition fallback if numerically near-singular
+    eigvals, eigvecs = np.linalg.eigh(sym)
+    floor = max(1e-12 * float(np.max(eigvals)), 1e-15)
+    inv_eigs = 1.0 / np.maximum(eigvals, floor)
+    proj = eigvecs.T @ diff
+    d2 = float(np.sum((proj * proj) * inv_eigs))
+    return (d2, float(chi2_dist.cdf(d2, df=df)), df)
+
+
+def _evaluate_snapshot_sbc(
+    *,
+    draw: PriorDrawRecord,
+    belief: BeliefSnapshot,
+    post_mean: np.ndarray,
+    post_cov: np.ndarray,
+    t_grid_k: tuple[float, ...],
+) -> dict[str, Any]:
+    """Compute all post-hoc SBC ranks, z-scores, errors, and ellipsoids for one belief snapshot."""
+    n = len(t_grid_k)
+    dim = int(draw.theta_true.size)
+    theta_true = draw.theta_true
+    names = draw.param_names
+
+    # Q2 knot marginal diagnostics (strictly using belief.q2_mean_w and belief.q2_sd_w)
+    q2_true = theta_true[:n]
+    q2_mean = np.asarray(belief.q2_mean_w, dtype=np.float64)
+    q2_sd = np.maximum(np.asarray(belief.q2_sd_w, dtype=np.float64), 1e-12)
+    q2_err = q2_mean - q2_true
+    q2_z = (q2_true - q2_mean) / q2_sd
+    q2_rank = norm_dist.cdf(q2_z)
+    q2_hit90 = np.abs(q2_err) <= (Z_90 * q2_sd)
+    visited = tuple(bool(v) for v in belief.visited_mask)
+
+    # Net cooling power N(T_k) = Q2(T_k) - B0 - eps_A * SIGMA_SB * (T_scr_ref^4 - T_k^4)
+    idx_b0 = _param_index(names, "background_b0_w")
+    idx_ln_rad = _param_index(names, "ln_rad_eps_a")
+    b0_post = float(post_mean[n + idx_b0]) if idx_b0 is not None else float(belief.background_mean_w)
+    ln_rad_post = (
+        float(np.clip(post_mean[n + idx_ln_rad], -14.0, 0.0))
+        if idx_ln_rad is not None
+        else math.log(0.008)
+    )
+    eps_a_post = math.exp(ln_rad_post)
+    ts4_ref = _SCREEN_REF_K**4
+
+    net_true = np.empty(n, dtype=np.float64)
+    net_mean = np.empty(n, dtype=np.float64)
+    net_sd = np.empty(n, dtype=np.float64)
+    for i, tk in enumerate(t_grid_k):
+        rad_drive = SIGMA_SB * (ts4_ref - float(tk) ** 4)
+        net_true[i] = float(q2_true[i]) - draw.background_b0_w - draw.rad_eps_a_m2 * rad_drive
+        q_rad_p = eps_a_post * rad_drive
+        net_mean[i] = float(post_mean[i]) - b0_post - q_rad_p
+        g_vec = np.zeros(dim, dtype=np.float64)
+        g_vec[i] = 1.0
+        if idx_b0 is not None:
+            g_vec[n + idx_b0] = -1.0
+        if idx_ln_rad is not None:
+            g_vec[n + idx_ln_rad] = -q_rad_p
+        net_sd[i] = math.sqrt(max(float(g_vec @ (post_cov @ g_vec)), 1e-16))
+    net_z = (net_true - net_mean) / net_sd
+    net_rank = norm_dist.cdf(net_z)
+    net_hit90 = np.abs(net_mean - net_true) <= (Z_90 * net_sd)
+
+    # Assembly parameters marginal diagnostics (exact posterior_mean & diag(posterior_cov))
+    asm_true = theta_true[n:]
+    asm_mean = post_mean[n:]
+    asm_sd = np.sqrt(np.maximum(np.diag(post_cov[n:, n:]), 1e-16))
+    asm_z = (asm_true - asm_mean) / asm_sd
+    asm_rank = norm_dist.cdf(asm_z)
+    asm_hit90 = np.abs(asm_mean - asm_true) <= (Z_90 * asm_sd)
+
+    # Multivariate Mahalanobis chi^2 ellipsoids (1 trial = 1 independent replicate!)
+    d2_q2, rank_q2_maha, df_q2 = _mahalanobis_chi2_rank(
+        q2_true - post_mean[:n], post_cov[:n, :n]
+    )
+    vis_idx = [i for i, v in enumerate(visited) if v]
+    if vis_idx:
+        d2_q2_vis, rank_q2_vis_maha, df_q2_vis = _mahalanobis_chi2_rank(
+            q2_true[vis_idx] - post_mean[vis_idx],
+            post_cov[np.ix_(vis_idx, vis_idx)],
+        )
+    else:
+        d2_q2_vis, rank_q2_vis_maha, df_q2_vis = (float("nan"), float("nan"), 0)
+    d2_full, rank_full_maha, df_full = _mahalanobis_chi2_rank(
+        theta_true - post_mean, post_cov
+    )
+
+    return {
+        "now_s": float(belief.now_s),
+        "visited_mask": list(visited),
+        "visited_count": len(vis_idx),
+        "visited_4p5": bool(visited[0]),
+        "q2_err": q2_err.tolist(),
+        "q2_sd": q2_sd.tolist(),
+        "q2_z": q2_z.tolist(),
+        "q2_rank": q2_rank.tolist(),
+        "q2_hit90": [bool(x) for x in q2_hit90],
+        "q2_rmse_w": float(np.sqrt(np.mean(q2_err * q2_err))),
+        "q2_bias_w": float(np.mean(q2_err)),
+        "q2_mean_sd_w": float(np.mean(q2_sd)),
+        "q2_max_sd_w": float(np.max(q2_sd)),
+        "net_err": (net_mean - net_true).tolist(),
+        "net_sd": net_sd.tolist(),
+        "net_z": net_z.tolist(),
+        "net_rank": net_rank.tolist(),
+        "net_hit90": [bool(x) for x in net_hit90],
+        "asm_err": (asm_mean - asm_true).tolist(),
+        "asm_sd": asm_sd.tolist(),
+        "asm_z": asm_z.tolist(),
+        "asm_rank": asm_rank.tolist(),
+        "asm_hit90": [bool(x) for x in asm_hit90],
+        "maha_q2_d2": d2_q2,
+        "maha_q2_rank": rank_q2_maha,
+        "maha_q2_df": df_q2,
+        "maha_q2_hit90": bool(math.isfinite(rank_q2_maha) and rank_q2_maha <= 0.90),
+        "maha_q2_vis_d2": d2_q2_vis,
+        "maha_q2_vis_rank": rank_q2_vis_maha,
+        "maha_q2_vis_df": df_q2_vis,
+        "maha_q2_vis_hit90": bool(math.isfinite(rank_q2_vis_maha) and rank_q2_vis_maha <= 0.90),
+        "maha_full_d2": d2_full,
+        "maha_full_rank": rank_full_maha,
+        "maha_full_df": df_full,
+        "maha_full_hit90": bool(math.isfinite(rank_full_maha) and rank_full_maha <= 0.90),
+        "nis_chi2": float(belief.nis_chi2),
+        "miscalibrated": bool(belief.miscalibration_flag),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Single-Trial Worker Execution
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TrialSpec:
+    trial_idx: int
+    seed: int
+    policy: str
+    checkpoint_s: float
+    max_horizon_s: float
+    dt_control_s: float
+    target_sd_w: float
+    with_ripple: bool
+
+
+def _run_single_trial(spec: TrialSpec) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    cfg = PlantConfig(
+        dt_control_s=spec.dt_control_s,
+        max_horizon_s=spec.max_horizon_s,
+        target_sd_w=spec.target_sd_w,
+    )
+    prior = build_prior_from_assembly(cfg.assembly_prior)
+    noise = NoiseModelConfig(
+        target_window_span_k=cfg.target_resolution_k,
+        gm_ripple_k=0.025 if spec.with_ripple else 0.0,
+    )
+    planner_cfg = PlannerConfig()
+
+    # Deterministic common-random-numbers split: prior draw vs observation noise seed
+    ss = np.random.SeedSequence(spec.seed)
+    prior_seed, obs_seed = ss.spawn(2)
+    prior_rng = np.random.default_rng(prior_seed)
+    obs_seed_int = int(obs_seed.generate_state(1, dtype=np.uint32)[0])
+
+    draw = draw_prior_theta(prior, prior_rng)
+    scenario = BenchmarkScenario(
+        scenario_id=f"sbc_{spec.policy}_{spec.trial_idx:04d}",
+        seed=obs_seed_int,
+        split="held_out",
+        background_b0_w=draw.background_b0_w,
+        screen_final_k=_SCREEN_REF_K,
+        contact_g20_w_per_k=draw.contact_g20_w_per_k,
+        heater_contact_w_per_k=draw.heater_contact_w_per_k,
+        cp_scale=draw.cu_cp_scale,
+        memory_strength_w=0.0,
+        gm_ripple_amp_k=noise.gm_ripple_k,
+        gm_ripple_hz=noise.gm_ripple_hz,
+        white_noise_k=noise.white_k,
+        ou_noise_k=noise.ou_k,
+        ou_tau_s=noise.ou_tau_s,
+        origin="test_only",
+    )
+
+    plant = PriorPredictivePlant(draw=draw, scenario=scenario, config=cfg, t_grid_k=prior.t_grid_k)
+    ledger = ObservationLedger()
+    controller = _make_controller(spec.policy, noise=noise, planner_cfg=planner_cfg)
+    controller.reset(cfg)
+    est: SequentialBayesianEstimator = controller._estimator  # type: ignore[attr-defined]
+
+    state = plant.state()
+    max_ticks = math.ceil(cfg.max_horizon_s / cfg.dt_control_s) + 1
+    checkpoint_snap: tuple[BeliefSnapshot, np.ndarray, np.ndarray] | None = None
+    reached_checkpoint = False
+    stop_status = "incomplete"
+    stop_reason = "max_horizon"
+
+    for _ in range(max_ticks):
+        raw_events = plant.observe()
+        new_events = ledger.ingest(raw_events, state.now_s)
+        action = controller.step(state, new_events, ledger)
+
+        if checkpoint_snap is None and state.now_s >= spec.checkpoint_s - 1e-9:
+            checkpoint_snap = (
+                controller.belief(),
+                est.posterior_mean.copy(),
+                est.posterior_cov.copy(),
+            )
+            reached_checkpoint = True
+
+        if action.stopping_decision is not None and action.stopping_decision.status != "continue":
+            stop_status = str(action.stopping_decision.status)
+            stop_reason = str(action.stopping_decision.reason)
+            break
+        if state.done or state.now_s >= cfg.max_horizon_s - 1e-9:
+            break
+        state = plant.advance(action.power_w, cfg.dt_control_s)
+
+    wall_s = time.perf_counter() - t0
+    final_belief = controller.belief()
+    final_mean = est.posterior_mean.copy()
+    final_cov = est.posterior_cov.copy()
+
+    if checkpoint_snap is None:
+        checkpoint_snap = (final_belief, final_mean, final_cov)
+
+    # Strictly post-hoc SBC evaluation (zero truth exposure inside the loop!)
+    eval_ckpt = _evaluate_snapshot_sbc(
+        draw=draw,
+        belief=checkpoint_snap[0],
+        post_mean=checkpoint_snap[1],
+        post_cov=checkpoint_snap[2],
+        t_grid_k=prior.t_grid_k,
+    )
+    eval_stop = _evaluate_snapshot_sbc(
+        draw=draw,
+        belief=final_belief,
+        post_mean=final_mean,
+        post_cov=final_cov,
+        t_grid_k=prior.t_grid_k,
+    )
+
+    truth = plant.truth_for_evaluator()
+    return {
+        "trial_idx": spec.trial_idx,
+        "seed": spec.seed,
+        "policy": spec.policy,
+        "param_names": list(draw.param_names),
+        "t_grid_k": list(prior.t_grid_k),
+        "b0_truncated": draw.b0_truncated,
+        "any_physical_clipped": draw.any_physical_clipped,
+        "clipped_fields": list(draw.clipped_fields),
+        "stop_status": stop_status,
+        "stop_reason": stop_reason,
+        "total_time_s": float(state.now_s),
+        "heater_energy_j": float(state.energy_delivered_j),
+        "reached_checkpoint": reached_checkpoint,
+        "energy_ledger_max_uW": float(truth.energy_ledger_max_residual_w * 1e6),
+        "n_windows": len(est.windows),
+        "unique_conversions": ledger.unique_count,
+        "wall_time_s": float(wall_s),
+        "checkpoint": eval_ckpt,
+        "stop": eval_stop,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Aggregate SBC Uniformity & Clopper-Pearson Statistics
+# ---------------------------------------------------------------------------
+
+
+def _rank_uniformity_stats(ranks: Sequence[float], n_bins: int = 10) -> dict[str, Any]:
+    arr = np.asarray([r for r in ranks if math.isfinite(r)], dtype=np.float64)
+    n = int(arr.size)
+    if n == 0:
+        return {
+            "n": 0,
+            "hist_10": [0] * n_bins,
+            "ks_stat": None,
+            "ks_pvalue": None,
+            "chi2_stat": None,
+            "chi2_pvalue": None,
+        }
+    clipped = np.clip(arr, 1e-12, 1.0 - 1e-12)
+    hist, _ = np.histogram(clipped, bins=np.linspace(0.0, 1.0, n_bins + 1))
+    ks = kstest(clipped, "uniform")
+    expected = np.full(n_bins, n / float(n_bins), dtype=np.float64)
+    c2 = chisquare(hist, f_exp=expected)
+    return {
+        "n": n,
+        "hist_10": [int(x) for x in hist],
+        "ks_stat": float(ks.statistic),
+        "ks_pvalue": float(ks.pvalue),
+        "chi2_stat": float(c2.statistic),
+        "chi2_pvalue": float(c2.pvalue),
+    }
+
+
+def _aggregate_stage(
+    trials: list[dict[str, Any]],
+    stage_key: str,
+    prior: PriorSpec,
+) -> dict[str, Any]:
+    n_trials = len(trials)
+    t_grid = tuple(float(t) for t in prior.t_grid_k)
+    n_knots = len(t_grid)
+    names = tuple(prior.param_names)
+    n_asm = len(names)
+    prior_asm_sd = np.sqrt(np.maximum(np.diag(prior.cov[n_knots:, n_knots:]), 1e-16))
+
+    # 1. Per-knot Q2(T_k) SBC table (each knot has n_trials independent replicates!)
+    per_knot_q2: list[dict[str, Any]] = []
+    all_q2_hits = 0
+    all_q2_den = 0
+    vis_q2_hits = 0
+    vis_q2_den = 0
+    all_q2_ranks: list[float] = []
+    vis_q2_ranks: list[float] = []
+
+    for i, tk in enumerate(t_grid):
+        errs = [float(tr[stage_key]["q2_err"][i]) for tr in trials]
+        sds = [float(tr[stage_key]["q2_sd"][i]) for tr in trials]
+        ranks = [float(tr[stage_key]["q2_rank"][i]) for tr in trials]
+        hits = [bool(tr[stage_key]["q2_hit90"][i]) for tr in trials]
+        vis = [bool(tr[stage_key]["visited_mask"][i]) for tr in trials]
+
+        k_all = sum(hits)
+        ci_all = clopper_pearson_ci95(k_all, n_trials)
+        all_q2_hits += k_all
+        all_q2_den += n_trials
+        all_q2_ranks.extend(ranks)
+
+        vis_indices = [idx for idx, v in enumerate(vis) if v]
+        n_vis = len(vis_indices)
+        k_vis = sum(hits[idx] for idx in vis_indices)
+        ci_vis = clopper_pearson_ci95(k_vis, n_vis)
+        vis_q2_hits += k_vis
+        vis_q2_den += n_vis
+        vis_ranks_i = [ranks[idx] for idx in vis_indices]
+        vis_q2_ranks.extend(vis_ranks_i)
+
+        per_knot_q2.append(
+            {
+                "t_k": tk,
+                "visit_count": n_vis,
+                "visit_rate": float(n_vis / max(n_trials, 1)),
+                "mean_bias_w": float(np.mean(errs)),
+                "rmse_w": float(np.sqrt(np.mean(np.square(errs)))),
+                "mean_sd_w": float(np.mean(sds)),
+                "cov90_all": float(k_all / max(n_trials, 1)),
+                "cov90_all_k": k_all,
+                "cov90_all_n": n_trials,
+                "cov90_all_ci95": [ci_all[0], ci_all[1]],
+                "cov90_visited": float(k_vis / n_vis) if n_vis > 0 else None,
+                "cov90_visited_k": k_vis,
+                "cov90_visited_n": n_vis,
+                "cov90_visited_ci95": [ci_vis[0], ci_vis[1]] if n_vis > 0 else [None, None],
+                "rank_all": _rank_uniformity_stats(ranks),
+                "rank_visited": _rank_uniformity_stats(vis_ranks_i),
+            }
+        )
+
+    # 2. Net cooling power N(T_k) per-knot table
+    per_knot_net: list[dict[str, Any]] = []
+    for i, tk in enumerate(t_grid):
+        errs = [float(tr[stage_key]["net_err"][i]) for tr in trials]
+        sds = [float(tr[stage_key]["net_sd"][i]) for tr in trials]
+        ranks = [float(tr[stage_key]["net_rank"][i]) for tr in trials]
+        hits = [bool(tr[stage_key]["net_hit90"][i]) for tr in trials]
+        k_net = sum(hits)
+        ci_net = clopper_pearson_ci95(k_net, n_trials)
+        per_knot_net.append(
+            {
+                "t_k": tk,
+                "mean_bias_w": float(np.mean(errs)),
+                "rmse_w": float(np.sqrt(np.mean(np.square(errs)))),
+                "mean_sd_w": float(np.mean(sds)),
+                "cov90": float(k_net / max(n_trials, 1)),
+                "cov90_k": k_net,
+                "cov90_n": n_trials,
+                "cov90_ci95": [ci_net[0], ci_net[1]],
+                "rank": _rank_uniformity_stats(ranks),
+            }
+        )
+
+    # 3. Assembly parameters SBC table (1 trial = 1 independent replicate!)
+    asm_table: list[dict[str, Any]] = []
+    for j in range(n_asm):
+        errs = [float(tr[stage_key]["asm_err"][j]) for tr in trials]
+        sds = [float(tr[stage_key]["asm_sd"][j]) for tr in trials]
+        ranks = [float(tr[stage_key]["asm_rank"][j]) for tr in trials]
+        hits = [bool(tr[stage_key]["asm_hit90"][j]) for tr in trials]
+        k_j = sum(hits)
+        ci_j = clopper_pearson_ci95(k_j, n_trials)
+        mean_sd = float(np.mean(sds))
+        asm_table.append(
+            {
+                "name": names[j],
+                "prior_sd": float(prior_asm_sd[j]),
+                "mean_post_sd": mean_sd,
+                "sd_compression_ratio": float(mean_sd / max(float(prior_asm_sd[j]), 1e-12)),
+                "mean_bias": float(np.mean(errs)),
+                "rmse": float(np.sqrt(np.mean(np.square(errs)))),
+                "cov90": float(k_j / max(n_trials, 1)),
+                "cov90_k": k_j,
+                "cov90_n": n_trials,
+                "cov90_ci95": [ci_j[0], ci_j[1]],
+                "rank": _rank_uniformity_stats(ranks),
+            }
+        )
+
+    # 4. Multivariate Mahalanobis chi^2 ellipsoids (strictly 1 trial = 1 independent replicate)
+    maha_q2_ranks = [float(tr[stage_key]["maha_q2_rank"]) for tr in trials]
+    maha_q2_hits = sum(1 for tr in trials if tr[stage_key]["maha_q2_hit90"])
+    maha_q2_ci = clopper_pearson_ci95(maha_q2_hits, n_trials)
+
+    maha_vis_valid = [tr for tr in trials if tr[stage_key]["maha_q2_vis_df"] > 0]
+    maha_vis_ranks = [float(tr[stage_key]["maha_q2_vis_rank"]) for tr in maha_vis_valid]
+    maha_vis_hits = sum(1 for tr in maha_vis_valid if tr[stage_key]["maha_q2_vis_hit90"])
+    maha_vis_ci = clopper_pearson_ci95(maha_vis_hits, len(maha_vis_valid))
+
+    maha_full_ranks = [float(tr[stage_key]["maha_full_rank"]) for tr in trials]
+    maha_full_hits = sum(1 for tr in trials if tr[stage_key]["maha_full_hit90"])
+    maha_full_ci = clopper_pearson_ci95(maha_full_hits, n_trials)
+
+    # 5. Per-trial scalar summary (counting 1 trial = 1 unit for trial-mean metrics)
+    trial_rmses = [float(tr[stage_key]["q2_rmse_w"]) for tr in trials]
+    trial_biases = [float(tr[stage_key]["q2_bias_w"]) for tr in trials]
+    trial_mean_sds = [float(tr[stage_key]["q2_mean_sd_w"]) for tr in trials]
+    trial_max_sds = [float(tr[stage_key]["q2_max_sd_w"]) for tr in trials]
+    trial_nis = [float(tr[stage_key]["nis_chi2"]) for tr in trials]
+    miscal_count = sum(1 for tr in trials if tr[stage_key]["miscalibrated"])
+    visit_4p5_count = sum(1 for tr in trials if tr[stage_key]["visited_4p5"])
+
+    return {
+        "n_trials": n_trials,
+        "visit_4p5_count": visit_4p5_count,
+        "visit_4p5_rate": float(visit_4p5_count / max(n_trials, 1)),
+        "mean_visited_knots": float(np.mean([tr[stage_key]["visited_count"] for tr in trials])),
+        "mean_q2_rmse_w": float(np.mean(trial_rmses)),
+        "median_q2_rmse_w": float(np.median(trial_rmses)),
+        "mean_q2_bias_w": float(np.mean(trial_biases)),
+        "mean_q2_sd_w": float(np.mean(trial_mean_sds)),
+        "mean_q2_max_sd_w": float(np.mean(trial_max_sds)),
+        "mean_nis_chi2": float(np.mean(trial_nis)),
+        "median_nis_chi2": float(np.median(trial_nis)),
+        "miscalibration_count": miscal_count,
+        "miscalibration_rate": float(miscal_count / max(n_trials, 1)),
+        "q2_pooled_all_knots_cov90": float(all_q2_hits / max(all_q2_den, 1)),
+        "q2_pooled_all_knots_denom": all_q2_den,
+        "q2_pooled_visited_knots_cov90": (
+            float(vis_q2_hits / vis_q2_den) if vis_q2_den > 0 else None
+        ),
+        "q2_pooled_visited_knots_denom": vis_q2_den,
+        "q2_pooled_all_rank": _rank_uniformity_stats(all_q2_ranks),
+        "q2_pooled_visited_rank": _rank_uniformity_stats(vis_q2_ranks),
+        "multivariate_chi2": {
+            "q2_13d": {
+                "df": n_knots,
+                "n_trials": n_trials,
+                "cov90": float(maha_q2_hits / max(n_trials, 1)),
+                "cov90_k": maha_q2_hits,
+                "cov90_ci95": [maha_q2_ci[0], maha_q2_ci[1]],
+                "rank": _rank_uniformity_stats(maha_q2_ranks),
+            },
+            "q2_visited_subspace": {
+                "n_trials": len(maha_vis_valid),
+                "cov90": float(maha_vis_hits / len(maha_vis_valid)) if maha_vis_valid else None,
+                "cov90_k": maha_vis_hits,
+                "cov90_ci95": [maha_vis_ci[0], maha_vis_ci[1]] if maha_vis_valid else [None, None],
+                "rank": _rank_uniformity_stats(maha_vis_ranks),
+            },
+            "full_joint": {
+                "df": prior.dim,
+                "n_trials": n_trials,
+                "cov90": float(maha_full_hits / max(n_trials, 1)),
+                "cov90_k": maha_full_hits,
+                "cov90_ci95": [maha_full_ci[0], maha_full_ci[1]],
+                "rank": _rank_uniformity_stats(maha_full_ranks),
+            },
+        },
+        "per_knot_q2": per_knot_q2,
+        "per_knot_net_n": per_knot_net,
+        "assembly_params": asm_table,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Report & Artifact Writers
+# ---------------------------------------------------------------------------
+
+
+def _git_sha() -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=Path(__file__).resolve().parents[2],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        return out.strip()
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def _fmt_pct(val: float | None) -> str:
+    if val is None or not math.isfinite(val):
+        return "—"
+    return f"{100.0 * val:.1f}%"
+
+
+def _fmt_ci(ci: list[float | None]) -> str:
+    if not ci or ci[0] is None or ci[1] is None:
+        return "—"
+    if not (math.isfinite(ci[0]) and math.isfinite(ci[1])):
+        return "—"
+    return f"[{100.0 * ci[0]:.1f}%, {100.0 * ci[1]:.1f}%]"
+
+
+def _fmt_p(val: float | None) -> str:
+    if val is None or not math.isfinite(val):
+        return "—"
+    return f"{val:.3f}"
+
+
+def _render_markdown(summary: dict[str, Any]) -> str:
+    lines: list[str] = [
+        f"# Coupled 5-Node SBC Report (`policy={summary['policy']}`)",
+        "",
+        f"- **Timestamp (UTC):** {summary['timestamp_utc']}",
+        f"- **Git SHA:** `{summary['git_sha']}`",
+        f"- **Policy:** `{summary['policy']}` | **Trials (independent replicates):** `{summary['n_trials']}` | **Workers:** `{summary['workers']}`",
+        f"- **Seed base:** `{summary['seed_base']}` | **Checkpoint:** `{summary['checkpoint_s']:.0f} s` | **GM ripple:** `{summary['with_ripple']}`",
+        f"- **Wall time:** `{summary['wall_time_s']:.2f} s` (`{summary['wall_time_s'] / max(summary['n_trials'], 1):.2f} s/trial` effective)",
+        f"- **Signed `background_b0_w` truncation rate:** `{_fmt_pct(summary['b0_truncation_rate'])}` (`{summary['b0_truncated_count']}/{summary['n_trials']}`)",
+        f"- **Tail physical-positivity clip rate (all other params):** `{_fmt_pct(summary['physical_clip_rate'])}` (`{summary['physical_clipped_count']}/{summary['n_trials']}`)",
+        f"- **Max plant energy ledger residual:** `{summary['max_energy_ledger_uW']:.4f} uW` (gate `<= 1.0 uW`)",
+        f"- **Mean total sim time:** `{summary['mean_total_time_s']:.1f} s` | **Mean heater energy:** `{summary['mean_heater_energy_j']:.1f} J`",
+        "",
+    ]
+
+    for stage_label, stage_key in (("Stopping Time", "stop"), (f"Fixed Checkpoint ({summary['checkpoint_s']:.0f} s)", "checkpoint")):
+        st = summary["stages"][stage_key]
+        lines.extend(
+            [
+                f"## {stage_label}",
+                "",
+                f"- **4.5 K visit rate:** `{st['visit_4p5_count']}/{st['n_trials']}` (`{_fmt_pct(st['visit_4p5_rate'])}`), mean visited knots: `{st['mean_visited_knots']:.2f}/13`",
+                f"- **Q2 accuracy:** mean RMSE `{st['mean_q2_rmse_w']:.4f} W` (median `{st['median_q2_rmse_w']:.4f} W`), mean bias `{st['mean_q2_bias_w']:+.4f} W`, mean SD `{st['mean_q2_sd_w']:.4f} W`, mean maxSD `{st['mean_q2_max_sd_w']:.4f} W`",
+                f"- **Pooled Q2 90% coverage (diagnostic only — knots correlated):** all-knot `{_fmt_pct(st['q2_pooled_all_knots_cov90'])}` (`denom={st['q2_pooled_all_knots_denom']}`), visited-only `{_fmt_pct(st['q2_pooled_visited_knots_cov90'])}` (`denom={st['q2_pooled_visited_knots_denom']}`)",
+                f"- **NIS chi^2:** mean `{st['mean_nis_chi2']:.3f}`, median `{st['median_nis_chi2']:.3f}`, miscalibration rate `{st['miscalibration_count']}/{st['n_trials']}` (`{_fmt_pct(st['miscalibration_rate'])}`)",
+                "",
+                "### Multivariate Mahalanobis $\\chi^2$ SBC (1 Trial = 1 Independent Replicate)",
+                "",
+                "| Ellipsoid | df | 90% Containment | Clopper-Pearson 95% CI | KS p | $\\chi^2_{10}$ p | 10-Bin Rank Hist |",
+                "|---|---:|---:|---:|---:|---:|---|",
+            ]
+        )
+        for label, key in (
+            ("Q2 (13-D all knots)", "q2_13d"),
+            ("Q2 (visited subspace)", "q2_visited_subspace"),
+            ("Full joint (Q2 + assembly)", "full_joint"),
+        ):
+            m = st["multivariate_chi2"][key]
+            df_str = str(m.get("df", "var"))
+            lines.append(
+                f"| {label} | {df_str} | {_fmt_pct(m['cov90'])} ({m['cov90_k']}/{m['n_trials']}) | "
+                f"{_fmt_ci(m['cov90_ci95'])} | {_fmt_p(m['rank']['ks_pvalue'])} | "
+                f"{_fmt_p(m['rank']['chi2_pvalue'])} | `{m['rank']['hist_10']}` |"
+            )
+
+        lines.extend(
+            [
+                "",
+                "### Per-Knot $Q_2(T_k)$ Marginal SBC (Each Knot = $N$ Independent Trials)",
+                "",
+                "| $T_k$ [K] | Visited | Bias [W] | RMSE [W] | Mean SD [W] | 90% Cov (All) [95% CI] | 90% Cov (Visited) [95% CI] | KS p (All) | $\\chi^2$ p (All) |",
+                "|---:|---:|---:|---:|---:|---|---|---:|---:|",
+            ]
+        )
+        for row in st["per_knot_q2"]:
+            lines.append(
+                f"| {row['t_k']:g} | {row['visit_count']}/{row['cov90_all_n']} ({_fmt_pct(row['visit_rate'])}) | "
+                f"{row['mean_bias_w']:+.4f} | {row['rmse_w']:.4f} | {row['mean_sd_w']:.4f} | "
+                f"{_fmt_pct(row['cov90_all'])} {_fmt_ci(row['cov90_all_ci95'])} | "
+                f"{_fmt_pct(row['cov90_visited'])} {_fmt_ci(row['cov90_visited_ci95'])} | "
+                f"{_fmt_p(row['rank_all']['ks_pvalue'])} | {_fmt_p(row['rank_all']['chi2_pvalue'])} |"
+            )
+
+        lines.extend(
+            [
+                "",
+                f"### Net Cooling Power $N(T_k) = Q_2(T_k) - B_0 - Q_{{\\text{{rad}}}}(T_{{\\text{{scr}}}}={_SCREEN_REF_K:g}\\,\\text{{K}})$ SBC",
+                "",
+                "| $T_k$ [K] | Bias [W] | RMSE [W] | Mean SD [W] | 90% Cov [95% CI] | KS p | $\\chi^2$ p |",
+                "|---:|---:|---:|---:|---|---:|---:|",
+            ]
+        )
+        for row in st["per_knot_net_n"]:
+            lines.append(
+                f"| {row['t_k']:g} | {row['mean_bias_w']:+.4f} | {row['rmse_w']:.4f} | "
+                f"{row['mean_sd_w']:.4f} | {_fmt_pct(row['cov90'])} {_fmt_ci(row['cov90_ci95'])} | "
+                f"{_fmt_p(row['rank']['ks_pvalue'])} | {_fmt_p(row['rank']['chi2_pvalue'])} |"
+            )
+
+        lines.extend(
+            [
+                "",
+                "### Assembly & Background Parameters SBC",
+                "",
+                "| Parameter | Prior SD | Post SD | Ratio | Bias | RMSE | 90% Cov [95% CI] | KS p | $\\chi^2$ p | 10-Bin Rank Hist |",
+                "|---|---:|---:|---:|---:|---:|---|---:|---:|---|",
+            ]
+        )
+        for row in st["assembly_params"]:
+            lines.append(
+                f"| `{row['name']}` | {row['prior_sd']:.4f} | {row['mean_post_sd']:.4f} | "
+                f"{row['sd_compression_ratio']:.3f} | {row['mean_bias']:+.4f} | {row['rmse']:.4f} | "
+                f"{_fmt_pct(row['cov90'])} {_fmt_ci(row['cov90_ci95'])} | "
+                f"{_fmt_p(row['rank']['ks_pvalue'])} | {_fmt_p(row['rank']['chi2_pvalue'])} | "
+                f"`{row['rank']['hist_10']}` |"
+            )
+        lines.append("")
+
+    return "\n".join(lines) + "\n"
+
+
+def _write_trials_csv(path: Path, trials: list[dict[str, Any]]) -> None:
+    if not trials:
+        return
+    names = trials[0]["param_names"]
+    headers = [
+        "trial_idx",
+        "seed",
+        "policy",
+        "stop_status",
+        "total_time_s",
+        "heater_energy_j",
+        "reached_checkpoint",
+        "b0_truncated",
+        "any_physical_clipped",
+        "energy_ledger_max_uW",
+        "n_windows",
+        "unique_conversions",
+        "wall_time_s",
+        "stop_visited_count",
+        "stop_visited_4p5",
+        "stop_q2_rmse_w",
+        "stop_q2_bias_w",
+        "stop_q2_mean_sd_w",
+        "stop_q2_max_sd_w",
+        "stop_nis_chi2",
+        "stop_miscalibrated",
+        "stop_maha_q2_rank",
+        "stop_maha_q2_hit90",
+        "stop_maha_full_rank",
+        "stop_maha_full_hit90",
+        "ckpt_visited_count",
+        "ckpt_visited_4p5",
+        "ckpt_q2_rmse_w",
+        "ckpt_q2_bias_w",
+        "ckpt_q2_mean_sd_w",
+        "ckpt_maha_q2_rank",
+        "ckpt_maha_full_rank",
+        *[f"stop_rank_{nm}" for nm in names],
+    ]
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=headers, lineterminator="\n")
+        writer.writeheader()
+        for tr in trials:
+            st = tr["stop"]
+            ck = tr["checkpoint"]
+            row: dict[str, Any] = {
+                "trial_idx": tr["trial_idx"],
+                "seed": tr["seed"],
+                "policy": tr["policy"],
+                "stop_status": tr["stop_status"],
+                "total_time_s": round(tr["total_time_s"], 3),
+                "heater_energy_j": round(tr["heater_energy_j"], 3),
+                "reached_checkpoint": tr["reached_checkpoint"],
+                "b0_truncated": tr["b0_truncated"],
+                "any_physical_clipped": tr["any_physical_clipped"],
+                "energy_ledger_max_uW": round(tr["energy_ledger_max_uW"], 6),
+                "n_windows": tr["n_windows"],
+                "unique_conversions": tr["unique_conversions"],
+                "wall_time_s": round(tr["wall_time_s"], 3),
+                "stop_visited_count": st["visited_count"],
+                "stop_visited_4p5": st["visited_4p5"],
+                "stop_q2_rmse_w": round(st["q2_rmse_w"], 5),
+                "stop_q2_bias_w": round(st["q2_bias_w"], 5),
+                "stop_q2_mean_sd_w": round(st["q2_mean_sd_w"], 5),
+                "stop_q2_max_sd_w": round(st["q2_max_sd_w"], 5),
+                "stop_nis_chi2": round(st["nis_chi2"], 4),
+                "stop_miscalibrated": st["miscalibrated"],
+                "stop_maha_q2_rank": round(st["maha_q2_rank"], 6),
+                "stop_maha_q2_hit90": st["maha_q2_hit90"],
+                "stop_maha_full_rank": round(st["maha_full_rank"], 6),
+                "stop_maha_full_hit90": st["maha_full_hit90"],
+                "ckpt_visited_count": ck["visited_count"],
+                "ckpt_visited_4p5": ck["visited_4p5"],
+                "ckpt_q2_rmse_w": round(ck["q2_rmse_w"], 5),
+                "ckpt_q2_bias_w": round(ck["q2_bias_w"], 5),
+                "ckpt_q2_mean_sd_w": round(ck["q2_mean_sd_w"], 5),
+                "ckpt_maha_q2_rank": round(ck["maha_q2_rank"], 6),
+                "ckpt_maha_full_rank": round(ck["maha_full_rank"], 6),
+            }
+            for j, nm in enumerate(names):
+                row[f"stop_rank_{nm}"] = round(float(st["asm_rank"][j]), 6)
+            writer.writerow(row)
+
+
+def run_sbc_campaign(
+    *,
+    n_trials: int,
+    workers: int,
+    policy: str,
+    output_dir: str | Path,
+    seed_base: int = 20261212,
+    checkpoint_s: float = 2400.0,
+    max_horizon_s: float = 28_800.0,
+    dt_control_s: float = 0.2,
+    target_sd_w: float = 0.15,
+    with_ripple: bool = True,
+    cli_command: str = "",
+) -> dict[str, Any]:
+    """Run parallel 5-node coupled SBC campaign and write JSON/CSV/Markdown artifacts."""
+    if policy not in VALID_POLICIES:
+        raise ValueError(f"Unsupported policy {policy!r}; expected one of {VALID_POLICIES}")
+    if n_trials < 1:
+        raise ValueError("n_trials must be >= 1")
+    workers_eff = max(1, min(int(workers), int(n_trials)))
+
+    t_start = time.perf_counter()
+    cfg = PlantConfig(
+        dt_control_s=dt_control_s,
+        max_horizon_s=max_horizon_s,
+        target_sd_w=target_sd_w,
+    )
+    prior = build_prior_from_assembly(cfg.assembly_prior)
+
+    specs = [
+        TrialSpec(
+            trial_idx=r,
+            seed=int(seed_base) + r,
+            policy=policy,
+            checkpoint_s=float(checkpoint_s),
+            max_horizon_s=float(max_horizon_s),
+            dt_control_s=float(dt_control_s),
+            target_sd_w=float(target_sd_w),
+            with_ripple=bool(with_ripple),
+        )
+        for r in range(n_trials)
+    ]
+
+    if workers_eff == 1:
+        trials = [_run_single_trial(sp) for sp in specs]
+    else:
+        with ProcessPoolExecutor(max_workers=workers_eff, initializer=_init_worker) as pool:
+            trials = list(pool.map(_run_single_trial, specs))
+
+    trials.sort(key=lambda tr: int(tr["trial_idx"]))
+    wall_s = time.perf_counter() - t_start
+
+    b0_trunc = sum(1 for tr in trials if tr["b0_truncated"])
+    phys_clip = sum(1 for tr in trials if tr["any_physical_clipped"])
+    summary: dict[str, Any] = {
+        "schema_version": "oed2_sbc_coupled_v1",
+        "timestamp_utc": datetime.now(UTC).isoformat(),
+        "git_sha": _git_sha(),
+        "cli_command": cli_command,
+        "policy": policy,
+        "n_trials": n_trials,
+        "workers": workers_eff,
+        "seed_base": int(seed_base),
+        "checkpoint_s": float(checkpoint_s),
+        "with_ripple": bool(with_ripple),
+        "config": asdict(cfg),
+        "wall_time_s": float(wall_s),
+        "b0_truncated_count": b0_trunc,
+        "b0_truncation_rate": float(b0_trunc / n_trials),
+        "physical_clipped_count": phys_clip,
+        "physical_clip_rate": float(phys_clip / n_trials),
+        "max_energy_ledger_uW": float(max(tr["energy_ledger_max_uW"] for tr in trials)),
+        "mean_total_time_s": float(np.mean([tr["total_time_s"] for tr in trials])),
+        "mean_heater_energy_j": float(np.mean([tr["heater_energy_j"] for tr in trials])),
+        "stages": {
+            "checkpoint": _aggregate_stage(trials, "checkpoint", prior),
+            "stop": _aggregate_stage(trials, "stop", prior),
+        },
+    }
+
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "sbc_summary.json").write_text(
+        json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    _write_trials_csv(out / "sbc_trials.csv", trials)
+    (out / "sbc_report.md").write_text(_render_markdown(summary), encoding="utf-8")
+    return summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Run parallel coupled 5-node Simulation-Based Calibration (SBC) for OED2."
+    )
+    parser.add_argument("--n-trials", type=int, default=32, help="Number of independent SBC trials")
+    parser.add_argument("--workers", type=int, default=8, help="Parallel worker processes")
+    parser.add_argument(
+        "--policy",
+        choices=VALID_POLICIES,
+        default="continuous_vb",
+        help="Control policy to calibrate under coupled 5-node prior predictive",
+    )
+    parser.add_argument("--output", type=Path, required=True, help="Output directory for SBC artifacts")
+    parser.add_argument("--seed-base", type=int, default=20261212, help="Deterministic base seed")
+    parser.add_argument("--checkpoint-s", type=float, default=2400.0, help="Fixed checkpoint time [s]")
+    parser.add_argument("--max-horizon-s", type=float, default=28_800.0, help="Max sim horizon [s]")
+    parser.add_argument("--dt-control-s", type=float, default=0.2, help="Control tick dt [s]")
+    parser.add_argument("--target-sd-w", type=float, default=0.15, help="Target Q2 SD [W]")
+    parser.add_argument(
+        "--with-ripple",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include 1.2 Hz GM thermal ripple matched to NoiseModelConfig (default: true)",
+    )
+    args = parser.parse_args(argv)
+    cli_str = " ".join(sys.argv)
+    summary = run_sbc_campaign(
+        n_trials=args.n_trials,
+        workers=args.workers,
+        policy=args.policy,
+        output_dir=args.output,
+        seed_base=args.seed_base,
+        checkpoint_s=args.checkpoint_s,
+        max_horizon_s=args.max_horizon_s,
+        dt_control_s=args.dt_control_s,
+        target_sd_w=args.target_sd_w,
+        with_ripple=args.with_ripple,
+        cli_command=cli_str,
+    )
+    st = summary["stages"]["stop"]
+    print(
+        json.dumps(
+            {
+                "policy": summary["policy"],
+                "n_trials": summary["n_trials"],
+                "wall_time_s": round(summary["wall_time_s"], 2),
+                "b0_truncation_rate": summary["b0_truncation_rate"],
+                "physical_clip_rate": summary["physical_clip_rate"],
+                "max_energy_ledger_uW": round(summary["max_energy_ledger_uW"], 4),
+                "stop_visit_4p5_rate": st["visit_4p5_rate"],
+                "stop_mean_q2_rmse_w": round(st["mean_q2_rmse_w"], 4),
+                "stop_mean_q2_bias_w": round(st["mean_q2_bias_w"], 4),
+                "stop_mean_nis_chi2": round(st["mean_nis_chi2"], 3),
+                "stop_maha_q2_cov90": st["multivariate_chi2"]["q2_13d"]["cov90"],
+                "stop_maha_full_cov90": st["multivariate_chi2"]["full_joint"]["cov90"],
+                "output_dir": str(args.output),
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+__all__ = [
+    "VALID_POLICIES",
+    "PriorDrawRecord",
+    "PriorPredictivePlant",
+    "TrialSpec",
+    "clopper_pearson_ci95",
+    "draw_prior_theta",
+    "main",
+    "run_sbc_campaign",
+]

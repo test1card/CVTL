@@ -1,0 +1,1764 @@
+"""M6 — Independent Closed-Loop Evaluator for OED2.
+
+Strict anti-leakage boundary:
+- Never passes `BenchmarkScenario`, `TruthReference`, or `CoupledCryoPlant` to any controller.
+- Calls `plant.truth_for_evaluator()` STRICTLY AFTER the closed-loop simulation terminates.
+- Applies ONE identical external certification criterion across ALL methods (`B0`, `B1`,
+  `B2`, `B2_preopt`, `B3`, and all ablations):
+    1. Mandatory extreme regions covered (cold end `t_domain_min_k` = 4.5 K AND warm end
+       `t_domain_max_k` = 280.0 K physically reached AND recovered within `target_sd_w`),
+    2. Continuous domain coverage fraction (exact union-of-intervals coverage in BOTH
+       linear-T and log-T coordinates, taking `min(linear, log)` — never `12/13` knots!),
+    3. Posterior max SD across ALL grid knots `<= target_sd_w` and not miscalibrated,
+    4. Empirical accuracy `rmse_q2_w <= 1.5 * target_sd_w` and pointwise 90% coverage `>= 0.70`.
+- Separately reports how cold the simulator actually reached (`min_t2_k`) AND where
+  `Q2` was actually recovered (`q2_recovered_range_k`).
+- Clearly distinguishes `q_c - B_obj` (apparent fixture balance), `q_c` (true contact
+  flow), `N` (net cooling = `Q_2 - B_total`), and `Q_2` (gross Stage-2 capacity), and
+  tags synthetic scenario parameters `test_only`.
+- Records post-hoc `error_vs_time` checkpoints (collected without truth leakage during
+  the run, evaluated strictly post-hoc) so `benchmark.py` can compute paired
+  `error_at_equal_time(B3) / error_at_equal_time(Bi)`.
+- Censored / incomplete / diminishing-returns runs are NEVER dropped from denominators
+  and NEVER certified as `succeeded = True`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import time
+from dataclasses import asdict
+from typing import Any
+
+import numpy as np
+from scipy.stats import norm
+
+from .contracts import (
+    AssemblyPriorSpec,
+    BeliefSnapshot,
+    BenchmarkOutcome,
+    BenchmarkScenario,
+    ControlAction,
+    ControllerProtocol,
+    InputEvent,
+    ObservationLedger,
+    PlantConfig,
+    PlantState,
+    StoppingStatus,
+    TruthReference,
+)
+from .inference import (
+    ASSEMBLY_PARAM_GROUPS,
+    NUISANCE_NAMES,
+    NoiseModelConfig,
+    SequentialBayesianEstimator,
+    batch_map_laplace,
+    build_default_prior,
+)
+from .plant import CoupledCryoPlant
+
+# Standard normal z-scores for pointwise 68.27% (1-sigma) and 90% central credible intervals
+Z_68: float = 1.0
+Z_90: float = float(norm.ppf(0.95))  # 1.6448536269514722
+
+# Default 5 Hz control-tick latency deadline [ms]
+DEFAULT_DEADLINE_MS: float = 200.0
+
+# Unified external certification thresholds (applied identically to EVERY method)
+EXT_CERT_MIN_CONTINUOUS_COV_FRAC: float = 0.95
+EXT_CERT_MAX_RMSE_MULT: float = 1.5
+EXT_CERT_MIN_COV90_POINTWISE: float = 0.70
+EXT_CERT_MIN_LEDGER_T2_SAMPLES: int = 4
+
+# Checkpoint cadence [s] for post-hoc error-at-equal-time evaluation
+ERROR_VS_TIME_STRIDE_S: float = 60.0
+
+
+def _json_float(value: float | None) -> float | None:
+    """Convert non-finite floats to None for strict RFC 8259 JSON serialization."""
+    if value is None:
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
+def serialize_plant_state(state: PlantState) -> dict[str, Any]:
+    """Serialize `PlantState` into a JSON-safe dict for deterministic trace replay."""
+    return {
+        "now_s": float(state.now_s),
+        "last_applied_power_w": float(state.last_applied_power_w),
+        "power_a_w": float(state.power_a_w),
+        "power_b_w": float(state.power_b_w),
+        "t2_latest_k": _json_float(state.t2_latest_k),
+        "t1_latest_k": _json_float(state.t1_latest_k),
+        "tf_top_latest_k": _json_float(state.tf_top_latest_k),
+        "tf_mid_latest_k": _json_float(state.tf_mid_latest_k),
+        "tf_bot_latest_k": _json_float(state.tf_bot_latest_k),
+        "t_screen_latest_k": _json_float(state.t_screen_latest_k),
+        "heater_temp_est_k": _json_float(state.heater_temp_est_k),
+        "virtual_body_t_k": _json_float(state.virtual_body_t_k),
+        "energy_delivered_j": float(state.energy_delivered_j),
+        "done": bool(state.done),
+    }
+
+
+def serialize_input_event(ev: InputEvent) -> dict[str, Any]:
+    """Serialize `InputEvent` into a JSON-safe dict (preserving NaN bad samples as None)."""
+    return {
+        "channel": str(ev.channel),
+        "conversion_id": int(ev.conversion_id),
+        "sample_time_s": float(ev.sample_time_s),
+        "available_time_s": float(ev.available_time_s),
+        "aperture_s": float(ev.aperture_s),
+        "value": _json_float(ev.value),
+        "unit": str(ev.unit),
+        "quality": str(ev.quality),
+        "calibration_id": str(ev.calibration_id),
+        "source_id": str(ev.source_id),
+    }
+
+
+def serialize_control_action(action: ControlAction) -> dict[str, Any]:
+    """Serialize key `ControlAction` fields for audit and bit-for-bit replay verification."""
+    stop_status: StoppingStatus = (
+        action.stopping_decision.status
+        if action.stopping_decision is not None
+        else "continue"
+    )
+    win_dur = (
+        float(action.window_decision.duration_s)
+        if action.window_decision is not None
+        else None
+    )
+    win_status = (
+        str(action.window_decision.status)
+        if action.window_decision is not None
+        else None
+    )
+    return {
+        "power_w": float(action.power_w),
+        "mode": str(action.mode),
+        "menu_id": str(action.menu_id),
+        "reason": str(action.reason),
+        "no_reversal_capped": bool(action.no_reversal_capped),
+        "fallback_used": bool(action.fallback_used),
+        "stopping_status": str(stop_status),
+        "window_duration_s": win_dur,
+        "window_status": win_status,
+        "evidence_event_count": int(action.evidence_event_count),
+    }
+
+
+def _align_belief_to_grid(
+    belief: BeliefSnapshot,
+    target_grid_k: tuple[float, ...],
+) -> tuple[np.ndarray, np.ndarray, tuple[bool, ...]]:
+    """Align belief Q2 mean, SD, and visited mask onto `target_grid_k` (log-T interpolation if needed)."""
+    b_grid = tuple(float(t) for t in belief.t_grid_k)
+    t_grid = tuple(float(t) for t in target_grid_k)
+    mean_arr = np.asarray(belief.q2_mean_w, dtype=np.float64)
+    sd_arr = np.asarray(belief.q2_sd_w, dtype=np.float64)
+
+    if len(b_grid) == len(t_grid) and all(abs(a - b) <= 1e-9 for a, b in zip(b_grid, t_grid)):
+        vis = tuple(bool(v) for v in belief.visited_mask)
+        if len(vis) != len(t_grid):
+            vis = tuple(False for _ in t_grid)
+        return mean_arr.copy(), np.maximum(sd_arr, 1e-12), vis
+
+    log_src = np.log(np.asarray(b_grid, dtype=np.float64))
+    log_dst = np.log(np.asarray(t_grid, dtype=np.float64))
+    mean_aligned = np.interp(log_dst, log_src, mean_arr)
+    sd_aligned = np.maximum(np.interp(log_dst, log_src, sd_arr), 1e-12)
+
+    vis_aligned: list[bool] = []
+    b_vis = belief.visited_mask
+    for lt in log_dst:
+        idx = int(np.argmin(np.abs(log_src - lt)))
+        vis_aligned.append(bool(b_vis[idx]) if idx < len(b_vis) else False)
+    return mean_aligned, sd_aligned, tuple(vis_aligned)
+
+
+def _merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Merge overlapping closed intervals `[lo, hi]` into sorted disjoint spans."""
+    valid = sorted((lo, hi) for lo, hi in intervals if hi > lo)
+    if not valid:
+        return []
+    merged: list[tuple[float, float]] = [valid[0]]
+    for lo, hi in valid[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi + 1e-12:
+            merged[-1] = (prev_lo, max(prev_hi, hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def compute_continuous_domain_coverage(
+    samples_t2_k: list[float],
+    config: PlantConfig,
+) -> dict[str, Any]:
+    """Compute continuous domain coverage as union-of-intervals length in linear-T AND log-T.
+
+    Each valid temperature sample `T` covers `[T - r(T), T + r(T)]` clipped to
+    `[t_domain_min_k, t_domain_max_k]`, where local half-resolution `r(T)` smoothly respects
+    both `0.5 * target_resolution_k` and cold-end proportionality (`min(0.5 * res, 0.15 * T)`
+    with a 0.5 K floor) so skipping `4.5 K` cannot be masked by a wide 2.5 K radius!
+    """
+    t_lo = float(config.t_domain_min_k)
+    t_hi = float(config.t_domain_max_k)
+    res_k = max(float(config.target_resolution_k), 0.5)
+
+    valid = [float(t) for t in samples_t2_k if math.isfinite(t)]
+    if not valid or t_hi <= t_lo:
+        return {
+            "linear_cov_frac": 0.0,
+            "log_cov_frac": 0.0,
+            "continuous_cov_frac": 0.0,
+            "min_t2_k": None,
+            "max_t2_k": None,
+            "cold_end_physically_reached": False,
+            "warm_end_physically_reached": False,
+            "covered_intervals_k": [],
+        }
+
+    intervals: list[tuple[float, float]] = []
+    for t in valid:
+        half_r = min(0.5 * res_k, max(0.5, 0.15 * max(t, t_lo)))
+        a = max(t_lo, t - half_r)
+        b = min(t_hi, t + half_r)
+        if b > a:
+            intervals.append((a, b))
+
+    merged = _merge_intervals(intervals)
+    lin_len = sum(hi - lo for lo, hi in merged)
+    log_len = sum(math.log(hi) - math.log(lo) for lo, hi in merged if lo > 0.0 and hi > lo)
+
+    lin_frac = min(1.0, max(0.0, lin_len / max(t_hi - t_lo, 1e-12)))
+    log_denom = math.log(t_hi) - math.log(max(t_lo, 1e-6))
+    log_frac = min(1.0, max(0.0, log_len / max(log_denom, 1e-12)))
+
+    min_t2 = min(valid)
+    max_t2 = max(valid)
+    # Strict extreme-region checks: cold end (e.g. 4.5 K) requires reaching within <= 0.75 K
+    # (or 15% of t_domain_min_k), warm end requires starting/visiting within <= 0.5*res_k.
+    cold_tol_k = max(0.5, min(0.15 * t_lo, 0.25 * res_k))
+    warm_tol_k = max(1.0, 0.5 * res_k)
+    cold_reached = bool(min_t2 <= t_lo + cold_tol_k)
+    warm_reached = bool(max_t2 >= t_hi - warm_tol_k)
+
+    return {
+        "linear_cov_frac": float(lin_frac),
+        "log_cov_frac": float(log_frac),
+        "continuous_cov_frac": float(min(lin_frac, log_frac)),
+        "min_t2_k": float(min_t2),
+        "max_t2_k": float(max_t2),
+        "cold_end_physically_reached": cold_reached,
+        "warm_end_physically_reached": warm_reached,
+        "covered_intervals_k": [[float(lo), float(hi)] for lo, hi in merged],
+    }
+
+
+def compute_knot_mask_continuous_coverage(
+    t_grid_k: tuple[float, ...],
+    mask: tuple[bool, ...],
+    *,
+    t_domain_min_k: float,
+    t_domain_max_k: float,
+) -> dict[str, Any]:
+    """Compute continuous linear-T and log-T Voronoi coverage and max interior gap for a knot mask.
+
+    Each active knot `i` covers its midpoint/Voronoi support cell `[a_i, b_i]` clipped to
+    `[t_domain_min_k, t_domain_max_k]` (arithmetic midpoints for linear-T, geometric midpoints
+    for log-T). Prevents gaming non-uniform grids by only visiting endpoints or leaving
+    unrecovered interior regions.
+    """
+    t_lo = float(t_domain_min_k)
+    t_hi = float(t_domain_max_k)
+    n = min(len(t_grid_k), len(mask))
+    if n == 0 or t_hi <= t_lo:
+        return {
+            "linear_cov_frac": 0.0,
+            "log_cov_frac": 0.0,
+            "continuous_cov_frac": 0.0,
+            "max_interior_gap_k": max(t_hi - t_lo, 0.0),
+            "has_interior_gap": False,
+        }
+
+    grid = [float(t_grid_k[i]) for i in range(n)]
+    lin_intervals: list[tuple[float, float]] = []
+    log_intervals: list[tuple[float, float]] = []
+    log_lo = math.log(max(t_lo, 1e-6))
+    log_hi = math.log(max(t_hi, 1e-6))
+    log_grid = [math.log(max(t, 1e-6)) for t in grid]
+
+    for i in range(n):
+        if not mask[i]:
+            continue
+        a_lin = t_lo if i == 0 else 0.5 * (grid[i - 1] + grid[i])
+        b_lin = t_hi if i == n - 1 else 0.5 * (grid[i] + grid[i + 1])
+        a_lin = max(t_lo, min(t_hi, a_lin))
+        b_lin = max(t_lo, min(t_hi, b_lin))
+        if b_lin > a_lin:
+            lin_intervals.append((a_lin, b_lin))
+
+        a_log = log_lo if i == 0 else 0.5 * (log_grid[i - 1] + log_grid[i])
+        b_log = log_hi if i == n - 1 else 0.5 * (log_grid[i] + log_grid[i + 1])
+        a_log = max(log_lo, min(log_hi, a_log))
+        b_log = max(log_lo, min(log_hi, b_log))
+        if b_log > a_log:
+            log_intervals.append((a_log, b_log))
+
+    merged_lin = _merge_intervals(lin_intervals)
+    merged_log = _merge_intervals(log_intervals)
+
+    lin_len = sum(hi - lo for lo, hi in merged_lin)
+    log_len = sum(hi - lo for lo, hi in merged_log)
+    lin_frac = min(1.0, max(0.0, lin_len / max(t_hi - t_lo, 1e-12)))
+    log_frac = min(1.0, max(0.0, log_len / max(log_hi - log_lo, 1e-12)))
+
+    # Interior gaps strictly between disjoint covered linear-T spans
+    interior_gaps = [
+        merged_lin[k + 1][0] - merged_lin[k][1]
+        for k in range(len(merged_lin) - 1)
+        if merged_lin[k + 1][0] > merged_lin[k][1] + 1e-9
+    ]
+    max_interior_gap_k = float(max(interior_gaps)) if interior_gaps else 0.0
+
+    return {
+        "linear_cov_frac": float(lin_frac),
+        "log_cov_frac": float(log_frac),
+        "continuous_cov_frac": float(min(lin_frac, log_frac)),
+        "max_interior_gap_k": max_interior_gap_k,
+        "has_interior_gap": bool(interior_gaps),
+    }
+
+
+def _compute_knot_visits(
+    samples_t2_k: list[float],
+    t_grid_k: tuple[float, ...],
+    config: PlantConfig,
+) -> tuple[bool, ...]:
+    """Check which `t_grid_k` knots had physical/observed `T2` support."""
+    valid = [float(t) for t in samples_t2_k if math.isfinite(t)]
+    if not valid:
+        return tuple(False for _ in t_grid_k)
+    t2_arr = np.asarray(valid, dtype=np.float64)
+    res_k = max(float(config.target_resolution_k), 0.5)
+    visited: list[bool] = []
+    for tg in t_grid_k:
+        t_val = float(tg)
+        tol = min(max(0.12 * t_val, 0.5), 0.5 * res_k) if t_val <= 15.0 else max(0.12 * t_val, 0.5 * res_k)
+        visited.append(bool(float(np.min(np.abs(t2_arr - t_val))) <= tol))
+    return tuple(visited)
+
+
+def _compute_temp_resolution_k(
+    obs_t2_k: list[float],
+    config: PlantConfig,
+) -> float:
+    """Compute achieved worst-case temperature gap [K] strictly from observed ledger `T2` samples.
+
+    NEVER falls back to hidden `truth.history_t2_k` when `ledger` is empty or sparse!
+    """
+    t_lo = float(config.t_domain_min_k)
+    t_hi = float(config.t_domain_max_k)
+    if t_hi <= t_lo:
+        return 0.0
+
+    valid = [float(t) for t in obs_t2_k if math.isfinite(t)]
+    if not valid:
+        return t_hi - t_lo
+
+    in_domain = sorted(t for t in valid if t_lo <= t <= t_hi)
+    if not in_domain:
+        return t_hi - t_lo
+
+    pts = [t_lo, *in_domain, t_hi]
+    diffs = np.diff(np.asarray(pts, dtype=np.float64))
+    return float(np.max(diffs)) if diffs.size > 0 else 0.0
+
+
+def _infer_controller_replan_period_s(controller: ControllerProtocol) -> float | None:
+    """Inspect controller's declared replanning period [s] (distinct from 5 Hz `dt_control_s`)."""
+    planner_cfg = getattr(controller, "_planner_cfg", None)
+    if planner_cfg is not None and hasattr(planner_cfg, "decision_period_s"):
+        return float(planner_cfg.decision_period_s)
+    direct = getattr(controller, "decision_period_s", None)
+    if direct is not None:
+        return float(direct)
+    return None
+
+
+def compute_schur_conditional_sd_gain_mw(
+    posterior_cov: np.ndarray,
+    n_q2: int,
+    group_indices: dict[str, list[int]],
+) -> dict[str, float]:
+    """Compute Schur conditional Q2 SD gain [mW] per parameter group (non-additive!).
+
+    Uses rank-checked pseudoinverse:
+        D_g = Sigma_Qg @ pinv(Sigma_gg) @ Sigma_gQ
+        gain_g [mW] = 1000 * mean_T(sqrt(diag(Sigma_QQ)) - sqrt(max(diag(Sigma_QQ - D_g), 0)))
+    """
+    cov = 0.5 * (np.asarray(posterior_cov, dtype=np.float64) + np.asarray(posterior_cov, dtype=np.float64).T)
+    dim = int(cov.shape[0])
+    if cov.ndim != 2 or cov.shape[0] != cov.shape[1] or n_q2 <= 0 or n_q2 > dim:
+        return {}
+    sigma_qq = cov[:n_q2, :n_q2]
+    sd_before = np.sqrt(np.maximum(np.diag(sigma_qq), 0.0))
+    gains_mw: dict[str, float] = {}
+    for gname, idxs in group_indices.items():
+        valid = [int(i) for i in idxs if n_q2 <= int(i) < dim]
+        if not valid:
+            continue
+        sigma_qg = cov[:n_q2, valid]
+        sigma_gg = cov[np.ix_(valid, valid)]
+        sigma_gg_pinv = np.linalg.pinv(sigma_gg, rcond=1e-10)
+        d_g = sigma_qg @ sigma_gg_pinv @ sigma_qg.T
+        var_after = np.maximum(np.diag(sigma_qq) - np.diag(d_g), 0.0)
+        sd_after = np.sqrt(var_after)
+        gain_mw = float(1000.0 * np.mean(np.maximum(sd_before - sd_after, 0.0)))
+        gains_mw[str(gname)] = gain_mw
+    return gains_mw
+
+
+def extract_assembly_parameter_summary(
+    belief: BeliefSnapshot,
+    *,
+    posterior_cov: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Extract Prior vs Posterior assembly parameter diagnostics with graceful fallback."""
+    names = tuple(getattr(belief, "param_names", ()) or ())
+    p_mean = tuple(getattr(belief, "param_prior_mean", ()) or ())
+    p_sd = tuple(getattr(belief, "param_prior_sd", ()) or ())
+    post_mean = tuple(getattr(belief, "param_post_mean", ()) or ())
+    post_sd = tuple(getattr(belief, "param_post_sd", ()) or ())
+    sd_ratio = tuple(getattr(belief, "param_sd_ratio", ()) or ())
+    sens_map = dict(getattr(belief, "q2_sensitivity_by_param", {}) or {})
+    schur_gain_map = dict(getattr(belief, "q2_conditional_sd_gain_by_group_mw", {}) or {})
+    corr_top = tuple(getattr(belief, "param_corr_top", ()) or ())
+    unident = tuple(getattr(belief, "unidentifiable_params", ()) or ())
+    prior_dom = tuple(getattr(belief, "prior_dominated_params", ()) or ())
+
+    n_q2 = len(belief.t_grid_k)
+    if not schur_gain_map and posterior_cov is not None and posterior_cov.shape[0] > n_q2:
+        dim = int(posterior_cov.shape[0])
+        if dim == n_q2 + len(NUISANCE_NAMES):
+            groups = {
+                gname: [n_q2 + int(off) for off in offs]
+                for gname, offs in ASSEMBLY_PARAM_GROUPS.items()
+            }
+            groups["all_assembly_nuisance"] = list(range(n_q2, dim))
+        else:
+            groups = {
+                "all_assembly_nuisance": list(range(n_q2, dim)),
+            }
+        schur_gain_map = compute_schur_conditional_sd_gain_mw(posterior_cov, n_q2, groups)
+
+    n_params = min(len(names), len(p_mean), len(p_sd), len(post_mean), len(post_sd))
+    rows: list[dict[str, Any]] = []
+    if n_params > 0:
+        for i in range(n_params):
+            pname = str(names[i])
+            pr_m = float(p_mean[i])
+            pr_s = float(p_sd[i])
+            po_m = float(post_mean[i])
+            po_s = float(post_sd[i])
+            ratio = (
+                float(sd_ratio[i])
+                if i < len(sd_ratio) and math.isfinite(float(sd_ratio[i]))
+                else (po_s / pr_s if pr_s > 0.0 else None)
+            )
+            rows.append(
+                {
+                    "name": pname,
+                    "prior_mean": _json_float(pr_m),
+                    "prior_sd": _json_float(pr_s),
+                    "post_mean": _json_float(po_m),
+                    "post_sd": _json_float(po_s),
+                    "sd_ratio": _json_float(ratio),
+                    "q2_sensitivity_w_per_sd": _json_float(sens_map.get(pname)),
+                    "unidentifiable": pname in unident or pname in prior_dom,
+                }
+            )
+    else:
+        # Graceful fallback for lightweight native estimators without full assembly parameterization
+        rows.append(
+            {
+                "name": "background_b0_w",
+                "prior_mean": None,
+                "prior_sd": None,
+                "post_mean": _json_float(belief.background_mean_w),
+                "post_sd": _json_float(belief.background_sd_w),
+                "sd_ratio": None,
+                "q2_sensitivity_w_per_sd": _json_float(sens_map.get("background_b0_w")),
+                "unidentifiable": "background_b0_w" in unident or "background_b0_w" in prior_dom,
+            }
+        )
+
+    top_corrs = [
+        {
+            "param_a": str(a),
+            "param_b": str(b),
+            "corr": _json_float(float(r)),
+        }
+        for a, b, r in corr_top
+    ]
+    unident_combined = list(dict.fromkeys([*(str(x) for x in unident), *(str(x) for x in prior_dom)]))
+
+    return {
+        "has_full_assembly_params": n_params > 0,
+        "parameters": rows,
+        "q2_sensitivity_by_param": {
+            str(k): _json_float(float(v)) for k, v in sens_map.items()
+        },
+        "q2_conditional_sd_gain_by_group_mw": {
+            str(k): _json_float(float(v)) for k, v in schur_gain_map.items()
+        },
+        "schur_gain_non_additive_note": (
+            "Schur conditional SD gains overlap across correlated parameter groups "
+            "and MUST NOT be summed as an additive error budget."
+        ),
+        "param_corr_top": top_corrs,
+        "unidentifiable_params": unident_combined,
+        "prior_dominated_params": [str(x) for x in prior_dom],
+        "contact_g20_post_mean_w_per_k": _json_float(
+            getattr(belief, "contact_g20_post_mean_w_per_k", None)
+        ),
+        "contact_g20_post_sd_w_per_k": _json_float(
+            getattr(belief, "contact_g20_post_sd_w_per_k", None)
+        ),
+        "cu_rrr_post_mean": _json_float(getattr(belief, "cu_rrr_post_mean", None)),
+        "cu_rrr_post_sd": _json_float(getattr(belief, "cu_rrr_post_sd", None)),
+        "stage2_mass_post_mean_kg": _json_float(
+            getattr(belief, "stage2_mass_post_mean_kg", None)
+        ),
+        "stage2_mass_post_sd_kg": _json_float(
+            getattr(belief, "stage2_mass_post_sd_kg", None)
+        ),
+    }
+
+
+def _sha256_json(obj: Any) -> str:
+    payload = json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def compute_provenance_digests(
+    *,
+    ledger: ObservationLedger,
+    applied_powers: list[tuple[float, float]] | None,
+    config: PlantConfig,
+    belief: BeliefSnapshot,
+) -> dict[str, str]:
+    """Compute canonical SHA-256 provenance digests binding inputs, config, and published belief."""
+    ledger_payload = [
+        (
+            ev.channel,
+            int(ev.conversion_id),
+            round(float(ev.sample_time_s), 9),
+            round(float(ev.available_time_s), 9),
+            _json_float(ev.value),
+            ev.quality,
+        )
+        for ev in ledger.events
+    ]
+    powers_payload = [
+        (round(float(t), 9), _json_float(p))
+        for t, p in (applied_powers or [])
+    ]
+    ledger_digest = _sha256_json(ledger_payload)
+    powers_digest = _sha256_json(powers_payload)
+    config_digest = _sha256_json(asdict(config))
+    belief_payload = {
+        "q2_mean_w": [_json_float(x) for x in belief.q2_mean_w],
+        "q2_sd_w": [_json_float(x) for x in belief.q2_sd_w],
+        "visited_mask": [bool(v) for v in belief.visited_mask],
+        "unique_conversions": int(belief.unique_conversions),
+    }
+    provenance_digest = _sha256_json(
+        {
+            "ledger_digest": ledger_digest,
+            "applied_powers_digest": powers_digest,
+            "config_digest": config_digest,
+            "belief": belief_payload,
+        }
+    )
+    return {
+        "ledger_digest": ledger_digest,
+        "applied_powers_digest": powers_digest,
+        "config_digest": config_digest,
+        "provenance_digest": provenance_digest,
+    }
+
+
+def verify_release_by_replay(
+    ledger: ObservationLedger,
+    applied_powers: list[tuple[float, float]] | None,
+    config: PlantConfig,
+    claimed_belief: BeliefSnapshot,
+    *,
+    tol_w: float = 1e-4,
+    sd_rel_tol: float = 1e-3,
+) -> dict[str, Any]:
+    """Independently replay `SequentialBayesianEstimator` from immutable `(ledger, applied_powers)`
+    BEFORE exposing hidden truth, and verify strict numerical parity of `claimed_belief`.
+    """
+    est = SequentialBayesianEstimator(
+        config,
+        prior=build_default_prior(assembly_prior=config.assembly_prior),
+        noise=NoiseModelConfig(target_window_span_k=config.target_resolution_k),
+    )
+    replay_ledger = ObservationLedger()
+    events = sorted(
+        ledger.events,
+        key=lambda e: (e.available_time_s, e.sample_time_s, e.channel, e.conversion_id),
+    )
+    powers = sorted((float(t), float(p)) for t, p in (applied_powers or []))
+    p_idx = 0
+    cur_p = 0.0
+
+    latest_vals: dict[str, float] = {}
+    idx = 0
+    n_ev = len(events)
+    while idx < n_ev:
+        t_avail = float(events[idx].available_time_s)
+        batch: list[InputEvent] = []
+        while idx < n_ev and abs(float(events[idx].available_time_s) - t_avail) <= 1e-12:
+            ev = events[idx]
+            batch.append(ev)
+            if ev.quality == "good" and math.isfinite(ev.value):
+                latest_vals[ev.channel] = float(ev.value)
+            idx += 1
+        while p_idx < len(powers) and powers[p_idx][0] <= t_avail + 1e-12:
+            cur_p = powers[p_idx][1]
+            p_idx += 1
+        p_a = latest_vals.get("P_a", cur_p)
+        p_b = latest_vals.get("P_b", 0.0)
+        p_app = cur_p if applied_powers else (p_a + p_b)
+        st = PlantState(
+            now_s=t_avail,
+            last_applied_power_w=p_app,
+            power_a_w=p_a,
+            power_b_w=p_b,
+            t2_latest_k=latest_vals.get("T2"),
+            t1_latest_k=latest_vals.get("T1"),
+            tf_top_latest_k=latest_vals.get("Tf_top"),
+            tf_mid_latest_k=latest_vals.get("Tf_mid"),
+            tf_bot_latest_k=latest_vals.get("Tf_bot"),
+            t_screen_latest_k=latest_vals.get("T_screen"),
+            heater_temp_est_k=None,
+            done=False,
+        )
+        accepted = replay_ledger.ingest(batch, t_avail)
+        est.update(st, accepted, replay_ledger)
+
+    replayed = est.snapshot()
+    reasons: list[str] = []
+    c_mean = np.asarray(claimed_belief.q2_mean_w, dtype=np.float64)
+    c_sd = np.asarray(claimed_belief.q2_sd_w, dtype=np.float64)
+    r_mean = np.asarray(replayed.q2_mean_w, dtype=np.float64)
+    r_sd = np.asarray(replayed.q2_sd_w, dtype=np.float64)
+
+    if c_mean.shape != r_mean.shape or c_sd.shape != r_sd.shape:
+        return {
+            "passed": False,
+            "reasons": ["shape_mismatch"],
+            "max_mean_diff_w": None,
+            "min_sd_ratio_vs_replay": None,
+            "max_sd_ratio_vs_replay": None,
+        }
+    if not (np.all(np.isfinite(c_mean)) and np.all(np.isfinite(c_sd)) and np.all(c_sd > 0.0)):
+        return {
+            "passed": False,
+            "reasons": ["nonfinite_or_nonpositive_claimed_belief"],
+            "max_mean_diff_w": None,
+            "min_sd_ratio_vs_replay": None,
+            "max_sd_ratio_vs_replay": None,
+        }
+
+    max_mean_diff = float(np.max(np.abs(c_mean - r_mean)))
+    sd_ratios = c_sd / np.maximum(r_sd, 1e-12)
+    min_sd_ratio = float(np.min(sd_ratios))
+    max_sd_ratio = float(np.max(sd_ratios))
+    if max_mean_diff > float(tol_w):
+        reasons.append(f"q2_mean_diverges_from_replay:{max_mean_diff:.6f}W>{tol_w:.6f}W")
+    if min_sd_ratio < 1.0 - float(sd_rel_tol):
+        reasons.append(
+            f"q2_sd_understated_vs_replay:min_ratio={min_sd_ratio:.6f}<{1.0 - float(sd_rel_tol):.6f}"
+        )
+    if max_sd_ratio > 1.0 + float(sd_rel_tol):
+        reasons.append(
+            f"q2_sd_inflated_vs_replay:max_ratio={max_sd_ratio:.6f}>{1.0 + float(sd_rel_tol):.6f}"
+        )
+    if tuple(bool(v) for v in claimed_belief.visited_mask) != tuple(
+        bool(v) for v in replayed.visited_mask
+    ):
+        diff_idxs = [
+            i
+            for i in range(max(len(claimed_belief.visited_mask), len(replayed.visited_mask)))
+            if (
+                i >= len(claimed_belief.visited_mask)
+                or i >= len(replayed.visited_mask)
+                or bool(claimed_belief.visited_mask[i]) != bool(replayed.visited_mask[i])
+            )
+        ]
+        reasons.append(f"visited_mask_mismatch_vs_replay:{diff_idxs}")
+
+    return {
+        "passed": len(reasons) == 0,
+        "reasons": reasons,
+        "max_mean_diff_w": max_mean_diff,
+        "min_sd_ratio_vs_replay": min_sd_ratio,
+        "max_sd_ratio_vs_replay": max_sd_ratio,
+        "replayed_windows": len(est.windows),
+    }
+
+
+def verify_belief_provenance(
+    belief: BeliefSnapshot,
+    ledger: ObservationLedger,
+    config: PlantConfig,
+    *,
+    applied_powers: list[tuple[float, float]] | None = None,
+    tol_w: float = 1e-4,
+    sd_rel_tol: float = 1e-3,
+) -> dict[str, Any]:
+    """Alias wrapper verifying strict numerical belief parity against immutable ledger via replay."""
+    return verify_release_by_replay(
+        ledger=ledger,
+        applied_powers=applied_powers,
+        config=config,
+        claimed_belief=belief,
+        tol_w=tol_w,
+        sd_rel_tol=sd_rel_tol,
+    )
+
+
+def evaluate_belief_against_truth(
+    *,
+    scenario: BenchmarkScenario,
+    config: PlantConfig,
+    method: str,
+    stopping_status: StoppingStatus,
+    stopping_reason: str,
+    total_time_s: float,
+    belief: BeliefSnapshot,
+    truth: TruthReference,
+    ledger: ObservationLedger,
+    latencies_ms: list[float],
+    deadline_miss_count: int,
+    fallback_count: int,
+    wall_time_s: float,
+    decision_period_s: float | None = None,
+    belief_checkpoints: list[tuple[float, BeliefSnapshot]] | None = None,
+    posterior_cov: np.ndarray | None = None,
+    require_provenance_replay: bool = False,
+    provenance_verified: bool | None = None,
+    applied_powers: list[tuple[float, float]] | None = None,
+) -> BenchmarkOutcome:
+    """Compute standardized `BenchmarkOutcome` with ONE identical external certification rule.
+
+    Every method (`B0`, `B1`, `B2`, `B2_preopt`, `B3`, ablations) is certified by the exact
+    same external evaluator gates:
+      1. `cold_end_covered` (simulator reached cold end `4.5 K` AND cold-end knot recovered `<= target_sd_w`),
+      2. `warm_end_covered` (simulator covered warm end `280 K` AND warm-end knot recovered `<= target_sd_w`),
+      3. `domain_coverage_frac >= 0.95` (continuous union-of-intervals coverage in BOTH linear-T and log-T),
+      4. `max_sd_q2_w <= config.target_sd_w` across ALL grid knots (no skipping `4.5 K`!),
+      5. `not belief.miscalibration_flag`,
+      6. `rmse_q2_w <= 1.5 * config.target_sd_w` and `coverage_90_pointwise >= 0.70`.
+    """
+    t_grid = truth.t_grid_k
+    q2_true = np.asarray(truth.q2_true_w, dtype=np.float64)
+
+    # Strict raw belief shape, finiteness, and positive-SD validation BEFORE any clamping!
+    raw_t_grid = tuple(belief.t_grid_k)
+    raw_mean = np.asarray(belief.q2_mean_w, dtype=np.float64)
+    raw_sd = np.asarray(belief.q2_sd_w, dtype=np.float64)
+    raw_shape_ok = (
+        len(raw_t_grid) >= 2
+        and raw_mean.size == len(raw_t_grid)
+        and raw_sd.size == len(raw_t_grid)
+        and len(belief.visited_mask) == len(raw_t_grid)
+    )
+    raw_finite_and_pos_sd = bool(
+        raw_shape_ok
+        and np.all(np.isfinite(raw_mean))
+        and np.all(np.isfinite(raw_sd))
+        and np.all(raw_sd > 0.0)
+    )
+
+    q2_mean, q2_sd, belief_visited = _align_belief_to_grid(belief, t_grid)
+
+    err = q2_mean - q2_true
+    abs_err = np.abs(err)
+
+    mae_q2_w = float(np.mean(abs_err))
+    rmse_q2_w = float(np.sqrt(np.mean(err * err)))
+    max_err_q2_w = float(np.max(abs_err))
+    p95_abs_err_q2_w = float(np.percentile(abs_err, 95))
+    mean_bias_q2_w = float(np.mean(err))
+    mean_sd_q2_w = float(np.mean(q2_sd))
+    max_sd_q2_w = float(np.max(q2_sd))
+
+    cov68_mask = abs_err <= (Z_68 * q2_sd)
+    cov90_mask = abs_err <= (Z_90 * q2_sd)
+    coverage_68_pointwise = float(np.mean(cov68_mask))
+    coverage_90_pointwise = float(np.mean(cov90_mask))
+
+    metrics_finite = bool(
+        raw_finite_and_pos_sd
+        and np.all(np.isfinite(q2_mean))
+        and np.all(np.isfinite(q2_sd))
+        and np.all(q2_sd > 0.0)
+        and all(
+            math.isfinite(v)
+            for v in (
+                mae_q2_w,
+                rmse_q2_w,
+                max_err_q2_w,
+                mean_bias_q2_w,
+                mean_sd_q2_w,
+                max_sd_q2_w,
+                coverage_68_pointwise,
+                coverage_90_pointwise,
+            )
+        )
+    )
+
+    # Bonferroni simultaneous 90% band across all M knots on DEFAULT_T_GRID_K
+    n_knots = max(len(t_grid), 1)
+    z_sim_90 = float(norm.ppf(1.0 - 0.10 / (2.0 * float(n_knots))))
+    coverage_90_simultaneous = bool(np.all(abs_err <= (z_sim_90 * q2_sd)))
+    coverage_90_simultaneous_unadjusted = bool(np.all(cov90_mask))
+
+    # Strictly separate simulator reach (truth) vs observed ledger reach (measurements)
+    truth_t2_list = [float(t) for t in truth.history_t2_k if math.isfinite(t)]
+    obs_t2_list = [
+        float(ev.value)
+        for ev in ledger.channel_series("T2")
+        if ev.quality == "good" and math.isfinite(ev.value)
+    ]
+    sim_cont_cov = compute_continuous_domain_coverage(truth_t2_list, config)
+    obs_cont_cov = compute_continuous_domain_coverage(obs_t2_list, config)
+
+    # 4 strictly separated domain coverage layers:
+    #   (1) Simulator physical reach (`sim_cont_cov`)
+    #   (2) Raw ledger observation coverage (`obs_cont_cov`)
+    #   (3) Visited / window-supported belief coverage (`obs_visited & belief.visited_mask`)
+    #   (4) Recovered Q2 domain coverage (`obs_visited & belief.visited_mask & (q2_sd <= target_sd)`)
+    domain_coverage_frac = float(obs_cont_cov["continuous_cov_frac"])
+
+    truth_visited = _compute_knot_visits(truth_t2_list, t_grid, config)
+    obs_visited = _compute_knot_visits(obs_t2_list, t_grid, config)
+    truth_knot_visited_frac = float(sum(1 for v in truth_visited if v)) / float(n_knots)
+    obs_knot_visited_frac = float(sum(1 for v in obs_visited if v)) / float(n_knots)
+    belief_visited_frac = (
+        float(sum(1 for v in belief_visited if v)) / float(n_knots)
+        if belief_visited
+        else 0.0
+    )
+
+    supported_belief_mask = tuple(
+        bool(obs_visited[i] and belief_visited[i]) for i in range(n_knots)
+    )
+    belief_visited_cov = compute_knot_mask_continuous_coverage(
+        t_grid,
+        supported_belief_mask,
+        t_domain_min_k=config.t_domain_min_k,
+        t_domain_max_k=config.t_domain_max_k,
+    )
+
+    # Separate reporting: simulator cold reach vs ledger obs reach vs where Q2 was recovered
+    target_sd = float(config.target_sd_w)
+    q2_recovered_mask = tuple(
+        bool(
+            obs_visited[i]
+            and belief_visited[i]
+            and q2_sd[i] <= target_sd + 1e-12
+        )
+        for i in range(n_knots)
+    )
+    q2_recovered_cov = compute_knot_mask_continuous_coverage(
+        t_grid,
+        q2_recovered_mask,
+        t_domain_min_k=config.t_domain_min_k,
+        t_domain_max_k=config.t_domain_max_k,
+    )
+    recovered_knots_k = [float(t_grid[i]) for i in range(n_knots) if q2_recovered_mask[i]]
+    q2_recovered_range_k = (
+        [min(recovered_knots_k), max(recovered_knots_k)] if recovered_knots_k else None
+    )
+    q2_recovered_frac = float(len(recovered_knots_k)) / float(n_knots)
+
+    # Mandatory extreme regions (cold end 4.5 K and warm end 280 K)
+    sim_cold_end_reached = bool(sim_cont_cov["cold_end_physically_reached"])
+    sim_warm_end_reached = bool(sim_cont_cov["warm_end_physically_reached"])
+    obs_cold_end_reached = bool(obs_cont_cov["cold_end_physically_reached"])
+    obs_warm_end_reached = bool(obs_cont_cov["warm_end_physically_reached"])
+    cold_end_physically_reached = bool(sim_cold_end_reached and obs_cold_end_reached)
+    warm_end_physically_reached = bool(sim_warm_end_reached and obs_warm_end_reached)
+
+    belief_cold_visited = bool(belief_visited[0]) if belief_visited else False
+    belief_warm_visited = bool(belief_visited[-1]) if belief_visited else False
+    belief_extremes_visited = bool(belief_cold_visited and belief_warm_visited)
+
+    cold_end_q2_recovered = bool(q2_recovered_mask[0]) if n_knots > 0 else False
+    warm_end_q2_recovered = bool(q2_recovered_mask[-1]) if n_knots > 0 else False
+    cold_end_covered = bool(cold_end_physically_reached and cold_end_q2_recovered)
+    warm_end_covered = bool(warm_end_physically_reached and warm_end_q2_recovered)
+
+    temp_resolution_k = _compute_temp_resolution_k(obs_t2_list, config)
+    min_dom_cov = float(getattr(config, "min_domain_coverage", EXT_CERT_MIN_CONTINUOUS_COV_FRAC))
+
+    # Single unified external certification rule across ALL methods
+    cert_failures: list[str] = []
+    if not metrics_finite:
+        cert_failures.append("nonfinite_or_invalid_belief")
+    if int(belief.unique_conversions) > ledger.unique_count:
+        cert_failures.append("belief_conversions_exceed_ledger")
+    if (
+        ledger.unique_count < EXT_CERT_MIN_LEDGER_T2_SAMPLES
+        or len(obs_t2_list) < EXT_CERT_MIN_LEDGER_T2_SAMPLES
+        or int(belief.unique_conversions) <= 0
+    ):
+        cert_failures.append("empty_ledger_observations")
+    if not belief_extremes_visited:
+        cert_failures.append("belief_extremes_unvisited")
+    if temp_resolution_k > float(config.target_resolution_k) + 1e-9:
+        cert_failures.append("temp_resolution_exceeds_target")
+    if not cold_end_physically_reached:
+        cert_failures.append("cold_end_not_reached")
+    if not cold_end_q2_recovered:
+        cert_failures.append("cold_end_q2_not_recovered")
+    if not warm_end_physically_reached:
+        cert_failures.append("warm_end_not_reached")
+    if not warm_end_q2_recovered:
+        cert_failures.append("warm_end_q2_not_recovered")
+    if domain_coverage_frac < min_dom_cov:
+        cert_failures.append("continuous_domain_coverage_below_0.95")
+    if float(belief_visited_cov["continuous_cov_frac"]) < min_dom_cov:
+        cert_failures.append("belief_visited_coverage_below_threshold")
+    if float(q2_recovered_cov["continuous_cov_frac"]) < min_dom_cov:
+        cert_failures.append("q2_recovered_coverage_below_threshold")
+    if bool(q2_recovered_cov["has_interior_gap"]):
+        cert_failures.append("q2_interior_unrecovered_gap")
+    if (not math.isfinite(max_sd_q2_w)) or max_sd_q2_w > target_sd + 1e-12:
+        cert_failures.append("max_sd_exceeds_target")
+    if belief.miscalibration_flag:
+        cert_failures.append("miscalibration_flag_active")
+    if (not math.isfinite(rmse_q2_w)) or rmse_q2_w > EXT_CERT_MAX_RMSE_MULT * target_sd:
+        cert_failures.append("rmse_exceeds_1.5x_target")
+    if (not math.isfinite(coverage_90_pointwise)) or coverage_90_pointwise < EXT_CERT_MIN_COV90_POINTWISE:
+        cert_failures.append("coverage_90_below_0.70")
+
+    # Internal consistency / non-fabrication diagnostic (rejects untouched prior snapshots OR
+    # copied-M2-diagnostics snapshots whose q2_mean/q2_sd contradict the posterior/background SD)
+    if method != "oracle_known_assembly" and ledger.unique_count > 0:
+        prior_ref = build_default_prior(t_grid, assembly_prior=config.assembly_prior)
+        prior_q2_mean = np.asarray(prior_ref.mean[: len(t_grid)], dtype=np.float64)
+        sd_claimed_tight = bool(
+            np.all(np.isfinite(q2_sd))
+            and float(np.mean(q2_sd)) < 0.5 * float(np.mean(prior_ref.q2_prior_sd))
+        )
+        no_innovations = (not math.isfinite(float(belief.nis_chi2))) or float(belief.nis_chi2) <= 0.0
+        has_param_vecs = (
+            len(belief.param_post_sd) > 0
+            and len(belief.param_post_sd) == len(belief.param_prior_sd)
+        )
+        params_untouched = bool(
+            has_param_vecs
+            and all(
+                abs(float(a) - float(b)) <= 1e-9 * max(abs(float(b)), 1.0)
+                for a, b in zip(belief.param_post_sd, belief.param_prior_sd)
+            )
+        )
+        zero_balance_untouched = bool(
+            belief.qc_latest_mean_w == 0.0
+            and belief.net_latest_mean_w == 0.0
+            and abs(float(belief.nis_chi2) - 1.0) < 1e-12
+            and int(belief.relin_count) == 0
+        )
+        q2_mean_is_untouched_prior = bool(
+            np.all(np.isfinite(q2_mean))
+            and q2_mean.shape == prior_q2_mean.shape
+            and float(np.max(np.abs(q2_mean - prior_q2_mean))) <= 1e-9
+        )
+        bg_sd_val = float(belief.background_sd_w)
+        sd_below_bg_floor = bool(
+            has_param_vecs
+            and math.isfinite(bg_sd_val)
+            and bg_sd_val > 0.0
+            and np.all(np.isfinite(q2_sd))
+            and float(np.max(q2_sd)) < 0.80 * bg_sd_val
+        )
+        if sd_claimed_tight and (
+            no_innovations
+            or (params_untouched and int(belief.relin_count) == 0)
+            or zero_balance_untouched
+            or q2_mean_is_untouched_prior
+            or sd_below_bg_floor
+        ):
+            cert_failures.append("unbacked_fabricated_belief")
+
+    # Optional independent provenance replay verification
+    provenance_replay_res: dict[str, Any] | None = None
+    if require_provenance_replay:
+        provenance_replay_res = verify_release_by_replay(
+            ledger=ledger,
+            applied_powers=applied_powers,
+            config=config,
+            claimed_belief=belief,
+        )
+        if not provenance_replay_res["passed"]:
+            cert_failures.append("provenance_replay_mismatch")
+    elif provenance_verified is False:
+        cert_failures.append("provenance_replay_mismatch")
+
+    external_certified = len(cert_failures) == 0
+
+    # False confidence: controller claimed target_reached, yet unified external certification failed!
+    false_confidence = bool(
+        stopping_status == "target_reached"
+        and not external_certified
+    )
+
+    # Strict unified success: BOTH controller stopped with target_reached AND unified external
+    # certification passed. Censored / incomplete / diminishing_returns stay in denominator.
+    succeeded = bool(
+        stopping_status == "target_reached"
+        and external_certified
+        and not false_confidence
+    )
+
+    energy_ledger_max_uW = float(truth.energy_ledger_max_residual_w * 1e6)
+
+    if latencies_ms:
+        lat_arr = np.asarray(latencies_ms, dtype=np.float64)
+        p50_ms, p95_ms, p99_ms = [float(x) for x in np.percentile(lat_arr, [50.0, 95.0, 99.0])]
+        max_ms = float(np.max(lat_arr))
+    else:
+        p50_ms = p95_ms = p99_ms = max_ms = 0.0
+
+    # Explicit physical boundary separation: q_c vs (q_c - B_obj) vs N vs Q_2
+    qc_true_final = float(truth.history_qc_w[-1]) if truth.history_qc_w else math.nan
+    q2_true_final = float(truth.history_q2_w[-1]) if truth.history_q2_w else math.nan
+    bg_true_final = float(truth.history_background_w[-1]) if truth.history_background_w else math.nan
+    net_true_final = (
+        float(q2_true_final - bg_true_final)
+        if math.isfinite(q2_true_final) and math.isfinite(bg_true_final)
+        else math.nan
+    )
+    qc_err_final = (
+        float(belief.qc_latest_mean_w - qc_true_final)
+        if math.isfinite(qc_true_final)
+        else None
+    )
+    net_err_final = (
+        float(belief.net_latest_mean_w - net_true_final)
+        if math.isfinite(net_true_final)
+        else None
+    )
+    bg_err = float(belief.background_mean_w - truth.background_true_w)
+
+    accuracy_by_temperature = [
+        {
+            "t_k": float(t_grid[i]),
+            "q2_true_w": float(q2_true[i]),
+            "q2_mean_w": float(q2_mean[i]),
+            "q2_sd_w": float(q2_sd[i]),
+            "err_w": float(err[i]),
+            "abs_err_w": float(abs_err[i]),
+            "covered_68": bool(cov68_mask[i]),
+            "covered_90": bool(cov90_mask[i]),
+            "visited_truth": bool(truth_visited[i]),
+            "visited_obs": bool(obs_visited[i]),
+            "visited_belief": bool(belief_visited[i]),
+            "q2_recovered": bool(q2_recovered_mask[i]),
+        }
+        for i in range(n_knots)
+    ]
+
+    # Post-hoc error-vs-time trajectory (strictly evaluated AFTER loop ends)
+    error_vs_time: list[dict[str, float]] = []
+    if belief_checkpoints:
+        for t_cp, b_cp in belief_checkpoints:
+            m_cp, sd_cp, _ = _align_belief_to_grid(b_cp, t_grid)
+            e_cp = m_cp - q2_true
+            error_vs_time.append(
+                {
+                    "t_s": float(t_cp),
+                    "rmse_q2_w": float(np.sqrt(np.mean(e_cp * e_cp))),
+                    "mae_q2_w": float(np.mean(np.abs(e_cp))),
+                    "mean_sd_q2_w": float(np.mean(sd_cp)),
+                    "max_sd_q2_w": float(np.max(sd_cp)),
+                    "coverage_90_pointwise": float(np.mean(np.abs(e_cp) <= (Z_90 * sd_cp))),
+                }
+            )
+    if not error_vs_time or abs(error_vs_time[-1]["t_s"] - float(total_time_s)) > 1e-6:
+        error_vs_time.append(
+            {
+                "t_s": float(total_time_s),
+                "rmse_q2_w": rmse_q2_w,
+                "mae_q2_w": mae_q2_w,
+                "mean_sd_q2_w": mean_sd_q2_w,
+                "max_sd_q2_w": max_sd_q2_w,
+                "coverage_90_pointwise": coverage_90_pointwise,
+            }
+        )
+
+    extra: dict[str, Any] = {
+        "scenario_params_qualification": str(getattr(scenario, "origin", "test_only")),
+        "target_sd_w": target_sd,
+        "target_resolution_k": float(config.target_resolution_k),
+        "dt_control_s": float(config.dt_control_s),
+        "decision_period_s": decision_period_s,
+        "max_horizon_s": float(config.max_horizon_s),
+        "seed": int(scenario.seed),
+        "is_out_of_model": bool(truth.is_out_of_model),
+        "stopping_reason": str(stopping_reason),
+        "external_certified": external_certified,
+        "certification_failures": cert_failures,
+        "wall_time_s": float(wall_time_s),
+        "real_time_factor": float(total_time_s / max(wall_time_s, 1e-9)),
+        "total_ticks": len(latencies_ms),
+        "p95_abs_err_q2_w": p95_abs_err_q2_w,
+        "z_sim_90": z_sim_90,
+        "coverage_90_simultaneous_unadjusted": coverage_90_simultaneous_unadjusted,
+        # Separate reporting: simulator cold reach vs ledger obs reach vs where Q2 was recovered
+        "sim_min_t2_k": sim_cont_cov["min_t2_k"],
+        "sim_max_t2_k": sim_cont_cov["max_t2_k"],
+        "obs_min_t2_k": obs_cont_cov["min_t2_k"],
+        "obs_max_t2_k": obs_cont_cov["max_t2_k"],
+        "min_t2_k": sim_cont_cov["min_t2_k"],
+        "max_t2_k": sim_cont_cov["max_t2_k"],
+        "min_obs_t2_k": obs_cont_cov["min_t2_k"],
+        "t2_min_reached_k": sim_cont_cov["min_t2_k"],
+        "t2_max_reached_k": sim_cont_cov["max_t2_k"],
+        "obs_t2_sample_count": len(obs_t2_list),
+        "belief_unique_conversions": int(belief.unique_conversions),
+        "belief_extremes_visited": belief_extremes_visited,
+        "sim_cold_end_reached": sim_cold_end_reached,
+        "obs_cold_end_reached": obs_cold_end_reached,
+        "cold_end_physically_reached": cold_end_physically_reached,
+        "cold_end_q2_recovered": cold_end_q2_recovered,
+        "cold_end_covered": cold_end_covered,
+        "sim_warm_end_reached": sim_warm_end_reached,
+        "obs_warm_end_reached": obs_warm_end_reached,
+        "warm_end_physically_reached": warm_end_physically_reached,
+        "warm_end_q2_recovered": warm_end_q2_recovered,
+        "warm_end_covered": warm_end_covered,
+        "cold_end_q2_sd_w": float(q2_sd[0]) if n_knots > 0 else None,
+        "warm_end_q2_sd_w": float(q2_sd[-1]) if n_knots > 0 else None,
+        "q2_recovered_range_k": q2_recovered_range_k,
+        "q2_recovered_knots_k": recovered_knots_k,
+        "q2_recovered_frac": q2_recovered_frac,
+        # 4 explicit continuous coverage domains: sim reach, raw obs, visited belief, recovered Q2
+        "t_domain_min_k": float(config.t_domain_min_k),
+        "t_domain_max_k": float(config.t_domain_max_k),
+        "min_domain_coverage_req": min_dom_cov,
+        "obs_domain_coverage_frac": float(obs_cont_cov["continuous_cov_frac"]),
+        "linear_domain_coverage_frac": float(obs_cont_cov["linear_cov_frac"]),
+        "log_domain_coverage_frac": float(obs_cont_cov["log_cov_frac"]),
+        "sim_linear_domain_coverage_frac": float(sim_cont_cov["linear_cov_frac"]),
+        "sim_log_domain_coverage_frac": float(sim_cont_cov["log_cov_frac"]),
+        "belief_visited_domain_coverage_frac": float(belief_visited_cov["continuous_cov_frac"]),
+        "belief_visited_linear_cov_frac": float(belief_visited_cov["linear_cov_frac"]),
+        "belief_visited_log_cov_frac": float(belief_visited_cov["log_cov_frac"]),
+        "belief_visited_max_interior_gap_k": float(belief_visited_cov["max_interior_gap_k"]),
+        "q2_recovered_domain_coverage_frac": float(q2_recovered_cov["continuous_cov_frac"]),
+        "q2_recovered_linear_cov_frac": float(q2_recovered_cov["linear_cov_frac"]),
+        "q2_recovered_log_cov_frac": float(q2_recovered_cov["log_cov_frac"]),
+        "q2_recovered_max_interior_gap_k": float(q2_recovered_cov["max_interior_gap_k"]),
+        "truth_knot_visited_frac": truth_knot_visited_frac,
+        "obs_knot_visited_frac": obs_knot_visited_frac,
+        "belief_visited_frac": belief_visited_frac,
+        "miscalibration_flag": bool(belief.miscalibration_flag),
+        "covariance_inflated": bool(belief.covariance_inflated),
+        "nis_chi2": float(belief.nis_chi2),
+        "relin_count": int(belief.relin_count),
+        # Explicit separation of physical boundaries: Q_2 vs N (= Q_2 - B_total) vs q_c vs (q_c - B_obj)
+        "physical_boundaries": {
+            "Q2_gross_stage2_mean_err_w": mean_bias_q2_w,
+            "Q2_gross_stage2_rmse_w": rmse_q2_w,
+            "N_net_cooling_true_final_w": _json_float(net_true_final),
+            "N_net_cooling_est_final_w": float(belief.net_latest_mean_w),
+            "N_net_cooling_sd_final_w": float(belief.net_latest_sd_w),
+            "N_net_cooling_err_final_w": net_err_final,
+            "qc_contact_flow_true_final_w": _json_float(qc_true_final),
+            "qc_minus_b_obj_or_contact_est_final_w": float(belief.qc_latest_mean_w),
+            "qc_est_sd_final_w": float(belief.qc_latest_sd_w),
+            "qc_vs_true_contact_diff_final_w": qc_err_final,
+            "background_total_cold_true_w": float(truth.background_true_w),
+            "background_est_w": float(belief.background_mean_w),
+            "background_sd_w": float(belief.background_sd_w),
+            "background_err_w": bg_err,
+            "note": (
+                "Apparent fixture enthalpy balance (P_h - dH_fixture/dt) equals (q_c - B_obj), "
+                "not q_c directly; net cooling N = (E_h - dH_obj - dH_stage)/L = Q_2 - B_total "
+                "is distinct from gross cryocooler capacity Q_2."
+            ),
+        },
+        "background_true_w": float(truth.background_true_w),
+        "background_est_w": float(belief.background_mean_w),
+        "background_sd_w": float(belief.background_sd_w),
+        "background_err_w": bg_err,
+        "qc_final_true_w": _json_float(qc_true_final),
+        "qc_final_est_w": float(belief.qc_latest_mean_w),
+        "qc_final_sd_w": float(belief.qc_latest_sd_w),
+        "qc_final_err_w": qc_err_final,
+        "net_final_true_w": _json_float(net_true_final),
+        "net_final_est_w": float(belief.net_latest_mean_w),
+        "net_final_sd_w": float(belief.net_latest_sd_w),
+        "rejected_bad_events": int(ledger.rejected_bad_count),
+        "provenance_digests": compute_provenance_digests(
+            ledger=ledger,
+            applied_powers=applied_powers,
+            config=config,
+            belief=belief,
+        ),
+        "provenance_replay": provenance_replay_res,
+        "prior_vs_posterior_assembly": extract_assembly_parameter_summary(
+            belief, posterior_cov=posterior_cov
+        ),
+        "accuracy_by_temperature": accuracy_by_temperature,
+        "error_vs_time": error_vs_time,
+    }
+
+    return BenchmarkOutcome(
+        scenario_id=str(scenario.scenario_id),
+        split=str(scenario.split),
+        method=str(method),
+        stopping_status=stopping_status,
+        succeeded=succeeded,
+        total_time_s=float(total_time_s),
+        mae_q2_w=mae_q2_w,
+        rmse_q2_w=rmse_q2_w,
+        max_err_q2_w=max_err_q2_w,
+        mean_bias_q2_w=mean_bias_q2_w,
+        mean_sd_q2_w=mean_sd_q2_w,
+        max_sd_q2_w=max_sd_q2_w,
+        coverage_68_pointwise=coverage_68_pointwise,
+        coverage_90_pointwise=coverage_90_pointwise,
+        coverage_90_simultaneous=coverage_90_simultaneous,
+        false_confidence=false_confidence,
+        domain_coverage_frac=domain_coverage_frac,
+        temp_resolution_k=temp_resolution_k,
+        energy_ledger_max_uW=energy_ledger_max_uW,
+        tick_latency_p50_ms=p50_ms,
+        tick_latency_p95_ms=p95_ms,
+        tick_latency_p99_ms=p99_ms,
+        tick_latency_max_ms=max_ms,
+        deadline_miss_count=int(deadline_miss_count),
+        fallback_count=int(fallback_count),
+        unique_conversions=int(ledger.unique_count),
+        duplicate_polls_ignored=int(ledger.duplicate_count),
+        extra=extra,
+    )
+
+
+def evaluate_release_against_truth(
+    *,
+    scenario: BenchmarkScenario,
+    config: PlantConfig,
+    method: str,
+    stopping_status: StoppingStatus,
+    stopping_reason: str,
+    total_time_s: float,
+    belief: BeliefSnapshot,
+    truth: TruthReference,
+    ledger: ObservationLedger,
+    latencies_ms: list[float],
+    deadline_miss_count: int,
+    fallback_count: int,
+    wall_time_s: float,
+    applied_powers: list[tuple[float, float]] | None = None,
+    decision_period_s: float | None = None,
+    belief_checkpoints: list[tuple[float, BeliefSnapshot]] | None = None,
+    posterior_cov: np.ndarray | None = None,
+    tol_w: float = 1e-4,
+    sd_rel_tol: float = 1e-3,
+) -> BenchmarkOutcome:
+    """Release-grade certification entry point: verifies strict replay provenance BEFORE evaluating truth."""
+    replay_check = verify_release_by_replay(
+        ledger=ledger,
+        applied_powers=applied_powers,
+        config=config,
+        claimed_belief=belief,
+        tol_w=tol_w,
+        sd_rel_tol=sd_rel_tol,
+    )
+    outcome = evaluate_belief_against_truth(
+        scenario=scenario,
+        config=config,
+        method=method,
+        stopping_status=stopping_status,
+        stopping_reason=stopping_reason,
+        total_time_s=total_time_s,
+        belief=belief,
+        truth=truth,
+        ledger=ledger,
+        latencies_ms=latencies_ms,
+        deadline_miss_count=deadline_miss_count,
+        fallback_count=fallback_count,
+        wall_time_s=wall_time_s,
+        decision_period_s=decision_period_s,
+        belief_checkpoints=belief_checkpoints,
+        posterior_cov=posterior_cov,
+        require_provenance_replay=False,
+        provenance_verified=bool(replay_check["passed"]),
+        applied_powers=applied_powers,
+    )
+    outcome.extra["provenance_replay"] = replay_check
+    return outcome
+
+
+def _execute_closed_loop_core(
+    scenario: BenchmarkScenario,
+    config: PlantConfig,
+    controller: ControllerProtocol,
+    *,
+    record_trace: bool = False,
+    deadline_ms: float = DEFAULT_DEADLINE_MS,
+    checkpoint_stride_s: float = ERROR_VS_TIME_STRIDE_S,
+) -> tuple[BenchmarkOutcome, list[dict[str, Any]], ObservationLedger, TruthReference, list[float], float]:
+    """Internal closed-loop executor returning post-hoc ledger/truth for evaluator-only diagnostics."""
+    plant = CoupledCryoPlant()
+    state = plant.reset(scenario, config)
+    ledger = ObservationLedger()
+    controller.reset(config)
+
+    trace: list[dict[str, Any]] = []
+    latencies_ms: list[float] = []
+    applied_powers: list[tuple[float, float]] = []
+    belief_checkpoints: list[tuple[float, BeliefSnapshot]] = []
+    next_checkpoint_s = 0.0
+    deadline_miss_count = 0
+    fallback_count = 0
+
+    final_stop_status: StoppingStatus = "incomplete"
+    final_stop_reason = "loop_not_started"
+    tick_index = 0
+    wall_t0 = time.perf_counter()
+
+    while True:
+        raw_events = plant.observe()
+        new_events = ledger.ingest(raw_events, state.now_s)
+
+        t0 = time.perf_counter()
+        action = controller.step(state, new_events, ledger)
+        tick_ms = (time.perf_counter() - t0) * 1000.0
+
+        latencies_ms.append(tick_ms)
+        applied_powers.append((float(state.now_s), float(state.last_applied_power_w)))
+        if tick_ms > deadline_ms:
+            deadline_miss_count += 1
+        if action.fallback_used:
+            fallback_count += 1
+
+        if checkpoint_stride_s > 0.0 and state.now_s >= next_checkpoint_s - 1e-9:
+            belief_checkpoints.append((float(state.now_s), controller.belief()))
+            next_checkpoint_s = state.now_s + checkpoint_stride_s
+
+        stop_dec = action.stopping_decision
+        stop_status: StoppingStatus = stop_dec.status if stop_dec is not None else "continue"
+        stop_reason = stop_dec.reason if stop_dec is not None else action.reason
+
+        if record_trace:
+            trace.append(
+                {
+                    "tick_index": tick_index,
+                    "now_s": float(state.now_s),
+                    "state": serialize_plant_state(state),
+                    "raw_events": [serialize_input_event(ev) for ev in raw_events],
+                    "new_event_count": len(new_events),
+                    "ledger_unique_count": ledger.unique_count,
+                    "ledger_duplicate_count": ledger.duplicate_count,
+                    "action": serialize_control_action(action),
+                    "tick_ms": float(tick_ms),
+                }
+            )
+
+        tick_index += 1
+
+        if stop_status != "continue":
+            final_stop_status = stop_status
+            final_stop_reason = stop_reason
+            break
+
+        if state.done or state.now_s >= config.max_horizon_s - 1e-9:
+            final_stop_status = "incomplete"
+            final_stop_reason = f"horizon_reached:{stop_reason}"
+            break
+
+        state = plant.advance(action.power_w, dt_s=config.dt_control_s)
+
+    wall_time_s = time.perf_counter() - wall_t0
+
+    # STRICT ANTI-LEAKAGE BOUNDARY:
+    # Truth is requested ONLY AFTER the closed-loop simulation has completely terminated.
+    truth = plant.truth_for_evaluator()
+    final_belief = controller.belief()
+    est_obj = getattr(controller, "estimator", getattr(controller, "_estimator", None))
+    post_cov = getattr(est_obj, "posterior_cov", None) if est_obj is not None else None
+
+    outcome = evaluate_belief_against_truth(
+        scenario=scenario,
+        config=config,
+        method=str(getattr(controller, "name", controller.__class__.__name__)),
+        stopping_status=final_stop_status,
+        stopping_reason=final_stop_reason,
+        total_time_s=float(state.now_s),
+        belief=final_belief,
+        truth=truth,
+        ledger=ledger,
+        latencies_ms=latencies_ms,
+        deadline_miss_count=deadline_miss_count,
+        fallback_count=fallback_count,
+        wall_time_s=wall_time_s,
+        decision_period_s=_infer_controller_replan_period_s(controller),
+        belief_checkpoints=belief_checkpoints,
+        posterior_cov=post_cov if isinstance(post_cov, np.ndarray) else None,
+        applied_powers=applied_powers,
+    )
+    return outcome, trace, ledger, truth, latencies_ms, wall_time_s
+
+
+def run_closed_loop(
+    scenario: BenchmarkScenario,
+    config: PlantConfig,
+    controller: ControllerProtocol,
+    *,
+    record_trace: bool = False,
+    deadline_ms: float = DEFAULT_DEADLINE_MS,
+    checkpoint_stride_s: float = ERROR_VS_TIME_STRIDE_S,
+) -> tuple[BenchmarkOutcome, list[dict[str, Any]]]:
+    """Run a strict anti-leakage 5 Hz closed-loop simulation and evaluate against hidden truth."""
+    outcome, trace, _, _, _, _ = _execute_closed_loop_core(
+        scenario,
+        config,
+        controller,
+        record_trace=record_trace,
+        deadline_ms=deadline_ms,
+        checkpoint_stride_s=checkpoint_stride_s,
+    )
+    return outcome, trace
+
+
+def run_closed_loop_with_oracle_bound(
+    scenario: BenchmarkScenario,
+    config: PlantConfig,
+    controller: ControllerProtocol,
+    *,
+    record_trace: bool = False,
+    deadline_ms: float = DEFAULT_DEADLINE_MS,
+    checkpoint_stride_s: float = ERROR_VS_TIME_STRIDE_S,
+) -> tuple[BenchmarkOutcome, BenchmarkOutcome, list[dict[str, Any]]]:
+    """Run closed-loop simulation AND compute post-hoc evaluator-only `oracle_known_assembly` bound."""
+    outcome, trace, ledger, truth, latencies_ms, wall_time_s = _execute_closed_loop_core(
+        scenario,
+        config,
+        controller,
+        record_trace=record_trace,
+        deadline_ms=deadline_ms,
+        checkpoint_stride_s=checkpoint_stride_s,
+    )
+    oracle_outcome = evaluate_oracle_known_assembly(
+        scenario=scenario,
+        config=config,
+        ledger=ledger,
+        truth=truth,
+        total_time_s=outcome.total_time_s,
+        wall_time_s=wall_time_s,
+        latencies_ms=latencies_ms,
+    )
+    return outcome, oracle_outcome, trace
+
+
+def evaluate_oracle_known_assembly(
+    *,
+    scenario: BenchmarkScenario,
+    config: PlantConfig,
+    ledger: ObservationLedger,
+    truth: TruthReference,
+    total_time_s: float,
+    wall_time_s: float = 0.0,
+    latencies_ms: list[float] | None = None,
+) -> BenchmarkOutcome:
+    """Evaluator-only diagnostic upper bound (`oracle_known_assembly`).
+
+    Strictly confined to the independent evaluator AFTER a closed-loop run completes.
+    Pins assembly nuisance parameters (`background_b0_w`, `rad_eps_a`, `cp_scale_delta`,
+    `contact_lag_tau_s`) to exact hidden truth (`sd = 1e-6`) and runs offline
+    `batch_map_laplace` on the exact same recorded `ObservationLedger` to quantify the
+    maximum theoretical gain if assembly properties were known perfectly.
+    NEVER exposed to any working planner or controller!
+    """
+    t0 = time.perf_counter()
+    rad_eps_a_true = 4.0e-3  # sum(_RAD_EPS_A_M2) in CoupledCryoPlant
+    cp_scale_true = max(float(truth.cp_scale_true), 0.2)
+    base_ap = config.assembly_prior
+
+    oracle_spec = AssemblyPriorSpec(
+        origin="evaluator_only_oracle_diagnostic",
+        cu_cp_scale_mean=cp_scale_true,
+        cu_cp_scale_sd=1e-4,
+        cu_k_scale_mean=1.0,
+        cu_k_scale_sd=1e-4,
+        cu_rrr_mean=100.0,
+        cu_rrr_sd=1e-2,
+        contact_g20_w_per_k_mean=max(float(truth.contact_g20_w_per_k), 0.05),
+        contact_g20_log_sd=1e-4,
+        contact_exp_mean=0.35,
+        contact_exp_sd=1e-4,
+        heater_contact_w_per_k_mean=max(float(truth.heater_contact_w_per_k), 0.05),
+        heater_contact_log_sd=1e-4,
+        fixture_mass_cu_kg_mean=float(config.nominal_fixture_mass_cu_kg),
+        fixture_weighing_sd_kg=1e-5,
+        stage2_mass_cu_kg_mean=float(config.nominal_stage2_mass_cu_kg) * cp_scale_true,
+        stage2_mass_cu_kg_sd=1e-5,
+        background_b0_w_mean=float(scenario.background_b0_w),
+        background_b0_w_sd=1e-5,
+        rad_eps_a_m2_mean=rad_eps_a_true,
+        rad_eps_a_log_sd=1e-4,
+        q2_prior_rel_sd=base_ap.q2_prior_rel_sd,
+        q2_prior_floor_w=base_ap.q2_prior_floor_w,
+        q2_corr_length_log_t=base_ap.q2_corr_length_log_t,
+    )
+    oracle_prior = build_default_prior(
+        truth.t_grid_k,
+        assembly_prior=oracle_spec,
+    )
+    noise = NoiseModelConfig(target_window_span_k=config.target_resolution_k)
+    map_res = batch_map_laplace(
+        ledger,
+        config,
+        prior=oracle_prior,
+        noise=noise,
+        now_s=total_time_s,
+    )
+    oracle_wall = wall_time_s + (time.perf_counter() - t0)
+    snap = map_res.snapshot
+    max_sd = max(snap.q2_sd_w) if snap.q2_sd_w else math.inf
+    vis_frac = (
+        sum(1 for v in snap.visited_mask if v) / max(len(snap.visited_mask), 1)
+        if snap.visited_mask
+        else 0.0
+    )
+    stop_st: StoppingStatus = (
+        "target_reached"
+        if (vis_frac >= 0.90 and max_sd <= config.target_sd_w and not snap.miscalibration_flag)
+        else "incomplete"
+    )
+    outcome = evaluate_belief_against_truth(
+        scenario=scenario,
+        config=config,
+        method="oracle_known_assembly",
+        stopping_status=stop_st,
+        stopping_reason="evaluator_only_oracle_known_assembly_diagnostic",
+        total_time_s=total_time_s,
+        belief=snap,
+        truth=truth,
+        ledger=ledger,
+        latencies_ms=latencies_ms or [0.0],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=oracle_wall,
+        decision_period_s=None,
+        posterior_cov=map_res.cov,
+    )
+    outcome.extra["evaluator_only_diagnostic"] = True
+    outcome.extra["oracle_note"] = (
+        "Diagnostic upper bound only: assembly parameters pinned to hidden truth post-hoc "
+        "inside the independent evaluator; NEVER accessible to any online controller."
+    )
+    return outcome
+
+
+def run_gauge_shift_counterexample(
+    config: PlantConfig | None = None,
+    *,
+    shift_w: float = 0.50,
+    short_horizon_s: float = 120.0,
+    long_horizon_s: float = 360.0,
+) -> dict[str, Any]:
+    """Demonstrate Q2 + Delta / B0 + Delta gauge invariance: extra waiting cannot certify absolute Q2.
+
+    Constructs a paired synthetic twin where both true Q2(T) and parasitic background B0 are
+    shifted by the exact same constant `shift_w` [W] so net cooling `N(T) = Q2(T) - B_total`
+    is identical. Shows quantitatively that:
+      - Observed calorimeter stream `y = P_h - dH/dt = N(T)` is indistinguishable across twins,
+      - Extending waiting time (`long_horizon_s` vs `short_horizon_s`) shrinks `N` uncertainty
+        but CANNOT eliminate the `shift_w` bias in absolute `Q2` without an independent anchor!
+    """
+    cfg_base = config if config is not None else PlantConfig()
+    # Analytical + exact M2 linear-Gaussian batch-MAP verification on paired gauge-shifted observations
+    prior = build_default_prior()
+    n_q2 = prior.n_knots
+    q2_base = np.asarray(prior.mean[:n_q2], dtype=np.float64)
+    b0_base = float(prior.mean[n_q2])
+
+    # Pair A (unshifted) vs Pair B (common gauge shift +shift_w on BOTH Q2 and B0)
+    q2_true_a = q2_base.copy()
+    b0_true_a = b0_base
+    q2_true_b = q2_base + float(shift_w)
+    b0_true_b = b0_base + float(shift_w)
+
+    # Identical net cooling N(T) = Q2(T) - B0 for both A and B!
+    n_true_a = q2_true_a - b0_true_a
+    n_true_b = q2_true_b - b0_true_b
+    max_net_diff_w = float(np.max(np.abs(n_true_b - n_true_a)))
+
+    # Posterior under short vs long observation durations (e.g. 20 vs 60 identical-cadence windows)
+    # Measurement equation y_k = phi(T_k)^T Q2 - 1 * B0 + eps_k (sigma = 0.05 W)
+    # Wait longer -> 3x more observations across the same domain -> N variance shrinks by ~3x,
+    # yet the gauge direction v = [1,...,1, 1]^T lies in the exact nullspace of H = [phi, -1]!
+    sigma_y = 0.05
+    prior_cov_sub = prior.cov[: n_q2 + 1, : n_q2 + 1]
+    prior_prec_sub = np.linalg.inv(prior_cov_sub)
+    prior_mu_sub = prior.mean[: n_q2 + 1]
+
+    def _solve_duration(horizon_s: float) -> dict[str, float]:
+        n_windows = max(n_q2, round(horizon_s / 10.0))
+        h_rows: list[np.ndarray] = []
+        y_vals: list[float] = []
+        for idx in range(n_windows):
+            k = idx % n_q2
+            row = np.zeros(n_q2 + 1, dtype=np.float64)
+            row[k] = 1.0
+            row[n_q2] = -1.0
+            h_rows.append(row)
+            # Observed net cooling N is IDENTICAL for Twin A and Twin B!
+            y_vals.append(float(n_true_a[k]))
+        h_mat = np.vstack(h_rows)
+        y_vec = np.asarray(y_vals, dtype=np.float64)
+        inv_r = 1.0 / (sigma_y * sigma_y)
+        post_prec = prior_prec_sub + inv_r * (h_mat.T @ h_mat)
+        post_cov = np.linalg.inv(post_prec)
+        rhs = prior_prec_sub @ prior_mu_sub + inv_r * (h_mat.T @ y_vec)
+        post_mean = post_cov @ rhs
+
+        q2_est = post_mean[:n_q2]
+        b0_est = float(post_mean[n_q2])
+        n_est = q2_est - b0_est
+        # Posterior SD of N(T) vs Q2(T)
+        g_net = np.hstack([np.eye(n_q2), -np.ones((n_q2, 1))])
+        cov_net = g_net @ post_cov @ g_net.T
+        sd_net = np.sqrt(np.maximum(np.diag(cov_net), 0.0))
+        sd_q2 = np.sqrt(np.maximum(np.diag(post_cov[:n_q2, :n_q2]), 0.0))
+        return {
+            "horizon_s": float(horizon_s),
+            "n_windows": int(n_windows),
+            "net_rmse_twin_a_w": float(np.sqrt(np.mean((n_est - n_true_a) ** 2))),
+            "net_rmse_twin_b_w": float(np.sqrt(np.mean((n_est - n_true_b) ** 2))),
+            "net_mean_sd_w": float(np.mean(sd_net)),
+            "q2_rmse_twin_a_w": float(np.sqrt(np.mean((q2_est - q2_true_a) ** 2))),
+            "q2_rmse_twin_b_w": float(np.sqrt(np.mean((q2_est - q2_true_b) ** 2))),
+            "q2_mean_bias_twin_b_w": float(np.mean(q2_est - q2_true_b)),
+            "q2_mean_sd_w": float(np.mean(sd_q2)),
+            "b0_prior_sd_w": float(math.sqrt(prior_cov_sub[n_q2, n_q2])),
+            "b0_post_sd_w": float(math.sqrt(post_cov[n_q2, n_q2])),
+            "q2_certified_twin_b_at_target": bool(
+                float(np.max(sd_q2)) <= cfg_base.target_sd_w
+                and float(np.sqrt(np.mean((q2_est - q2_true_b) ** 2))) <= 1.5 * cfg_base.target_sd_w
+            ),
+        }
+
+    short_res = _solve_duration(short_horizon_s)
+    long_res = _solve_duration(long_horizon_s)
+    return {
+        "shift_w": float(shift_w),
+        "max_observable_net_diff_w": max_net_diff_w,
+        "short_wait": short_res,
+        "long_wait": long_res,
+        "extra_wait_resolves_q2_bias": bool(
+            abs(long_res["q2_mean_bias_twin_b_w"]) < 0.5 * abs(short_res["q2_mean_bias_twin_b_w"])
+        ),
+        "conclusion": (
+            f"Common gauge shift Delta={shift_w:.2f} W on (Q2, B0) leaves observable net cooling N "
+            f"strictly invariant (max |N_B - N_A| = {max_net_diff_w:.2e} W). Tripling wait time "
+            f"({short_horizon_s:.0f} s -> {long_horizon_s:.0f} s) shrinks N SD "
+            f"({short_res['net_mean_sd_w']:.4f} -> {long_res['net_mean_sd_w']:.4f} W), yet Q2 error "
+            f"on the shifted twin remains {long_res['q2_rmse_twin_b_w']:.3f} W (prior-limited SD "
+            f"{long_res['q2_mean_sd_w']:.3f} W >= B0 prior SD {long_res['b0_prior_sd_w']:.3f} W). "
+            "Extra waiting CANNOT certify absolute Q2 without an independent background/zero-load anchor."
+        ),
+    }
+
+
+def outcome_to_flat_dict(outcome: BenchmarkOutcome) -> dict[str, Any]:
+    """Flatten `BenchmarkOutcome` scalar fields (without nested lists) for CSV/table export."""
+    row = asdict(outcome)
+    extra = row.pop("extra", {}) or {}
+    row["target_sd_w"] = extra.get("target_sd_w")
+    row["seed"] = extra.get("seed")
+    row["is_out_of_model"] = extra.get("is_out_of_model")
+    row["scenario_params_qualification"] = extra.get("scenario_params_qualification", "test_only")
+    row["external_certified"] = extra.get("external_certified")
+    row["dt_control_s"] = extra.get("dt_control_s")
+    row["decision_period_s"] = extra.get("decision_period_s")
+    row["p95_abs_err_q2_w"] = extra.get("p95_abs_err_q2_w")
+    row["wall_time_s"] = extra.get("wall_time_s")
+    row["real_time_factor"] = extra.get("real_time_factor")
+    row["total_ticks"] = extra.get("total_ticks")
+    row["sim_min_t2_k"] = extra.get("sim_min_t2_k")
+    row["obs_min_t2_k"] = extra.get("obs_min_t2_k")
+    row["min_t2_k"] = extra.get("min_t2_k")
+    row["max_t2_k"] = extra.get("max_t2_k")
+    row["cold_end_physically_reached"] = extra.get("cold_end_physically_reached")
+    row["cold_end_q2_recovered"] = extra.get("cold_end_q2_recovered")
+    row["cold_end_covered"] = extra.get("cold_end_covered")
+    row["warm_end_covered"] = extra.get("warm_end_covered")
+    row["q2_recovered_frac"] = extra.get("q2_recovered_frac")
+    row["obs_domain_coverage_frac"] = extra.get("obs_domain_coverage_frac")
+    row["belief_visited_domain_coverage_frac"] = extra.get("belief_visited_domain_coverage_frac")
+    row["belief_visited_max_interior_gap_k"] = extra.get("belief_visited_max_interior_gap_k")
+    row["q2_recovered_domain_coverage_frac"] = extra.get("q2_recovered_domain_coverage_frac")
+    row["q2_recovered_linear_cov_frac"] = extra.get("q2_recovered_linear_cov_frac")
+    row["q2_recovered_log_cov_frac"] = extra.get("q2_recovered_log_cov_frac")
+    row["q2_recovered_max_interior_gap_k"] = extra.get("q2_recovered_max_interior_gap_k")
+    q2_rng = extra.get("q2_recovered_range_k")
+    row["q2_recovered_min_k"] = q2_rng[0] if isinstance(q2_rng, list) and len(q2_rng) == 2 else None
+    row["q2_recovered_max_k"] = q2_rng[1] if isinstance(q2_rng, list) and len(q2_rng) == 2 else None
+    row["linear_domain_coverage_frac"] = extra.get("linear_domain_coverage_frac")
+    row["log_domain_coverage_frac"] = extra.get("log_domain_coverage_frac")
+    row["miscalibration_flag"] = extra.get("miscalibration_flag")
+    row["covariance_inflated"] = extra.get("covariance_inflated")
+    row["nis_chi2"] = extra.get("nis_chi2")
+    row["background_err_w"] = extra.get("background_err_w")
+    row["qc_final_err_w"] = extra.get("qc_final_err_w")
+    row["stopping_reason"] = extra.get("stopping_reason")
+    cert_fail = extra.get("certification_failures", [])
+    row["certification_failures"] = ";".join(cert_fail) if isinstance(cert_fail, list) else str(cert_fail)
+    return row
+
+
+__all__ = [
+    "DEFAULT_DEADLINE_MS",
+    "ERROR_VS_TIME_STRIDE_S",
+    "EXT_CERT_MAX_RMSE_MULT",
+    "EXT_CERT_MIN_CONTINUOUS_COV_FRAC",
+    "EXT_CERT_MIN_COV90_POINTWISE",
+    "EXT_CERT_MIN_LEDGER_T2_SAMPLES",
+    "Z_68",
+    "Z_90",
+    "compute_continuous_domain_coverage",
+    "compute_knot_mask_continuous_coverage",
+    "compute_provenance_digests",
+    "compute_schur_conditional_sd_gain_mw",
+    "evaluate_belief_against_truth",
+    "evaluate_oracle_known_assembly",
+    "evaluate_release_against_truth",
+    "extract_assembly_parameter_summary",
+    "outcome_to_flat_dict",
+    "run_closed_loop",
+    "run_closed_loop_with_oracle_bound",
+    "run_gauge_shift_counterexample",
+    "serialize_control_action",
+    "serialize_input_event",
+    "serialize_plant_state",
+    "verify_belief_provenance",
+    "verify_release_by_replay",
+]
