@@ -4,10 +4,12 @@ import hashlib
 import json
 import subprocess
 import sys
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
 from formal.holdout.assess_family import audit
+from formal.holdout.paired_accuracy import compare, paired_bounds
 
 ROOT = Path(__file__).resolve().parents[2]
 ROW = {
@@ -24,7 +26,7 @@ def write(path, content):
     return hashlib.sha256(raw).hexdigest()
 
 
-def freeze(tmp_path, cycles, refs, change=None):
+def freeze(tmp_path, cycles, refs, change=None, *, extra_plan=None):
     plan = {
         "schema_version": 1,
         "temperature_coordinate": "stage2_k",
@@ -39,6 +41,7 @@ def freeze(tmp_path, cycles, refs, change=None):
             {"id": key, "rows": [ROW | row for row in rows]} for key, _, rows in cycles
         ],
     }
+    plan.update(extra_plan or {})
     plan_path = tmp_path / "plan.json"
     plan_sha = write(plan_path, plan)
     manifest = {"schema_version": 1, "plan_sha256": plan_sha, "cycles": []}
@@ -64,6 +67,7 @@ def freeze(tmp_path, cycles, refs, change=None):
                     "a_s": 0.0,
                     "b_s": 60.0,
                     "q_c_q05_W": 4.25,
+                    "q_c_q50_W": 4.5,
                     "q_c_q95_W": 5,
                     "q_c_minus_B_q05_W": 3.5,
                     "q_c_minus_B_q95_W": 4,
@@ -226,3 +230,132 @@ def test_report_window_validation_and_explicit_null_interval(tmp_path, duplicate
         result = audit(*paths)
         assert result["cycles"][0]["rows"][0]["reason"] == "interval_unavailable"
         assert result["definite_fail"] == 1
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "ref", "bounds"),
+    [
+        (6, 4, (0, 3), (2, 2)),
+        (4, 6, (0, 3), (-2, -2)),
+        (4, 6, (0, 9), (-2, 2)),
+        (4, 6, (5, 6), (0, 2)),
+        (4, 6, (5, 5), (0, 0)),
+        (4, 4, (0, 9), (0, 0)),
+    ],
+)
+def test_shared_reference_sharp_difference(a, b, ref, bounds):
+    assert paired_bounds(a, b, ref) == bounds
+
+
+def paired_freeze(tmp_path, minimum, *, wrong_passport=False):
+    rows = [
+        {},
+        {"window_s": [60, 120]},
+        {"window_s": [120, 180]},
+        {"window_s": [180, 240]},
+        {"window_s": [240, 300]},
+    ]
+
+    def attach_baseline(manifest):
+        entry = manifest["cycles"][0]
+        sciml_path = tmp_path / entry["report"]["path"]
+        report = json.loads(sciml_path.read_bytes())
+        initial = report["windows"][0]
+        report["windows"].extend(
+            initial | {"a_s": a, "b_s": b} for a, b in ((60, 120), (180, 240))
+        )
+        entry["report"]["sha256"] = write(sciml_path, report)
+        passport = ("d" if wrong_passport else "a") * 64
+        receipt = {
+            "schema_version": 1,
+            "boundary": "object_to_stage2",
+            "formula": "(E_h_J+E_B_J-delta_H_object_J)/L_s",
+            "mode": "offline",
+            "source_format": "journal",
+            "input_sha256": {
+                "journal": entry["journal_sha256"],
+                "passport": passport,
+            },
+            "code_sha256": "e" * 64,
+            "rows": 4,
+            "determined": 3,
+            "not_determined": 1,
+        }
+        windows = [
+            {
+                "a_s": a,
+                "b_s": a + 60,
+                "qc_W": point,
+                "reasons": ["missing_energy_input"] if point is None else [],
+                "protocol": "offline",
+                "status": "not_determined" if point is None else "conditional_estimate",
+            }
+            for a, point in ((0, 6), (120, 0), (180, 4), (240, None))
+        ]
+        entry["baseline"] = {
+            "receipt_path": "base-receipt.json",
+            "receipt_sha256": write(tmp_path / "base-receipt.json", receipt),
+            "windows_path": "base-windows.json",
+            "windows_sha256": write(tmp_path / "base-windows.json", windows),
+            "passport_sha256": passport,
+        }
+
+    return freeze(
+        tmp_path,
+        [("paired", "suitable", rows)],
+        [("paired", rows[0], [3, 4]), ("paired", rows[2], [4, 5])],
+        attach_baseline,
+        extra_plan={
+            "paired_accuracy": {
+                "minimum_paired_fraction": minimum,
+                "minimum_gain_W": ".5",
+            },
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("required", "decision"),
+    [("1/5", "sciml_lower_error"), ("1/4", "insufficient_support")],
+)
+def test_paired_uses_planned_denominator_and_common_reference(
+    tmp_path, required, decision
+):
+    result = compare(*paired_freeze(tmp_path, required))
+    (summary,) = result["by_temperature_band"]
+    assert summary == {
+        "temperature_band_K": (4, 12),
+        "planned": 5,
+        "both": 2,
+        "sciml_only": 1,
+        "contact_flow_only": 1,
+        "neither": 1,
+        "references_available": 2,
+        "paired_with_reference": 1,
+        "mean_absolute_error_difference_W": (Fraction(-3, 2), Fraction(-3, 2)),
+        "decision_on_common_support": decision,
+    }
+    rows = result["cycles"][0]["rows"]
+    assert rows[-1]["contact_flow_reasons"] == ["missing_energy_input"]
+    assert rows[-1]["sciml_unavailable_reason"] == "window_unavailable"
+
+
+def test_paired_requires_same_validated_passport(tmp_path):
+    paths = paired_freeze(tmp_path, "1/5", wrong_passport=True)
+    with pytest.raises(ValueError, match="different passports"):
+        compare(*paths)
+
+
+def test_paired_cli_refuses_changed_contact_flow_windows(tmp_path):
+    paths = paired_freeze(tmp_path, "1/5")
+    command = [sys.executable, "-B", "-m", "formal.holdout.paired_accuracy", *paths]
+    output = subprocess.run(command, cwd=ROOT, check=True, capture_output=True)
+    assert (
+        json.loads(output.stdout)["by_temperature_band"][0]["paired_with_reference"]
+        == 1
+    )
+    with (tmp_path / "base-windows.json").open("ab") as stream:
+        stream.write(b"\n")
+    failed = subprocess.run(command, cwd=ROOT, check=False, capture_output=True)
+    assert failed.returncode == 2
+    assert b"SHA-256 mismatch" in failed.stderr

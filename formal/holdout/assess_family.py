@@ -37,7 +37,7 @@ def invalid_constant(token):
     raise ValueError(f"nonfinite JSON value: {token}")
 
 
-def read(path, expected=None):
+def read_json(path, expected=None):
     raw = path.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     if expected is not None and digest != expected:
@@ -48,6 +48,11 @@ def read(path, expected=None):
         parse_constant=invalid_constant,
         object_pairs_hook=unique_object,
     )
+    return document, digest
+
+
+def read(path, expected=None):
+    document, digest = read_json(path, expected)
     if type(document["schema_version"]) is not int or document["schema_version"] != 1:
         raise ValueError(f"unsupported schema: {path.name}")
     return document, digest
@@ -111,49 +116,45 @@ class Row:
         }
 
 
+def window_key(row):
+    return interval((row["a_s"], row["b_s"]), strict=True)
+
+
+def load_sciml_report(manifest_path, cycle_id, entry, profile):
+    record = entry["report"]
+    if record is None:
+        return None, {}
+    path = manifest_path.parent / name(record["path"])
+    report, _ = read(path, digest_text(record["sha256"]))
+    if (
+        report["kind"] != "cvtl_v2_sciml_offline_report"
+        or report["target_quantity"] != "q_c"
+        or report["boundary"] != SCIML_BOUNDARY
+    ):
+        raise ValueError(
+            f"{cycle_id}: unsupported SciML report kind, target or boundary"
+        )
+    expected = {
+        "journal": digest_text(entry["journal_sha256"]),
+        "passport": digest_text(record["passport_sha256"]),
+        "config": digest_text(record["config_sha256"]),
+    }
+    receipt = report["receipt"]
+    if any(receipt[k]["sha256"] != digest for k, digest in expected.items()):
+        raise ValueError(f"{cycle_id}: report receipt disagrees with frozen inputs")
+    suitability = report["suitability"]
+    status = suitability["overall_status"]
+    if status not in STATUS or suitability["profile"] != profile:
+        raise ValueError(f"{cycle_id}: unknown status or different suitability profile")
+    return status, keyed(report["windows"], window_key)
+
+
 def load_reports(manifest_path, manifest, profile):
     reports = {}
-    journals = set()
     for cycle_id, entry in manifest.items():
-        journal = entry["journal_sha256"]
-        if journal is not None:
-            journal = digest_text(journal)
-            if journal in journals:
-                raise ValueError("same journal assigned to more than one planned cycle")
-            journals.add(journal)
-        record = entry["report"]
-        if record is None:
-            reports[cycle_id] = (None, {})
-            continue
-        path = manifest_path.parent / name(record["path"])
-        report, _ = read(path, digest_text(record["sha256"]))
-        if (
-            report["kind"] != "cvtl_v2_sciml_offline_report"
-            or report["target_quantity"] != "q_c"
-            or report["boundary"] != SCIML_BOUNDARY
-        ):
-            raise ValueError(
-                f"{cycle_id}: unsupported SciML report kind, target or boundary"
-            )
-        expected = {
-            "journal": digest_text(journal),
-            "passport": digest_text(record["passport_sha256"]),
-            "config": digest_text(record["config_sha256"]),
-        }
-        receipt = report["receipt"]
-        if any(receipt[k]["sha256"] != digest for k, digest in expected.items()):
-            raise ValueError(f"{cycle_id}: report receipt disagrees with frozen inputs")
-        suitability = report["suitability"]
-        status = suitability["overall_status"]
-        if status not in STATUS or suitability["profile"] != profile:
-            raise ValueError(
-                f"{cycle_id}: unknown status or different suitability profile"
-            )
+        status, rows = load_sciml_report(manifest_path, cycle_id, entry, profile)
         windows = {}
-        for key, row in keyed(
-            report["windows"],
-            lambda row: interval((row["a_s"], row["b_s"]), strict=True),
-        ).items():
+        for key, row in rows.items():
             outputs = {}
             for target, prefix in SCIML_COLUMNS.items():
                 endpoints = (row[f"{prefix}_q05_W"], row[f"{prefix}_q95_W"])
@@ -187,7 +188,16 @@ def decide_row(row, report, reference):
     return "unresolved", "reference_partly_overlaps", estimate
 
 
-def audit(plan_path, estimates_path, references_path):
+@dataclass(frozen=True)
+class FrozenFamily:
+    plan: dict
+    receipt: dict
+    manifest: dict
+    families: dict
+    references: dict
+
+
+def read_frozen_family(plan_path, estimates_path, references_path):
     plan, plan_digest = read(plan_path)
     estimates, estimates_digest = read(estimates_path)
     references, references_digest = read(references_path)
@@ -205,6 +215,13 @@ def audit(plan_path, estimates_path, references_path):
     manifest = keyed(estimates["cycles"], lambda row: name(row["id"]))
     if not cycles or manifest.keys() != cycles.keys():
         raise ValueError("estimate freeze must account for each named planned cycle")
+    journals = [
+        digest_text(entry["journal_sha256"])
+        for entry in manifest.values()
+        if entry["journal_sha256"] is not None
+    ]
+    if len(set(journals)) != len(journals):
+        raise ValueError("same journal assigned to more than one planned cycle")
     families = {}
     for cycle_id, cycle in cycles.items():
         rows = [Row.read(row) for row in cycle["rows"]]
@@ -219,13 +236,27 @@ def audit(plan_path, estimates_path, references_path):
         if row not in families.get(cycle_id, ()):
             raise ValueError(f"{cycle_id}: reference does not match a planned row")
         bands[key] = interval(entry["interval_W"])
-    reports = load_reports(estimates_path, manifest, profile)
+    receipt = {
+        "schema_version": 1,
+        "plan_sha256": plan_digest,
+        "estimates_sha256": estimates_digest,
+        "references_sha256": references_digest,
+        "temperature_coordinate": coordinate,
+        "suitability_profile": profile,
+    }
+    return FrozenFamily(plan, receipt, manifest, families, bands)
 
+
+def audit(plan_path, estimates_path, references_path):
+    frozen = read_frozen_family(plan_path, estimates_path, references_path)
+    reports = load_reports(
+        estimates_path, frozen.manifest, frozen.receipt["suitability_profile"]
+    )
     results = []
-    for cycle_id, rows in families.items():
+    for cycle_id, rows in frozen.families.items():
         scored = []
         for row in rows:
-            reference = bands.get((cycle_id, row))
+            reference = frozen.references.get((cycle_id, row))
             state, reason, estimate = decide_row(row, reports[cycle_id], reference)
             scored.append(
                 dict(
@@ -248,18 +279,13 @@ def audit(plan_path, estimates_path, references_path):
     passed = sum(cycle["status"] == "pass" for cycle in results)
     failed = sum(cycle["status"] == "fail" for cycle in results)
     probabilities = [
-        rational(plan["coverage"][k])
+        rational(frozen.plan["coverage"][k])
         for k in ("target", "risk_above", "risk_below", "reference_risk")
     ]
     if any(not 0 <= p <= 1 for p in probabilities):
         raise ValueError("coverage probabilities must be in [0, 1]")
     return {
-        "schema_version": 1,
-        "plan_sha256": plan_digest,
-        "estimates_sha256": estimates_digest,
-        "references_sha256": references_digest,
-        "temperature_coordinate": coordinate,
-        "suitability_profile": profile,
+        **frozen.receipt,
         "cycles": results,
         "definite_fail": failed,
         "conditional_assessment": assess(len(results), passed, failed, *probabilities),
