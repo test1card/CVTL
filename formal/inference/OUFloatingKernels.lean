@@ -1,4 +1,6 @@
 import Mathlib.Algebra.Order.BigOperators.Group.Finset
+import Mathlib.Analysis.Calculus.Deriv.Add
+import Mathlib.Analysis.Calculus.Deriv.Mul
 import Mathlib.Tactic
 
 open scoped BigOperators
@@ -57,5 +59,29 @@ theorem integralError (n : ℕ) (edge panel : ℕ → ℝ) (primitive : ℝ → 
         (primitive (edge n) - primitive b) - (primitive (edge 0) - primitive a) := by ring
   rw [eq]
   exact (abs_sub _ _).trans (add_le_add ((abs_add_le ..).trans (add_le_add hsum hb)) ha)
+
+/-- In the constant-conductance cell the primal integral is smooth through
+    equal endpoints, even when evaluated by a sign and two sorted limits. -/
+theorem orderedContact (boundary temperature conductance : ℝ) :
+    (if boundary ≤ temperature then 1 else -1) *
+        (max boundary temperature - min boundary temperature) * conductance =
+      (temperature-boundary) * conductance := by
+  by_cases h : boundary ≤ temperature
+  · simp [h]
+  · rw [ite_eq_right h, max_eq_left (le_of_not_ge h), min_eq_right (le_of_not_ge h)]
+    ring
+
+/-- The balanced JAX tie rule assigns both limits the same tangent. With
+    zero width, the derivative of the sampled integrand also drops out. -/
+theorem balancedContactTangent (boundaryRate temperatureRate integral integralRate : ℝ) :
+    ((boundaryRate+temperatureRate)/2 - (boundaryRate+temperatureRate)/2) * integral +
+      0 * integralRate = 0 := by simp
+
+/-- At the tie the exact signed flux has the conductance as its derivative. -/
+theorem contactDerivativeAtTie (boundary conductance : ℝ) :
+    HasDerivAt (fun t : ℝ => (if boundary ≤ t then 1 else -1) *
+      (max boundary t - min boundary t) * conductance) conductance boundary := by
+  simp_rw [orderedContact]
+  simpa using (((hasDerivAt_id boundary).sub_const boundary).mul_const conductance)
 
 end CVTL.OUFloatingKernels

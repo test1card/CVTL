@@ -74,6 +74,10 @@ def freeze():
         and np.all(model.initial_k == 8.0)
         and np.all(model.ss304_mass_by_node == 0.0)
         and np.array_equal(model.assembly[:4], [0.12, 0.70, 0.15, 5.0])
+        and np.array_equal(model.assembly[4:], [0.010, 0.045])
+        and np.array_equal(model.rad_fractions, [0.25, 0.55, 0.20])
+        and model.topology == "serial"
+        and model.effective_cold_lead_fraction == model.g_mli_w_per_k == 0.0
         and np.all(model.theta0[:8] == 0.0)
         and np.all(model.theta0[12:] == 0.0)
         and np.array_equal(model.prior_cholesky, np.eye(len(model.theta0)))
@@ -105,6 +109,12 @@ def freeze():
     prefixes = [decoder_prefix_snapshot(model, i) for model in models]
     if prefixes[0] != prefixes[1]:
         raise ValueError("the two FORM-07 cases have different nominal prefix inputs")
+    knots = (4.0, 15.0, 60.0, 300.0)
+    if not all(tuple(model.knots_k) == knots for model in models):
+        raise ValueError("unexpected FORM-07 contact knots")
+    if not np.array_equal(models[0].theta0[8:12], models[1].theta0[8:12]):
+        raise ValueError("the two FORM-07 cases have different thermal coefficients")
+    spline_basis, log_knots = physics._natural_cubic_basis(knots)
     sources = {
         module.__name__: hashlib.sha256(
             Path(inspect.getsourcefile(module)).read_bytes()
@@ -128,6 +138,9 @@ def freeze():
         "tableau_lower": [row.tolist() for row in diffrax.Kvaerno5.tableau.a_lower],
         "tableau_diagonal": diffrax.Kvaerno5.tableau.a_diagonal.tolist(),
         "tableau_output": diffrax.Kvaerno5.tableau.b_sol.tolist(),
+        "tableau_predictor": [
+            row.tolist() for row in diffrax.Kvaerno5.tableau.a_predictor
+        ],
         "decoder_cell_K": [float(lo), float(hi)],
         "decoder_prefix": prefixes[0],
         "prefix_cell_nodes_K": (lo + width * physics._GL8_X).tolist(),
@@ -137,6 +150,9 @@ def freeze():
         "gl8_nodes": physics._GL8_X.tolist(),
         "gl8_weights": physics._GL8_W.tolist(),
         "conductivity_panels": physics._PANEL4_FRACS.tolist(),
+        "contact_spline_basis": spline_basis.tolist(),
+        "contact_spline_log_knots": log_knots.tolist(),
+        "source_log_coefficients": models[0].theta0[8:12].tolist(),
         "forcing_grid_s": GRID.tolist(),
         "forcing_coefficients": [model._pchip.tolist() for model in models],
         "target_window_s": WINDOW[0],

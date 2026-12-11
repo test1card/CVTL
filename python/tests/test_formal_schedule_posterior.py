@@ -173,7 +173,9 @@ def test_form07_fixture_and_adapter_reproduce_in_standard_pytest(tmp_path):
     assert kernel_inputs == json.loads(
         (INFERENCE / "forward/kernel-inputs.json").read_text()
     )
-    tableau = json.loads(run("forward/certify_tableau.py"))
+    tableau_path = tmp_path / "tableau.json"
+    tableau_path.write_text(run("forward/certify_tableau.py"))
+    tableau = json.loads(tableau_path.read_text())
     steps = tableau["step_bounds"]
     assert steps["conductance_cells"] == 30
     assert steps["temperature_cells"] == 32
@@ -190,10 +192,20 @@ def test_form07_fixture_and_adapter_reproduce_in_standard_pytest(tmp_path):
     assert F(accepted["assembly_bound_J"]) == F("1e-13")
     primitive = tableau["rhs_primitive_contract"]
     assert F(primitive["conductivity_integral_error_W_m"]) < F("3.77e-10")
+    assert F(primitive["contact_conductance_error_bound_W_K"]) < F("3.76e-15")
+    assert F(primitive["coefficient_and_rate_assembly_error_l1_bound_W"]) < F("1.4e-13")
     assert F(primitive["conditional_rhs_error_l1_W"]) == F(
         accepted["conditional_rhs_error_bound_W"]
     )
     assert F(accepted["conditional_rhs_error_bound_W"]) < F(accepted["rhs_allowance_W"])
+    assert F(accepted["conditional_rhs_error_bound_W"]) < F("17.9e-12")
+    predictors = json.loads(run("forward/certify_predictors.py", tableau_path))
+    assert [len(case) for case in predictors] == [120, 120]
+    for rows, radius in zip(predictors, (F("1.09e-4"), F("4.9e-5")), strict=True):
+        assert min(F(row["predictor_contact_margin_J"]) for row in rows) > F("1.2e-7")
+        assert min(F(row["predictor_min_K"]) for row in rows) > F("7.95")
+        assert max(F(row["predictor_max_K"]) for row in rows) < F("8.2")
+        assert min(F(row["joint_around_trial_radius_W"]) for row in rows) > radius
     assert len(accepted["results"]) == 2
     for result in accepted["results"]:
         assert len(result["steps"]) == 20

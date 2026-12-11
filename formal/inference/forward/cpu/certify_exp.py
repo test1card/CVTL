@@ -200,6 +200,23 @@ def check(directory):
     print("contact object", contact_hash, "equivalent unrolled exp lanes", len(lanes))
     assert rel < F("9e-16")
 
+    # The upper and lower contact tails use the same scalar exp after their
+    # different spline calls. They must stay finite even on zero-width tails.
+    tails = []
+    for name in ("exponential_bitcast_fusion", "exponential_bitcast_fusion.1"):
+        definitions = dict(
+            re.findall(
+                r"^  (%[^ ]+) = (.*)$", llvm_path(name).read_text(), re.MULTILINE
+            )
+        )
+        argument = re.search(
+            r"fcmp olt double (%[^,]+),", definitions["%is_below_exp_lo_mask.i"]
+        )[1]
+        tails.append(
+            fingerprint(definitions, "%final_result_with_overflow.i", argument)
+        )
+    assert tails[0] == tails[1]
+
     ir = llvm_path("add_exponential_fusion").read_bytes()
     assert (
         sha256(ir).hexdigest()

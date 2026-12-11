@@ -8,14 +8,13 @@ from formal.bench_a.check import Interval
 from .accepted_execution import ABS_ROUNDING, RHS_ERROR_W, UNIT, gamma, upward
 from .defect import EXPERIMENTS, RADIATION
 from .floating_decoder import POW_RELATIVE_ERROR, certify_decoder
+from .floating_rates import CONTACT_SPAN, contact_conductance, rate_assembly
 from .kernels import TEMPERATURE_SUPPORT, TIME_END, boundary_error, moment_error
 from .material import catalog_rows
 
 SQRT_ERROR_K = F(1, 2**52)
 EDGE_ERROR_K = F("2e-14")
 FORCING_ERROR_K = F("1e-14")
-CONTACT_CONDUCTANCE_ERROR_W_K = F("1e-12")
-OTHER_RATE_ROUNDING_W = F("5e-12")
 LN10_BOUND = F("2.303")
 
 
@@ -206,12 +205,17 @@ def certify_rhs_prerequisites(data, material):
     forcing_bound = forcing_rounding(data)
     if forcing_bound > FORCING_ERROR_K:
         raise ValueError("boundary rounding exceeds the RHS allowance")
+    conductance_error = contact_conductance(data)
+    assembly_rounding = rate_assembly(
+        data, material, decoder_error, forcing_bound, conductance_error
+    )
+    if conductance_error > F("3.76e-15") or assembly_rounding > F("1.4e-13"):
+        raise ValueError("contact or assembly error exceeds its FORM-07 contract")
     temperature_gap = decoder_error + forcing_bound
     # The boundary ramp stays in [7.9,8.1] K through the overshooting stage.
-    contact_span = F(".301")
     weights = list(map(F, data["gl8_weights"]))
-    contact = F("1.05") * temperature_gap + contact_span * (
-        sum(weights) * CONTACT_CONDUCTANCE_ERROR_W_K + F("1.05") * abs(1 - sum(weights))
+    contact = F("1.05") * temperature_gap + CONTACT_SPAN * (
+        sum(weights) * conductance_error + F("1.05") * abs(1 - sum(weights))
     )
     fluxes = {
         "heater_to_copper": F("3.5") * 2 * decoder_error,
@@ -223,15 +227,15 @@ def certify_rhs_prerequisites(data, material):
     # A transfer enters two rates in the selected energy coordinates. The
     # remainder includes heater power, coefficient and assembly rounding,
     # and all non-copper quadrature arithmetic other than the stated inputs.
-    rhs = upward(2 * sum(fluxes.values()) + OTHER_RATE_ROUNDING_W)
+    rhs = upward(2 * sum(fluxes.values()) + assembly_rounding)
     if rhs > RHS_ERROR_W:
         raise ValueError("primitive budgets exceed the accepted-run RHS target")
     return {
         **conductivity,
         "decoder": decoder,
         "forcing_error_bound_from_cpu_primitive_contracts_K": forcing_bound,
-        "contact_conductance_error_assumption_W_K": CONTACT_CONDUCTANCE_ERROR_W_K,
-        "other_rate_rounding_l1_assumption_W": OTHER_RATE_ROUNDING_W,
+        "contact_conductance_error_bound_W_K": conductance_error,
+        "coefficient_and_rate_assembly_error_l1_bound_W": assembly_rounding,
         "rhs_error_by_flux_W": fluxes,
         "conditional_rhs_error_l1_W": rhs,
     }
