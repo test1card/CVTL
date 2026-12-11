@@ -23,6 +23,10 @@ fi
 
 mkdir -p "$cache/runs"
 build=$(mktemp -d "$cache/runs/mathlib.XXXXXXXX")
+"$lean_bin/lean" -DwarningAsError=true formal/adaptive_oed/AdaptiveGauge.lean
+"$lean_bin/lean" -DwarningAsError=true -R formal/adaptive_oed -o "$build/DecisionCheck.olean" formal/adaptive_oed/DecisionCheck.lean
+"${PYTHON_BIN:-python3}" -B -m formal.adaptive_oed.local_reference --lean "$build/LocalEvidence.lean" --report "$build/local.json"
+LEAN_PATH="$build" "$lean_bin/lean" -DwarningAsError=true "$build/LocalEvidence.lean"
 "$lean_bin/lean" -DwarningAsError=true -o "$build/MaterialEnthalpy.olean" formal/MaterialEnthalpy.lean
 "$lean_bin/lean" -DwarningAsError=true -o "$build/WindowBalance.olean" formal/WindowBalance.lean
 LEAN_PATH="$build" "$lean_bin/lean" -DwarningAsError=true -o "$build/MaterialTable.olean" formal/MaterialTable.lean
