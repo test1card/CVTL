@@ -25,11 +25,11 @@ class InconsistentBands(ValueError):
     """The declared bands are incompatible with any path of the declared rate."""
 
 
-class TemperatureEnvelope:
+class RateEnvelope:
     def __init__(self, samples: Iterable[Anchor], rate: Fraction):
         rate = Fraction(rate)
         if rate < 0:
-            raise ValueError("temperature rate must be nonnegative")
+            raise ValueError("rate bound must be nonnegative")
         self.rate = rate
         by_time: dict[Fraction, Band] = {}
         for sample in samples:
@@ -41,7 +41,7 @@ class TemperatureEnvelope:
                 raise InconsistentBands(f"disjoint bands at time {t}")
             by_time[t] = (lo, hi)
         if not by_time:
-            raise ValueError("at least one temperature sample is required")
+            raise ValueError("at least one sample is required")
         self.times = sorted(by_time)
         self.prefix = self.branch_constants(self.times, by_time, rate)
         self.suffix = self.branch_constants(reversed(self.times), by_time, -rate)[::-1]
@@ -66,7 +66,7 @@ class TemperatureEnvelope:
         return bounds
 
     def window_extrema(self, left: Fraction, right: Fraction) -> Band:
-        """Return the sharp lower and upper temperature over all compatible paths."""
+        """Return sharp lower and upper values over all compatible paths."""
         left, right = Fraction(left), Fraction(right)
         if left > right:
             raise ValueError("reversed window endpoints")
@@ -101,10 +101,14 @@ class TemperatureEnvelope:
         return extremum(envelope(a + m * t for a, m in lines) for t in times)
 
 
-def calibrated_band(sample, rate: Fraction, domain: Band):
+TemperatureEnvelope = RateEnvelope
+
+
+def aperture_band(sample, rate: Fraction, domain: Band, *, value_field, error_field):
+    """Transport a calibrated aperture mean to a band at the nominal time."""
     time = rational(sample["time_s"])
-    measured = rational(sample["temperature_K"])
-    error = rational(sample["reading_error_K"])
+    measured = rational(sample[value_field])
+    error = rational(sample[error_field])
     moment = rational(sample["aperture_first_abs_moment_upper_s"])
     clock = rational(sample["timestamp_error_s"])
     if min(error, moment, clock) < 0:
@@ -125,9 +129,21 @@ def calibrated_band(sample, rate: Fraction, domain: Band):
     total = error + time_error
     return {
         "time_s": time,
-        "point_band_K": (measured - total, measured + total),
+        "point_band": (measured - total, measured + total),
         "aperture_actual_support_s": actual_support,
-        "time_error_K": time_error,
+        "time_error": time_error,
+    }
+
+
+def calibrated_band(sample, rate: Fraction, domain: Band):
+    reading = aperture_band(
+        sample, rate, domain, value_field="temperature_K", error_field="reading_error_K"
+    )
+    return {
+        "time_s": reading["time_s"],
+        "point_band_K": reading["point_band"],
+        "aperture_actual_support_s": reading["aperture_actual_support_s"],
+        "time_error_K": reading["time_error"],
     }
 
 

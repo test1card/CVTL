@@ -15,6 +15,7 @@ from formal.holdout.assess_family import (
     read,
     read_frozen_plan,
 )
+from formal.holdout.heater_energy import audit as electrical_audit
 from formal.holdout.reference_background import audit as background_audit
 from formal.holdout.thermometer_support import frozen_temperature
 
@@ -84,6 +85,38 @@ def sum_storage(nodes):
     return tuple(map(sum, zip(*nodes.values(), strict=True)))
 
 
+def heater_energy(base, measurement, window, origin):
+    frozen = measurement.get("heater_energy")
+    if frozen is None:
+        return {
+            "method": "qualified_energy_band",
+            "heater_J": interval(required(measurement, "heater_J")),
+        }
+    if measurement.get("heater_J") is not None:
+        raise ValueError("provide a single heater energy source")
+    report = electrical_audit(
+        base / name(frozen["path"]), digest_text(frozen["sha256"])
+    )
+    if (
+        report["origin"] != origin
+        or report["window_s"] != window
+        or report["source_journal_sha256"]
+        != digest_text(frozen["source_journal_sha256"])
+    ):
+        raise ValueError(
+            "heater energy does not bind the same origin, window and electrical journal"
+        )
+    if report["status"] != "available":
+        raise MissingReference(report["reason"])
+    return {
+        "method": "terminal_voltage_current",
+        "heater_input_sha256": report["input_sha256"],
+        "source_journal_sha256": report["source_journal_sha256"],
+        "evidence_id": report["evidence_id"],
+        "heater_J": report["heater_J"],
+    }
+
+
 def reference_correction(base, measurement, window, plan_row, reports):
     frozen = measurement.get("reference_background")
     if frozen is None:
@@ -146,12 +179,12 @@ def interval_for_row(base, row, plan_row, coordinate, measurement, reports):
         )
     if support["status"] != "guaranteed":
         raise MissingReference("planned temperature band or span not certified")
-    energy = interval(required(measurement, "heater_J"))
+    energy = heater_energy(base, measurement, row.window, plan_row["origin"])
     object_nodes = storage_nodes(
         base, required(measurement, "object_storage"), row.window, reports
     )
     object_store = sum_storage(object_nodes)
-    total = subtract(energy, object_store)
+    total = subtract(energy["heater_J"], object_store)
     correction = None
     if row.target == "q_c":
         background = interval(required(measurement, "object_background_J"))
@@ -174,7 +207,7 @@ def interval_for_row(base, row, plan_row, coordinate, measurement, reports):
             )
             total = add(total, correction["correction_J"])
     duration = row.window[1] - row.window[0]
-    return (total[0] / duration, total[1] / duration), correction
+    return (total[0] / duration, total[1] / duration), energy, correction
 
 
 def build_references(plan_path, estimates_path, measurements_path):
@@ -238,7 +271,7 @@ def build_references(plan_path, estimates_path, measurements_path):
             measurement["independent_evidence_id"]
         )
         try:
-            watts, correction = interval_for_row(
+            watts, energy, correction = interval_for_row(
                 measurements_path.parent,
                 row,
                 limits,
@@ -250,7 +283,9 @@ def build_references(plan_path, estimates_path, measurements_path):
             details_row.update(status="unavailable", reason=str(error))
             continue
         half_width = (watts[1] - watts[0]) / 2
-        details_row.update(interval_W=watts, half_width_W=half_width)
+        details_row.update(
+            interval_W=watts, half_width_W=half_width, heater_energy=energy
+        )
         if correction is not None:
             details_row["reference_correction"] = correction
         if half_width > maximum_width:

@@ -386,3 +386,84 @@ def test_q2_rejects_incompatible_linked_anchor_inputs(tmp_path, field, message):
 
     with pytest.raises(ValueError, match=message):
         build_references(*make_case(tmp_path, change=link, targets=("Q_2",)))
+
+
+def link_heater(tmp_path, row, break_field=None):
+    row.pop("heater_J")
+    journal = "a" * 64
+    document = {
+        "schema_version": 1,
+        "origin": "test_only",
+        "source_journal_sha256": journal,
+        "evidence_id": "test-independent-electrical-calibration",
+        "boundary": "object_to_stage2",
+        "window_s": [0, 10],
+        "branches": [
+            {
+                "id": "test-branch",
+                "physical_boundary": "heater_sense",
+                "voltage_channel": "U",
+                "current_channel": "I",
+                "current_sign": 1,
+                "nonnegative_terminal_power": True,
+                "segments": [
+                    {
+                        "kind": "bounded_transition",
+                        "window_s": [0, 10],
+                        "terminal_power_W": [1, 1],
+                        "bound_evidence_id": "test-independent-power-bound",
+                    }
+                ],
+            }
+        ],
+    }
+    if break_field == "origin":
+        document["origin"] = "physical"
+    elif break_field == "journal":
+        document["source_journal_sha256"] = "c" * 64
+    elif break_field == "window":
+        document["window_s"] = [0, 9]
+        document["branches"][0]["segments"][0]["window_s"] = [0, 9]
+    elif break_field == "two_sources":
+        row["heater_J"] = [10, 10]
+    path = tmp_path / "electrical.json"
+    row["heater_energy"] = {
+        "path": path.name,
+        "sha256": write(path, document),
+        "source_journal_sha256": journal,
+    }
+
+
+def test_electrical_energy_feeds_all_three_target_bands(tmp_path):
+    def link(measurements):
+        for row in measurements["rows"]:
+            link_heater(tmp_path, row)
+
+    result = build_references(*make_case(tmp_path, change=link))
+    assert [row["interval_W"][0] for row in result["rows"]] == [
+        0,
+        Fraction("-0.2"),
+        Fraction("0.2"),
+    ]
+    assert all(
+        row["heater_energy"]["heater_J"] == (10, 10)
+        and row["heater_energy"]["method"] == "terminal_voltage_current"
+        for row in result["reference_details"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("origin", "same origin, window and electrical journal"),
+        ("journal", "same origin, window and electrical journal"),
+        ("window", "same origin, window and electrical journal"),
+        ("two_sources", "single heater energy source"),
+    ],
+)
+def test_reference_rejects_incompatible_heater_certificate(tmp_path, field, message):
+    def link(measurements):
+        link_heater(tmp_path, measurements["rows"][0], field)
+
+    with pytest.raises(ValueError, match=message):
+        build_references(*make_case(tmp_path, change=link, targets=("q_c",)))

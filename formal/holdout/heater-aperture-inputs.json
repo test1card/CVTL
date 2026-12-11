@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "origin": "test_only",
+  "source_journal_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "evidence_id": "synthetic-periodic-one-ohm",
+  "boundary": "object_to_stage2",
+  "window_s": [
+    0,
+    1
+  ],
+  "branches": [
+    {
+      "id": "test-heater",
+      "physical_boundary": "heater_sense",
+      "voltage_channel": "synthetic-U",
+      "current_channel": "synthetic-I",
+      "current_sign": 1,
+      "nonnegative_terminal_power": true,
+      "segments": [
+        {
+          "kind": "continuous",
+          "window_s": [
+            0,
+            1
+          ],
+          "cell_edges_s": [
+            0,
+            "1/4",
+            "1/2",
+            "3/4",
+            1
+          ],
+          "voltage": {
+            "channel": "synthetic-U",
+            "unit": "V",
+            "calibration_id": "synthetic-ideal-one-ohm",
+            "rate_domain_s": [
+              "-1/2",
+              "3/2"
+            ],
+            "rate_bound_per_s": 2,
+            "samples": [
+              {
+                "time_s": "1/2",
+                "reading": 1,
+                "reading_error": 0,
+                "aperture_support_offsets_s": [
+                  "-1/2",
+                  "1/2"
+                ],
+                "aperture_first_abs_moment_upper_s": "1/4",
+                "timestamp_error_s": 0
+              }
+            ]
+          },
+          "current": {
+            "channel": "synthetic-I",
+            "unit": "A",
+            "calibration_id": "synthetic-ideal-one-ohm",
+            "rate_domain_s": [
+              "-1/2",
+              "3/2"
+            ],
+            "rate_bound_per_s": 2,
+            "samples": [
+              {
+                "time_s": "5/8",
+                "reading": 1,
+                "reading_error": 0,
+                "aperture_support_offsets_s": [
+                  "-1/2",
+                  "1/2"
+                ],
+                "aperture_first_abs_moment_upper_s": "1/4",
+                "timestamp_error_s": 0
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
