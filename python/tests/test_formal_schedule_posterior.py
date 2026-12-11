@@ -173,7 +173,8 @@ def test_form07_fixture_and_adapter_reproduce_in_standard_pytest(tmp_path):
     assert kernel_inputs == json.loads(
         (INFERENCE / "forward/kernel-inputs.json").read_text()
     )
-    steps = json.loads(run("forward/certify_steps.py"))
+    tableau = json.loads(run("forward/certify_tableau.py"))
+    steps = tableau["step_bounds"]
     assert steps["conductance_cells"] == 30
     assert steps["temperature_cells"] == 32
     assert len(steps["steps"]) == 20
@@ -181,6 +182,18 @@ def test_form07_fixture_and_adapter_reproduce_in_standard_pytest(tmp_path):
     assert F(steps["global_initial_error_gain"]) < F("1.074")
     assert F(steps["global_uniform_stage_defect_weight"]) < 67
     assert F(steps["global_uniform_output_defect_weight"]) < 21
+    assert len(tableau["discretization"]) == 2
+    for solution in tableau["discretization"]:
+        lo, hi = map(F, solution["temperature_trial_range_K"])
+        assert F("7.95") < lo <= hi < F("8.2")
+        assert F(solution["counter_trial_abs_bound_J"]) < 10
+        assert F(solution["max_trial_stage_defect_J"]) < F("5e-14")
+        assert F(solution["max_stage_error_J"]) < F("25e-12")
+        assert sorted(solution["saved_errors_J"]) == ["10", "20", "30"]
+        assert F(solution["discretization_temperature_error_K"]) < F("106e-9")
+        assert max(map(F, solution["discretization_window_error_W"].values())) < F(
+            "3.05e-9"
+        )
     thermal = json.loads(run("forward/certify.py", fixture_path, reference_path))
     kernels = thermal["real_kernel"]
     assert F(kernels["gl8_precomputed_cell_error_J_kg"]) < F("3.3e-17")

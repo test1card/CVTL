@@ -7,6 +7,32 @@ from .chebyshev import Polynomial, compose, endpoint, exact_tensor, time_derivat
 MASSES = tuple(map(F, (".12", ".70", ".15")))
 RADIATION = [F("5.670374419e-8") * F(".0015") * F(r) for r in (".25", ".55", ".20")]
 EXPERIMENTS = [(F(".04"), F("-.003")), (F(".07"), F(".002"))]
+CONDUCTANCE = Polynomial.from_rational({(0, 0): F(".75"), (0, 1): F(".30")})
+
+
+def thermal_rhs(centered, time, primitive, power, ramp):
+    """Polynomial envelope of the same six physical rates for both reconstructions."""
+    temperatures = [x + Polynomial.constant(8) for x in centered[1:]]
+    material_x = [x.scale(2) for x in centered[1:]]
+    k_integrals = [compose(primitive.a, x, primitive.e) for x in material_x]
+    radiation = [
+        (Polynomial.constant(8**4) - compose([0, 0, 0, 0, 1], x, 0)).scale(r)
+        for x, r in zip(temperatures, RADIATION, strict=True)
+    ]
+    ht = (centered[0] - centered[1]).scale(F("3.5"))
+    tm = (k_integrals[0] - k_integrals[1]).scale(F(".010"))
+    mb = (k_integrals[1] - k_integrals[2]).scale(F(".045"))
+    contact = CONDUCTANCE * (centered[3] - time.scale(ramp))
+    wire = centered[0].scale(F("-.002"))
+    background = wire + radiation[0] + radiation[1] + radiation[2]
+    return [
+        Polynomial.constant(power) + wire - ht,
+        ht - tm + radiation[0],
+        tm - mb + radiation[1],
+        mb - contact + radiation[2],
+        contact,
+        background.scale(-1),
+    ]
 
 
 def window_certificate(trajectory, material, power, ramp):
@@ -21,7 +47,6 @@ def window_certificate(trajectory, material, power, ramp):
         raise ValueError("misaligned trajectory and time grid")
 
     cp, primitive = material
-    conductance = Polynomial.from_rational({(0, 0): F(".75"), (0, 1): F(".30")})
     ambient_box = [F(8), F(8)]
     previous_end = [Polynomial.constant(F(0)) for _ in range(6)]
     prefix = F(0)
@@ -57,25 +82,7 @@ def window_certificate(trajectory, material, power, ramp):
             compose(cp.a, x, cp.e).scale(m)
             for x, m in zip(material_x, MASSES, strict=True)
         ]
-        k_integrals = [compose(primitive.a, x, primitive.e) for x in material_x]
-        radiation = [
-            (Polynomial.constant(8**4) - compose([0, 0, 0, 0, 1], x, 0)).scale(r)
-            for x, r in zip(temperatures[1:], RADIATION, strict=True)
-        ]
-        ht = (centered[0] - centered[1]).scale(F("3.5"))
-        tm = (k_integrals[0] - k_integrals[1]).scale(F(".010"))
-        mb = (k_integrals[1] - k_integrals[2]).scale(F(".045"))
-        contact = conductance * (centered[3] - time.scale(ramp))
-        wire = centered[0].scale(F("-.002"))
-        background = wire + radiation[0] + radiation[1] + radiation[2]
-        flux = [
-            Polynomial.constant(power) + wire - ht,
-            ht - tm + radiation[0],
-            tm - mb + radiation[1],
-            mb - contact + radiation[2],
-            contact,
-            background.scale(-1),
-        ]
+        flux = thermal_rhs(centered, time, primitive, power, ramp)
         reconstruction = [
             rates[0].scale(5),
             *(a * b for a, b in zip(capacities, rates[1:4], strict=True)),

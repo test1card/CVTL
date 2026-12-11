@@ -198,23 +198,40 @@ def certify_step(step, tableau, rates, identity):
     initial = precondition.reshape(DIMENSION, STAGES, STATES).sum(axis=1)
     centers = np.column_stack((initial, precondition))
     bounds = verified_error_bound(h, centers)
-    last = centers[-STATES:]
-    radius = bounds[-STATES:]
+    stage_bounds = [
+        output_gains(
+            centers[i : i + STATES],
+            bounds[i : i + STATES],
+        )
+        for i in range(0, DIMENSION, STATES)
+    ]
+    gain, local = stage_bounds[-1]
+    return (
+        gain,
+        local,
+        max(x for x, _ in stage_bounds),
+        max(sum(x) for _, x in stage_bounds),
+    )
+
+
+def output_gains(center, radius):
     # Each input column sums to one by conservation; absorber inputs are
     # transported exactly. Use twice its possible negative mass.
-    deficits = np.maximum(
-        0, radius[:, : STATES - len(ABSORBING)] - last[:, : STATES - len(ABSORBING)]
-    )
+    active = STATES - len(ABSORBING)
+    deficits = np.maximum(0, radius[:, :active] - center[:, :active])
     gain = F(SCALE + 2 * max(deficits.sum(axis=0)), SCALE)
-    local = (abs(last[:, STATES:]) + radius[:, STATES:]).sum(axis=0)
+    local = (abs(center[:, STATES:]) + radius[:, STATES:]).sum(axis=0)
     gains = [F(max(columns), SCALE) for columns in local.reshape(STAGES, STATES)]
     return gain, gains
 
 
-def certify(data, conductance_cells, temperature_cells):
+def read_tableau(data):
     grid = list(map(F, data["step_grid_s"]))
     lower = [[], *data["tableau_lower"]]
     diagonal = data["tableau_diagonal"]
+    coordinates = list(map(F, data["stage_abscissae"]))
+    if len(lower) != STAGES or len(diagonal) != STAGES or len(coordinates) != STAGES:
+        raise ValueError("unexpected number of Kvaerno5 stages")
     tableau = [
         list(map(F, lower[i])) + [F(value)] + [F(0)] * (STAGES - i - 1)
         for i, value in enumerate(diagonal)
@@ -224,11 +241,17 @@ def certify(data, conductance_cells, temperature_cells):
         or grid[0] != 0
         or grid[-1] != 30
         or not all(a < b for a, b in pairwise(grid))
-        or len(tableau) != STAGES
         or any(len(row) != STAGES for row in tableau)
+        or diagonal[0] != 0
+        or any(a <= 0 for a in diagonal[1:])
         or list(map(F, data["tableau_output"])) != tableau[-1]
     ):
         raise ValueError("unexpected grid or a non-stiffly-accurate tableau")
+    return grid, coordinates, tableau
+
+
+def certify(data, conductance_cells, temperature_cells):
+    grid, _, tableau = read_tableau(data)
     rates = material_rates(bounds(), temperature_cells)
     bands = [
         rate_boxes(rates, Interval(lo, hi))
@@ -245,15 +268,26 @@ def certify(data, conductance_cells, temperature_cells):
         if dt not in unique_steps:
             results = [certify_step(dt, tableau, band, identity) for band in bands]
             unique_steps[dt] = (
-                max(gain for gain, _ in results),
-                [max(each) for each in zip(*(ks for _, ks in results), strict=True)],
+                max(gain for gain, _, _, _ in results),
+                [
+                    max(each)
+                    for each in zip(*(ks for _, ks, _, _ in results), strict=True)
+                ],
+                max(gain for _, _, gain, _ in results),
+                max(weight for _, _, _, weight in results),
             )
-        gain, local = unique_steps[dt]
+        gain, local, stage_gain, stage_defect_weight = unique_steps[dt]
         global_gain *= gain
         stage_weight = gain * stage_weight + sum(local)
         output_weight = gain * output_weight + 1
         report.append(
-            {"end_s": right, "initial_error_gain": gain, "stage_defect_gains": local}
+            {
+                "end_s": right,
+                "initial_error_gain": gain,
+                "stage_defect_gains": local,
+                "stage_initial_error_gain": stage_gain,
+                "stage_uniform_defect_weight": stage_defect_weight,
+            }
         )
     return {
         "conductance_cells": conductance_cells,

@@ -126,6 +126,13 @@ def certify(trajectory, case, forward):
     }
 
 
+def read_trajectory(path, expected_digest):
+    raw = gzip.decompress(path.read_bytes())
+    if hashlib.sha256(raw).hexdigest() != expected_digest:
+        raise ValueError(f"unexpected reconstruction archive {path.name}")
+    return json.loads(raw)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture_archive", type=Path)
@@ -133,9 +140,7 @@ def main():
     args = parser.parse_args()
     fixture = read_fixture(args.fixture_archive)
     forward, digest = read_forward_archive(args.forward_archive)
-    raw = gzip.decompress((HERE / "trajectory-v1.json.gz").read_bytes())
-    if hashlib.sha256(raw).hexdigest() != TRAJECTORY_SHA256:
-        raise ValueError("unexpected polynomial reconstruction archive")
+    trajectory = read_trajectory(HERE / "trajectory-v1.json.gz", TRAJECTORY_SHA256)
     stress, control = fixture["stress"], fixture["control"]
     for first, second in zip(
         stress["experiments"], control["experiments"], strict=True
@@ -144,7 +149,7 @@ def main():
             raise ValueError(
                 "the fixture must use the same thermal readouts in both OU cases"
             )
-    result = certify(json.loads(raw), stress, forward)
+    result = certify(trajectory, stress, forward)
     result.update(
         fixture_sha256=FIXTURE_SHA256,
         forward_archive_sha256=digest,

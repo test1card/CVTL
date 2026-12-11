@@ -61,7 +61,7 @@ cd -- "$mathlib"
         lean -DwarningAsError=true -R "$formal/identifiability" -o "$build/$module.olean" "$formal/identifiability/$module.lean"
     done
     lean -DwarningAsError=true -R "$formal/virtual_body" -o "$build/VirtualBodyStep.olean" "$formal/virtual_body/Step.lean"
-    for module in ThermalStability WeightedStability ComponentStability; do
+    for module in ThermalStability WeightedStability ComponentStability StageExistence; do
         lean -DwarningAsError=true -R "$formal/numerics" -o "$build/$module.olean" "$formal/numerics/$module.lean"
     done
     lean -DwarningAsError=true -R "$formal/rust" -o "$build/CommandReal.olean" "$formal/rust/CommandReal.lean"
@@ -71,7 +71,7 @@ cd -- "$mathlib"
     lean -DwarningAsError=true -R "$formal/identifiability" -o "$build/ContactMemory.olean" "$formal/identifiability/ContactMemory.lean"
     for module in OUOrder OUEquivalence OUEvent OUBlock OUFinite OUStationary OUStream OUSchedule ContactContrastVariance PosteriorOdds PosteriorTargets OUPrecision OUContinuousBounds \
         OUPrecisionGeometry OUMidpoint OUQuantileTransport OUReadoutTransport OUAugmentedStability OUTemperatureBudget OUChebyshev \
-        OUClippedNewton OUPrefix QuadratureMoments TableauDifference OURKEnclosure OURKTransport; do
+        OUClippedNewton OUPrefix QuadratureMoments TableauDifference OURKEnclosure OURKTransport OUFirstExit; do
         lean -DwarningAsError=true -R "$formal/inference" -o "$build/$module.olean" "$formal/inference/$module.lean"
     done
 ' _ "$build" "$root/formal"
