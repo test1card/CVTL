@@ -1,5 +1,6 @@
 """Reproduce the CPU Bench B candidate and certify all of its contact-power windows."""
 
+import argparse
 import hashlib
 import json
 import os
@@ -109,6 +110,13 @@ def freeze(output):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--archive",
+        type=Path,
+        help="read the three pinned arrays from an existing directory",
+    )
+    args = parser.parse_args()
     manifest_path = HERE / "inputs.json"
     manifest_bytes = manifest_path.read_bytes()
     manifest = json.loads(manifest_bytes)
@@ -116,6 +124,7 @@ def main():
         "formal/bench_b/certify.py",
         "formal/bench_b/enclosure.py",
         "formal/bench_b/windows.py",
+        "formal/bench_b/PrimitiveCorrection.lean",
         "formal/numerics/ThermalStability.lean",
         "formal/numerics/WeightedStability.lean",
         "formal/numerics/ComponentStability.lean",
@@ -142,20 +151,22 @@ def main():
     cache.mkdir(parents=True, exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix="certificate.", dir=cache))
     print(f"Evidence directory: {output}", flush=True)
-    freeze(output)
+    archive_path = args.archive if args.archive is not None else output
+    if args.archive is None:
+        freeze(archive_path)
     for name, expected in manifest["archive_sha256"].items():
-        if digest(output / name) != expected:
-            raise ValueError(f"replay hash mismatch: {name}")
-    with np.load(output / "material.npz") as archive:
+        if digest(archive_path / name) != expected:
+            raise ValueError(f"frozen archive hash mismatch: {name}")
+    with np.load(archive_path / "material.npz") as archive:
         table = CopperTable(archive)
-    with np.load(output / "reconstruction.npz") as archive:
+    with np.load(archive_path / "reconstruction.npz") as archive:
         data = dict(archive)
     if len(data["start"]) != manifest["radau_steps"]:
         raise ValueError("unexpected step count")
     model = Model(data, table)
-    energies, joins, summary = residual_bounds(data, model)
-    with np.load(output / "candidate.npz") as candidate:
-        rows, trajectory = window_budgets(data, candidate, model, energies, joins)
+    steps, joins, summary = residual_bounds(data, model)
+    with np.load(archive_path / "candidate.npz") as candidate:
+        rows, trajectory = window_budgets(data, candidate, model, steps, joins)
         observed_residual = max(
             map(abs, map(Fraction.from_float, candidate["balance_residual"]))
         )
@@ -176,7 +187,7 @@ def main():
         raise ValueError("temperature error criterion failed")
     summary.update(
         windows=len(rows),
-        steps=len(energies),
+        steps=len(steps),
         worst_window_s=rows[bounds.index(max(bounds))]["window_s"],
         maximum_error_W=max(bounds),
         below_1_microwatt=sum(b < Fraction(1, 10**6) for b in bounds),
@@ -191,7 +202,7 @@ def main():
         if digest(ROOT / path) != prior:
             raise ValueError(f"source changed during certificate: {path}")
     for name, expected in manifest["archive_sha256"].items():
-        if digest(output / name) != expected:
+        if digest(archive_path / name) != expected:
             raise ValueError(f"numeric input changed during certificate: {name}")
     report = {
         "inputs": manifest,

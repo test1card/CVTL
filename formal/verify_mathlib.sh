@@ -64,6 +64,7 @@ cd -- "$mathlib"
     for module in ThermalStability WeightedStability ComponentStability StageExistence; do
         lean -DwarningAsError=true -R "$formal/numerics" -o "$build/$module.olean" "$formal/numerics/$module.lean"
     done
+    lean -DwarningAsError=true -R "$formal/bench_b" -o "$build/PrimitiveCorrection.olean" "$formal/bench_b/PrimitiveCorrection.lean"
     lean -DwarningAsError=true -R "$formal/rust" -o "$build/CommandReal.olean" "$formal/rust/CommandReal.lean"
     for module in ValidationBounds CycleCoverage; do
         lean -DwarningAsError=true -R "$formal/holdout" -o "$build/$module.olean" "$formal/holdout/$module.lean"

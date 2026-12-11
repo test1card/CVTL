@@ -5,10 +5,16 @@ from bisect import bisect_right
 from fractions import Fraction as F
 from math import ceil, comb
 from pathlib import Path
+from typing import NamedTuple
 
 # Reuse the reviewed exact cubic, Bernstein and tabulated-primitive operations.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench_c"))
 from defect import Material, Polynomial, dense_polynomials, exact
+
+
+class StepEnclosure(NamedTuple):
+    defect_J: F
+    correction_radius_J: F
 
 
 def upward(value):
@@ -38,6 +44,9 @@ class CopperTable(Material):
         widths = [b - a for a, b in zip(self.x, self.x[1:])]
         self.cp_slope = [(b - a) / dx for a, b, dx in zip(self.cp, self.cp[1:], widths)]
         self.k_slope = [(b - a) / dx for a, b, dx in zip(self.k, self.k[1:], widths)]
+        self.heat_area = [F(0)]
+        for width, start, stop in zip(widths, self.cp, self.cp[1:]):
+            self.heat_area.append(self.heat_area[-1] + width * (start + stop) / 2)
         if (self.x[0], self.x[-1]) != (4, 300):
             raise ValueError("unexpected material support")
 
@@ -56,6 +65,13 @@ class CopperTable(Material):
     def primitive(self, t, cell):
         dx = t - self.x[cell]
         return self.area[cell] + dx * (self.k[cell] + dx * self.k_slope[cell] / 2)
+
+    def enthalpy(self, temperature):
+        cell = self.index(temperature)
+        dx = temperature - self.x[cell]
+        return self.heat_area[cell] + dx * (
+            self.cp[cell] + dx * self.cp_slope[cell] / 2
+        )
 
     def local_terms(self, temp, duration):
         """Approximate with one cell polynomial and bound deviation on every visited cell."""
@@ -106,10 +122,11 @@ class Model:
         mass, self.contact, scale, self.background = map(exact, data["pvec"])
         self.masses = [mass * exact(v) for v in data["masses"]]
         self.geometry = [scale * exact(v) for v in data["geom"]]
+        self.min_cp = min(table.cp)
         if min(*self.masses, *self.geometry, self.contact) <= 0 or self.background < 0:
             raise ValueError("invalid thermal coefficients")
 
-    def defect_energy(self, temps, duration, power):
+    def defect_step(self, temps, duration, power):
         terms = [self.table.local_terms(t, duration) for t in temps]
         k0, k1, k2 = (item[1] for item in terms)
         g0, g1 = self.geometry
@@ -121,10 +138,49 @@ class Model:
             for mass, item, flux in zip(self.masses, terms, rhs, strict=True)
         )
         # Each link affects two rows. A wrong cell affects each endpoint primitive.
-        defect += 2 * sum(
+        flux_radius = 2 * sum(
             g * (terms[j][3] + terms[j + 1][3]) for j, g in enumerate(self.geometry)
         )
-        return duration * defect
+        return (
+            duration * (defect + flux_radius),
+            tuple(duration * value.integral(F(1)) for value in rhs),
+            duration * flux_radius,
+        )
+
+    def enthalpy_change(self, temps):
+        return tuple(
+            mass
+            * (self.table.enthalpy(temp.evaluate(F(1))) - self.table.enthalpy(temp[0]))
+            for mass, temp in zip(self.masses, temps, strict=True)
+        )
+
+    def corrected_step(self, temps, duration, rough, mean_defect):
+        """Bound the defect after subtracting the centered exact residual primitive."""
+        radius = rough / 2
+        adjacent_geometry = (self.geometry[0], sum(self.geometry), self.geometry[1])
+        slopes = []
+        for i, (temp, mass, geometry) in enumerate(
+            zip(temps, self.masses, adjacent_geometry, strict=True)
+        ):
+            low, high = temp.bounds()
+            temperature_radius = radius / (mass * self.min_cp)
+            low, high = low - temperature_radius, high + temperature_radius
+            if low < 4 or high > 300:
+                # The correction is optional at a material boundary.
+                return StepEnclosure(rough, F(0))
+            minimum_cp, _ = self.table.extrema(self.table.cp, low, high)
+            _, maximum_k = self.table.extrema(self.table.k, low, high)
+            direct_contact = self.contact if i == 2 else 0
+            # An internal link enters two rows. The exterior sink enters one.
+            slopes.append(
+                (2 * maximum_k * geometry + direct_contact) / (mass * minimum_cp)
+            )
+        corrected = upward(mean_defect + duration * max(slopes) * radius)
+        return (
+            StepEnclosure(corrected, radius)
+            if corrected < rough
+            else StepEnclosure(rough, F(0))
+        )
 
 
 def check_upper_faces(model, temperatures_at_12, error_at_12):
@@ -155,7 +211,8 @@ def residual_bounds(data, model):
     previous = None
     joined = F(0)
     max_cp = max(model.table.cp)
-    budgets = []
+    steps = []
+    uncorrected = []
     schedule_segment = 0
     barrier = None
     accumulated = F(0)
@@ -188,31 +245,60 @@ def residual_bounds(data, model):
             barrier = check_upper_faces(model, left, accumulated + joined)
         previous = [t.evaluate(F(1)) for t in temps]
         previous_end = stop
-        bound = upward(model.defect_energy(temps, stop - start, power))
-        budgets.append(bound)
+        duration = stop - start
+        rough, flux_integral, flux_radius = model.defect_step(temps, duration, power)
+        bound = upward(rough)
+        enthalpy_change = model.enthalpy_change(temps)
+        mean = flux_radius + sum(
+            abs(change - flux)
+            for change, flux in zip(enthalpy_change, flux_integral, strict=True)
+        )
+        uncorrected.append(bound)
+        steps.append(model.corrected_step(temps, duration, bound, mean))
         accumulated += bound
     if previous_end != 450 or barrier is None:
         raise ValueError("incomplete time range")
 
     # Retain a uniform bound even when a readout cuts across a refined step.
     subdivisions = 16
-    for i in sorted(range(len(budgets)), key=budgets.__getitem__, reverse=True)[:12000]:
+    for i in sorted(range(len(steps)), key=uncorrected.__getitem__, reverse=True)[
+        :12000
+    ]:
         temps = dense_polynomials(data, i, 3)
         duration = exact(data["stop"][i]) - exact(data["start"][i])
         power = exact(data["p"][i])
         leaf_energy = F(0)
+        integrated_flux = [F(0)] * 3
+        flux_radius = F(0)
         for j in range(subdivisions):
             sub = [restrict(t, F(j, subdivisions), F(1, subdivisions)) for t in temps]
-            leaf_energy = max(
-                leaf_energy, model.defect_energy(sub, duration / subdivisions, power)
+            rough, flux, radius = model.defect_step(sub, duration / subdivisions, power)
+            leaf_energy = max(leaf_energy, rough)
+            flux_radius += radius
+            for k, item in enumerate(flux):
+                integrated_flux[k] += item
+        uncorrected[i] = min(uncorrected[i], upward(subdivisions * leaf_energy))
+        mean = flux_radius + sum(
+            abs(change - flux)
+            for change, flux in zip(
+                model.enthalpy_change(temps), integrated_flux, strict=True
             )
-        budgets[i] = min(budgets[i], upward(subdivisions * leaf_energy))
+        )
+        steps[i] = min(
+            steps[i],
+            model.corrected_step(temps, duration, uncorrected[i], mean),
+        )
 
     return (
-        budgets,
+        steps,
         joined,
         {
-            "uniform_defect_integral_J": sum(budgets),
+            "uncorrected_uniform_defect_integral_J": sum(uncorrected),
+            "uniform_defect_integral_J": sum(step.defect_J for step in steps),
+            "centered_steps": sum(step.correction_radius_J > 0 for step in steps),
+            "max_centered_displacement_J": max(
+                step.correction_radius_J for step in steps
+            ),
             "join_bound_J": joined,
             "dense_support_K": [min_t, max_t],
             **barrier,
