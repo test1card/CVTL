@@ -7,6 +7,7 @@ import Mathlib.MeasureTheory.Function.LocallyIntegrable
 namespace CVTL.Identifiability.ContactAperture
 noncomputable section
 open Set MeasureTheory ContactMeanDiameter
+open scoped NNReal
 
 /-- Times are physical seconds. The actual aperture weight has unit total mass and
 is concentrated on the certified interval. Its mean absolute displacement from its
@@ -35,16 +36,16 @@ theorem centeredSupportOffset (μ : Measure ℝ) [IsProbabilityMeasure μ] {refe
     (support.mono (fun _ ht => abs_le.mpr ⟨by linarith [ht.1], by linarith [ht.2]⟩))
   simpa only [integral_const,probReal_univ,one_smul] using bound
 
-/-- Single mean reading, with no regularity needed outside the certified interval. -/
-theorem reading {l u t r : ℝ} (A : Aperture l u t) {T d : ℝ → ℝ} (hr : 0 ≤ r)
-    (cont : ContinuousOn T (Icc l u)) (der : ∀ s ∈ Ioo l u, HasDerivAt T (d s) s)
-    (speed : ∀ s ∈ Ioo l u, |d s| ≤ r) :
+/-- The aperture mean encloses the nominal reading under a Lipschitz bound
+    restricted to the calibrated time interval. -/
+theorem readingLipschitz {l u t : ℝ} (A : Aperture l u t) {T : ℝ → ℝ} {r : ℝ≥0}
+    (rate : LipschitzOnWith r T (Icc l u)) :
     |(∫ s, T s ∂A.weight)-T t| ≤ r*(A.meanOffset+A.clockError) := by
   let _ := A.probability
   have intg {f : ℝ → ℝ} (hf : ContinuousOn f (Icc l u)) : Integrable f A.weight := by
     have h := hf.integrableOn_Icc (μ := A.weight)
     rwa [IntegrableOn,Measure.restrict_eq_self_of_ae_mem A.support] at h
-  have ti := intg cont
+  have ti := intg rate.continuousOn
   have ai : Integrable (fun s => |s-A.reference|) A.weight := intg (by fun_prop)
   have ni : Integrable (fun s => |s-t|) A.weight := intg (by fun_prop)
   have time : (∫ s, |s-t| ∂A.weight) ≤ A.meanOffset+A.clockError := calc
@@ -53,15 +54,27 @@ theorem reading {l u t r : ℝ} (A : Aperture l u t) {T d : ℝ → ℝ} (hr : 0
     _ = (∫ s, |s-A.reference| ∂A.weight)+|A.reference-t| := by
       rw [integral_add ai (integrable_const _)]; simp
     _ ≤ _ := add_le_add A.offset_bound A.clock_bound
-  have rate := ThermalWindow.rate_of_derivative cont der speed
   calc
     _ = |∫ s, (T s-T t) ∂A.weight| := by rw [integral_sub ti (integrable_const _)]; simp
     _ ≤ ∫ s, |T s-T t| ∂A.weight := abs_integral_le_integral_abs
     _ ≤ ∫ s, r*|s-t| ∂A.weight := integral_mono_ae
       (ti.sub (integrable_const _)).abs (ni.const_mul r)
-      (A.support.mono (fun _ hs => rate _ hs _ A.nominal_mem))
+      (A.support.mono (fun x hx => by
+        simpa only [Real.dist_eq] using rate.dist_le_mul x hx t A.nominal_mem))
     _ = r*(∫ s, |s-t| ∂A.weight) := integral_const_mul _ _
-    _ ≤ _ := mul_le_mul_of_nonneg_left time hr
+    _ ≤ _ := mul_le_mul_of_nonneg_left time r.coe_nonneg
+
+/-- Single mean reading, with no regularity needed outside the certified interval. -/
+theorem reading {l u t r : ℝ} (A : Aperture l u t) {T d : ℝ → ℝ} (hr : 0 ≤ r)
+    (cont : ContinuousOn T (Icc l u)) (der : ∀ s ∈ Ioo l u, HasDerivAt T (d s) s)
+    (speed : ∀ s ∈ Ioo l u, |d s| ≤ r) :
+    |(∫ s, T s ∂A.weight)-T t| ≤ r*(A.meanOffset+A.clockError) := by
+  apply readingLipschitz A (r := ⟨r,hr⟩)
+  apply LipschitzOnWith.of_dist_le_mul
+  intro x hx y hy
+  change |T x-T y| ≤ r*|x-y|
+  exact
+    ThermalWindow.rate_of_derivative cont der speed x hx y hy
 
 /-- With unit weights the budget is in kelvins. With heat capacities Cⱼ in J/K
 it is in joules. Signed channel offsets cancel between early and late readings. -/

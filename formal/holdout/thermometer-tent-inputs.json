@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "temperature_coordinate": "synthetic_T2",
+  "rate_domain_s": [0, 10],
+  "rate_bound_K_per_s": "1/10",
+  "samples": [
+    {
+      "time_s": 0,
+      "temperature_K": 10,
+      "reading_error_K": 0,
+      "aperture_support_offsets_s": [0, 0],
+      "aperture_first_abs_moment_upper_s": 0,
+      "timestamp_error_s": 0
+    },
+    {
+      "time_s": 10,
+      "temperature_K": 10,
+      "reading_error_K": 0,
+      "aperture_support_offsets_s": [0, 0],
+      "aperture_first_abs_moment_upper_s": 0,
+      "timestamp_error_s": 0
+    }
+  ],
+  "windows": [
+    {
+      "window_s": [0, 10],
+      "temperature_band_K": ["9.9", "10.1"],
+      "maximum_span_K": "0.2"
+    }
+  ]
+}
