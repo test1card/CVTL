@@ -635,3 +635,183 @@ def test_curve_reports_missing_physical_coverage(tmp_path, key, value, reason):
     report = build_references(*make_case(tmp_path, change=link, targets=("N",)))
     assert report["rows"] == []
     assert reason in report["reference_details"][0]["reason"]
+
+
+@pytest.mark.parametrize("cooling", [False, True])
+def test_diagnostic_ledger_matches_reference_signs_and_width(tmp_path, cooling):
+    def link(measurements):
+        for row in measurements["rows"]:
+            link_capacity_curve(tmp_path, row["object_storage"][0])
+            row["object_background_J"] = [2, 2]
+
+    paths = make_case(tmp_path, cooling=cooling, change=link)
+    diagnostic = build_references(*paths, diagnostic=True)
+    assert diagnostic["kind"] == "reference_budget_diagnostic"
+    assert "rows" not in diagnostic
+    references = build_references(*paths)
+    assert len(references["rows"]) == len(diagnostic["diagnostics"]) == 3
+    for row, issued in zip(diagnostic["diagnostics"], references["rows"], strict=True):
+        assert row["meets_reference_conditions"]
+        assert row["missing_terms"] == []
+        assert row["candidate_interval_W"] == issued["interval_W"]
+        assert row["known_half_width_J"] == Fraction(23, 24)
+        assert row["remaining_half_width_J"] == Fraction(25, 24)
+    assert {
+        term["term"] for term in diagnostic["diagnostics"][2]["qualified_terms"]
+    } == {"heater_energy", "object_storage", "stage_storage", "reference_correction"}
+
+
+@pytest.mark.parametrize(
+    ("heater", "remaining"),
+    [(None, 2), ([9, 11], 1), ([8, 12], 0), ([7, 13], -1)],
+)
+def test_diagnostic_ledger_keeps_all_missing_terms_and_one_shared_budget(
+    tmp_path, heater, remaining
+):
+    def remove(measurements):
+        for row in measurements["rows"]:
+            row["object_background_J"] = None
+            row.pop("stage_storage")
+            row["heater_J"] = heater
+
+    paths = make_case(tmp_path, cooling=True, change=remove)
+    report = build_references(*paths, diagnostic=True)
+    rows = report["diagnostics"]
+    assert len(rows) == 3
+    for row, expected in zip(
+        rows, ["object_background", "stage_storage", "stage_storage"], strict=True
+    ):
+        missing = {term["term"] for term in row["missing_terms"]}
+        assert missing == (
+            {expected, "heater_energy"} if heater is None else {expected}
+        )
+        assert row["known_terms_fit_width_limit"] == (remaining >= 0)
+        assert row["remaining_half_width_J"] == Fraction(remaining)
+        assert row["remaining_half_width_W"] == Fraction(remaining, 10)
+        assert "candidate_interval_W" not in row
+        assert not row["meets_reference_conditions"]
+        term = next(i for i in row["qualified_terms"] if i["term"] == "object_storage")
+        assert term["signed_energy_J"] == (10, 10)
+    terms = {term["term"] for term in rows[2]["qualified_terms"]}
+    assert "reference_correction" in terms
+    assert build_references(*paths)["rows"] == []
+
+
+def test_diagnostic_ledger_budget_equality_and_excess(tmp_path):
+    def set_heater(measurements):
+        for row in measurements["rows"]:
+            row["heater_J"] = [8, 12] if row["target"] == "q_c" else [7, 12]
+
+    paths = make_case(tmp_path, change=set_heater)
+    diag = build_references(*paths, diagnostic=True)["diagnostics"]
+    assert [row["remaining_half_width_J"] for row in diag] == [
+        0,
+        Fraction(-1, 2),
+        Fraction(-1, 2),
+    ]
+    assert [row["meets_reference_conditions"] for row in diag] == [True, False, False]
+    assert diag[0]["candidate_interval_W"] == (Fraction(-1, 5), Fraction(1, 5))
+    assert [row["target"] for row in build_references(*paths)["rows"]] == ["q_c"]
+
+
+def test_diagnostic_ledger_retains_valid_node_when_another_is_unresolved(tmp_path):
+    def retain(measurements):
+        row = measurements["rows"][0]
+        first = row["object_storage"][0]
+        first["capacity_J_per_K"] = [9, 11]
+        row["object_storage"].append(
+            first
+            | {
+                "id": "second",
+                "capacity_calibration_id": None,
+            }
+        )
+
+    (row,) = build_references(
+        *make_case(tmp_path, change=retain, targets=("q_c",)), diagnostic=True
+    )["diagnostics"]
+    assert row["missing_terms"] == [
+        {
+            "term": "object_storage",
+            "node_id": "second",
+            "reason": "missing capacity_calibration_id",
+        }
+    ]
+    assert row["remaining_half_width_J"] == 1
+    assert row["known_signed_sum_J"] == (-1, 1)
+
+
+def test_diagnostic_ledger_rejects_duplicate_declared_node_even_if_unresolved(tmp_path):
+    def conflict(measurements):
+        row = measurements["rows"][0]
+        row["stage_storage"][0]["id"] = row["object_storage"][0]["id"]
+        row["stage_storage"][0].pop("capacity_J_per_K")
+        row.pop("heater_J")
+
+    paths = make_case(tmp_path, change=conflict, targets=("N",))
+    with pytest.raises(ValueError, match="storage inventories overlap"):
+        build_references(*paths, diagnostic=True)
+
+
+def test_diagnostic_ledger_still_checks_other_artifacts_when_heater_is_missing(
+    tmp_path,
+):
+    def conflict(measurements):
+        row = measurements["rows"][0]
+        row.pop("heater_J")
+        row["stage_storage"][0]["thermometer"]["sha256"] = "0" * 64
+
+    paths = make_case(tmp_path, change=conflict, targets=("N",))
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        build_references(*paths, diagnostic=True)
+
+
+def test_diagnostic_ledger_retains_energy_when_temperature_support_is_inconsistent(
+    tmp_path,
+):
+    def inconsistent(measurements):
+        row = measurements["rows"][0]
+        row["band_thermometer"] = thermometer(
+            tmp_path, "separate", [8, 9], "1/20", BAND
+        )
+        path = tmp_path / "separate.json"
+        data = json.loads(path.read_bytes())
+        data["temperature_coordinate"] = "T2"
+        row["band_thermometer"]["temperature_coordinate"] = "T2"
+        row["band_thermometer"]["sha256"] = write(path, data)
+
+    paths = make_case(tmp_path, change=inconsistent, targets=("q_c",))
+    (row,) = build_references(*paths, diagnostic=True)["diagnostics"]
+    assert row["temperature_support"]["status"] == "inconsistent"
+    assert len(row["qualified_terms"]) == 3
+    assert not row["meets_reference_conditions"]
+    assert "candidate_interval_W" not in row
+
+
+def test_diagnostic_cli_retains_wholly_absent_measurement_row(tmp_path):
+    paths = make_case(
+        tmp_path, targets=("N",), change=lambda document: document["rows"].clear()
+    )
+    command = [
+        sys.executable,
+        "-B",
+        "-m",
+        "formal.holdout.reference_watts",
+        "--diagnostic-ledger",
+        *paths,
+    ]
+    report = json.loads(
+        subprocess.run(command, cwd=ROOT, capture_output=True, check=True).stdout
+    )
+    (row,) = report["diagnostics"]
+    assert "rows" not in report
+    assert not row["measurement_row_supplied"]
+    assert row["qualified_terms"] == []
+    assert row["known_signed_sum_J"] is None
+    assert row["remaining_half_width_J"] == "2"
+    assert row["temperature_support"]["status"] == "unavailable"
+    assert {term["term"] for term in row["missing_terms"]} == {
+        "heater_energy",
+        "object_storage",
+        "stage_storage",
+    }

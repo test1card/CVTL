@@ -55,7 +55,7 @@ cd -- "$mathlib"
         TargetGauges TargetBudget TargetDesign CoupledTargets NetRemovalMass NetRemovalNonlinear \
         CoupledContactGauge CoupledContactContrast ContactDuration ContactCalibration ContactTube \
         ContactSlope ContactSource ContactFieldIVP ContactPhysicalIVP ContactUnique ContactCPU \
-        ContactMeanDiameter ContactFixtureLaws ContactFinite ThermalWindow EndpointEnthalpy SignedStorage CapacityEnvelope ContactWidth IntervalEuler \
+        ContactMeanDiameter ContactFixtureLaws ContactFinite ThermalWindow EndpointEnthalpy SignedStorage CapacityEnvelope PartialLedger ContactWidth IntervalEuler \
         NetRemovalFeatures NetRemovalDesign ReferenceAnchors ReferenceWindow IntervalPower \
         ContactAperture ContactFiniteAperture WindowTiming WindowTimingSharp WindowTimingReference ReferencePrior StationaryRepeat StationaryWindowMean \
         ContactRepeats SimultaneousTargets MenuDuration OEDTargetSensitivity OEDSpectrum; do

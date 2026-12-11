@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from fractions import Fraction
 from itertools import pairwise
 from pathlib import Path
 
@@ -51,22 +52,33 @@ def product(a, b):
     return min(corners), max(corners)
 
 
-def temperature_window(base, descriptor, window, reports):
+def temperature_window(base, descriptor, window, reports, *, allow_inconsistent=False):
     evidence = frozen_temperature(base, descriptor, reports)
     for certified in evidence["windows"]:
         if certified["window_s"] == window:
-            if certified["status"] == "inconsistent":
+            if certified["status"] == "inconsistent" and not allow_inconsistent:
                 raise MissingReference("inconsistent thermometer bands")
             return certified
     raise ValueError("thermometer input has no exact requested window")
 
 
-def band_temperature(base, descriptor, row, coordinate, maximum_span, reports):
+def band_temperature(
+    base,
+    descriptor,
+    row,
+    coordinate,
+    maximum_span,
+    reports,
+    *,
+    allow_inconsistent=False,
+):
     if descriptor["temperature_coordinate"] != coordinate:
         raise ValueError(
             "band thermometer does not match planned temperature coordinate"
         )
-    support = temperature_window(base, descriptor, row.window, reports)
+    support = temperature_window(
+        base, descriptor, row.window, reports, allow_inconsistent=allow_inconsistent
+    )
     if (
         support["temperature_band_K"] != row.band
         or support["maximum_span_K"] != maximum_span
@@ -193,34 +205,50 @@ def check_calibration_domain(identifier, domain, observed):
         )
 
 
-def storage_nodes(base, nodes, window, reports, role, plan_row, storage_details):
+def storage_inventory(nodes):
     if not nodes:
         raise MissingReference("unqualified storage inventory")
-    inventory = keyed(nodes, lambda node: name(node["id"]))
+    return keyed(nodes, lambda node: name(node["id"]))
+
+
+def storage_node(base, identifier, node, window, reports, role, plan_row):
+    calibration = name(required(node, "capacity_calibration_id"))
+    curve = node.get("capacity_curve")
+    if curve is not None and any(
+        node.get(key) is not None
+        for key in ("capacity_J_per_K", "calibration_temperature_K")
+    ):
+        raise ValueError(f"{identifier}: provide a single storage calibration")
+    thermometer = required(node, "thermometer")
+    observed = temperature_window(base, thermometer, window, reports)
+    if curve is not None:
+        details = curve_storage(base, node, observed, role, plan_row)
+        return details["storage_J"], details
+    domain = interval(required(node, "calibration_temperature_K"), strict=True)
+    capacity = interval(required(node, "capacity_J_per_K"))
+    if capacity[0] <= 0:
+        raise ValueError(f"{identifier}: whole-node heat capacity must be positive")
+    check_calibration_domain(identifier, domain, observed)
+    return product(capacity, observed["signed_temperature_change_K"]), {
+        "capacity_calibration_id": calibration,
+        "calibration_temperature_K": domain,
+        "capacity_J_per_K": capacity,
+        "temperature_input_sha256": thermometer["sha256"],
+        "temperature_journal_sha256": thermometer["source_journal_sha256"],
+        "endpoint_temperature_K": observed["endpoint_temperature_K"],
+        "signed_temperature_change_K": observed["signed_temperature_change_K"],
+    }
+
+
+def storage_nodes(base, nodes, window, reports, role, plan_row, storage_details):
     result = {}
-    for identifier, node in inventory.items():
-        name(required(node, "capacity_calibration_id"))
-        curve = node.get("capacity_curve")
-        if curve is not None and any(
-            node.get(key) is not None
-            for key in ("capacity_J_per_K", "calibration_temperature_K")
-        ):
-            raise ValueError(f"{identifier}: provide a single storage calibration")
-        observed = temperature_window(
-            base, required(node, "thermometer"), window, reports
+    for identifier, node in storage_inventory(nodes).items():
+        band, details = storage_node(
+            base, identifier, node, window, reports, role, plan_row
         )
-        if curve is not None:
-            details = curve_storage(base, node, observed, role, plan_row)
-            if storage_details is not None:
-                storage_details.append(details)
-            result[identifier] = details["storage_J"]
-            continue
-        domain = interval(required(node, "calibration_temperature_K"), strict=True)
-        capacity = interval(required(node, "capacity_J_per_K"))
-        if capacity[0] <= 0:
-            raise ValueError(f"{identifier}: whole-node heat capacity must be positive")
-        check_calibration_domain(identifier, domain, observed)
-        result[identifier] = product(capacity, observed["signed_temperature_change_K"])
+        if storage_details is not None and node.get("capacity_curve") is not None:
+            storage_details.append(details)
+        result[identifier] = band
     return result
 
 
@@ -261,6 +289,10 @@ def heater_energy(base, measurement, window, origin):
 
 
 def reference_correction(base, measurement, window, plan_row, reports):
+    if name(required(measurement, "reference_regime")) != plan_row["reference_regime"]:
+        raise ValueError(
+            "background correction belongs to a different reference regime"
+        )
     frozen = measurement.get("reference_background")
     if frozen is None:
         return {
@@ -357,17 +389,120 @@ def interval_for_row(
             raise ValueError("object and stage storage inventories overlap")
         total = subtract(total, sum_storage(stage_nodes))
         if row.target == "Q_2":
-            regime = name(required(measurement, "reference_regime"))
-            if regime != plan_row["reference_regime"]:
-                raise ValueError(
-                    "background correction belongs to a different reference regime"
-                )
             correction = reference_correction(
                 base, measurement, row.window, plan_row, reports
             )
             total = add(total, correction["correction_J"])
     duration = row.window[1] - row.window[0]
     return (total[0] / duration, total[1] / duration), energy, correction
+
+
+def diagnose_row(base, row, plan_row, coordinate, measurement, reports, limit):
+    """Keep qualified energy contributions even if the complete reference is unavailable."""
+    duration = row.window[1] - row.window[0]
+    missing, terms = [], []
+
+    def collect(term, resolve, *args, sign=1, **identity):
+        try:
+            band, evidence = resolve(*args)
+        except MissingReference as error:
+            missing.append({"term": term, **identity, "reason": str(error)})
+            return
+        energy = band if sign == 1 else (-band[1], -band[0])
+        terms.append(
+            {
+                "term": term,
+                **identity,
+                "signed_energy_J": energy,
+                "half_width_W": (band[1] - band[0]) / (2 * duration),
+                "evidence": evidence,
+            }
+        )
+
+    try:
+        descriptor = required(measurement, "band_thermometer")
+        support = band_temperature(
+            base,
+            descriptor,
+            row,
+            coordinate,
+            plan_row["maximum_span"],
+            reports,
+            allow_inconsistent=True,
+        ) | {
+            "input_sha256": descriptor["sha256"],
+            "journal_sha256": descriptor["source_journal_sha256"],
+        }
+    except MissingReference as error:
+        support = {"status": "unavailable", "reason": str(error)}
+
+    inventories = {}
+    for role in ("object",) if row.target == "q_c" else ("object", "stage"):
+        key = f"{role}_storage"
+        try:
+            inventories[role] = storage_inventory(required(measurement, key))
+        except MissingReference as error:
+            missing.append({"term": key, "reason": str(error)})
+    if inventories.get("object", {}).keys() & inventories.get("stage", {}).keys():
+        raise ValueError("object and stage storage inventories overlap")
+
+    def heater():
+        report = heater_energy(base, measurement, row.window, plan_row["origin"])
+        return report["heater_J"], report
+
+    def correction():
+        report = reference_correction(base, measurement, row.window, plan_row, reports)
+        return report["correction_J"], report
+
+    collect("heater_energy", heater)
+    for role, nodes in inventories.items():
+        for identifier, node in nodes.items():
+            collect(
+                f"{role}_storage",
+                storage_node,
+                base,
+                identifier,
+                node,
+                row.window,
+                reports,
+                role,
+                plan_row,
+                sign=-1,
+                node_id=identifier,
+            )
+    if row.target == "q_c":
+        collect(
+            "object_background",
+            lambda: (
+                interval(required(measurement, "object_background_J")),
+                {"method": "qualified_energy_band"},
+            ),
+        )
+    elif row.target == "Q_2":
+        collect("reference_correction", correction)
+
+    total = Fraction(0), Fraction(0)
+    for item in terms:
+        total = add(total, item["signed_energy_J"])
+    low, high = total
+    known_width = (high - low) / 2
+    available = limit * duration - known_width
+    eligible = support["status"] == "guaranteed" and not missing and available >= 0
+    report = {
+        "temperature_support": support,
+        "qualified_terms": terms,
+        "missing_terms": missing,
+        "known_signed_sum_J": (low, high) if terms else None,
+        "known_half_width_J": known_width,
+        "reference_half_width_limit_W": limit,
+        "remaining_half_width_J": available,
+        "remaining_half_width_W": available / duration,
+        "known_terms_fit_width_limit": available >= 0,
+        "meets_reference_conditions": eligible,
+    }
+    if support["status"] == "guaranteed" and not missing:
+        report["candidate_interval_W"] = low / duration, high / duration
+    return report
 
 
 def read_frozen_measurements(measurements_path, receipt, origin):
@@ -386,7 +521,12 @@ def read_frozen_measurements(measurements_path, receipt, origin):
 
 
 def build_references(
-    plan_path, estimates_path, measurements_path, *, passport_sha256=None
+    plan_path,
+    estimates_path,
+    measurements_path,
+    *,
+    passport_sha256=None,
+    diagnostic=False,
 ):
     frozen = read_frozen_plan(plan_path, estimates_path)
     origin = frozen.plan["reference_origin"]
@@ -437,22 +577,37 @@ def build_references(
                 limits["reference_temperature_coordinate"] = name(
                     specification["reference_temperature_coordinate"]
                 )
-        if measurement is None:
+        if measurement is None and not diagnostic:
             details_row.update(
                 status="unavailable", reason="no independent measurement row"
             )
             continue
-        expected = frozen.manifest[cycle]["journal_sha256"]
-        if (
-            expected is None
-            or digest_text(measurement["estimation_journal_sha256"]) != expected
-        ):
-            raise ValueError(
-                f"{cycle}: reference was matched to a different estimator journal"
+        if measurement is not None:
+            expected = frozen.manifest[cycle]["journal_sha256"]
+            if (
+                expected is None
+                or digest_text(measurement["estimation_journal_sha256"]) != expected
+            ):
+                raise ValueError(
+                    f"{cycle}: reference was matched to a different estimator journal"
+                )
+            details_row["independent_evidence_id"] = name(
+                measurement["independent_evidence_id"]
             )
-        details_row["independent_evidence_id"] = name(
-            measurement["independent_evidence_id"]
-        )
+        if diagnostic:
+            details_row["measurement_row_supplied"] = measurement is not None
+            details_row.update(
+                diagnose_row(
+                    measurements_path.parent,
+                    row,
+                    limits,
+                    frozen.receipt["temperature_coordinate"],
+                    {} if measurement is None else measurement,
+                    reports,
+                    maximum_width,
+                )
+            )
+            continue
         storage_details = []
         try:
             watts, energy, correction = interval_for_row(
@@ -482,23 +637,37 @@ def build_references(
             continue
         details_row.update(status="available")
         bands.append({"cycle": cycle, **row.report(), "interval_W": watts})
-    return {
+    metadata = {
         "schema_version": 1,
         **bindings,
         "origin": origin,
         "measurements_sha256": measurement_digest,
-        "rows": bands,
-        "reference_details": details,
     }
+    if diagnostic:
+        return metadata | {
+            "kind": "reference_budget_diagnostic",
+            "diagnostics": details,
+        }
+    return metadata | {"rows": bands, "reference_details": details}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for argument in ("plan", "estimates", "measurements"):
         parser.add_argument(argument, type=Path)
+    parser.add_argument(
+        "--diagnostic-ledger",
+        action="store_true",
+        help="report qualified terms and remaining reference budget for every planned window",
+    )
     args = parser.parse_args()
     try:
-        report = build_references(args.plan, args.estimates, args.measurements)
+        report = build_references(
+            args.plan,
+            args.estimates,
+            args.measurements,
+            diagnostic=args.diagnostic_ledger,
+        )
     except (OSError, KeyError, TypeError, ValueError, ZeroDivisionError) as error:
         parser.error(str(error))
     print(json.dumps(report, indent=2, default=str))
