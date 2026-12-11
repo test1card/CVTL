@@ -409,4 +409,35 @@ theorem meanPowerError {q reconstructed : ℝ → ℝ} {a b powerError : ℝ}
   apply (div_le_iff₀ duration).2
   simpa only [abs_of_pos duration, Real.norm_eq_abs] using integralBound
 
+/-- The nonnegative diagonal of an implicit time step gives a resolvent
+    error bound from the residual at a trial state. -/
+theorem implicitStageResidual (n : Network ι κ) (y x b : ι → ℝ)
+    {a : ℝ} (ha : 0 ≤ a)
+    (send : ∀ e, Monotone (n.fromPotential e))
+    (receive : ∀ e, Monotone (n.toPotential e))
+    (loss : ∀ i, Antitone (n.exterior i))
+    (root : ∀ i, x i - a * n.rhs x i = b i) :
+    (∑ i, |y i - x i|) + a * (∑ i, |n.exterior i (y i) - n.exterior i (x i)|) ≤
+      ∑ i, |y i - a * n.rhs y i - b i| := by
+  let s := fun i => selector (y i - x i) 0
+  have supports (i : ι) : s i * (y i - x i) = |y i - x i| := by
+    rcases lt_trichotomy (y i - x i) 0 with h | h | h
+    · simp [s, selector_neg h, abs_of_neg h]
+    · simp [h]
+    · simp [s, selector_pos h, abs_of_pos h]
+  have term (i : ι) : |y i - x i| - a * (s i * (n.rhs y i - n.rhs x i)) ≤
+      |y i - a * n.rhs y i - b i| := by
+    rw [← supports i]
+    calc
+      _ = s i * (y i - a * n.rhs y i - b i) := by rw [← root i]; ring
+      _ ≤ _ := (le_abs_self _).trans (by
+        rw [abs_mul]
+        simpa using mul_le_mul_of_nonneg_right (selector_bounds (y i - x i) 0)
+          (abs_nonneg (y i - a * n.rhs y i - b i)))
+  have ht := Finset.sum_le_sum (s := Finset.univ) (fun i _ => term i)
+  rw [Finset.sum_sub_distrib, ← Finset.mul_sum] at ht
+  have hd := mul_le_mul_of_nonneg_left (dissipative n y x (fun _ => 0) send receive loss) ha
+  change a * (∑ i, s i * (n.rhs y i - n.rhs x i)) ≤ _ at hd
+  rw [mul_neg] at hd
+  linarith only [ht, hd]
 end CVTL.ThermalStability

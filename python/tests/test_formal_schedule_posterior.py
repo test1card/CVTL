@@ -169,7 +169,17 @@ def test_form07_fixture_and_adapter_reproduce_in_standard_pytest(tmp_path):
         assert F(target["uniform_quantile_shift_upper_W"]) < F(15, 10**12)
         lo, hi = map(F, target["conditional_q95_raw_minus_event_W"])
         assert -F(30, 10**6) < lo <= 0 <= hi < F(30, 10**6)
+    kernel_inputs = json.loads(run("forward/kernel_inputs.py"))
+    assert kernel_inputs == json.loads(
+        (INFERENCE / "forward/kernel-inputs.json").read_text()
+    )
     thermal = json.loads(run("forward/certify.py", fixture_path, reference_path))
+    kernels = thermal["real_kernel"]
+    assert F(kernels["gl8_precomputed_cell_error_J_kg"]) < F("3.3e-17")
+    assert F(kernels["decoder_abs_error_K"]) <= F("1.121e-12")
+    assert F(kernels["nominal_real_rhs_l1_error_W"]) < F("3.35e-10")
+    lo, hi = map(F, kernels["real_kvaerno5_stage_time_range_s"])
+    assert lo == 0 and F("30.46") < hi < F("30.461")
     assert thermal["conductance_cells"] == 161
     assert len(thermal["results"]) == 2
     for result in thermal["results"]:
@@ -180,6 +190,12 @@ def test_form07_fixture_and_adapter_reproduce_in_standard_pytest(tmp_path):
         assert F(result["cells"][-1]["end_s"]) == 30
         assert max(map(F, result["smooth_temperature_error_K"])) < F(1529, 10**9)
         assert max(map(F, result["smooth_power_error_W"].values())) < F(328, 10**9)
+        assert max(map(F, result["nominal_kernel_temperature_error_K"])) < F(
+            1752, 10**9
+        )
+        assert max(map(F, result["nominal_kernel_power_error_W"].values())) < F(
+            328, 10**9
+        )
 
     reference["retained_prediction_K"][0][0][0] += 1e-6
     reference_path.write_text(json.dumps(reference))

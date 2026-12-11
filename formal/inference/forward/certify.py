@@ -18,6 +18,7 @@ from formal.inference.certify_continuous_posterior import (
     read_forward_archive,
 )
 from formal.inference.forward.defect import EXPERIMENTS, MASSES, window_certificate
+from formal.inference.forward.kernels import certify as certify_kernels
 from formal.inference.forward.material import bounds
 from formal.inference.forward.readout import compare_with_archive
 
@@ -28,9 +29,21 @@ TRAJECTORY_BUDGET = F(5, 10**9)  # J
 
 def certify(trajectory, case, forward):
     knots, predictions, values = archive_grid(case, forward)
-    cp, primitive, cp_lower = bounds()
+    material = bounds()
+    cp, primitive, cp_lower = (
+        material.capacity,
+        material.primitive,
+        material.capacity_lower,
+    )
     if not CAPACITY_FLOOR <= min(MASSES) * cp_lower or not max(MASSES) * cp.norm() <= 5:
         raise ValueError("the heat capacity bounds do not cover the energy certificate")
+
+    kernels = certify_kernels(material)
+    rhs_error = kernels["nominal_real_rhs_l1_error_W"]
+    support_lo, support_hi = kernels["state_temperature_support_K"]
+    kernel_temperature_error = 30 * rhs_error / CAPACITY_FLOOR
+    kernel_power_error = (10 + 30) * rhs_error / 20
+    decoder_error = kernels["decoder_abs_error_K"]
 
     results = []
     for model, (power, ramp), experiment, means, targets in zip(
@@ -74,6 +87,32 @@ def certify(trajectory, case, forward):
                 key: value + power_error for key, value in observed_power.items()
             },
         )
+        # No first exit is possible while comparing the two continuous ODEs:
+        # bound the original trajectory and its perturbation in the same cell.
+        enclosure_radius = temperature_error + kernel_temperature_error
+        if (
+            not support_lo + enclosure_radius
+            < low
+            <= high
+            < support_hi - enclosure_radius
+        ):
+            raise ValueError(
+                "the kernel defect budget does not exclude exit from decoder support"
+            )
+        result["nominal_kernel_temperature_error_K"] = [
+            error + kernel_temperature_error + decoder_error
+            for error in result["smooth_temperature_error_K"]
+        ]
+        result["nominal_kernel_power_error_W"] = {
+            key: error + kernel_power_error
+            for key, error in result["smooth_power_error_W"].items()
+        }
+        if max(result["nominal_kernel_temperature_error_K"]) > F(2, 10**6) or max(
+            result["nominal_kernel_power_error_W"].values()
+        ) > F(1, 10**6):
+            raise ValueError(
+                "the continuous kernel model exceeds the FORM-07 transfer budget"
+            )
         results.append(result)
     return {
         "conductance_cells": len(knots) - 1,
@@ -82,6 +121,7 @@ def certify(trajectory, case, forward):
         "abs_cp_polynomial_error_J_kg_K": cp.e,
         "abs_conductivity_primitive_error_W_m": primitive.e,
         "energy_budget_limit_J": TRAJECTORY_BUDGET,
+        "real_kernel": kernels,
         "results": results,
     }
 

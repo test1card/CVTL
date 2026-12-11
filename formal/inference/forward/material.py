@@ -2,6 +2,7 @@
 
 import csv
 import hashlib
+from dataclasses import dataclass
 from fractions import Fraction as F
 from math import factorial, isqrt
 from pathlib import Path
@@ -96,6 +97,15 @@ def logconst(v):
     return Series([a], 2 * h ** (2 * n + 1) / ((2 * n + 1) * (1 - h * h)))
 
 
+@dataclass(frozen=True)
+class Material:
+    capacity: Series
+    conductivity: Series
+    primitive: Series
+    capacity_lower: F
+    capacity_lipschitz: F
+
+
 def bounds():
     catalog = Path(__file__).resolve().parents[3] / "data/materials/nist.csv"
     raw = catalog.read_bytes()
@@ -116,10 +126,13 @@ def bounds():
     )
     ln10 = logconst(10)
     lg = logt * inv(ln10)
-    z = pol(0)
+    z, derivative = pol(0), pol(0)
     for v in reversed(rows["cp"]):
+        derivative = derivative * lg + z
         z = z * lg + v
     cp = exp(z * ln10)
+    # d cp/dT = cp * p'(log10 T) / T for cp = 10^p(log10 T).
+    capacity_lipschitz = cp.norm() * derivative.norm() / F("7.5")
     coeff = [F(1)]
     for j in range(1, DEGREE + 1):
         coeff.append(coeff[-1] * (F(1, 2) - j + 1) / (j * 16))
@@ -135,4 +148,4 @@ def bounds():
     # dx/dT=2. Integrate the approximant from x=0 and charge the uniform tail.
     primitive = Series([F(0)] + [v / (2 * j) for j, v in enumerate(k.a, 1)], k.e / 2)
     cp_lower = cp.a[0] - sum(map(abs, cp.a[1:])) - cp.e
-    return cp, primitive, cp_lower
+    return Material(cp, k, primitive, cp_lower, capacity_lipschitz)
