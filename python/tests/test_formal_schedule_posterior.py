@@ -290,6 +290,23 @@ def test_form07_fixture_and_adapter_reproduce_in_standard_pytest(tmp_path):
             328, 10**9
         )
 
+    for ode, rk, cpu in zip(
+        thermal["results"], tableau["discretization"], accepted["results"], strict=True
+    ):
+        temperature = (
+            max(map(F, ode["smooth_temperature_error_K"]))
+            + F(rk["discretization_temperature_error_K"])
+            + F(cpu["temperature_bound_K"])
+        )
+        assert temperature < F("1.958e-6")
+        for target, bound in rk["discretization_window_error_W"].items():
+            flow = (
+                F(ode["smooth_power_error_W"][target])
+                + F(bound)
+                + F(cpu["window_power_bound_W"])
+            )
+            assert flow < F(".333e-6")
+
     reference["retained_prediction_K"][0][0][0] += 1e-6
     reference_path.write_text(json.dumps(reference))
     with pytest.raises(subprocess.CalledProcessError) as failure:
