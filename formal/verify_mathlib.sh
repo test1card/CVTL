@@ -52,7 +52,7 @@ cd -- "$mathlib"
         "$build/bench-c-rounding.json" --lean "$build/BenchCRoundingEvidence.lean"
     lean -DwarningAsError=true -R "$build" -o "$build/BenchCRoundingEvidence.olean" "$build/BenchCRoundingEvidence.lean"
     for module in RRRClip ColdSpline ColdPanels GlobalJacobian JacobianCells NoiseScale NoiseMoments \
-        TargetGauges TargetBudget TargetDesign CoupledTargets NetRemovalMass NetRemovalNonlinear \
+        TargetGauges TargetBudget RadiativeBudget TargetDesign CoupledTargets NetRemovalMass NetRemovalNonlinear \
         CoupledContactGauge CoupledContactContrast ContactDuration ContactCalibration ContactTube \
         ContactSlope ContactSource ContactFieldIVP ContactPhysicalIVP ContactUnique ContactCPU \
         ContactMeanDiameter ContactFixtureLaws ContactFinite ThermalWindow EndpointEnthalpy SignedStorage CapacityEnvelope PartialLedger ContactWidth IntervalEuler \
