@@ -263,6 +263,10 @@ def read_frozen_family(plan_path, estimates_path, references_path):
 
 def audit(plan_path, estimates_path, references_path):
     frozen = read_frozen_family(plan_path, estimates_path, references_path)
+    return audit_frozen(frozen, estimates_path)
+
+
+def audit_frozen(frozen, estimates_path):
     reports = load_reports(
         estimates_path, frozen.manifest, frozen.receipt["suitability_profile"]
     )

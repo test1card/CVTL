@@ -150,8 +150,8 @@ def test_group_cannot_silently_drop_or_mix_planned_rows(tmp_path, field):
         audit(*paths)
 
 
-def make_frozen_accuracy_case(tmp_path):
-    plan_path, estimates_path, measurements_path = make_case(tmp_path)
+def make_frozen_accuracy_case(tmp_path, **options):
+    plan_path, estimates_path, measurements_path = make_case(tmp_path, **options)
     plan = json.loads(plan_path.read_bytes())
     rows = plan["cycles"][0]["rows"]
     plan["absolute_accuracy"] = [
@@ -182,6 +182,8 @@ def make_frozen_accuracy_case(tmp_path):
                 "q_c_q05_W": "-.25",
                 "q_c_q50_W": 0,
                 "q_c_q95_W": ".5",
+                "q_c_minus_B_q05_W": None,
+                "q_c_minus_B_q95_W": None,
             }
         ],
     }

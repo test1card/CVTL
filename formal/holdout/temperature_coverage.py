@@ -126,6 +126,10 @@ def summarize(windows, band, threshold):
 def audit(plan_path, estimates_path, references_path, measurements_path):
     frozen = read_frozen_family(plan_path, estimates_path, references_path)
     accuracy = audit_frozen(frozen, estimates_path)
+    return audit_temperature(frozen, accuracy, references_path, measurements_path)
+
+
+def audit_temperature(frozen, accuracy, references_path, measurements_path):
     origin = accuracy["reference_origin"]
     _, measurements, measurement_digest = read_frozen_measurements(
         measurements_path, frozen.receipt, origin
