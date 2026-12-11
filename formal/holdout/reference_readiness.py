@@ -41,6 +41,35 @@ def group_conditions(cycle, item, row, families):
     }
 
 
+def energy_role_budgets(row):
+    widths = Counter()
+    for contribution in row["qualified_terms"]:
+        widths[contribution["term"]] += contribution["half_width_W"]
+    missing = {contribution["term"] for contribution in row["missing_terms"]}
+    energy_update_needed = (
+        row["temperature_support"]["status"] == "guaranteed"
+        and not row["meets_reference_conditions"]
+    )
+    budgets = []
+    for role in sorted(widths.keys() | missing):
+        width = widths[role]
+        ceiling = row["remaining_half_width_W"] + width
+        other_missing = sorted(missing - {role})
+        budgets.append(
+            {
+                "term": role,
+                "current_qualified_half_width_W": Fraction(width),
+                "allowance_before_other_missing_terms_W": ceiling,
+                "role_incomplete": role in missing,
+                "other_missing_roles": other_missing,
+                "sole_energy_role_candidate": energy_update_needed
+                and not other_missing
+                and ceiling >= 0,
+            }
+        )
+    return budgets
+
+
 def summarize_group(conditions, rows):
     windows = [{"cycle": row["cycle"], "window_s": row["window_s"]} for row in rows]
     group = {
@@ -56,6 +85,7 @@ def summarize_group(conditions, rows):
     temperature_status = Counter()
     missing_roles = Counter()
     missing_nodes = Counter()
+    sole_role_candidates = Counter()
     supplied = energy_complete = joint_open = band_failures = span_failures = 0
     deficits = []
     for row, window in zip(rows, windows, strict=True):
@@ -74,6 +104,13 @@ def summarize_group(conditions, rows):
             missing_roles.update({term["term"] for term in missing})
             missing_nodes.update(
                 (term["term"], term["node_id"]) for term in missing if "node_id" in term
+            )
+            budgets = energy_role_budgets(row)
+            window["energy_role_budgets"] = budgets
+            sole_role_candidates.update(
+                budget["term"]
+                for budget in budgets
+                if budget["sole_energy_role_candidate"]
             )
         window.update(
             reference_ready=row["meets_reference_conditions"],
@@ -112,6 +149,7 @@ def summarize_group(conditions, rows):
         "known_width_exceeds_limit_rows": len(deficits),
         "temperature_and_metrology_open_rows": joint_open,
         "missing_term_rows_among_supplied": dict(sorted(missing_roles.items())),
+        "sole_energy_role_candidate_rows": dict(sorted(sole_role_candidates.items())),
         "missing_storage_node_rows_among_supplied": [
             {"term": role, "node_id": node, "rows": count}
             for (role, node), count in sorted(missing_nodes.items())

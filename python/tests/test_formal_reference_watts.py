@@ -1019,6 +1019,7 @@ def test_readiness_counts_overlapping_blockers_and_all_largest_deficit_witnesses
         {"term": "object_storage", "node_id": "cold", "rows": 1},
         {"term": "object_storage", "node_id": "hot", "rows": 1},
     ]
+    assert group["sole_energy_role_candidate_rows"] == {"heater_energy": 1}
     assert group["largest_width_deficit"] == {
         "J": "1",
         "W": "1/10",
@@ -1027,6 +1028,112 @@ def test_readiness_counts_overlapping_blockers_and_all_largest_deficit_witnesses
             {"cycle": "over-limit", "window_s": ["0", "10"]},
         ],
     }
+
+
+def test_readiness_inverts_known_width_by_role_without_spending_missing_budget_twice(
+    tmp_path,
+):
+    paths = make_case(tmp_path, targets=("q_c",))
+    complete_object = json.loads(paths[2].read_bytes())["rows"][0]["object_storage"][0]
+    varied_object = complete_object | {"capacity_J_per_K": [8, 12]}
+    paths = readiness_family(
+        paths,
+        [
+            (
+                "heater-needs-zero-width",
+                {},
+                {"heater_J": [6, 14], "object_storage": [varied_object]},
+            ),
+            (
+                "background-needs-zero-width",
+                {},
+                {"object_storage": [varied_object], "object_background_J": None},
+            ),
+            (
+                "two-gaps",
+                {},
+                {
+                    "heater_J": [9, 11],
+                    "object_storage": [complete_object, {"id": "extra"}],
+                    "object_background_J": None,
+                },
+            ),
+            ("absent", {}, None),
+        ],
+    )
+    (group,) = reference_readiness(*paths)["groups"]
+    assert group["sole_energy_role_candidate_rows"] == {
+        "heater_energy": 1,
+        "object_background": 1,
+    }
+    assert group["reference_ready_rows"] == 0
+    all_windows = {window["cycle"]: window for window in group["windows"]}
+    assert "energy_role_budgets" not in all_windows["absent"]
+    windows = {
+        cycle: {item["term"]: item for item in window["energy_role_budgets"]}
+        for cycle, window in all_windows.items()
+        if "energy_role_budgets" in window
+    }
+    heater_case = windows["heater-needs-zero-width"]
+    assert heater_case["heater_energy"] == {
+        "term": "heater_energy",
+        "current_qualified_half_width_W": Fraction(2, 5),
+        "allowance_before_other_missing_terms_W": 0,
+        "other_missing_roles": [],
+        "role_incomplete": False,
+        "sole_energy_role_candidate": True,
+    }
+    assert heater_case["object_storage"]["allowance_before_other_missing_terms_W"] == (
+        Fraction(-1, 5)
+    )
+    assert not heater_case["object_storage"]["sole_energy_role_candidate"]
+    background_case = windows["background-needs-zero-width"]
+    assert (
+        background_case["object_background"]["allowance_before_other_missing_terms_W"]
+        == 0
+    )
+    assert background_case["object_background"]["sole_energy_role_candidate"]
+    assert background_case["heater_energy"]["other_missing_roles"] == [
+        "object_background"
+    ]
+    assert not background_case["heater_energy"]["sole_energy_role_candidate"]
+    two_gaps = windows["two-gaps"]
+    for role, other in [
+        ("object_storage", "object_background"),
+        ("object_background", "object_storage"),
+    ]:
+        assert two_gaps[role]["allowance_before_other_missing_terms_W"] == Fraction(
+            1, 10
+        )
+        assert two_gaps[role]["role_incomplete"]
+        assert two_gaps[role]["other_missing_roles"] == [other]
+        assert not two_gaps[role]["sole_energy_role_candidate"]
+
+
+def test_readiness_keeps_distinct_stage_and_reference_requirements(tmp_path):
+    paths = make_case(tmp_path, width="1/10", targets=("N", "Q_2"))
+    measurements = json.loads(paths[2].read_bytes())
+    for row in measurements["rows"]:
+        row["stage_storage"][0]["capacity_J_per_K"] = [2, 6]
+        row["reference_correction_J"] = None
+    write(paths[2], measurements)
+    net, capacity = reference_readiness(*paths)["groups"]
+    assert net["target"] == "N"
+    assert net["reference_ready_rows"] == 1
+    assert net["sole_energy_role_candidate_rows"] == {}
+    assert capacity["target"] == "Q_2"
+    assert capacity["sole_energy_role_candidate_rows"] == {"reference_correction": 1}
+    terms = {
+        item["term"]: item for item in capacity["windows"][0]["energy_role_budgets"]
+    }
+    assert set(terms) == {
+        "heater_energy",
+        "object_storage",
+        "stage_storage",
+        "reference_correction",
+    }
+    assert terms["stage_storage"]["current_qualified_half_width_W"] == Fraction(1, 10)
+    assert terms["reference_correction"]["allowance_before_other_missing_terms_W"] == 0
 
 
 def test_readiness_rejects_receipt_for_another_planned_passport(tmp_path):
