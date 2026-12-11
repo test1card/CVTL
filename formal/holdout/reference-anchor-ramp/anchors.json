@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "origin": "test_only",
+  "reference_regime": "synthetic-triangle",
+  "temperature_coordinate": "synthetic_T2",
+  "thermometer": {
+    "path": "thermometer.json",
+    "sha256": "06cdc9dcdad11df9810b5fc9188ca8720c7439df1b93a39efd5a4574c7e85f5a",
+    "source_journal_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "temperature_coordinate": "synthetic_T2"
+  },
+  "cell_edges_s": [
+    "0",
+    "1/5",
+    "2/5",
+    "3/5",
+    "4/5",
+    "1",
+    "6/5",
+    "7/5",
+    "8/5",
+    "9/5",
+    "2"
+  ],
+  "calibration": {
+    "id": "synthetic-triangle-anchors",
+    "temperature_coordinate": "synthetic_T2",
+    "domain_K": [
+      8,
+      10
+    ],
+    "slope_W_per_K": "1/10",
+    "anchors": [
+      {
+        "temperature_K": 8,
+        "temperature_error_K": 0,
+        "reference_background_W": [
+          0,
+          0
+        ]
+      },
+      {
+        "temperature_K": 9,
+        "temperature_error_K": 0,
+        "reference_background_W": [
+          "1/10",
+          "1/10"
+        ]
+      },
+      {
+        "temperature_K": 10,
+        "temperature_error_K": 0,
+        "reference_background_W": [
+          0,
+          0
+        ]
+      }
+    ]
+  }
+}

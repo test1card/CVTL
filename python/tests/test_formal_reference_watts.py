@@ -62,17 +62,27 @@ def thermometer(directory, label, endpoint_values, rate, band):
     }
 
 
-def make_case(directory, *, cooling=False, width="1/5", change=None, targets=TARGETS):
+def make_case(
+    directory,
+    *,
+    cooling=False,
+    width="1/5",
+    change=None,
+    targets=TARGETS,
+    object_band=False,
+):
     object_times = [11, 10] if cooling else [10, 11]
     stage_times = [8, "7.5"] if cooling else [8, "8.5"]
     obj = thermometer(directory, "Tobj", object_times, "1/10", [9, 12])
     stage = thermometer(directory, "T2", stage_times, "1/20", BAND)
+    band_thermometer = obj if object_band else stage
+    temperature_band = [9, 12] if object_band else BAND
     planned, rows = [], []
     for target in targets:
         identity = {
             "target": target,
             "boundary": BOUNDARIES[target],
-            "temperature_band_K": BAND,
+            "temperature_band_K": temperature_band,
             "window_s": WINDOW,
         }
         planned.append(
@@ -81,6 +91,7 @@ def make_case(directory, *, cooling=False, width="1/5", change=None, targets=TAR
                 "reference_half_width_limit_W": width,
                 "maximum_span_K": 2,
                 "reference_regime": "test-regime",
+                "reference_temperature_coordinate": "T2",
             }
         )
         rows.append(
@@ -89,7 +100,7 @@ def make_case(directory, *, cooling=False, width="1/5", change=None, targets=TAR
                 "cycle": "test",
                 "independent_evidence_id": "test-meter-and-independent-thermometry",
                 "estimation_journal_sha256": JOURNAL,
-                "band_thermometer": stage,
+                "band_thermometer": band_thermometer,
                 "heater_J": [10, 10],
                 "object_background_J": [0, 0],
                 "reference_correction_J": [4, 4],
@@ -121,7 +132,7 @@ def make_case(directory, *, cooling=False, width="1/5", change=None, targets=TAR
         plan,
         {
             "schema_version": 1,
-            "temperature_coordinate": "T2",
+            "temperature_coordinate": band_thermometer["temperature_coordinate"],
             "suitability_profile": "strict",
             "reference_origin": "test_only",
             "coverage": {
@@ -303,3 +314,75 @@ def test_generated_reference_file_is_consumed_by_frozen_family(tmp_path):
     write(path, document)
     with pytest.raises(ValueError, match="reference origin disagrees"):
         read_frozen_family(plan, estimates, path)
+
+
+def link_background(tmp_path, row, break_field=None):
+    reference_source = row["stage_storage"][0]["thermometer"]
+    row["reference_thermometer"] = dict(reference_source)
+    row.pop("reference_correction_J")
+    document = {
+        "schema_version": 1,
+        "origin": "test_only",
+        "reference_regime": "test-regime",
+        "temperature_coordinate": "T2",
+        "thermometer": reference_source,
+        "cell_edges_s": [0, 3, 10],
+        "calibration": {
+            "id": "test-stage-2-reference",
+            "temperature_coordinate": "T2",
+            "domain_K": BAND,
+            "slope_W_per_K": 0,
+            "anchors": [
+                {
+                    "temperature_K": 8,
+                    "temperature_error_K": 0,
+                    "reference_background_W": ["0.4", "0.4"],
+                }
+            ],
+        },
+    }
+    if break_field == "regime":
+        document["reference_regime"] = "elsewhere"
+    elif break_field == "origin":
+        document["origin"] = "physical"
+    elif break_field == "thermometer":
+        row["reference_thermometer"]["sha256"] = "9" * 64
+    elif break_field == "coordinate":
+        row["reference_thermometer"]["temperature_coordinate"] = "Tobj"
+    elif break_field == "two_sources":
+        row["reference_correction_J"] = [4, 4]
+    path = tmp_path / "reference-background.json"
+    row["reference_background"] = {"path": path.name, "sha256": write(path, document)}
+
+
+def test_anchored_q2_uses_separately_frozen_stage2_coordinate(tmp_path):
+    def link(measurements):
+        link_background(tmp_path, measurements["rows"][0])
+
+    result = build_references(
+        *make_case(tmp_path, change=link, targets=("Q_2",), object_band=True)
+    )
+    (reference,) = result["rows"]
+    assert reference["temperature_band_K"] == (9, 12)
+    assert reference["interval_W"] == (Fraction("0.2"), Fraction("0.2"))
+    (details,) = result["reference_details"]
+    assert details["reference_correction"]["method"] == "temperature_anchors"
+    assert details["reference_correction"]["correction_J"] == (4, 4)
+
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("regime", "same origin, regime, window and thermometer"),
+        ("origin", "same origin, regime, window and thermometer"),
+        ("thermometer", "SHA-256 mismatch"),
+        ("coordinate", "planned stage-2 coordinate"),
+        ("two_sources", "single reference correction source"),
+    ],
+)
+def test_q2_rejects_incompatible_linked_anchor_inputs(tmp_path, field, message):
+    def link(measurements):
+        link_background(tmp_path, measurements["rows"][0], field)
+
+    with pytest.raises(ValueError, match=message):
+        build_references(*make_case(tmp_path, change=link, targets=("Q_2",)))

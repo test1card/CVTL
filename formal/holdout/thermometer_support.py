@@ -203,6 +203,24 @@ def audit(path, expected=None):
     return {**receipt, "status": "consistent", "windows": windows}
 
 
+def frozen_temperature(base, descriptor, reports):
+    """Load a frozen thermometer input and check the declared scope of its data."""
+    path = base / name(descriptor["path"])
+    digest = digest_text(descriptor["sha256"])
+    if (path, digest) not in reports:
+        reports[path, digest] = audit(path, digest)
+    evidence = reports[path, digest]
+    if evidence["journal_sha256"] != digest_text(
+        descriptor["source_journal_sha256"]
+    ) or evidence["temperature_coordinate"] != name(
+        descriptor["temperature_coordinate"]
+    ):
+        raise ValueError(
+            "thermometer coordinate or source journal differs from the frozen descriptor"
+        )
+    return evidence
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
