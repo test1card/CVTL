@@ -190,6 +190,10 @@ def observe(base, spec, role, plateau, journal, allowed, plan, reports):
             if evidence["method"] == "qualified_reference":
                 watts = interval(required(evidence, "interval_W"))
             elif evidence["method"] == "combined_balance":
+                if evidence.get("joint_temperature_offset_groups"):
+                    raise MissingReference(
+                        "joint storage requires a frozen reference family"
+                    )
                 if evidence.keys() & {
                     "heater_J",
                     "heater_energy",

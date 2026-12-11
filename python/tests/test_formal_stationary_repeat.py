@@ -280,6 +280,23 @@ def test_stationary_calorimetry_binds_stage_curve_to_passport(tmp_path):
         assert curve["passport_sha256"] == report["passport_sha256"]
 
 
+def test_stationary_balance_cannot_release_an_unfrozen_joint_offset(tmp_path):
+    plan_path, evidence_path = fixture(tmp_path)
+    evidence = json.loads(evidence_path.read_bytes())
+    first = evidence["observations"][0]
+    first["Q2"].update(
+        joint_temperature_offset_groups=[{"path": "unfrozen-group.json"}],
+        estimation_journal_sha256="b" * 64,
+        independent_source_journal_sha256=[first["normalized_journal_sha256"]],
+    )
+    write(evidence_path, evidence)
+    report = audit(plan_path, evidence_path)
+    assert report["observations"][0]["Q2_missing"] == (
+        "joint storage requires a frozen reference family"
+    )
+    assert report["pairs"][0]["Q2"]["status"] == "unresolved"
+
+
 @pytest.mark.parametrize(
     ("options", "status", "q_status"),
     [

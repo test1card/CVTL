@@ -32,6 +32,7 @@ SCORER_FILES = (
     "c2_transfer.py",
     "cycle_coverage.py",
     "heater_energy.py",
+    "joint_offset.py",
     "programme_comparison.py",
     "reference_background.py",
     "reference_watts.py",
@@ -424,7 +425,28 @@ def declared_journals(value):
             yield from declared_journals(child)
 
 
-def reference_protection(frozen, measurements, protected_by_id):
+def joint_offset_journals(base, measurement):
+    """Calibration journals for the shared offset and exactly its named members."""
+    groups = measurement.get("joint_temperature_offset_groups", [])
+    if not groups:
+        return
+    nodes = {
+        role: keyed(
+            measurement.get(f"{role}_storage", []), lambda node: name(node["id"])
+        )
+        for role in ("object", "stage")
+    }
+    for descriptor in groups:
+        group, _ = read_descriptor(base, descriptor)
+        yield digest_text(descriptor["source_journal_sha256"])
+        for member in group["members"]:
+            node = nodes[member["storage_role"]][member["node_id"]]
+            yield digest_text(
+                node["common_temperature_offset"]["source_journal_sha256"]
+            )
+
+
+def reference_protection(frozen, measurements, protected_by_id, measurements_base):
     for key in frozen.references:
         measurement = measurements.get(key)
         if measurement is None:
@@ -439,9 +461,11 @@ def reference_protection(frozen, measurements, protected_by_id):
             <= protected_by_id[name(measurement["independent_evidence_id"])]
         ):
             return False
-        if not set(declared_journals(measurement)) <= independent | {
-            measurement["estimation_journal_sha256"]
-        }:
+        estimator = measurement["estimation_journal_sha256"]
+        if not set(declared_journals(measurement)) <= independent | {estimator}:
+            return False
+        calibrations = set(joint_offset_journals(measurements_base, measurement))
+        if not calibrations <= independent - {estimator}:
             return False
     return bool(frozen.references)
 
@@ -558,7 +582,9 @@ def audit(protocol_path, evidence_path):
     released, _ = read(paths2[1], frozen2.receipt["references_sha256"])
     protection_complete = released.get(
         "measurements_sha256"
-    ) == measurement_sha and reference_protection(frozen2, measurements, protected_ids)
+    ) == measurement_sha and reference_protection(
+        frozen2, measurements, protected_ids, paths2[2].parent
+    )
     references_rebuilt = all(
         reference_reconstruction(
             base / name(observed["plan"]), frozen, paths, mass["passport_sha256"]

@@ -67,7 +67,7 @@ cd -- "$mathlib"
     done
     lean -DwarningAsError=true -R "$formal/bench_b" -o "$build/PrimitiveCorrection.olean" "$formal/bench_b/PrimitiveCorrection.lean"
     lean -DwarningAsError=true -R "$formal/rust" -o "$build/CommandReal.olean" "$formal/rust/CommandReal.lean"
-    for module in ValidationBounds CycleCoverage ReleasedReferenceRisk ConditionalCoverage MarginalCoverage PlannedFamily PlannedAccuracy PairedReference PassportScope ThermometerSupport ThermometerSegments ThermometerDifference OffsetCompatibility VisitedTemperature PathFeasible WindowCorridor TemperatureUnion ReferenceReadiness ProgrammeComparison TransferFamily ReferenceCells ReferenceMidpoint HeaterEnergy PeriodicHeater QuadraticCell DyadicCell; do
+    for module in ValidationBounds CycleCoverage ReleasedReferenceRisk ConditionalCoverage MarginalCoverage PlannedFamily PlannedAccuracy PairedReference PassportScope ThermometerSupport ThermometerSegments ThermometerDifference OffsetCompatibility OffsetCellExtrema JointOffsetStorage VisitedTemperature PathFeasible WindowCorridor TemperatureUnion ReferenceReadiness ProgrammeComparison TransferFamily ReferenceCells ReferenceMidpoint HeaterEnergy PeriodicHeater QuadraticCell DyadicCell; do
         lean -DwarningAsError=true -R "$formal/holdout" -o "$build/$module.olean" "$formal/holdout/$module.lean"
     done
     lean -DwarningAsError=true -R "$formal/identifiability" -o "$build/ContactMemory.olean" "$formal/identifiability/ContactMemory.lean"

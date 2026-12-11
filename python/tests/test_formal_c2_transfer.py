@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from test_formal_programme_comparison import RECIPE, arm, write
@@ -16,6 +17,7 @@ with pytest.MonkeyPatch.context() as monkeypatch:
         audit,
         copy_screen,
         file_sha256,
+        reference_protection,
         scorer_sha256,
     )
     from formal.holdout.reference_watts import build_references
@@ -425,6 +427,53 @@ def test_c2_provenance_vetoes_positive_window_comparison(tmp_path, options, gate
     assert report["groups"][0]["decision"] == "pass"
     assert report["gates"][gate] is False
     assert report["observed_second_mass_transfer"] == "evidence_unresolved"
+
+
+@pytest.mark.parametrize("reused", [None, "group", "object", "stage"])
+def test_joint_offset_calibrations_require_protected_nonestimator_sources(
+    tmp_path, reused
+):
+    estimator = "e" * 64
+    sources = {"group": "a" * 64, "object": "b" * 64, "stage": "c" * 64}
+    if reused is not None:
+        sources[reused] = estimator
+    group = {
+        "schema_version": 1,
+        "source_journal_sha256": sources["group"],
+        "members": [
+            {"storage_role": role, "node_id": role} for role in ("object", "stage")
+        ],
+    }
+    descriptor = {
+        "path": "offset-group.json",
+        "sha256": write(tmp_path / "offset-group.json", group),
+        "source_journal_sha256": sources["group"],
+    }
+    row = {
+        "joint_temperature_offset_groups": [descriptor],
+        "estimation_journal_sha256": estimator,
+        "independent_evidence_id": "calibration",
+        "independent_source_journal_sha256": list(sources.values()),
+    }
+    for role in ("object", "stage"):
+        row[f"{role}_storage"] = [
+            {
+                "id": role,
+                "thermometer": {"source_journal_sha256": estimator},
+                "common_temperature_offset": {"source_journal_sha256": sources[role]},
+            }
+        ]
+    row["object_storage"].append(
+        {
+            "id": "outside-group",
+            "common_temperature_offset": {"source_journal_sha256": estimator},
+        }
+    )
+    frozen = SimpleNamespace(references={"row": (0, 0)})
+    protected = {"calibration": set(sources.values())}
+    assert reference_protection(frozen, {"row": row}, protected, tmp_path) is (
+        reused is None
+    )
 
 
 def test_claimed_raw_digest_must_match_submitted_capture_bytes(tmp_path):

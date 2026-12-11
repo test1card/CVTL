@@ -37,4 +37,22 @@ theorem feasibleOffset (a A b B x X y Y l u dlo dhi δ : ℝ)
     add_min, add_max, max_le_iff, le_min_iff]
   grind
 
+/-- At fixed calibration scope and offset, each node band projects exactly
+the node-local constraints on its start and end temperatures. Their intersection
+therefore projects the conjunction of these local constraints. The scope
+band is retained even for an empty inventory. -/
+theorem memSharedOffset {Scope Node : Type*}
+    (scopeBand : Scope → Set ℝ) (nodeBand : Scope → Node → Set ℝ)
+    (allowed : Scope → Node → ℝ → (ℝ × ℝ) → Prop)
+    (exactBand : ∀ w i δ, δ ∈ nodeBand w i ↔ ∃ p, allowed w i δ p)
+    (w : Scope) (δ : ℝ) :
+    δ ∈ scopeBand w ∩ ⋂ i, nodeBand w i ↔
+      δ ∈ scopeBand w ∧ ∃ p : Node → ℝ × ℝ, ∀ i, allowed w i δ (p i) := by
+  constructor
+  · rintro ⟨hscope, hnodes⟩
+    choose p hp using fun i => (exactBand w i δ).mp (mem_iInter.mp hnodes i)
+    exact ⟨hscope, p, hp⟩
+  · rintro ⟨hscope, p, h⟩
+    exact ⟨hscope, mem_iInter.mpr fun i => (exactBand w i δ).mpr ⟨p i, h i⟩⟩
+
 end CVTL.Holdout.OffsetCompatibility

@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 with pytest.MonkeyPatch.context() as monkeypatch:
     monkeypatch.syspath_prepend(str(ROOT))
     from formal.holdout.assess_family import audit, read_frozen_family, read_frozen_plan
+    from formal.holdout.joint_offset import ShiftedStorage, corner_extremum
     from formal.holdout.reference_readiness import audit as reference_readiness
     from formal.holdout.reference_watts import (
         BOUNDARIES,
@@ -504,6 +505,203 @@ def link_capacity_curve(directory, node, *, role="object", **overrides):
     path = directory / f"{role}-capacity.json"
     node["capacity_curve"] = {"path": path.name, "sha256": write(path, curve)}
     return node
+
+
+def joint_offset_case(directory, *, offset_band=(-1, 1), **overrides):
+    knots = [{"temperature_K": t, "capacity_J_per_K": [t, t]} for t in (3, 7, 11)]
+    sources = {"group": "c" * 64, "object": "d" * 64, "stage": "e" * 64}
+
+    def link(measurements):
+        for row in measurements["rows"]:
+            row["heater_J"] = ["19/2", "21/2"]
+            other = deepcopy(row["stage_storage"][0])
+            other.update(id="other", capacity_J_per_K=[2, 2])
+            row["stage_storage"].append(other)
+            members = []
+            for role, endpoints in (("object", [8, 9]), ("stage", [6, 5])):
+                node = row[f"{role}_storage"][0]
+                coordinate = f"T-{role}"
+                therm = thermometer(directory, coordinate, endpoints, "1/10", [3, 11])
+                therm_path = directory / therm["path"]
+                readings = json.loads(therm_path.read_bytes())
+                for sample in readings["samples"]:
+                    sample["reading_error_K"] = 1
+                therm["sha256"] = write(therm_path, readings)
+                node["thermometer"] = therm
+                link_capacity_curve(directory, node, role=role, knots=knots)
+                offset_path = directory / f"{role}-offset.json"
+                offset = {
+                    "schema_version": 1,
+                    "model": "common_additive_at_endpoints",
+                    "origin": "test_only",
+                    "passport_sha256": PASSPORT,
+                    "node_id": node["id"],
+                    "storage_role": role,
+                    "temperature_coordinate": coordinate,
+                    "temperature_input_sha256": therm["sha256"],
+                    "temperature_journal_sha256": therm["source_journal_sha256"],
+                    "window_s": WINDOW,
+                    "source_journal_sha256": sources[role],
+                    "offset_K": [-1, 1],
+                    "endpoint_nominal_K": endpoints,
+                    "endpoint_residual_K": [[0, 0], [0, 0]],
+                }
+                node["common_temperature_offset"] = {
+                    "path": offset_path.name,
+                    "sha256": write(offset_path, offset),
+                    "source_journal_sha256": sources[role],
+                }
+                members.append(
+                    {
+                        "node_id": node["id"],
+                        "storage_role": role,
+                        "capacity_input_sha256": node["capacity_curve"]["sha256"],
+                        "offset_input_sha256": node["common_temperature_offset"][
+                            "sha256"
+                        ],
+                    }
+                )
+            scope = {
+                "schema_version": 1,
+                "model": "one_additive_offset_for_all_listed_endpoints",
+                "origin": "test_only",
+                "passport_sha256": PASSPORT,
+                "cycle": "test",
+                "estimation_journal_sha256": JOURNAL,
+                "source_journal_sha256": sources["group"],
+                "window_s": WINDOW,
+                "targets": ["N", "Q_2"],
+                "boundary": BOUNDARIES["N"],
+                "offset_K": offset_band,
+                "members": members,
+                **overrides,
+            }
+            group_path = directory / "joint-offset.json"
+            row["independent_source_journal_sha256"] = list(sources.values())
+            row["joint_temperature_offset_groups"] = [
+                {
+                    "path": group_path.name,
+                    "sha256": write(group_path, scope),
+                    "source_journal_sha256": sources["group"],
+                }
+            ]
+
+    return make_case(directory, targets=("N", "Q_2"), width="1/20", change=link)
+
+
+def test_joint_offset_releases_both_coupled_targets_at_frozen_width(tmp_path):
+    paths = joint_offset_case(tmp_path)
+    expected = [
+        (Fraction(11, 20), Fraction(13, 20)),
+        (Fraction(19, 20), Fraction(21, 20)),
+    ]
+    assert [row["interval_W"] for row in build_references(*paths)["rows"]] == expected
+    for row, band in zip(
+        build_references(*paths, diagnostic=True)["diagnostics"], expected, strict=True
+    ):
+        assert row["candidate_interval_W"] == band
+        assert row["meets_reference_conditions"]
+        assert row["remaining_half_width_W"] == 0
+        assert not row["missing_terms"]
+        (joint,) = [
+            term for term in row["qualified_terms"] if term["term"] == "joint_storage"
+        ]
+        assert joint["signed_energy_J"] == (-3, -3)
+        assert joint["evidence"]["individual_subtotal_J"] == (1, 5)
+        (standalone,) = [term for term in row["qualified_terms"] if "node_id" in term]
+        assert standalone["node_id"] == "other" and standalone["signed_energy_J"] == (
+            -1,
+            -1,
+        )
+
+    measurements = json.loads(paths[2].read_bytes())
+    for row in measurements["rows"]:
+        del row["joint_temperature_offset_groups"]
+    write(paths[2], measurements)
+    assert build_references(*paths)["rows"] == []
+    independent = build_references(*paths, diagnostic=True)["diagnostics"]
+    assert [row["known_half_width_J"] for row in independent] == [Fraction(5, 2)] * 2
+    assert all(not row["meets_reference_conditions"] for row in independent)
+
+
+@pytest.mark.parametrize(
+    ("offset_band", "drop_source", "reason"),
+    [
+        ((2, 3), False, "no common offset"),
+        ((-1, 1), True, "no independent source"),
+    ],
+)
+def test_unqualified_joint_offset_keeps_individual_diagnostic_bands(
+    tmp_path, offset_band, drop_source, reason
+):
+    paths = joint_offset_case(tmp_path, offset_band=offset_band)
+    if drop_source:
+        measurements = json.loads(paths[2].read_bytes())
+        for row in measurements["rows"]:
+            row["independent_source_journal_sha256"].pop()
+        write(paths[2], measurements)
+    assert build_references(*paths)["rows"] == []
+    for row in build_references(*paths, diagnostic=True)["diagnostics"]:
+        (missing,) = row["missing_terms"]
+        assert missing["term"] == "joint_storage" and reason in missing["reason"]
+        assert {
+            term["node_id"] for term in row["qualified_terms"] if "node_id" in term
+        } == {
+            "object",
+            "stage",
+            "other",
+        }
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("estimation_journal_sha256", "9" * 64),
+        ("window_s", [0, 5]),
+        ("targets", ["q_c", "N"]),
+    ],
+)
+def test_joint_offset_rejects_other_frozen_scope(tmp_path, field, value):
+    with pytest.raises(ValueError, match="joint offset calibration differs"):
+        build_references(*joint_offset_case(tmp_path, **{field: value}))
+
+
+def test_joint_offset_rejects_groups_that_share_storage_members(tmp_path):
+    paths = joint_offset_case(tmp_path)
+    measurements = json.loads(paths[2].read_bytes())
+    groups = measurements["rows"][0]["joint_temperature_offset_groups"]
+    groups.append(groups[0])
+    write(paths[2], measurements)
+    with pytest.raises(ValueError, match="joint storage groups overlap"):
+        build_references(*paths)
+
+
+def test_joint_offset_rejects_rebinding_an_individual_calibration(tmp_path):
+    paths = joint_offset_case(tmp_path)
+    measurements = json.loads(paths[2].read_bytes())
+    descriptor = measurements["rows"][0]["joint_temperature_offset_groups"][0]
+    group_path = tmp_path / descriptor["path"]
+    group = json.loads(group_path.read_bytes())
+    group["members"][0]["offset_input_sha256"] = "9" * 64
+    descriptor["sha256"] = write(group_path, group)
+    write(paths[2], measurements)
+    with pytest.raises(ValueError, match="joint storage member digest mismatch"):
+        build_references(*paths)
+
+
+def test_joint_offset_searches_cell_interior_for_stationary_point():
+    # C(T) is V-shaped with a knot at 5 K, so the integral over [4+δ, 6+δ]
+    # has its minimum at δ=0, inside the cell between the offset breakpoints.
+    knots = tuple(
+        (Fraction(t), (Fraction(c), Fraction(c))) for t, c in ((2, 4), (5, 1), (8, 4))
+    )
+    lower, upper = Fraction(-2), Fraction(2)
+    start, end = (Fraction(4),) * 2, (Fraction(6),) * 2
+    node = ShiftedStorage(knots, start, end, (lower, upper))
+    assert corner_extremum([node], (lower, upper), 0) == (3, 0)
+    assert corner_extremum([node], (lower, upper), 1)[0] == 6
+    reversed_node = ShiftedStorage(knots, end, start, (lower, upper))
+    assert corner_extremum([reversed_node], (lower, upper), 1) == (-3, 0)
 
 
 @pytest.mark.parametrize("cooling", [False, True])
