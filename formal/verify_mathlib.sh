@@ -55,7 +55,7 @@ cd -- "$mathlib"
         TargetGauges TargetBudget TargetDesign CoupledTargets NetRemovalMass NetRemovalNonlinear \
         CoupledContactGauge CoupledContactContrast ContactDuration ContactCalibration ContactTube \
         ContactSlope ContactSource ContactFieldIVP ContactPhysicalIVP ContactUnique ContactCPU \
-        ContactMeanDiameter ContactFixtureLaws ContactFinite ThermalWindow EndpointEnthalpy ContactWidth IntervalEuler \
+        ContactMeanDiameter ContactFixtureLaws ContactFinite ThermalWindow EndpointEnthalpy SignedStorage ContactWidth IntervalEuler \
         NetRemovalFeatures NetRemovalDesign ReferenceAnchors ReferenceWindow IntervalPower \
         ContactAperture ContactFiniteAperture WindowTiming WindowTimingSharp WindowTimingReference ReferencePrior \
         ContactRepeats SimultaneousTargets MenuDuration OEDTargetSensitivity OEDSpectrum; do
@@ -67,7 +67,7 @@ cd -- "$mathlib"
     done
     lean -DwarningAsError=true -R "$formal/bench_b" -o "$build/PrimitiveCorrection.olean" "$formal/bench_b/PrimitiveCorrection.lean"
     lean -DwarningAsError=true -R "$formal/rust" -o "$build/CommandReal.olean" "$formal/rust/CommandReal.lean"
-    for module in ValidationBounds CycleCoverage PlannedFamily PairedReference ThermometerSupport ThermometerSegments; do
+    for module in ValidationBounds CycleCoverage PlannedFamily PairedReference ThermometerSupport ThermometerSegments ThermometerDifference; do
         lean -DwarningAsError=true -R "$formal/holdout" -o "$build/$module.olean" "$formal/holdout/$module.lean"
     done
     lean -DwarningAsError=true -R "$formal/identifiability" -o "$build/ContactMemory.olean" "$formal/identifiability/ContactMemory.lean"

@@ -122,6 +122,21 @@ def test_zero_rate_and_impossible_samples(tmp_path):
         TemperatureEnvelope([(0, 0, 1), (0, 2, 3)], 1)
 
 
+def test_signed_increment_respects_shared_path_rate_between_unobserved_endpoints(
+    tmp_path,
+):
+    document = json.loads(TENT.read_bytes())
+    document["samples"].pop()
+    document["windows"][0]["window_s"] = [4, 5]
+    path = tmp_path / "input.json"
+    path.write_text(json.dumps(document))
+    (window,) = audit(path)["windows"]
+    a, b = window["endpoint_temperature_K"]
+    assert b[0] - a[1] == Fraction("-0.9")
+    assert b[1] - a[0] == Fraction("0.9")
+    assert window["signed_temperature_change_K"] == (Fraction("-0.1"), Fraction("0.1"))
+
+
 def test_cli_outputs_conditional_decision_with_input_digest():
     output = subprocess.run(
         [sys.executable, "-B", "-m", "formal.holdout.thermometer_support", TENT],

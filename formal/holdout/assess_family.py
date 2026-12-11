@@ -189,23 +189,22 @@ def decide_row(row, report, reference):
 
 
 @dataclass(frozen=True)
-class FrozenFamily:
+class FrozenPlan:
     plan: dict
     receipt: dict
     manifest: dict
     families: dict
+
+
+@dataclass(frozen=True)
+class FrozenFamily(FrozenPlan):
     references: dict
 
 
-def read_frozen_family(plan_path, estimates_path, references_path):
+def read_frozen_plan(plan_path, estimates_path):
     plan, plan_digest = read(plan_path)
     estimates, estimates_digest = read(estimates_path)
-    references, references_digest = read(references_path)
-    if (
-        estimates["plan_sha256"] != plan_digest
-        or references["plan_sha256"] != plan_digest
-        or references["estimates_sha256"] != estimates_digest
-    ):
+    if estimates["plan_sha256"] != plan_digest:
         raise ValueError(
             "plan, estimate freeze and reference document bindings disagree"
         )
@@ -229,22 +228,37 @@ def read_frozen_family(plan_path, estimates_path, references_path):
             raise ValueError(f"{cycle_id}: empty required family")
         keyed(rows, lambda row: (row.target, row.boundary, row.window))
         families[cycle_id] = rows
-    entries = keyed(references["rows"], lambda row: (name(row["cycle"]), Row.read(row)))
-    bands = {}
-    for key, entry in entries.items():
-        cycle_id, row = key
-        if row not in families.get(cycle_id, ()):
-            raise ValueError(f"{cycle_id}: reference does not match a planned row")
-        bands[key] = interval(entry["interval_W"])
     receipt = {
         "schema_version": 1,
         "plan_sha256": plan_digest,
         "estimates_sha256": estimates_digest,
-        "references_sha256": references_digest,
         "temperature_coordinate": coordinate,
         "suitability_profile": profile,
     }
-    return FrozenFamily(plan, receipt, manifest, families, bands)
+    return FrozenPlan(plan, receipt, manifest, families)
+
+
+def read_frozen_family(plan_path, estimates_path, references_path):
+    frozen = read_frozen_plan(plan_path, estimates_path)
+    references, references_digest = read(references_path)
+    if any(
+        references[k] != frozen.receipt[k] for k in ("plan_sha256", "estimates_sha256")
+    ):
+        raise ValueError(
+            "plan, estimate freeze and reference document bindings disagree"
+        )
+    origin = frozen.plan.get("reference_origin")
+    if origin is not None and references.get("origin") != origin:
+        raise ValueError("reference origin disagrees with frozen plan")
+    entries = keyed(references["rows"], lambda row: (name(row["cycle"]), Row.read(row)))
+    bands = {}
+    for key, entry in entries.items():
+        cycle_id, row = key
+        if row not in frozen.families.get(cycle_id, ()):
+            raise ValueError(f"{cycle_id}: reference does not match a planned row")
+        bands[key] = interval(entry["interval_W"])
+    receipt = frozen.receipt | {"references_sha256": references_digest}
+    return FrozenFamily(frozen.plan, receipt, frozen.manifest, frozen.families, bands)
 
 
 def audit(plan_path, estimates_path, references_path):

@@ -131,8 +131,8 @@ def calibrated_band(sample, rate: Fraction, domain: Band):
     }
 
 
-def audit(path):
-    data, digest = read(path)
+def audit(path, expected=None):
+    data, digest = read(path, expected)
     domain = interval(data["rate_domain_s"])
     rate = rational(data["rate_bound_K_per_s"])
     if rate < 0:
@@ -184,13 +184,16 @@ def audit(path):
         lo, hi = evidence.window_extrema(a, b)
         a_lo, a_hi = evidence.window_extrema(a, a)
         b_lo, b_hi = evidence.window_extrema(b, b)
-        endpoint_delta = max(a_hi - b_lo, b_hi - a_lo)
         travel = rate * (b - a)
+        signed = (max(b_lo - a_hi, -travel), min(b_hi - a_lo, travel))
+        endpoint_delta = max(abs(signed[0]), abs(signed[1]))
         span = min(travel, hi - lo, (travel + endpoint_delta) / 2)
         band_ok = allowed_lo <= lo and hi <= allowed_hi
         span_ok = span <= request["maximum_span_K"]
         request.update(
             extremal_temperature_K=(lo, hi),
+            endpoint_temperature_K=((a_lo, a_hi), (b_lo, b_hi)),
+            signed_temperature_change_K=signed,
             endpoint_difference_upper_K=endpoint_delta,
             span_upper_K=span,
             band_guaranteed=band_ok,
