@@ -28,6 +28,7 @@ from formal.inference.forward.defect import (
 from formal.inference.forward.floating_kernels import certify_rhs_prerequisites
 from formal.inference.forward.kernels import KERNEL_INPUTS, TEMPERATURE_SUPPORT
 from formal.inference.forward.material import bounds
+from formal.inference.forward.newton_derivatives import exact_derivative_bounds
 from formal.inference.forward.readout import combine, end_readout
 
 TABLEAU_TRIALS_SHA256 = (
@@ -234,6 +235,7 @@ def certify(data, tableau_trials, continuous_trials):
             data, gains, results, kernel_contract
         ),
         "rhs_primitive_contract": kernel_contract,
+        "thermal_derivative_contract": exact_derivative_bounds(data, material),
     }
 
 

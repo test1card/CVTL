@@ -15,10 +15,11 @@ TIME_END = F(31)  # includes the latest overshooting Kvaerno5 stage
 DECODER_ERROR = F("1.003e-16")
 
 
-def moment_error(series, nodes, weights, width):
-    """Bound a quadrature error per kelvin on panels inside [7.5, 8.5]."""
+def moment_error(series, nodes, weights, width, *, moment_offset=0):
+    """Bound the normalized quadrature error, optionally weighted by u^offset."""
     if (
-        len(nodes) != len(weights)
+        moment_offset < 0
+        or len(nodes) != len(weights)
         or not nodes
         or any(
             not 0 <= node <= 1 or weight < 0
@@ -28,7 +29,7 @@ def moment_error(series, nodes, weights, width):
         raise ValueError("invalid normalized quadrature samples")
     moments = [
         abs(F(1, k + 1) - sum(w * x**k for w, x in zip(weights, nodes, strict=True)))
-        for k in range(len(series.a))
+        for k in range(moment_offset, moment_offset + len(series.a))
     ]
     # Substitute x=2(T-8)=A+B*u, |A|<=1, |B|<=2*width.
     polynomial = sum(

@@ -24,6 +24,10 @@
 
 Связывание входов правой части сверяет три полных массива базиса в StableHLO обоих опытов с зафиксированным снимком. Оно повторно исполняет два зафиксированных машинных ядра с общими для всего диапазона $G$ тепловыми параметрами. Это фиксирует фактические коэффициенты и единичный масштаб мощности. [Проверка входных данных](check_rate_inputs.py) · [Рациональный бюджет правой части](../floating_rates.py)
 
+Матрица Newton для семи скоростей отличается от $I-qJ$ менее чем на $1{,}014\cdot10^{-8}$ в индуцированной норме $\ell^1$ на поддержанной области со строгим порядком контактных температур. В расчёт входят производные декодера, геометрических панелей и проводимости, знаковая сборка семи строк, округление состояния и коэффициента диагональной стадии. Проверка сверяет вычислительный граф обоих HLO, связанный операнд LAPACK и хэши соответствующих объектных файлов. [Рациональный бюджет матрицы](certify_newton_matrix.py) · [Привязка графа производных](check_newton_matrix_hlo.py)
+
+Для решения линейной системы зафиксированы двойная точность и путь JAX → SciPy → OpenBLAS SkylakeX LP64. При запасе столбцового диагонального преобладания не менее 0,9, $\|\widehat A\|_1\le 2000$ и $\|b\|_\infty\le 50$ Вт обратная погрешность удовлетворяет $\|\widehat A d-b\|_1\le 6{,}111\cdot10^{-10}\|d\|_1+10^{-25}$ Вт. Границы входов проверяются на строках сертификата. [Аудит линейного решения](LAPACK.md) · [Входы уравнения поправки](../newton_bridge.py)
+
 ## Воспроизведение
 
 Команды выполняются из корня репозитория в закреплённом окружении SciML. Выберите доступное логическое ядро вместо `0`, если оно ограничено маской процесса. Один разрешённый CPU устраняет гонку XLA при создании дампов LLVM. Анализ использует `objdump`, `objcopy`, `readelf` и LLVM `opt` с поддержкой формата дампов.
@@ -43,6 +47,12 @@ python -B formal/inference/forward/cpu/check_spline_exp.py "$out"
 python -B formal/inference/forward/cpu/certify_pow.py \
   .local/formal/pyenv/lib/python*/site-packages/jaxlib/libjax_common.so
 python -B formal/inference/forward/cpu/check_rate_inputs.py "$out"
+python -B -m formal.inference.forward.cpu.certify_newton_matrix
+python -B formal/inference/forward/cpu/check_newton_matrix_hlo.py "$out"
+for hlo in "$out"/*jit_solve.cpu_after_optimizations.txt; do
+  OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+    .local/formal/pyenv/bin/python -B formal/inference/forward/cpu/check_newton_lapack.py "$hlo"
+done
 python -B formal/inference/forward/cpu/certify_numpy_log.py \
   .local/formal/pyenv/lib/python*/site-packages/numpy/_core/_multiarray_umath*.so
 cc -O2 -Wall -Wextra -Werror -mavx512f -shared -fPIC \

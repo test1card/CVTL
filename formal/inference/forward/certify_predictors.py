@@ -1,4 +1,4 @@
-"""Conditional temperature and contact separation of fixed Kvaerno5 predictors."""
+"""Conditional predictor and Newton-iterate support for the fixed Kvaerno5 runs."""
 
 import argparse
 import hashlib
@@ -29,6 +29,17 @@ from formal.inference.forward.chebyshev import Polynomial, compose
 from formal.inference.forward.defect import EXPERIMENTS, MASSES, thermal_rhs
 from formal.inference.forward.kernels import KERNEL_INPUTS
 from formal.inference.forward.material import bounds
+from formal.inference.forward.newton_bridge import (
+    accepted_rate_from_tableau,
+    enclose_updates,
+    implicit_tableau_inverse,
+)
+from formal.inference.forward.newton_cauchy import (
+    paired_rhs_limits,
+    termination_bound,
+    zero_diagonal_termination_bound,
+)
+from formal.inference.forward.newton_derivatives import exact_derivative_bounds
 
 
 def signed_distance(poly):
@@ -71,6 +82,7 @@ def certify_predictors(data, cert, trials):
     if (
         any(len(row) != i for i, row in enumerate(predictors, 1))
         or len(predictors) != 6
+        or any(row[i] != A[1][1] for i, row in enumerate(A) if i)
     ):
         raise ValueError("unexpected implicit predictor tableau")
     rowmax = max(sum(map(abs, row)) for row in A)
@@ -86,10 +98,30 @@ def certify_predictors(data, cert, trials):
     ):
         raise ValueError("could not bound predictor assembly arithmetic")
     material_margin = capmax * (decoder + tb)
+    inverse_tableau = implicit_tableau_inverse(A)
+    thermal_derivatives = exact_derivative_bounds(data, material)
+    curvatures = thermal_derivatives["thermal_enthalpy_hessian_l1_bound_W_J2"][1:]
+    # The seventh runtime state separately records the constant heater rate.
+    # Its ideal residual has zero state derivative.
+    heater_rate = F(".071")
+    predictor_roundoff = gamma(8) * pmax * (fmax + heater_rate) + 2**20 * ABS_ROUNDING
+    paired = paired_rhs_limits(data, material, cert["rhs_primitive_contract"])
     report = []
     for n, (power, ramp) in enumerate(EXPERIMENTS):
         acc = ac["results"][n]["steps"]
         disc = cert["discretization"][n]["steps"]
+        heater_encoding = abs(F(data["heater_power_W"][n]) - power)
+        heater_gap = (
+            atol
+            + correction_base
+            + heater_encoding
+            + rate_slope * max(F(row["ideal_rate_at_witness_l1_W"]) for row in acc)
+        )
+        if power + heater_gap >= heater_rate:
+            raise ValueError("unverified heater-counter returned-rate bound")
+        initial_iterations = zero_diagonal_termination_bound(
+            2 * power + rhs + heater_encoding, data["execution_options"]
+        )
         block = trials[n]
         prevnodes = [Polynomial.constant(0)] * 4
         prev = prevnodes[3]
@@ -159,12 +191,14 @@ def certify_predictors(data, cert, trials):
                     )
                     node_bounds = []
                     node_rates = []
+                    nominal_errors = []
                     trial_rates = []
                     for node in range(4):
                         src = prevnodes[node] - state[node]
                         for w, v in zip(coeff, vectors, strict=True):
                             src = src + v[node].scale(dt * w)
                         lo, hi = src.bounds()
+                        nominal_errors.append(max(abs(lo), abs(hi)))
                         ep = incoming + fp + predictor_prior_error
                         loT, hiT = temperature[node]
                         low = loT + min(lo - ep, F(0)) / capmins[node]
@@ -195,6 +229,53 @@ def certify_predictors(data, cert, trials):
                         node_rates.append(
                             capmins[node] * min(low - F("7.95"), F("8.2") - high) / q
                         )
+                    trial_defects = list(map(F, disc[s]["trial_stage_defects_J"]))
+                    rate_gap = abs(1 - sum(pred)) * power
+                    for j, rate in enumerate(rhs_vector):
+                        difference = rate
+                        for w, v in zip(pred, vectors, strict=True):
+                            difference = difference - v[j].scale(w)
+                        rate_gap += difference.abs_bound()
+                    rate_gap += weighted_error(pred, errors)
+                    rate_gap += sum(map(abs, pred)) * heater_gap + predictor_roundoff
+                    first, invariant, following, equation_defect = enclose_updates(
+                        curvatures,
+                        nominal_errors,
+                        incoming + fp + predictor_prior_error,
+                        incoming + fp + trial_prior_error + trial_defects[i],
+                        q,
+                        lipschitz,
+                        rate_gap,
+                        trial_rate_norm=F(disc[s]["trial_rate_l1_W"]) + power,
+                        rhs_error=rhs + heater_encoding + lipschitz * fp,
+                    )
+                    allowed = min(*trial_rates, radius)
+                    if invariant >= allowed:
+                        raise ValueError(
+                            "stage Newton invariant exceeds domain or contact margin"
+                        )
+                    base_error = incoming + fp + trial_prior_error + trial_defects[i]
+                    offset = base_error + q * invariant
+                    spans = [
+                        (trial[left] - trial[right]).abs_bound()
+                        + offset * (1 / capmins[left] + 1 / capmins[right])
+                        + 2 * decoder
+                        for left, right in ((1, 2), (2, 3))
+                    ]
+                    count, residual_bound, correction_bound = termination_bound(
+                        paired,
+                        q,
+                        lipschitz,
+                        curvatures,
+                        F(disc[s]["trial_rate_l1_W"]) + power,
+                        base_error,
+                        first,
+                        invariant,
+                        following,
+                        spans,
+                        max(x.abs_bound() for x in rhs_vector[:4]),
+                        data["execution_options"],
+                    )
                     rows.append(
                         {
                             "step": s,
@@ -211,6 +292,13 @@ def certify_predictors(data, cert, trials):
                                 -min(*node_rates, predmargin / q)
                             ),
                             "predictor_bottom_error_W": upward(predrate),
+                            "first_newton_error_W": upward(first),
+                            "newton_invariant_W": upward(invariant),
+                            "next_newton_error_W": upward(following),
+                            "newton_rate_equation_defect_W": upward(equation_defect),
+                            "newton_max_iterations": count,
+                            "final_residual_bound_W": upward(residual_bound),
+                            "final_correction_bound_W": upward(correction_bound),
                         }
                     )
                     # Subtract the trial tableau row from the prior old-state assembly,
@@ -223,6 +311,20 @@ def certify_predictors(data, cert, trials):
                         rateerr,
                         (E + incoming + trial_prior_error + fp + defect) / q
                         + correction,
+                    )
+                    stored_error = min(
+                        stored_error,
+                        accepted_rate_from_tableau(
+                            inverse_tableau[i - 1],
+                            A,
+                            dt,
+                            incoming,
+                            errors[0],
+                            E,
+                            fp,
+                            q * correction,
+                            trial_defects,
+                        ),
                     )
                 elif carried_field is not None:
                     # Across FSAL the stored rate is the very same array.
@@ -266,6 +368,7 @@ def certify_predictors(data, cert, trials):
             raise ValueError(
                 "could not establish joint predictor or trial-centered radii"
             )
+        rows[0]["initial_explicit_max_iterations"] = initial_iterations
         report.append(rows)
     return report
 

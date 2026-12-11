@@ -72,7 +72,8 @@ cd -- "$mathlib"
     for module in OUOrder OUEquivalence OUEvent OUBlock OUFinite OUStationary OUStream OUSchedule ContactContrastVariance PosteriorOdds PosteriorTargets OUPrecision OUContinuousBounds \
         OUPrecisionGeometry OUMidpoint OUQuantileTransport OUReadoutTransport OUAugmentedStability OUTemperatureBudget OUChebyshev \
         OUClippedNewton OUPrefix QuadratureMoments TableauDifference OURKEnclosure OURKTransport OUFirstExit \
-        OUSharpSeed OUAcceptedDefects OUFloatingKernels OUReadoutArithmetic OURoundedDecoder; do
+        OUSharpSeed OUAcceptedDefects OUFloatingKernels OUReadoutArithmetic OURoundedDecoder \
+        OUNewtonStep; do
         lean -DwarningAsError=true -R "$formal/inference" -o "$build/$module.olean" "$formal/inference/$module.lean"
     done
 ' _ "$build" "$root/formal"

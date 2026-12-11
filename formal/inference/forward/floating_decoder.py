@@ -210,6 +210,14 @@ def certify_decoder(data, material):
         )
         errors.append(error)
     heater_error = gamma(4) * F("8.5") + 32 * ABS_ROUNDING
+    # Absolute energies in the ideal state, using the machine's own initial
+    # energies as origins. Leave room for rounding the frozen mass and origin.
+    absolute_copper = upward(
+        (initial_magnitude + origin_rounding + increment) * (1 + gamma(4))
+        + 32 * ABS_ROUNDING
+    )
+    absolute_heater = 5 * max(abs(low - 2), abs(high - 2))
+    absolute_heater += gamma(4) * absolute_heater + 32 * ABS_ROUNDING
     final = max(error, heater_error)
     if not (
         cp_error <= F("9e-15")
@@ -228,4 +236,6 @@ def certify_decoder(data, material):
         "iterates_error_bound_K": errors,
         "heater_decoder_error_bound_K": heater_error,
         "decoder_error_bound_K": final,
+        "absolute_copper_enthalpy_J_kg": absolute_copper,
+        "absolute_heater_enthalpy_J": upward(absolute_heater),
     }

@@ -199,18 +199,57 @@ def test_form07_fixture_and_adapter_reproduce_in_standard_pytest(tmp_path):
     )
     assert F(accepted["conditional_rhs_error_bound_W"]) < F(accepted["rhs_allowance_W"])
     assert F(accepted["conditional_rhs_error_bound_W"]) < F("17.9e-12")
+    thermal_derivatives = tableau["thermal_derivative_contract"]
+    assert F(
+        thermal_derivatives["conductivity_endpoint_quadrature_jvp_error_W_m_K"]
+    ) < F("3.8e-14")
+    assert all(
+        F(bound) <= limit
+        for bound, limit in zip(
+            thermal_derivatives["thermal_enthalpy_hessian_l1_bound_W_J2"],
+            (0, 5793, 775, 13997),
+            strict=True,
+        )
+    )
+    matrix = json.loads(
+        subprocess.check_output(
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "formal.inference.forward.cpu.certify_newton_matrix",
+            ],
+            cwd=ROOT,
+            env=env,
+            text=True,
+        )
+    )
+    assert 0 < F(matrix["A_error"]) < F("1.014e-8")
     predictors = json.loads(run("forward/certify_predictors.py", tableau_path))
     assert [len(case) for case in predictors] == [120, 120]
-    for rows, radius in zip(predictors, (F("1.09e-4"), F("4.9e-5")), strict=True):
+    for rows, radius, fraction in zip(
+        predictors, (F("1.09e-4"), F("4.9e-5")), (F(".048"), F(".083")), strict=True
+    ):
         assert min(F(row["predictor_contact_margin_J"]) for row in rows) > F("1.2e-7")
         assert min(F(row["predictor_min_K"]) for row in rows) > F("7.95")
         assert max(F(row["predictor_max_K"]) for row in rows) < F("8.2")
         assert min(F(row["joint_around_trial_radius_W"]) for row in rows) > radius
+        assert 1 <= rows[0]["initial_explicit_max_iterations"] <= 3
+        for row in rows:
+            allowed = F(row["joint_around_trial_radius_W"])
+            invariant = F(row["newton_invariant_W"])
+            assert 0 < F(row["first_newton_error_W"]) < invariant < fraction * allowed
+            assert 0 < F(row["next_newton_error_W"]) < F(".55") * invariant
+            assert F(row["newton_rate_equation_defect_W"]) < F("3.59e-10")
+            assert 1 <= row["newton_max_iterations"] <= 5
+            assert 0 < F(row["final_residual_bound_W"]) < F("11.920e-12")
+            assert 0 < F(row["final_correction_bound_W"]) < F("11.920e-12")
     assert len(accepted["results"]) == 2
     for result in accepted["results"]:
         assert len(result["steps"]) == 20
         assert F(result["temperature_bound_K"]) < F("0.360e-6")
         assert F(result["window_power_bound_W"]) < F("1.06e-9")
+        assert F(result["absolute_step_output_norm_bound_J"]) < 36
         assert max(F(row["ideal_rate_at_witness_l1_W"]) for row in result["steps"]) < F(
             ".087"
         )

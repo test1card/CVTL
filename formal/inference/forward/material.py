@@ -101,6 +101,7 @@ def logconst(v):
 class Material:
     capacity: Series
     conductivity: Series
+    conductivity_derivative: Series
     primitive: Series
     capacity_lower: F
     capacity_lipschitz: F
@@ -144,12 +145,17 @@ def bounds():
         coeff, F(1, 16 ** (DEGREE + 1)) * 16 / 15
     )
     a, b, c, d, e, f, g, h, i = rows["k"]
-    k = exp(
-        (a + c * rt + e * t + g * t * rt + i * t * t)
-        * inv(1 + b * rt + d * t + f * t * rt + h * t * t)
-        * ln10
-    )
+    numerator = a + c * rt + e * t + g * t * rt + i * t * t
+    inverse_denominator = inv(1 + b * rt + d * t + f * t * rt + h * t * t)
+    exponent = numerator * inverse_denominator
+    k = exp(exponent * ln10)
+    # Enclose the analytic temperature derivative directly, without
+    # differentiating the uniform remainder of a truncated series.
+    inverse_twice_root = F(1, 2) * inv(rt)
+    n_prime = c * inverse_twice_root + e + F(3, 2) * g * rt + 2 * i * t
+    d_prime = b * inverse_twice_root + d + F(3, 2) * f * rt + 2 * h * t
+    k_prime = k * ln10 * (n_prime + (-1) * exponent * d_prime) * inverse_denominator
     # dx/dT=2. Integrate the approximant from x=0 and charge the uniform tail.
     primitive = Series([F(0)] + [v / (2 * j) for j, v in enumerate(k.a, 1)], k.e / 2)
     cp_lower = cp.a[0] - sum(map(abs, cp.a[1:])) - cp.e
-    return Material(cp, k, primitive, cp_lower, capacity_lipschitz)
+    return Material(cp, k, k_prime, primitive, cp_lower, capacity_lipschitz)

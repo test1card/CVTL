@@ -6,7 +6,7 @@ from math import ceil
 
 from .certify import CAPACITY_FLOOR
 from .certify_steps import read_tableau
-from .defect import EXPERIMENTS
+from .defect import EXPERIMENTS, MASSES
 from .kernels import TEMPERATURE_SUPPORT
 
 UNIT = F(1, 2**53)
@@ -165,6 +165,10 @@ def certify_accepted_execution(data, gains, ideal_trials, kernels):
     lipschitz = gains["field_lipschitz_per_s"]
     rhs_error = kernels["conditional_rhs_error_l1_W"]
     decoder_error = kernels["decoder"]["decoder_error_bound_K"]
+    absolute_thermal = (
+        kernels["decoder"]["absolute_heater_enthalpy_J"]
+        + sum(MASSES) * kernels["decoder"]["absolute_copper_enthalpy_J_kg"]
+    )
     residual = COORDINATES * atol
     correction_base = (residual + rtol * (residual + rhs_error)) / (1 - rtol)
     correction_slope = rtol / (1 - rtol)
@@ -172,6 +176,11 @@ def certify_accepted_execution(data, gains, ideal_trials, kernels):
     cases = []
     for trial, arithmetic in zip(ideal_trials, window_arithmetic, strict=True):
         bounds = []
+        # The trial represents the supported shifted temperatures. Both
+        # counter origins are zero, so their absolute values are also bounded
+        # by the archive. Every rounded step output adds its transferred error.
+        absolute_trial = absolute_thermal + 2 * trial["counter_trial_abs_bound_J"]
+        absolute_output = absolute_trial
         # Both coordinate systems subtract their own energy origin at the
         # common physical start. The shifted state begins at exact zero.
         previous_error = F(0)
@@ -219,6 +228,10 @@ def certify_accepted_execution(data, gains, ideal_trials, kernels):
                 + sum(steps["output_rate_defect_gains_s"]) * rate_gap
                 + assembly
             )
+            absolute_output = max(
+                absolute_output,
+                absolute_trial + previous_error + exact["output_error_J"],
+            )
             previous_offset = implicit
             bounds.append(
                 {
@@ -248,11 +261,14 @@ def certify_accepted_execution(data, gains, ideal_trials, kernels):
         power = (saved[10] + saved[30]) / 20 + max(arithmetic.values())
         if temperature > TEMPERATURE_BUDGET_K or power > POWER_BUDGET_W:
             raise ValueError("accepted execution budget exceeds the FORM-07 allowance")
+        if absolute_output > STORED_ENERGY_NORM_J:
+            raise ValueError("rounded outputs exceed the assembly state budget")
         cases.append(
             {
                 "steps": bounds,
                 "temperature_bound_K": temperature,
                 "window_power_bound_W": power,
+                "absolute_step_output_norm_bound_J": upward(absolute_output),
             }
         )
     return {
