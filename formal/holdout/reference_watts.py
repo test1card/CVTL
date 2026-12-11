@@ -179,14 +179,20 @@ def reference_correction(base, measurement, window, plan_row, reports):
     }
 
 
-def interval_for_row(base, row, plan_row, coordinate, measurement, reports):
+def interval_for_row(
+    base, row, plan_row, coordinate, measurement, reports, *, resolved_heater=None
+):
     descriptor = required(measurement, "band_thermometer")
     support = band_temperature(
         base, descriptor, row, coordinate, plan_row["maximum_span"], reports
     )
     if support["status"] != "guaranteed":
         raise MissingReference("planned temperature band or span not certified")
-    energy = heater_energy(base, measurement, row.window, plan_row["origin"])
+    energy = (
+        heater_energy(base, measurement, row.window, plan_row["origin"])
+        if resolved_heater is None
+        else resolved_heater
+    )
     object_nodes = storage_nodes(
         base, required(measurement, "object_storage"), row.window, reports
     )

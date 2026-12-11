@@ -57,7 +57,7 @@ cd -- "$mathlib"
         ContactSlope ContactSource ContactFieldIVP ContactPhysicalIVP ContactUnique ContactCPU \
         ContactMeanDiameter ContactFixtureLaws ContactFinite ThermalWindow EndpointEnthalpy SignedStorage ContactWidth IntervalEuler \
         NetRemovalFeatures NetRemovalDesign ReferenceAnchors ReferenceWindow IntervalPower \
-        ContactAperture ContactFiniteAperture WindowTiming WindowTimingSharp WindowTimingReference ReferencePrior \
+        ContactAperture ContactFiniteAperture WindowTiming WindowTimingSharp WindowTimingReference ReferencePrior StationaryRepeat StationaryWindowMean \
         ContactRepeats SimultaneousTargets MenuDuration OEDTargetSensitivity OEDSpectrum; do
         lean -DwarningAsError=true -R "$formal/identifiability" -o "$build/$module.olean" "$formal/identifiability/$module.lean"
     done
