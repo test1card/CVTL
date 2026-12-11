@@ -27,6 +27,7 @@ build=$(mktemp -d "$cache/runs/mathlib.XXXXXXXX")
 "$lean_bin/lean" -DwarningAsError=true -o "$build/WindowBalance.olean" formal/WindowBalance.lean
 LEAN_PATH="$build" "$lean_bin/lean" -DwarningAsError=true -o "$build/MaterialTable.olean" formal/MaterialTable.lean
 "$lean_bin/lean" -DwarningAsError=true -R formal/bench_a -o "$build/ExpEnclosure.olean" formal/bench_a/ExpEnclosure.lean
+"${PYTHON_BIN:-python3}" -B -m formal.bench_a.check_mesh
 
 cd -- "$mathlib"
 "$lean_bin/lake" env bash -e -c '
@@ -36,7 +37,7 @@ cd -- "$mathlib"
     for module in MaterialTableReal MaterialInverseReal MaterialBisectionReal; do
         lean -DwarningAsError=true -R "$formal" -o "$build/$module.olean" "$formal/$module.lean"
     done
-    for module in BenchAReal BenchAODE BenchAWindow BenchABinary64 BenchAResidual; do
+    for module in BenchAReal BenchAODE BenchAWindow BenchAMeshBoundary BenchABinary64 BenchAResidual; do
         lean -DwarningAsError=true -R "$formal/bench_a" -o "$build/$module.olean" "$formal/bench_a/$module.lean"
     done
     "${PYTHON_BIN:-python3}" -B "$formal/bench_a/check_rounding.py" \
