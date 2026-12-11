@@ -1,0 +1,130 @@
+"""Use the archived triangle ramp to check independently anchored cooldown Q2."""
+
+import hashlib
+import json
+from fractions import Fraction
+from pathlib import Path
+
+import pytest
+from test_formal_reference_background import fixture_copy, write
+
+ROOT = Path(__file__).resolve().parents[2]
+
+with pytest.MonkeyPatch.context() as monkeypatch:
+    monkeypatch.syspath_prepend(str(ROOT))
+    from formal.holdout.cooldown_background import (
+        CORRECTION_MODEL,
+        correction,
+        read_calibration,
+    )
+    from formal.holdout.reference_watts import MissingReference
+
+
+def setup_ramp(base):
+    integration = fixture_copy(base, lambda _a, _t: None)
+    data = json.loads(integration.read_bytes())
+    raw = b"separately qualified anchor measurements"
+    source_path = base / "source.txt"
+    source_path.write_bytes(raw)
+    source_sha = hashlib.sha256(raw).hexdigest()
+    passport = "a" * 64
+    calibration = {
+        "schema_version": 1,
+        "origin": "test_only",
+        "passport_sha256": passport,
+        "operating_regime": "cooldown",
+        "reference_regime": data["reference_regime"],
+        "correction_model": CORRECTION_MODEL,
+        "independent_evidence_id": "independent-anchor-fit",
+        "source": {"path": source_path.name, "sha256": source_sha},
+        "calibration": data["calibration"],
+    }
+    digest = write(base / "calibration.json", calibration)
+    evidence = {
+        "background_calibration": {"path": "calibration.json", "sha256": digest}
+    }
+    plan = {
+        "origin": "test_only",
+        "passport_sha256": passport,
+        "operating_regime": "cooldown",
+        "temperature_coordinate": data["temperature_coordinate"],
+        "Q2": {
+            "reference_regime": data["reference_regime"],
+            "calibration_sha256": digest,
+        },
+    }
+    observation = {
+        "reference_background": {
+            "path": integration.name,
+            "sha256": hashlib.sha256(integration.read_bytes()).hexdigest(),
+        },
+        "band_thermometer": data["thermometer"],
+        "background_applicability_evidence_id": "transfer-certified-for-ramp",
+    }
+    return plan, evidence, observation, source_sha
+
+
+def test_cooldown_correction_integrates_and_binds_anchor_source(tmp_path):
+    plan, evidence, observation, source_sha = setup_ramp(tmp_path)
+    acquisition = observation["band_thermometer"]["source_journal_sha256"]
+    cal = read_calibration(tmp_path, plan, evidence, {acquisition})
+    receipt = correction(tmp_path, plan, observation, (0, 2), {}, cal)
+    assert receipt["correction_J"] == (Fraction("0.09"), Fraction("0.11"))
+    assert receipt["source_sha256"] == source_sha
+    assert (
+        receipt["background_input_sha256"]
+        == observation["reference_background"]["sha256"]
+    )
+    assert (
+        receipt["temperature_input_sha256"] == observation["band_thermometer"]["sha256"]
+    )
+    with pytest.raises(ValueError, match="same origin, regime, window and thermometer"):
+        correction(tmp_path, plan, observation, (1, 2), {}, cal)
+
+
+def test_window_cannot_replace_the_frozen_anchors_or_scalar(tmp_path):
+    plan, evidence, observation, _ = setup_ramp(tmp_path)
+    cal = read_calibration(tmp_path, plan, evidence, set())
+    with pytest.raises(ValueError, match="only the anchored"):
+        correction(
+            tmp_path,
+            plan,
+            observation | {"reference_correction_J": [0, 0]},
+            (0, 2),
+            {},
+            cal,
+        )
+    path = tmp_path / observation["reference_background"]["path"]
+    data = json.loads(path.read_bytes())
+    data["calibration"]["anchors"][1]["reference_background_W"] = [0, 0]
+    observation["reference_background"]["sha256"] = write(path, data)
+    with pytest.raises(ValueError, match="differ from the frozen calibration"):
+        correction(tmp_path, plan, observation, (0, 2), {}, cal)
+
+
+def test_calibration_scope_duplicate_or_missing_source(tmp_path):
+    plan, evidence, observation, source_sha = setup_ramp(tmp_path)
+    with pytest.raises(ValueError, match="reuses a cooldown acquisition"):
+        read_calibration(tmp_path, plan, evidence, {source_sha})
+    with pytest.raises(ValueError, match="frozen cooldown scope"):
+        read_calibration(
+            tmp_path, plan | {"operating_regime": "steady"}, evidence, set()
+        )
+    path = tmp_path / "source.txt"
+    path.write_text("changed")
+    with pytest.raises(ValueError, match="source SHA-256 mismatch"):
+        read_calibration(tmp_path, plan, evidence, set())
+    path.unlink()
+    assert read_calibration(tmp_path, plan, evidence, set()) is None
+    with pytest.raises(MissingReference, match="independent frozen background"):
+        correction(tmp_path, plan, observation, (0, 2), {}, None)
+
+
+def test_unknown_anchor_uncertainty_leaves_calibration_unavailable(tmp_path):
+    plan, evidence, _, _ = setup_ramp(tmp_path)
+    descriptor = evidence["background_calibration"]
+    path = tmp_path / descriptor["path"]
+    document = json.loads(path.read_bytes())
+    del document["calibration"]["anchors"][0]["temperature_error_K"]
+    descriptor["sha256"] = plan["Q2"]["calibration_sha256"] = write(path, document)
+    assert read_calibration(tmp_path, plan, evidence, set()) is None

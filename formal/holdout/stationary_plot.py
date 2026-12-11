@@ -42,6 +42,23 @@ def plot_plan(config, conditions, pairs):
         if key in {"T1_K", "vacuum_Pa", "screen_K"}
     ):
         raise ValueError("plot temperature and vacuum limits must be nonnegative")
+    duration = rational(config["minimum_window_s"])
+    temperature = rational(config["maximum_T2_mean_half_width_K"])
+    capacity = rational(config["maximum_capacity_half_width_W"])
+    if duration <= 0 or min(temperature, capacity) < 0:
+        raise ValueError(
+            "plot duration must be positive and half-width limits nonnegative"
+        )
+    return {
+        "minimum_window_s": duration,
+        "maximum_T2_mean_half_width_K": temperature,
+        "maximum_capacity_half_width_W": capacity,
+        "condition_limits": limits,
+        **plot_inventory(config),
+    }
+
+
+def plot_inventory(config):
     branches = {
         name(key): tuple(map(name, channels))
         for key, channels in config["heater_branches"].items()
@@ -61,21 +78,7 @@ def plot_plan(config, conditions, pairs):
         raise ValueError(
             "plot storage requires a disjoint nonempty inventory for object and stage"
         )
-    duration = rational(config["minimum_window_s"])
-    temperature = rational(config["maximum_T2_mean_half_width_K"])
-    capacity = rational(config["maximum_capacity_half_width_W"])
-    if duration <= 0 or min(temperature, capacity) < 0:
-        raise ValueError(
-            "plot duration must be positive and half-width limits nonnegative"
-        )
-    return {
-        "minimum_window_s": duration,
-        "maximum_T2_mean_half_width_K": temperature,
-        "maximum_capacity_half_width_W": capacity,
-        "condition_limits": limits,
-        "heater_branches": branches,
-        "storage_nodes": storage,
-    }
+    return {"heater_branches": branches, "storage_nodes": storage}
 
 
 def passport_polarity(passport, config):
