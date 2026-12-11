@@ -1,7 +1,10 @@
 """Read the nominal FORM-07 quadrature and forcing data from the SciML fixture."""
 
+import hashlib
+import inspect
 import json
 import sys
+from importlib.metadata import version
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -9,9 +12,32 @@ sys.path[:0] = [str(HERE.parent), str(HERE.parents[2] / "python/src")]
 
 import diffrax
 import numpy as np
+import optimistix
 from cvtl_v2.sciml import physics
 from cvtl_v2.sciml.model import _build_graded_step_grid
+from diffrax import _local_interpolation
+from diffrax._solver import runge_kutta
+from optimistix import _misc
 from reproduce_posterior_fixture import GRID, setup
+
+
+def execution_options(model):
+    closure = inspect.getclosurevars(model._simulate_with_diag).nonlocals
+    solver = closure["solver"]
+    root = solver.root_finder
+    return {
+        "controller": type(closure["controller"]).__name__,
+        "solver": type(solver).__name__,
+        "root_finder": type(root).__name__,
+        "root_atol": root.atol,
+        "root_rtol": root.rtol,
+        "root_iterations_limit": solver.root_find_max_steps,
+        "root_norm": root.norm.__name__,
+        "cauchy_termination": root.cauchy_termination,
+        "fsal": solver.tableau.fsal,
+        "ssal": solver.tableau.ssal,
+        "interpolation": solver.interpolation_cls.__qualname__,
+    }
 
 
 def freeze():
@@ -44,7 +70,27 @@ def freeze():
         max_dt_s=models[0].effective_max_dt_s,
         n_sub_jump=models[0].effective_n_sub_jump,
     )
+    options = [execution_options(model) for model in models]
+    if options[0] != options[1]:
+        raise ValueError("the two FORM-07 cases require the same execution settings")
+    sources = {
+        module.__name__: hashlib.sha256(
+            Path(inspect.getsourcefile(module)).read_bytes()
+        ).hexdigest()
+        for module in (
+            runge_kutta,
+            _local_interpolation,
+            _misc,
+            inspect.getmodule(optimistix.Newton),
+        )
+    }
     return {
+        "execution_options": options[0],
+        "execution_dependency_versions": {
+            name: version(name)
+            for name in ("diffrax", "optimistix", "lineax", "jax", "jaxlib")
+        },
+        "execution_sources_sha256": sources,
         "step_grid_s": step_grid.tolist(),
         "stage_abscissae": [0.0, *diffrax.Kvaerno5.tableau.c.tolist()],
         "tableau_lower": [row.tolist() for row in diffrax.Kvaerno5.tableau.a_lower],

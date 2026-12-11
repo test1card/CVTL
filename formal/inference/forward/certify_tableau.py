@@ -10,6 +10,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[2]))
 
+from formal.inference.forward.accepted_execution import certify_accepted_execution
 from formal.inference.forward.certify import (
     CAPACITY_FLOOR,
     TRAJECTORY_SHA256,
@@ -123,6 +124,9 @@ def trial_certificate(stages, data, gains, material, power, ramp):
             {
                 "end_s": hi,
                 "trial_stage_defects_J": defects,
+                "trial_rate_l1_W": max(
+                    sum(rate.abs_bound() for rate in field) for field in fields
+                ),
                 "max_stage_error_J": stage_error,
                 "output_error_J": previous_error,
             }
@@ -221,7 +225,11 @@ def certify(data, tableau_trials, continuous_trials):
             },
         )
         results.append(trial)
-    return {"step_bounds": gains, "discretization": results}
+    return {
+        "step_bounds": gains,
+        "discretization": results,
+        "accepted_execution_contract": certify_accepted_execution(data, gains, results),
+    }
 
 
 def main():

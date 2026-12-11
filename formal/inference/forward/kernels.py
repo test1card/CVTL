@@ -12,7 +12,7 @@ from .defect import EXPERIMENTS, RADIATION
 KERNEL_INPUTS = Path(__file__).with_name("kernel-inputs.json")
 TEMPERATURE_SUPPORT = F("7.95"), F("8.2")
 TIME_END = F(31)  # includes the latest overshooting Kvaerno5 stage
-DECODER_ERROR = F("1.120011e-12")
+DECODER_ERROR = F("1.003e-16")
 
 
 def moment_error(series, nodes, weights, width):
@@ -86,7 +86,7 @@ def certify(material):
     low, high = TEMPERATURE_SUPPORT
     width = hi - lo
     if not F("7.763") <= lo < low <= high < hi or not (
-        lo <= F("7.764") and hi >= F("8.408") and width <= F("0.644741")
+        lo <= F("7.764") and F("8.408") <= hi <= F("8.409") and width <= F("0.644741")
     ):
         raise ValueError("anchor cell does not meet the decoder theorem")
     nodes5 = list(map(F, data["gl5_nodes"]))
@@ -108,7 +108,7 @@ def certify(material):
     if not (
         gl5_error <= F("5.288e-17")
         and initial_error <= F("4.1e-18")
-        and prefix_error <= F(".001")
+        and prefix_error <= F("3.274e-17")
         and material.capacity_lower >= F(".383397")
         and material.capacity_lipschitz <= F(".195555")
         and (8 - low) * cp.norm() <= F(".03")

@@ -182,6 +182,19 @@ def test_form07_fixture_and_adapter_reproduce_in_standard_pytest(tmp_path):
     assert F(steps["global_initial_error_gain"]) < F("1.074")
     assert F(steps["global_uniform_stage_defect_weight"]) < 67
     assert F(steps["global_uniform_output_defect_weight"]) < 21
+    accepted = tableau["accepted_execution_contract"]
+    assert F(accepted["rhs_error_assumption_W"]) == F("5e-11")
+    assert F(accepted["effective_newton_atol_W"]) == F("1.19330e-11")
+    assert F(accepted["assembly_bound_J"]) == F("1e-13")
+    assert len(accepted["results"]) == 2
+    for result in accepted["results"]:
+        assert len(result["steps"]) == 20
+        assert F(result["temperature_bound_K"]) < F("0.360e-6")
+        assert F(result["window_power_bound_W"]) < F("1.06e-9")
+        assert max(F(row["ideal_rate_at_witness_l1_W"]) for row in result["steps"]) < F(
+            ".087"
+        )
+
     assert len(tableau["discretization"]) == 2
     for solution in tableau["discretization"]:
         lo, hi = map(F, solution["temperature_trial_range_K"])
@@ -197,8 +210,8 @@ def test_form07_fixture_and_adapter_reproduce_in_standard_pytest(tmp_path):
     thermal = json.loads(run("forward/certify.py", fixture_path, reference_path))
     kernels = thermal["real_kernel"]
     assert F(kernels["gl8_precomputed_cell_error_J_kg"]) < F("3.3e-17")
-    assert F(kernels["decoder_abs_error_K"]) <= F("1.121e-12")
-    assert F(kernels["nominal_real_rhs_l1_error_W"]) < F("3.35e-10")
+    assert F(kernels["decoder_abs_error_K"]) <= F("1.003e-16")
+    assert F(kernels["nominal_real_rhs_l1_error_W"]) < F("4e-14")
     lo, hi = map(F, kernels["real_kvaerno5_stage_time_range_s"])
     assert lo == 0 and F("30.46") < hi < F("30.461")
     assert thermal["conductance_cells"] == 161
@@ -212,7 +225,7 @@ def test_form07_fixture_and_adapter_reproduce_in_standard_pytest(tmp_path):
         assert max(map(F, result["smooth_temperature_error_K"])) < F(1529, 10**9)
         assert max(map(F, result["smooth_power_error_W"].values())) < F(328, 10**9)
         assert max(map(F, result["nominal_kernel_temperature_error_K"])) < F(
-            1752, 10**9
+            1529, 10**9
         )
         assert max(map(F, result["nominal_kernel_power_error_W"].values())) < F(
             328, 10**9

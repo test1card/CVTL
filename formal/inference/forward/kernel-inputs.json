@@ -1,4 +1,30 @@
 {
+  "execution_options": {
+    "controller": "StepTo",
+    "solver": "_JumpKvaerno5Fixed",
+    "root_finder": "Newton",
+    "root_atol": 1.1932908474411678e-11,
+    "root_rtol": 1e-09,
+    "root_iterations_limit": 16,
+    "root_norm": "max_norm",
+    "cauchy_termination": true,
+    "fsal": true,
+    "ssal": false,
+    "interpolation": "ThirdOrderHermitePolynomialInterpolation.from_k"
+  },
+  "execution_dependency_versions": {
+    "diffrax": "0.7.2",
+    "optimistix": "0.1.0",
+    "lineax": "0.1.1",
+    "jax": "0.12.1",
+    "jaxlib": "0.12.1"
+  },
+  "execution_sources_sha256": {
+    "diffrax._solver.runge_kutta": "e06b9e7db1a1900a6ecb45570500d1dc0753e1c1c5089e39a02bbb1c6653353e",
+    "diffrax._local_interpolation": "de58510145250c863522311f69781a0401a1fc1c6e539082733a6cfe0b1328d5",
+    "optimistix._misc": "189f1374359a3d65bbe3cf320539519e9c6fb926d6af0a8d95e755b50b777f2a",
+    "optimistix._solver.newton_chord": "d1166226c4de27793257a5313f97058d0f0841b2e16bf30344db989ebc7fe0bc"
+  },
   "step_grid_s": [
     0.0,
     0.002,

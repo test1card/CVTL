@@ -163,7 +163,7 @@ def defect_majorant(precondition, integrals, integral_scale, identity, rate_boxe
     return bound
 
 
-def verified_error_bound(majorant, centers):
+def verified_error_bound(majorant, centers, center_scale):
     h = np.asarray(majorant, dtype=float) / SCALE
     # The first column proves a strict positive weight witness. The other
     # columns are proposed upper bounds for |exact solution - center|.
@@ -172,11 +172,16 @@ def verified_error_bound(majorant, centers):
     candidate = np.linalg.solve(
         system,
         np.column_stack(
-            (np.ones(DIMENSION), np.asarray(forcing, dtype=float) / SCALE**2 + 1e-8)
+            (
+                np.ones(DIMENSION),
+                np.asarray(forcing, dtype=float) / (SCALE * center_scale) + 1e-8,
+            )
         ),
     )
-    candidate = np.vectorize(lambda x: ceil(x * SCALE), otypes=[object])(candidate)
-    weight, error = candidate[:, 0], candidate[:, 1:]
+    weight = np.vectorize(lambda x: ceil(x * SCALE), otypes=[object])(candidate[:, 0])
+    error = np.vectorize(lambda x: ceil(x * center_scale), otypes=[object])(
+        candidate[:, 1:]
+    )
     if (
         np.min(weight) <= 0
         or np.any(majorant @ weight >= SCALE * weight)
@@ -196,33 +201,48 @@ def certify_step(step, tableau, rates, identity):
     # Stage RHS columns are repeated identity for input error, or one
     # coordinate of one stage for an additive stage defect.
     initial = precondition.reshape(DIMENSION, STAGES, STATES).sum(axis=1)
-    centers = np.column_stack((initial, precondition))
-    bounds = verified_error_bound(h, centers)
-    stage_bounds = [
-        output_gains(
-            centers[i : i + STATES],
-            bounds[i : i + STATES],
-        )
-        for i in range(0, DIMENSION, STATES)
-    ]
-    gain, local = stage_bounds[-1]
-    return (
-        gain,
-        local,
-        max(x for x, _ in stage_bounds),
-        max(sum(x) for _, x in stage_bounds),
+    # Add the signed rate-defect RHS h A ⊗ I. Both the identity and
+    # tableau products have a common exact dyadic scale in the enclosure.
+    rate_rhs = np.kron(integrals, identity[:STATES, :STATES])
+    center_scale = SCALE * denominator
+    centers = np.column_stack(
+        (initial * denominator, precondition * denominator, precondition @ rate_rhs)
     )
+    radii = verified_error_bound(h, centers, center_scale)
+    stage_bounds = []
+    for i in range(0, DIMENSION, STATES):
+        center, radius = centers[i : i + STATES], radii[i : i + STATES]
+        active = STATES - len(ABSORBING)
+        # Exact conservation accounts for positive parts of input columns.
+        deficits = np.maximum(0, radius[:, :active] - center[:, :active])
+        gain = F(center_scale + 2 * max(deficits.sum(axis=0)), center_scale)
+        state, rate = np.split(center[:, STATES:], 2, axis=1)
+        state_radius, rate_radius = np.split(radius[:, STATES:], 2, axis=1)
+        state_gains = column_gains(state, state_radius, center_scale)
+        rate_gains = column_gains(rate, rate_radius, center_scale)
+        stage_bounds.append((gain, state_gains, rate_gains))
+    gain, local, rate = stage_bounds[-1]
+    # The returned output is the final tableau assembly. Its difference
+    # is the last witness error minus the last assembly defect.
+    last_state = centers[-STATES:, STATES : STATES + DIMENSION]
+    corrected = last_state - center_scale * identity[-STATES:]
+    corrected_gains = column_gains(
+        corrected, radii[-STATES:, STATES : STATES + DIMENSION], center_scale
+    )
+    return {
+        "initial_error_gain": gain,
+        "stage_defect_gains": local,
+        "output_rate_defect_gains_s": rate,
+        "output_corrected_state_defect_gains": corrected_gains,
+        "stage_initial_error_gain": max(x for x, _, _ in stage_bounds),
+        "stage_uniform_defect_weight": max(sum(x) for _, x, _ in stage_bounds),
+        "stage_uniform_rate_weight_s": max(sum(x) for _, _, x in stage_bounds),
+    }
 
 
-def output_gains(center, radius):
-    # Each input column sums to one by conservation; absorber inputs are
-    # transported exactly. Use twice its possible negative mass.
-    active = STATES - len(ABSORBING)
-    deficits = np.maximum(0, radius[:, :active] - center[:, :active])
-    gain = F(SCALE + 2 * max(deficits.sum(axis=0)), SCALE)
-    local = (abs(center[:, STATES:]) + radius[:, STATES:]).sum(axis=0)
-    gains = [F(max(columns), SCALE) for columns in local.reshape(STAGES, STATES)]
-    return gain, gains
+def column_gains(center, radius, center_scale):
+    local = (abs(center) + radius).sum(axis=0)
+    return [F(max(columns), center_scale) for columns in local.reshape(STAGES, STATES)]
 
 
 def read_tableau(data):
@@ -257,6 +277,21 @@ def certify(data, conductance_cells, temperature_cells):
         rate_boxes(rates, Interval(lo, hi))
         for lo, hi in pairwise(partition(F(".45"), F("1.05"), conductance_cells))
     ]
+    field_lipschitz = max(
+        F(
+            max(
+                sum(
+                    max((twice_midpoints + widths)[k])
+                    * sum(geometry for _, geometry in edges)
+                    for k, (src, edges) in enumerate(CHANNELS)
+                    if src == source
+                )
+                for source in range(STATES - len(ABSORBING))
+            ),
+            SCALE * GEOMETRY_SCALE,
+        )
+        for twice_midpoints, widths in bands
+    )
     identity = np.eye(DIMENSION, dtype=object)
     unique_steps = {}
     report = []
@@ -267,32 +302,28 @@ def certify(data, conductance_cells, temperature_cells):
         dt = right - left
         if dt not in unique_steps:
             results = [certify_step(dt, tableau, band, identity) for band in bands]
-            unique_steps[dt] = (
-                max(gain for gain, _, _, _ in results),
-                [
-                    max(each)
-                    for each in zip(*(ks for _, ks, _, _ in results), strict=True)
-                ],
-                max(gain for _, _, gain, _ in results),
-                max(weight for _, _, _, weight in results),
-            )
-        gain, local, stage_gain, stage_defect_weight = unique_steps[dt]
-        global_gain *= gain
-        stage_weight = gain * stage_weight + sum(local)
-        output_weight = gain * output_weight + 1
-        report.append(
-            {
-                "end_s": right,
-                "initial_error_gain": gain,
-                "stage_defect_gains": local,
-                "stage_initial_error_gain": stage_gain,
-                "stage_uniform_defect_weight": stage_defect_weight,
+            unique_steps[dt] = {
+                key: (
+                    [
+                        max(col)
+                        for col in zip(*(row[key] for row in results), strict=True)
+                    ]
+                    if isinstance(value, list)
+                    else max(row[key] for row in results)
+                )
+                for key, value in results[0].items()
             }
-        )
+        limits = unique_steps[dt]
+        gain = limits["initial_error_gain"]
+        global_gain *= gain
+        stage_weight = gain * stage_weight + sum(limits["stage_defect_gains"])
+        output_weight = gain * output_weight + 1
+        report.append({"end_s": right, **limits})
     return {
         "conductance_cells": conductance_cells,
         "temperature_cells": temperature_cells,
         "distinct_durations": len(unique_steps),
+        "field_lipschitz_per_s": field_lipschitz,
         "global_initial_error_gain": global_gain,
         "global_uniform_stage_defect_weight": stage_weight,
         "global_uniform_output_defect_weight": output_weight,
