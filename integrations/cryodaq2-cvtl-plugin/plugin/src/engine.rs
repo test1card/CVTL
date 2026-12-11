@@ -1654,13 +1654,16 @@ impl CvtlEngine {
                     let slope_ok = t2_slope.is_some_and(|s| s <= -self.cfg.trigger_slope_k_per_min);
                     let in_engage_band = self.cfg.t_engage_k <= 0.0 || tp <= self.cfg.t_engage_k;
                     if drop >= self.cfg.trigger_drop_k && slope_ok && in_engage_band {
-                        let start_body_t = if self.cfg.t_engage_k > 0.0 {
+                        let raw_start_t = if self.cfg.t_engage_k > 0.0 {
                             self.armed_baseline_t_k
                                 .unwrap_or(tp)
                                 .min(self.cfg.t_engage_k + self.cfg.trigger_drop_k)
                         } else {
                             self.armed_baseline_t_k.unwrap_or(tp)
                         };
+                        let start_body_t = raw_start_t
+                            .min(tp + self.cfg.trigger_drop_k.max(0.0))
+                            .max(tp);
                         self.body = Some(self.make_virtual_body(start_body_t));
                         self.monotone_p_ceiling_w = self.cfg.p_max_w;
                         self.state = CvtlState::Running;
@@ -3399,7 +3402,7 @@ mod tests {
         let mut eng = CvtlEngine::new(cfg.clone());
         eng.arm(cfg, Some(20.0)).unwrap();
 
-        let h_start = eng.body.as_ref().unwrap().enthalpy_j();
+        let mut h_start = None;
         let mut e_cmd_j = 0.0;
         for s in 0..120 {
             let t = (20.0 - 0.1 * (s as f64)).max(18.0);
@@ -3410,11 +3413,17 @@ mod tests {
                 grant_valid: true,
                 ..Default::default()
             });
-            if s > 0 && eng.state() == CvtlState::Running {
-                e_cmd_j += tel.p_cmd_w * 1.0;
+            if eng.state() == CvtlState::Running {
+                if h_start.is_none() {
+                    h_start = Some(eng.body.as_ref().unwrap().enthalpy_j());
+                    assert_eq!(tel.p_cmd_w, 0.0);
+                } else {
+                    e_cmd_j += tel.p_cmd_w * 1.0;
+                }
             }
         }
         assert_eq!(eng.state(), CvtlState::Running);
+        let h_start = h_start.expect("engine must enter Running");
         let h_end = eng.body.as_ref().unwrap().enthalpy_j();
         let dh = h_start - h_end;
         assert!(
@@ -5979,5 +5988,139 @@ mod tests {
             qc60_4.abs() < 1e-9,
             "5 Hz temp + 400 ms delayed 5 Hz power 59 s step stored in fixture must yield qc==0 at 60.4 s, got {qc60_4}"
         );
+    }
+
+    #[test]
+    fn late_start_below_engage_clamps_body_temp_for_soft_start() {
+        // Armed at 40 K with t_engage_k = 35 K, but T2 already reaches 8 K by the time the 60 s OLS
+        // window fills (45 s). VirtualBody must start softly at <= 8 K + trigger_drop_k (NOT 36 K),
+        // preventing a 28 K thermal jump and upward reversal.
+        let cfg = CvtlRunConfig {
+            body_mass_kg: 1.5,
+            bridge: BridgeModel::Constant {
+                conductance_w_per_k: 2.0,
+            },
+            t_engage_k: 35.0,
+            trigger_drop_k: 1.0,
+            trigger_slope_k_per_min: 0.15,
+            p_max_w: 22.0,
+            slew_up_w_per_s: 50.0, // high slew so any 36 K -> 8 K jump would immediately show in q_bridge
+            ..test_run_cfg()
+        };
+        let mut eng = CvtlEngine::new(cfg.clone());
+        eng.arm(cfg.clone(), Some(40.0)).unwrap();
+        assert_eq!(eng.state(), CvtlState::Armed);
+
+        let mut triggered_tel = None;
+        for step in 0..=45 {
+            let t_s = step as f64;
+            let t2_k = 40.0 - 32.0 * (t_s / 45.0);
+            let (_, tel) = eng.tick(&SensorFrame {
+                now_s: t_s,
+                t2_k: Some(t2_k),
+                tf_mid_k: Some(t2_k),
+                grant_valid: true,
+                ..Default::default()
+            });
+            if step < 45 {
+                assert_eq!(eng.state(), CvtlState::Armed);
+            } else {
+                triggered_tel = Some(tel);
+            }
+        }
+
+        assert_eq!(eng.state(), CvtlState::Running);
+        let body_t = eng
+            .body
+            .as_ref()
+            .expect("VirtualBody must be initialized on Armed -> Running")
+            .temperature_k();
+        assert!(
+            body_t >= 8.0 - 1e-6 && body_t <= 8.0 + cfg.trigger_drop_k + 1e-6,
+            "late start at T2=8 K must clamp T_body to [8, 9] K, got {body_t} K"
+        );
+        assert_eq!(triggered_tel.unwrap().t_body_k, Some(body_t));
+
+        // First Running tick at T2 = 8.0 K: q_bridge must stay soft (<= G * trigger_drop_k = 2 W),
+        // never slamming to p_max_w = 22 W from a 36 K start.
+        let (act, run_tel) = eng.tick(&SensorFrame {
+            now_s: 46.0,
+            t2_k: Some(8.0),
+            tf_mid_k: Some(8.0),
+            grant_valid: true,
+            ..Default::default()
+        });
+        assert!(
+            matches!(act, CvtlAction::DriveAb { .. }),
+            "expected DriveAb on first Running tick, got {act:?}"
+        );
+        assert!(
+            run_tel.q_bridge_w > 0.0 && run_tel.q_bridge_w <= 2.0 * cfg.trigger_drop_k + 1e-6,
+            "initial q_bridge on late start must be soft (<= 2.0 W), got {} W",
+            run_tel.q_bridge_w
+        );
+    }
+
+    #[test]
+    fn zero_t_engage_starts_immediately_from_room_temperature() {
+        // With t_engage_k = 0.0, cooling 300 -> 298.5 K must engage Running immediately at room
+        // temperature without waiting for 35 K, with start_body_t clamped to <= tp + trigger_drop_k.
+        let cfg = CvtlRunConfig {
+            body_mass_kg: 1.5,
+            bridge: BridgeModel::Constant {
+                conductance_w_per_k: 2.0,
+            },
+            t_engage_k: 0.0,
+            trigger_drop_k: 1.0,
+            trigger_slope_k_per_min: 0.15,
+            p_max_w: 22.0,
+            ..test_run_cfg()
+        };
+        let mut eng = CvtlEngine::new(cfg.clone());
+        eng.arm(cfg.clone(), Some(300.0)).unwrap();
+        assert_eq!(eng.state(), CvtlState::Armed);
+
+        for step in 0..=45 {
+            let t_s = step as f64;
+            let t2_k = 300.0 - 1.5 * (t_s / 45.0);
+            eng.tick(&SensorFrame {
+                now_s: t_s,
+                t2_k: Some(t2_k),
+                tf_mid_k: Some(t2_k),
+                grant_valid: true,
+                ..Default::default()
+            });
+            if step < 45 {
+                assert_eq!(eng.state(), CvtlState::Armed);
+            }
+        }
+
+        assert_eq!(
+            eng.state(),
+            CvtlState::Running,
+            "t_engage_k = 0.0 must transition to Running at room temperature (298.5 K)"
+        );
+        let body_t = eng
+            .body
+            .as_ref()
+            .expect("VirtualBody must exist in Running")
+            .temperature_k();
+        assert!(
+            body_t >= 298.5 - 1e-6 && body_t <= 298.5 + cfg.trigger_drop_k + 1e-6,
+            "start_body_t at T2=298.5 K must be clamped to [298.5, 299.5] K, got {body_t} K"
+        );
+
+        let (act, run_tel) = eng.tick(&SensorFrame {
+            now_s: 46.0,
+            t2_k: Some(298.47),
+            tf_mid_k: Some(298.47),
+            grant_valid: true,
+            ..Default::default()
+        });
+        assert!(
+            matches!(act, CvtlAction::DriveAb { .. }),
+            "expected DriveAb immediately at room temperature, got {act:?}"
+        );
+        assert!(run_tel.p_cmd_w > 0.0);
     }
 }

@@ -70,6 +70,7 @@ export interface CvtlArmDraft {
   bridgeKind: CvtlBridgeKind;
   bridgeG: string;
   pMaxW: string;
+  tEngageK: string;
   triggerDropK: string;
   triggerSlopeKMin: string;
   enableColdConfirm: boolean;
@@ -93,6 +94,7 @@ export const DEFAULT_CVTL_DRAFT: CvtlArmDraft = {
   bridgeKind: 'constant',
   bridgeG: '2.0',
   pMaxW: '22.0',
+  tEngageK: '0.0',
   triggerDropK: '1.0',
   triggerSlopeKMin: '0.15',
   enableColdConfirm: false,
@@ -348,6 +350,7 @@ export function validateAndBuildArmConfig(
   const minHeatCapacityJK = parseNum(draft.minHeatCapacityJK, 0);
   const gVal = parseNum(draft.bridgeG);
   const pMax = parseNum(draft.pMaxW);
+  const tEngageK = parseNum(draft.tEngageK, 0);
   const drop = parseNum(draft.triggerDropK);
   const slope = parseNum(draft.triggerSlopeKMin);
   const coldQFinishW = parseNum(draft.coldQFinishW, 0.25);
@@ -378,6 +381,12 @@ export function validateAndBuildArmConfig(
     return {
       ok: false,
       error: `P_max должен быть в (0; ${maxEnvW}] Вт (огибающая Keithley 2604B для ${rAOhm}/${rBOhm} Ом с запасом 0.9)`,
+    };
+  }
+  if (!Number.isFinite(tEngageK) || tEngageK < 0) {
+    return {
+      ok: false,
+      error: 'порог старта T_engage должен быть конечным числом ≥ 0 К (0 = сразу с 300 К)',
     };
   }
   if (!Number.isFinite(drop) || drop < 0.1 || drop > 50) {
@@ -445,7 +454,7 @@ export function validateAndBuildArmConfig(
         ss304_fasteners_kg: ssFastenersKg,
       },
       p_max_w: pMax,
-      t_engage_k: 35.0,
+      t_engage_k: tEngageK,
       trigger_drop_k: drop,
       trigger_slope_k_per_min: slope,
       cold_q_finish_w: coldQFinishW,

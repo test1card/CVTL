@@ -60,6 +60,7 @@ describe('cvtl cockpit model', () => {
       expect(ok.payload.cold_confirm_points_w).toEqual([]);
       expect(ok.payload.body_heat_w).toBe(0);
       expect(ok.payload.min_heat_capacity_j_per_k).toBe(0);
+      expect(ok.payload.t_engage_k).toBe(0);
     }
 
     const bad = validateAndBuildArmConfig({ ...DEFAULT_CVTL_DRAFT, pMaxW: '80' }, 'grant-42');
@@ -594,6 +595,116 @@ describe('cvtl cockpit model', () => {
       expect(host.querySelector('.cvtl-outcome')?.textContent).toContain(
         'Arm ещё не подтверждён плагином',
       );
+    } finally {
+      dispose();
+    }
+  });
+
+  it('validates and round-trips t_engage_k (0, 35, rejects negatives) in model and CvtlCockpitTile', async () => {
+    // 1. Model validation: default 0.0, explicit 0, explicit 35, decimal comma, blank -> 0, negatives/non-finite rejected
+    const defRes = validateAndBuildArmConfig(DEFAULT_CVTL_DRAFT, 'grant-t-engage');
+    expect(defRes.ok).toBe(true);
+    if (defRes.ok) {
+      expect(defRes.payload.t_engage_k).toBe(0);
+    }
+
+    const zeroRes = validateAndBuildArmConfig(
+      { ...DEFAULT_CVTL_DRAFT, tEngageK: '0' },
+      'grant-t-engage',
+    );
+    expect(zeroRes.ok).toBe(true);
+    if (zeroRes.ok) {
+      expect(zeroRes.payload.t_engage_k).toBe(0);
+    }
+
+    const thirtyFiveRes = validateAndBuildArmConfig(
+      { ...DEFAULT_CVTL_DRAFT, tEngageK: '35' },
+      'grant-t-engage',
+    );
+    expect(thirtyFiveRes.ok).toBe(true);
+    if (thirtyFiveRes.ok) {
+      expect(thirtyFiveRes.payload.t_engage_k).toBe(35);
+    }
+
+    const commaRes = validateAndBuildArmConfig(
+      { ...DEFAULT_CVTL_DRAFT, tEngageK: '35,5' },
+      'grant-t-engage',
+    );
+    expect(commaRes.ok).toBe(true);
+    if (commaRes.ok) {
+      expect(commaRes.payload.t_engage_k).toBeCloseTo(35.5, 6);
+    }
+
+    const blankRes = validateAndBuildArmConfig(
+      { ...DEFAULT_CVTL_DRAFT, tEngageK: '   ' },
+      'grant-t-engage',
+    );
+    expect(blankRes.ok).toBe(true);
+    if (blankRes.ok) {
+      expect(blankRes.payload.t_engage_k).toBe(0);
+    }
+
+    for (const badVal of ['-0.1', '-5', '-35', 'abc', 'NaN', 'Infinity']) {
+      expect(
+        validateAndBuildArmConfig({ ...DEFAULT_CVTL_DRAFT, tEngageK: badVal }, 'grant-t-engage').ok,
+      ).toBe(false);
+    }
+
+    // 2. UI input round-trip into arm payload
+    const mkResult = (outcome: ControlResult['outcome'], code: string): ControlResult => ({
+      schema_version: 1,
+      rid: `rid-${code}`,
+      outcome,
+      code,
+      generation: 1,
+      utc_us: 10_000_000,
+      evidence: {
+        audit_recorded: true,
+        dispatched: true,
+        readback_verified: outcome === 'applied',
+      },
+    });
+    vi.spyOn(store, 'refreshSnapshot').mockResolvedValue();
+    const sendSpy = vi
+      .spyOn(controlApi, 'send')
+      .mockResolvedValueOnce({
+        ...mkResult('applied', 'grant_issued'),
+        payload: { grant: { grant_id: 'g-engage-35' } },
+      })
+      .mockResolvedValueOnce(mkResult('applied', 'configured'));
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const dispose = render(
+      () =>
+        createComponent(CvtlCockpitTile, {
+          instance: { k: 'cvtl', x: 0, y: 0, w: 12, h: 12 },
+          config: {},
+        }),
+      host,
+    );
+    try {
+      setLatest({ cvtl_state: mkMeas('cvtl_state', 0) });
+      const input = host.querySelector('[data-testid="cvtl-t-engage-input"]') as HTMLInputElement;
+      expect(input).not.toBeNull();
+      expect(input.value).toBe('0.0');
+
+      input.value = '35';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+
+      const armBtn = host.querySelector('[data-testid="cvtl-arm-btn"]') as HTMLButtonElement;
+      armBtn.click();
+      await vi.waitFor(() => {
+        expect(sendSpy).toHaveBeenCalledTimes(2);
+      });
+      const cfgCall = sendSpy.mock.calls[1]![0] as {
+        op: string;
+        key: string;
+        value: Record<string, unknown>;
+      };
+      expect(cfgCall.op).toBe('configure');
+      expect(cfgCall.key).toBe('run');
+      expect(cfgCall.value.t_engage_k).toBe(35);
     } finally {
       dispose();
     }
