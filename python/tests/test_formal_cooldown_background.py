@@ -14,12 +14,31 @@ with pytest.MonkeyPatch.context() as monkeypatch:
     monkeypatch.syspath_prepend(str(ROOT))
     from formal.holdout.cooldown_background import (
         CORRECTION_MODEL,
+        _anchor_chronology,
         calibration_samples,
         correction,
         independent_acquisition,
         read_calibration,
     )
     from formal.holdout.reference_watts import MissingReference
+
+
+def test_complete_anchor_archive_must_be_available_at_registration():
+    meta = {
+        "effective_t0_utc": "1970-01-01T03:00:00+03:00",
+        "journal": {
+            "records": [
+                {"quality": "bad", "t_s": 0, "available_at_s": "1.25"},
+                {"quality": "good", "t_s": 1, "available_at_s": 1},
+            ]
+        },
+    }
+    receipt = _anchor_chronology(meta, "1970-01-01T00:00:01.25Z")
+    assert receipt["independent_last_available_unix_s"] == Fraction(5, 4)
+    with pytest.raises(MissingReference, match="1/100 s after registration"):
+        _anchor_chronology(meta, "1970-01-01T00:00:01.24Z")
+    with pytest.raises(MissingReference, match="no registration UTC"):
+        _anchor_chronology(meta, None)
 
 
 def setup_ramp(base):

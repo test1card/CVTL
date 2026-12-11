@@ -1,6 +1,7 @@
 """Bind a cooldown window's reference correction to independent calibration evidence."""
 
 import hashlib
+from dataclasses import dataclass
 
 from formal.holdout.assess_family import (
     digest_text,
@@ -13,6 +14,7 @@ from formal.holdout.assess_family import (
 from formal.holdout.c2_transfer import traces
 from formal.holdout.cooldown_conditions import checked_source
 from formal.holdout.cooldown_provenance import read_replayed_acquisition
+from formal.holdout.cooldown_schedule import _utc
 from formal.holdout.reference_background import background_anchors
 from formal.holdout.reference_watts import (
     MissingReference,
@@ -21,6 +23,34 @@ from formal.holdout.reference_watts import (
 )
 
 CORRECTION_MODEL = "object_background_plus_actual_minus_reference_stage2_background"
+
+
+@dataclass(frozen=True)
+class _UnavailableCalibration:
+    reason: str
+
+
+def _anchor_chronology(meta, registered_utc):
+    epoch = meta["effective_t0_utc"]
+    if epoch is None:
+        raise MissingReference("independent anchor capture has no replayed UTC epoch")
+    if registered_utc is None:
+        raise MissingReference("no registration UTC for the independent anchor cutoff")
+    last_delivery = max(
+        rational(row["available_at_s"]) for row in meta["journal"]["records"]
+    )
+    last_unix = _utc(epoch) + last_delivery
+    lateness = last_unix - _utc(registered_utc)
+    if lateness > 0:
+        raise MissingReference(
+            f"independent anchor archive became available {lateness} s after "
+            f"registration ({registered_utc})"
+        )
+    return {
+        "independent_effective_t0_utc": epoch,
+        "independent_last_available_unix_s": last_unix,
+        "registered_utc": registered_utc,
+    }
 
 
 def calibration_samples(journal, sample_refs, anchors, coordinate):
@@ -58,7 +88,7 @@ def calibration_samples(journal, sample_refs, anchors, coordinate):
 
 
 def independent_acquisition(
-    base, source, document, plan, acquired, acquisition_digests
+    base, source, document, plan, acquired, acquisition_digests, *, registered_utc=None
 ):
     """Check capture lineage and detectable copies, with metrology reviewed externally."""
     entry = required(document, "source_acquisition")
@@ -142,10 +172,13 @@ def independent_acquisition(
         "anchor_witness_sha256": witness,
         "independent_run_id": journal["run_id"],
         "independent_raw_sha256": meta["raw_sha256"],
+        **_anchor_chronology(meta, registered_utc),
     }
 
 
-def read_calibration(base, plan, evidence, acquisition_digests, acquired=None):
+def read_calibration(
+    base, plan, evidence, acquisition_digests, acquired=None, *, registered_utc=None
+):
     """Read the frozen calibration once. A missing input leaves Q2 unresolved."""
     target = plan.get("Q2")
     descriptor = evidence.get("background_calibration")
@@ -215,9 +248,17 @@ def read_calibration(base, plan, evidence, acquisition_digests, acquired=None):
             return None
         if plan["origin"] == "physical":
             document["physical_basis"] = independent_acquisition(
-                path.parent, source, document, plan, acquired or {}, acquisition_digests
+                path.parent,
+                source,
+                document,
+                plan,
+                acquired or {},
+                acquisition_digests,
+                registered_utc=registered_utc,
             )
-    except (MissingReference, FileNotFoundError):
+    except MissingReference as error:
+        return _UnavailableCalibration(str(error))
+    except FileNotFoundError:
         return None
     return document
 
@@ -226,6 +267,8 @@ def correction(base, plan, observation, window, reports, calibration):
     """Integrate the signed correction in joules on this window's T2 trajectory."""
     if calibration is None:
         raise MissingReference("no independent frozen background calibration")
+    if isinstance(calibration, _UnavailableCalibration):
+        raise MissingReference(calibration.reason)
     background = required(observation, "reference_background")
     if observation.get("reference_correction_J") is not None:
         raise ValueError("provide only the anchored cooldown background correction")

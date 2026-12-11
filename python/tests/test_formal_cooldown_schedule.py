@@ -14,10 +14,18 @@ with pytest.MonkeyPatch.context() as monkeypatch:
 
 
 FIXTURE_EPOCH = "2026-12-11T00:00:00.123456789Z"
+FIXTURE_RECIPES = ("c" * 64, ())
 
 
 def physical_schedule(base, plan, evidence, journal):
-    return check_schedule(base, plan, evidence, journal, effective_t0_utc=FIXTURE_EPOCH)
+    return check_schedule(
+        base,
+        plan,
+        evidence,
+        journal,
+        effective_t0_utc=FIXTURE_EPOCH,
+        replayed_recipes=FIXTURE_RECIPES,
+    )
 
 
 def descriptor(base, key, document):
@@ -81,6 +89,7 @@ def prepare(
         **scope,
         "temperature_coordinate": "T2",
         "plan_settings": deepcopy(settings),
+        "normalization_recipes": {"primary": FIXTURE_RECIPES[0], "external": []},
         "window_size_s": "1",
         "window_defaults": limits,
         "window_overrides": {"1": {"id": "middle", "maximum_span_K": 15}},
@@ -229,7 +238,9 @@ def test_cadence_may_not_be_revised_after_acquisition(tmp_path):
 def test_primary_utc_epoch_cross_check_and_tamper(tmp_path):
     plan, evidence, journal = prepare(tmp_path)
     with pytest.raises(ValueError, match="absolute UTC epoch"):
-        check_schedule(tmp_path, plan, evidence, journal)
+        check_schedule(
+            tmp_path, plan, evidence, journal, replayed_recipes=FIXTURE_RECIPES
+        )
     journal["snapshot"]["clock"]["epoch_utc"] = "2026-12-01T00:00:00Z"
     with pytest.raises(ValueError, match="differs from the verified replay"):
         physical_schedule(tmp_path, plan, evidence, journal)
@@ -240,6 +251,7 @@ def test_primary_utc_epoch_cross_check_and_tamper(tmp_path):
             evidence,
             journal,
             effective_t0_utc=journal["snapshot"]["clock"]["epoch_utc"],
+            replayed_recipes=FIXTURE_RECIPES,
         )
     (tmp_path / evidence["schedule_declaration"]["path"]).write_text("{}")
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
@@ -251,3 +263,17 @@ def test_timeline_requires_separate_declaration_and_acquisition_artifacts(tmp_pa
     evidence["acquisition_receipt"] = evidence["schedule_declaration"]
     with pytest.raises(ValueError, match="separate artifacts"):
         physical_schedule(tmp_path, plan, evidence, journal)
+
+
+@pytest.mark.parametrize("replayed", [("d" * 64, ()), ("c" * 64, ("d" * 64,))])
+def test_post_acquisition_source_cannot_change_the_frozen_recipe(tmp_path, replayed):
+    plan, evidence, journal = prepare(tmp_path)
+    with pytest.raises(ValueError, match="normalization recipes differ"):
+        check_schedule(
+            tmp_path,
+            plan,
+            evidence,
+            journal,
+            effective_t0_utc=FIXTURE_EPOCH,
+            replayed_recipes=replayed,
+        )

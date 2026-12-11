@@ -39,22 +39,44 @@ def width(band):
     return (band[1] - band[0]) / 2
 
 
-def minimum_report(points, covered, goal):
-    reachable = None
+def check_temperature_paths(points, coordinate, storage_nodes):
+    """Carry each qualified thermometer's endpoint through consecutive windows."""
+    reachable = {}
     for point in points:
-        endpoints = point.get("endpoint_T2_K")
-        if endpoints is None:
-            reachable = None
+        # A missing physical metrology witness leaves only candidate thermometry.
+        if any(
+            item["field"] in {"physical_conditions", "calibration_and_acquisition"}
+            for item in point.get("missing", ())
+        ):
+            reachable = {}
             continue
-        left, right = endpoints
-        if reachable is not None:
-            left = max(left[0], reachable[0]), min(left[1], reachable[1])
-        propagated = add(left, point["signed_T2_change_K"])
-        reachable = max(right[0], propagated[0]), min(right[1], propagated[1])
-        if left[0] > left[1] or reachable[0] > reachable[1]:
-            raise ValueError(
-                "certified cooldown windows do not share a compatible T2 path"
-            )
+        envelopes = {}
+        if "endpoint_T2_K" in point:
+            envelopes[coordinate] = point["endpoint_T2_K"], point["signed_T2_change_K"]
+        for role, coordinates in (storage_nodes or {}).items():
+            for node in point.get("storage_calibrations", {}).get(role, ()):
+                channel = coordinates[node["node_id"]]
+                # PlotSources already requires one certificate per channel and window.
+                envelopes[channel] = (
+                    node["endpoint_temperature_K"],
+                    node["signed_temperature_change_K"],
+                )
+        previous, reachable = reachable, {}
+        for channel, ((left, right), change) in envelopes.items():
+            if channel in previous:
+                lo, hi = previous[channel]
+                left = max(left[0], lo), min(left[1], hi)
+            propagated = add(left, change)
+            end = max(right[0], propagated[0]), min(right[1], propagated[1])
+            if left[0] > left[1] or end[0] > end[1]:
+                raise ValueError(
+                    f"certified cooldown windows do not share a compatible {channel} path"
+                )
+            reachable[channel] = end
+
+
+def minimum_report(points, covered, goal, *, coordinate="T2", storage_nodes=None):
+    check_temperature_paths(points, coordinate, storage_nodes)
     minimum = None
     status = "not_declared" if goal is None else "unresolved"
     if not covered["thermometry"]["time_gaps_s"]:
@@ -415,20 +437,36 @@ def audit(plan_path, evidence_path):
         acquisition_digests, provenance = physical_provenance(
             base, plan, evidence, passport, journal_paths
         )
+        primary = provenance[journal_sha]
         schedule = physical_schedule(
             base,
             plan,
             evidence,
-            provenance[journal_sha]["journal"],
-            effective_t0_utc=provenance[journal_sha]["effective_t0_utc"],
+            primary["journal"],
+            effective_t0_utc=primary["effective_t0_utc"],
+            replayed_recipes=(
+                primary["normalization_recipe_sha256"],
+                tuple(
+                    sorted(
+                        provenance[sha]["normalization_recipe_sha256"]
+                        for sha in alignments
+                    )
+                ),
+            ),
         )
     plan.update(plot_inventory(plan))
     polarities = passport_polarity(passport, plan)
-    if "maximum_branch_residual_W" in plan and (
-        plan.get("maximum_residual_heater_W") is None
-        or plan["maximum_branch_residual_W"].keys() != plan["heater_branches"].keys()
-        or any(
-            rational(value) < 0 for value in plan["maximum_branch_residual_W"].values()
+    if (
+        plan["origin"] == "test_only"
+        and "maximum_branch_residual_W" in plan
+        and (
+            plan.get("maximum_residual_heater_W") is None
+            or plan["maximum_branch_residual_W"].keys()
+            != plan["heater_branches"].keys()
+            or any(
+                rational(value) < 0
+                for value in plan["maximum_branch_residual_W"].values()
+            )
         )
     ):
         raise ValueError(
@@ -460,7 +498,12 @@ def audit(plan_path, evidence_path):
         },
     )
     calibration = read_calibration(
-        base, plan, evidence, acquisition_digests, provenance
+        base,
+        plan,
+        evidence,
+        acquisition_digests,
+        provenance,
+        registered_utc=schedule["registered_utc"] if schedule is not None else None,
     )
     observations = keyed(evidence["observations"], lambda item: name(item["id"]))
     if observations.keys() - windows.keys():
@@ -525,20 +568,22 @@ def audit(plan_path, evidence_path):
                 )
 
     covered = coverage(span, domain, points)
-    temperatures = minimum_report(points, covered, goal)
+    temperatures = minimum_report(
+        points,
+        covered,
+        goal,
+        coordinate=plan["temperature_coordinate"],
+        storage_nodes=plan["storage_nodes"],
+    )
     recorded_windows = []
     for point in points:
-        channels = sources.window_quality(point["window_s"])
-        point["raw_measurements"] = channels
-        if any(
-            item["channel"] == plan["temperature_coordinate"]
-            and item["source_journal_sha256"] == journal_sha
-            and item["enforced"]
-            and item["status"] == "qualified"
-            and item["window_s"] == point["window_s"]
-            for item in channels
-        ):
-            recorded_windows.append(point["window_s"])
+        window = point["window_s"]
+        primary_quality = sources.primary_temperature_cadence(
+            plan["temperature_coordinate"], window
+        )
+        point["raw_measurements"] = sources.window_quality(window)
+        if primary_quality is not None and primary_quality["status"] == "qualified":
+            recorded_windows.append(window)
     recorded = recorded_time(span, recorded_windows)
     run_status, reasons = full_run_status(plan, schedule, temperatures, recorded)
     return {
@@ -561,7 +606,12 @@ def audit(plan_path, evidence_path):
         "physical_acquisitions": {
             sha: {
                 key: item[key]
-                for key in ("raw_sha256", "mapping_sha256", "receipt_sha256")
+                for key in (
+                    "raw_sha256",
+                    "mapping_sha256",
+                    "receipt_sha256",
+                    "normalization_recipe_sha256",
+                )
             }
             for sha, item in provenance.items()
         },

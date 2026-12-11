@@ -68,25 +68,19 @@ def _same_settings(left, right):
 
 
 def _window_settings(spec):
-    return interval(spec["temperature_band_K"], strict=True), *(
-        rational(spec[key]) for key in WINDOW_LIMITS
-    )
-
-
-def _window_grid(protocol, plan, first, last):
-    size = rational(protocol["window_size_s"])
-    if (
-        size <= 0
-        or first >= last
-        or interval(plan["window_s"], strict=True) != (first, last)
-    ):
+    band = interval(spec["temperature_band_K"], strict=True)
+    limits = tuple(rational(spec[key]) for key in WINDOW_LIMITS)
+    if band[0] < 0 or min(limits) < 0:
         raise ValueError(
-            "cooldown plan must cover first through last primary T2 record on a positive time grid"
+            "cooldown limits and absolute temperatures must be nonnegative"
         )
-    windows = plan["windows"]
-    count = ceil((last - first) / size)
-    if len(windows) != count:
-        raise ValueError("cooldown window count differs from the declared grid")
+    return band, *limits
+
+
+def _window_policy(protocol):
+    size = rational(protocol["window_size_s"])
+    if size <= 0:
+        raise ValueError("cooldown window grid must have a positive step")
     defaults = protocol.get("window_defaults", {})
     overrides = protocol.get("window_overrides", {})
     fields = {"temperature_band_K", *WINDOW_LIMITS}
@@ -94,6 +88,8 @@ def _window_grid(protocol, plan, first, last):
         raise TypeError("cooldown window defaults and overrides must be objects")
     if defaults.keys() - fields:
         raise ValueError("unknown cooldown window default")
+    if fields <= defaults.keys():
+        _window_settings(defaults)
     for index, values in overrides.items():
         if not isinstance(values, dict):
             raise TypeError("cooldown window override must be an object")
@@ -101,9 +97,27 @@ def _window_grid(protocol, plan, first, last):
             fields | {"id"}
         ):
             raise ValueError("invalid cooldown per-index override")
+        settings = defaults | values
+        if fields <= settings.keys():
+            _window_settings(settings)
+        if "id" in values:
+            name(values["id"])
+    return size, defaults, overrides
+
+
+def _window_grid(protocol, plan, first, last):
+    size, defaults, overrides = _window_policy(protocol)
+    if first >= last or interval(plan["window_s"], strict=True) != (first, last):
+        raise ValueError(
+            "cooldown plan must cover first through last primary T2 record"
+        )
+    windows = plan["windows"]
+    count = ceil((last - first) / size)
+    if len(windows) != count:
+        raise ValueError("cooldown window count differs from the declared grid")
     for i, window in enumerate(windows):
         settings = defaults | overrides.get(str(i), {})
-        if not fields <= settings.keys():
+        if not {"temperature_band_K", *WINDOW_LIMITS} <= settings.keys():
             raise ValueError(f"incomplete predeclared settings for cooldown window {i}")
         left = first + i * size
         if (
@@ -118,7 +132,73 @@ def _window_grid(protocol, plan, first, last):
     return size
 
 
-def physical_schedule(base, plan, evidence, primary_journal, *, effective_t0_utc=None):
+def normalization_recipes(document):
+    recipes = document["normalization_recipes"]
+    if not isinstance(recipes, dict) or recipes.keys() != {"primary", "external"}:
+        raise ValueError(
+            "cooldown protocol needs primary and external normalization recipes"
+        )
+    if not isinstance(recipes["external"], list):
+        raise TypeError("cooldown external normalization recipes must be a list")
+    return digest_text(recipes["primary"]), tuple(
+        sorted(map(digest_text, recipes["external"]))
+    )
+
+
+def validate_physical_settings(settings):
+    """Validate the numerical criteria before a run and again during replay."""
+    digest_text(settings["passport_sha256"])
+    name(settings["operating_regime"])
+    for channel, limit in settings["cadence_limits_s"].items():
+        name(channel)
+        if rational(limit) <= 0:
+            raise ValueError(f"{channel}: a positive frozen cadence limit is required")
+    total = settings.get("maximum_residual_heater_W")
+    branches = settings.get("maximum_branch_residual_W")
+    if (total is None) != (branches is None):
+        raise ValueError(
+            "free cooldown requires both total and per-branch residual limits"
+        )
+    if total is not None and (
+        rational(total) < 0
+        or branches.keys() != settings["heater_branches"].keys()
+        or any(rational(value) < 0 for value in branches.values())
+    ):
+        raise ValueError(
+            "free-cooling branch power limits must cover both declared branches"
+        )
+    if "Q2" in settings:
+        target = settings["Q2"]
+        name(target["reference_regime"])
+        digest_text(target["calibration_sha256"])
+        if rational(target["maximum_half_width_W"]) < 0:
+            raise ValueError("negative reference capacity half-width limit")
+    start = interval(settings["start_goal_K"])
+    cold = interval(settings["minimum_goal_K"])
+    end = interval(settings["end_goal_K"])
+    domain = interval(settings["temperature_domain_K"], strict=True)
+    if not (
+        4 < start[0] <= 300 <= start[1]
+        and 3 <= cold[0] <= cold[1] <= 4
+        and 3 <= end[0] <= end[1] <= 4
+        and 0 <= domain[0] <= cold[0]
+        and domain[1] >= 300
+        and rational(settings["maximum_end_above_minimum_K"]) >= 0
+    ):
+        raise ValueError(
+            "physical cooldown requires a 300 K start, 3–4 K minimum/end goals and coverage of the planned descent"
+        )
+
+
+def physical_schedule(
+    base,
+    plan,
+    evidence,
+    primary_journal,
+    *,
+    effective_t0_utc=None,
+    replayed_recipes=None,
+):
     """Verify the acquisition-bound replay; external registry authenticity is a premise.
 
     Call with the unmodified plan and the validated, exact-decimal primary journal.
@@ -147,6 +227,10 @@ def physical_schedule(base, plan, evidence, primary_journal, *, effective_t0_utc
     if len({protocol_sha, declaration_sha, acquisition_sha}) != 3:
         raise ValueError(
             "cooldown protocol, declaration and acquisition receipt must be separate artifacts"
+        )
+    if normalization_recipes(protocol) != replayed_recipes:
+        raise ValueError(
+            "replayed normalization recipes differ from the pre-acquisition protocol"
         )
     run, assembly = name(plan["run_id"]), name(primary_journal["assembly_id"])
     channel = name(plan["temperature_coordinate"])
@@ -206,27 +290,7 @@ def physical_schedule(base, plan, evidence, primary_journal, *, effective_t0_utc
         raise ValueError(
             "cooldown plan settings differ from the pre-acquisition protocol"
         )
-    if (plan.get("maximum_residual_heater_W") is None) != (
-        plan.get("maximum_branch_residual_W") is None
-    ):
-        raise ValueError(
-            "free cooldown requires both total and per-branch residual limits"
-        )
-    start = interval(plan["start_goal_K"])
-    cold = interval(plan["minimum_goal_K"])
-    end = interval(plan["end_goal_K"])
-    domain = interval(plan["temperature_domain_K"], strict=True)
-    if not (
-        4 < start[0] <= 300 <= start[1]
-        and 3 <= cold[0] <= cold[1] <= 4
-        and 3 <= end[0] <= end[1] <= 4
-        and 0 <= domain[0] <= cold[0]
-        and domain[1] >= 300
-        and rational(plan["maximum_end_above_minimum_K"]) >= 0
-    ):
-        raise ValueError(
-            "physical cooldown requires a 300 K start, 3–4 K minimum/end goals and coverage of the planned descent"
-        )
+    validate_physical_settings(frozen)
     times = [
         rational(row["t_s"])
         for row in primary_journal["records"]

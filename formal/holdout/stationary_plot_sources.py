@@ -162,6 +162,21 @@ class PlotSources:
         """Return the raw checks performed for this window, including electrical subsegments."""
         return list(self.quality_by_window.get(tuple(window), {}).values())
 
+    def primary_temperature_cadence(self, channel, window):
+        """Check the primary K readings even when no window certificate is available."""
+        if not self.enforce_cadence:
+            return None
+        journal = self._journal(self.primary[0])
+        if journal.channels.get(channel, {}).get("unit") != "K":
+            return None
+        quality = self._cadence(
+            journal, channel, window, journal.good_in(channel, window)
+        )
+        self.quality_by_window.setdefault(window, {})[
+            journal.digest, channel, window
+        ] = quality
+        return quality
+
     def _cadence(self, journal, channel, window, good):
         a, b = window
         journal_limit = rational(journal.channels[channel]["max_gap_s"])

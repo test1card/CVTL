@@ -21,6 +21,70 @@ from formal.holdout.cooldown_schedule import _utc
 from formal.holdout.reference_watts import MissingReference, required
 
 
+def mapped_clock_policy(clock):
+    if not isinstance(clock, dict):
+        return clock
+    return {
+        key: value
+        for key, value in clock.items()
+        if key not in {"epoch_utc", "acquisition_started_utc"}
+    }
+
+
+def normalization_recipe_sha256(
+    mapping, input_format, *, rollback=None, source_suffix=None
+):
+    """Freeze replay settings, leaving capture identity and epoch for the acquisition."""
+    origin = {
+        key: value
+        for key, value in mapping["origin"].items()
+        if key
+        not in {
+            "physical_acquisition_id",
+            "capture_id",
+            "acquisition_id",
+            "raw_sha256",
+            "export_sha256",
+        }
+    }
+    snapshot = dict(mapping["snapshot"])
+    snapshot["clock"] = mapped_clock_policy(snapshot["clock"])
+    policy = dict(mapping, origin=origin, snapshot=snapshot)
+    if input_format == "tabular":
+        if "delimiter" not in policy:
+            if source_suffix is None:
+                raise ValueError(
+                    "tabular mapping needs an explicit delimiter or planned source suffix"
+                )
+            policy["delimiter"] = (
+                "\t" if source_suffix.lower() in {".tsv", ".tab"} else ","
+            )
+        if rollback is not None:
+            raise ValueError(
+                "tabular normalization does not have a clock rollback parameter"
+            )
+    elif input_format == "cryodaq-v1":
+        policy.setdefault("delimiter", ",")
+        if rollback is None or rational(rollback) < 0:
+            raise ValueError(
+                "CryoDAQ normalization needs a nonnegative clock rollback tolerance"
+            )
+        rollback = str(rational(rollback))
+    else:
+        raise ValueError("unsupported physical normalization format")
+    encoded = json.dumps(
+        {
+            "input_format": input_format,
+            "mapping": policy,
+            "max_clock_rollback_s": rollback,
+        },
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def _sha(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -96,6 +160,16 @@ def _snapshot_capture(source, directory, input_format, expected):
     return snapshot, members, other_exports
 
 
+def fixed_cryodaq_epoch(mapping):
+    """Use the native ISO reader's precision and interpretation of naive times."""
+    if "t0_iso" not in mapping:
+        return None
+    epoch = datetime.fromisoformat(mapping["t0_iso"].strip())
+    return (
+        epoch.replace(tzinfo=UTC) if epoch.tzinfo is None else epoch.astimezone(UTC)
+    ).isoformat()
+
+
 def _cryodaq_epoch(staged_raw, mapping):
     """Recover the same UTC origin the native adapter subtracts from raw UTC."""
     from cvtl_v2._c1_cryodaq_v1 import (
@@ -106,13 +180,9 @@ def _cryodaq_epoch(staged_raw, mapping):
         resolve_cryodaq_v1_inputs,
     )
 
-    if "t0_iso" in mapping:
-        # CryoDAQ's ISO reader uses datetime precision and treats naive times as UTC.
-        epoch = datetime.fromisoformat(mapping["t0_iso"].strip())
-        epoch = (
-            epoch.replace(tzinfo=UTC) if epoch.tzinfo is None else epoch.astimezone(UTC)
-        )
-        return epoch.isoformat()
+    fixed = fixed_cryodaq_epoch(mapping)
+    if fixed is not None:
+        return fixed
     _, lookup = _parse_specs(mapping)
     first = min(
         row[0]
@@ -185,17 +255,22 @@ def _replay(base, entry, normalized_path, expected_origin, passport_sha256):
         shutil.copyfile(map_path, mapping_path)
         _checked(mapping_path, map_sha)
         mapping = _decode(mapping_path.read_bytes(), mapping_path, allow_yaml=True)
+        rollback = (
+            required(settings, "max_clock_rollback_s")
+            if input_format == "cryodaq-v1"
+            else None
+        )
+        recipe = normalization_recipe_sha256(
+            mapping, input_format, rollback=rollback, source_suffix=staged_raw.suffix
+        )
         replayed = root / "normalized.json"
         epoch = None
         if input_format == "cryodaq-v1":
-            tolerance = rational(required(settings, "max_clock_rollback_s"))
-            if tolerance < 0:
-                raise ValueError("negative C1 clock rollback tolerance")
             adapt_cryodaq_v1_to_journal(
                 staged_raw,
                 mapping_path,
                 replayed,
-                max_clock_rollback_s=float(tolerance),
+                max_clock_rollback_s=float(rational(rollback)),
             )
             epoch = _cryodaq_epoch(staged_raw, mapping)
         else:
@@ -238,6 +313,7 @@ def _replay(base, entry, normalized_path, expected_origin, passport_sha256):
     return captures | {journal_sha, map_sha, receipt_sha}, {
         "journal": journal,
         "input_format": input_format,
+        "normalization_recipe_sha256": recipe,
         "capture_ids": sorted(ids),
         "raw_sha256": raw_sha,
         "raw_files": raw_files,

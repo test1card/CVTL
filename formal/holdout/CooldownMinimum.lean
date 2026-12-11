@@ -41,4 +41,31 @@ theorem propagateEndpoint {x y a b c d lo hi : ℝ}
   have upper : y ≤ b + d := by linarith only [startBand.2, changeBand.2]
   exact ⟨max_le endBand.1 lower, le_min endBand.2 upper⟩
 
+/-- Endpoint band after a prefix of adjacent windows of one temperature coordinate. -/
+def carriedBand (initial : ℝ × ℝ) (start stop change : ℕ → ℝ × ℝ) : ℕ → ℝ × ℝ
+  | 0 => initial
+  | i + 1 =>
+    let prev := carriedBand initial start stop change i
+    (max (stop i).1 (max (start i).1 prev.1 + (change i).1),
+     min (stop i).2 (min (start i).2 prev.2 + (change i).2))
+
+/-- Every compatible sequence belongs to the carried band at every prefix length.
+    In particular a reversed pair of computed bounds excludes such a sequence. -/
+theorem chainEndpoint (initial : ℝ × ℝ) (start stop change : ℕ → ℝ × ℝ)
+    (x : ℕ → ℝ) (n : ℕ) (first : x 0 ∈ Icc initial.1 initial.2)
+    (starts : ∀ i < n, x i ∈ Icc (start i).1 (start i).2)
+    (ends : ∀ i < n, x (i + 1) ∈ Icc (stop i).1 (stop i).2)
+    (changes : ∀ i < n, x (i + 1) - x i ∈ Icc (change i).1 (change i).2) :
+    x n ∈ Icc (carriedBand initial start stop change n).1
+      (carriedBand initial start stop change n).2 := by
+  induction n with
+  | zero => exact first
+  | succ i ih =>
+    have prev := ih (fun j hj => starts j (Nat.lt_succ_of_lt hj))
+      (fun j hj => ends j (Nat.lt_succ_of_lt hj))
+      (fun j hj => changes j (Nat.lt_succ_of_lt hj))
+    have h := starts i (Nat.lt_succ_self i)
+    exact propagateEndpoint ⟨max_le h.1 prev.1, le_min h.2 prev.2⟩
+      (changes i (Nat.lt_succ_self i)) (ends i (Nat.lt_succ_self i))
+
 end CVTL.Holdout.CooldownMinimum
