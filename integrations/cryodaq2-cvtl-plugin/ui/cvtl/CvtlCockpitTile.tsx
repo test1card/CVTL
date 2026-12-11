@@ -541,6 +541,17 @@ export function CvtlCockpitTile(_props: TileProps) {
               />
             </label>
             <label class="cvtl-field">
+              Порог старта T_engage, К (0 = сразу с 300 К)
+              <input
+                type="text"
+                data-testid="cvtl-t-engage-input"
+                value={draft().tEngageK}
+                placeholder="0 (сразу от 300 К) или 35"
+                title="Верхний порог T₂ для старта активного нагрева КВТН (К); 0 = старт сразу от 300 К"
+                onInput={(e) => updateField('tEngageK', e.currentTarget.value)}
+              />
+            </label>
+            <label class="cvtl-field">
               Триггер старта: ΔT / dT/dt
               <input
                 type="text"
