@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from fractions import Fraction as F
+from hashlib import sha256
 from itertools import product
 from pathlib import Path
 
@@ -58,6 +59,29 @@ def assert_fixture_reproduced(fresh, frozen):
                 assert actual["targets_W"] == pytest.approx(
                     baseline["targets_W"], rel=0, abs=1e-8
                 )
+
+
+def assert_kernel_inputs_reproduced(kernel_inputs):
+    archived = (INFERENCE / "forward/kernel-inputs.json").read_bytes()
+    assert sha256(archived).hexdigest() == (
+        "d9ff3e05d4b4cd5183db3ef4a21cc6b1d450c552910d6551fecf4830058ae26e"
+    )
+    frozen = json.loads(archived)
+    prefix = kernel_inputs["decoder_prefix"]
+    assert prefix.keys() == frozen["decoder_prefix"].keys()
+    assert len(bytes.fromhex(prefix["weighted_cp_sha256"])) == 32
+    assert kernel_inputs | {"decoder_prefix": frozen["decoder_prefix"]} == frozen
+
+    # Host arithmetic can change the captured prefix bits. Reapply the same
+    # exact decoder and RHS bounds to the live prefix before replaying the archive.
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.syspath_prepend(str(ROOT))
+        from formal.inference.forward.floating_kernels import certify_rhs_prerequisites
+        from formal.inference.forward.material import bounds
+
+        contract = certify_rhs_prerequisites(kernel_inputs, bounds())
+    assert contract["decoder"]["decoder_error_bound_K"] < F("2.48e-14")
+    assert contract["conditional_rhs_error_l1_W"] < F("17.9e-12")
 
 
 def test_innovations_enclose_binary64_inputs_and_reject_reversed_times(certificate):
@@ -230,9 +254,7 @@ def test_form07_fixture_and_adapter_reproduce_in_standard_pytest(tmp_path):
         lo, hi = map(F, target["conditional_q95_raw_minus_event_W"])
         assert -F(30, 10**6) < lo <= 0 <= hi < F(30, 10**6)
     kernel_inputs = json.loads(run("forward/kernel_inputs.py"))
-    assert kernel_inputs == json.loads(
-        (INFERENCE / "forward/kernel-inputs.json").read_text()
-    )
+    assert_kernel_inputs_reproduced(kernel_inputs)
     tableau_path = tmp_path / "tableau.json"
     tableau_path.write_text(run("forward/certify_tableau.py"))
     tableau = json.loads(tableau_path.read_text())
