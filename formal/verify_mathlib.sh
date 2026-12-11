@@ -58,7 +58,7 @@ cd -- "$mathlib"
         ContactMeanDiameter ContactFixtureLaws ContactFinite ThermalWindow EndpointEnthalpy SignedStorage CapacityEnvelope PartialLedger ContactWidth IntervalEuler \
         NetRemovalFeatures NetRemovalDesign ReferenceAnchors ReferenceWindow IntervalPower \
         ContactAperture ContactFiniteAperture WindowTiming WindowTimingSharp WindowTimingReference ReferencePrior StationaryRepeat StationaryWindowMean \
-        ContactRepeats SimultaneousTargets MenuDuration OEDTargetSensitivity OEDSpectrum; do
+        ContactRepeats SimultaneousTargets MenuDuration PartialMenuDuration OEDTargetSensitivity OEDSpectrum; do
         lean -DwarningAsError=true -R "$formal/identifiability" -o "$build/$module.olean" "$formal/identifiability/$module.lean"
     done
     lean -DwarningAsError=true -R "$formal/virtual_body" -o "$build/VirtualBodyStep.olean" "$formal/virtual_body/Step.lean"
