@@ -136,6 +136,10 @@ def rank_summary(states, fraction):
 
 def audit(plan_path, estimates_path, references_path):
     frozen = read_frozen_family(plan_path, estimates_path, references_path)
+    return audit_frozen(frozen, estimates_path)
+
+
+def audit_frozen(frozen, estimates_path):
     origin = frozen.plan["reference_origin"]
     if origin not in {"physical", "test_only"}:
         raise ValueError("reference_origin must be physical or test_only")

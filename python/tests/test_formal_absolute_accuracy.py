@@ -150,11 +150,13 @@ def test_group_cannot_silently_drop_or_mix_planned_rows(tmp_path, field):
         audit(*paths)
 
 
-def test_cli_consumes_references_from_energy_and_temperature_builder(tmp_path):
+def make_frozen_accuracy_case(tmp_path):
     plan_path, estimates_path, measurements_path = make_case(tmp_path)
     plan = json.loads(plan_path.read_bytes())
     rows = plan["cycles"][0]["rows"]
-    plan["absolute_accuracy"] = [group(row["target"]) for row in rows]
+    plan["absolute_accuracy"] = [
+        group(row["target"]) | {"minimum_temperature_fraction": "1/4"} for row in rows
+    ]
     for row in rows:
         row["accuracy_group"] = row["target"]
     plan_sha = write(plan_path, plan)
@@ -195,6 +197,25 @@ def test_cli_consumes_references_from_energy_and_temperature_builder(tmp_path):
         measurements_path,
         measurements | {"plan_sha256": plan_sha, "estimates_sha256": estimates_sha},
     )
+    return (
+        plan_path,
+        estimates_path,
+        measurements_path,
+        report_path,
+        plan_sha,
+        estimates_sha,
+    )
+
+
+def test_cli_consumes_references_from_energy_and_temperature_builder(tmp_path):
+    (
+        plan_path,
+        estimates_path,
+        measurements_path,
+        report_path,
+        plan_sha,
+        estimates_sha,
+    ) = make_frozen_accuracy_case(tmp_path)
     references = build_references(plan_path, estimates_path, measurements_path)
     assert {row["target"] for row in references["rows"]} == set(BOUNDARIES)
     refs_path = tmp_path / "references.json"

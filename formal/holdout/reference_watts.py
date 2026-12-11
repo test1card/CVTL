@@ -60,6 +60,22 @@ def temperature_window(base, descriptor, window, reports):
     raise ValueError("thermometer input has no exact requested window")
 
 
+def band_temperature(base, descriptor, row, coordinate, maximum_span, reports):
+    if descriptor["temperature_coordinate"] != coordinate:
+        raise ValueError(
+            "band thermometer does not match planned temperature coordinate"
+        )
+    support = temperature_window(base, descriptor, row.window, reports)
+    if (
+        support["temperature_band_K"] != row.band
+        or support["maximum_span_K"] != maximum_span
+    ):
+        raise ValueError(
+            "thermometer band or span criterion differs from the frozen row"
+        )
+    return support
+
+
 def storage_nodes(base, nodes, window, reports):
     if not nodes:
         raise MissingReference("unqualified storage inventory")
@@ -165,18 +181,9 @@ def reference_correction(base, measurement, window, plan_row, reports):
 
 def interval_for_row(base, row, plan_row, coordinate, measurement, reports):
     descriptor = required(measurement, "band_thermometer")
-    if descriptor["temperature_coordinate"] != coordinate:
-        raise ValueError(
-            "band thermometer does not match planned temperature coordinate"
-        )
-    support = temperature_window(base, descriptor, row.window, reports)
-    if (
-        support["temperature_band_K"] != row.band
-        or support["maximum_span_K"] != plan_row["maximum_span"]
-    ):
-        raise ValueError(
-            "thermometer band or span criterion differs from the frozen row"
-        )
+    support = band_temperature(
+        base, descriptor, row, coordinate, plan_row["maximum_span"], reports
+    )
     if support["status"] != "guaranteed":
         raise MissingReference("planned temperature band or span not certified")
     energy = heater_energy(base, measurement, row.window, plan_row["origin"])
@@ -210,19 +217,26 @@ def interval_for_row(base, row, plan_row, coordinate, measurement, reports):
     return (total[0] / duration, total[1] / duration), energy, correction
 
 
-def build_references(plan_path, estimates_path, measurements_path):
-    frozen = read_frozen_plan(plan_path, estimates_path)
+def read_frozen_measurements(measurements_path, receipt, origin):
     measurements, measurement_digest = read(measurements_path)
-    bindings = {k: frozen.receipt[k] for k in ("plan_sha256", "estimates_sha256")}
+    bindings = {k: receipt[k] for k in ("plan_sha256", "estimates_sha256")}
     if any(measurements[k] != value for k, value in bindings.items()):
         raise ValueError(
             "measurements do not bind the frozen plan and estimator reports"
         )
-    origin = frozen.plan["reference_origin"]
     if origin not in {"test_only", "physical"} or measurements["origin"] != origin:
         raise ValueError("unknown or different planned reference origin")
     inputs = keyed(
         measurements["rows"], lambda row: (name(row["cycle"]), Row.read(row))
+    )
+    return bindings, inputs, measurement_digest
+
+
+def build_references(plan_path, estimates_path, measurements_path):
+    frozen = read_frozen_plan(plan_path, estimates_path)
+    origin = frozen.plan["reference_origin"]
+    bindings, inputs, measurement_digest = read_frozen_measurements(
+        measurements_path, frozen.receipt, origin
     )
     planned = {
         (cycle["id"], Row.read(row)): row

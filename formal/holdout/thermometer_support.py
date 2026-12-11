@@ -43,6 +43,7 @@ class RateEnvelope:
         if not by_time:
             raise ValueError("at least one sample is required")
         self.times = sorted(by_time)
+        self.bands = by_time
         self.prefix = self.branch_constants(self.times, by_time, rate)
         self.suffix = self.branch_constants(reversed(self.times), by_time, -rate)[::-1]
         for i, t in enumerate(self.times):
@@ -88,6 +89,24 @@ class RateEnvelope:
             minima.append(self.segment_extreme(a, b, lower, max, min))
             maxima.append(self.segment_extreme(a, b, upper, min, max))
         return min(minima), max(maxima)
+
+    def inward_extrema(self, left: Fraction, right: Fraction) -> Band:
+        """Return min(upper), max(lower); reversed bounds mean no guaranteed visits."""
+        left, right = Fraction(left), Fraction(right)
+        if left > right:
+            raise ValueError("reversed window endpoints")
+        first = bisect_left(self.times, left)
+        stop = bisect_right(self.times, right, lo=first)
+        bounds = [self.bands[t] for t in self.times[first:stop]]
+        # All exterior anchor distances are affine in the anchor time. The
+        # existing prefix and suffix extrema combine them in constant time.
+        if first:
+            lo, hi = self.prefix[first - 1]
+            bounds.append((lo - self.rate * left, hi + self.rate * left))
+        if stop < len(self.times):
+            lo, hi = self.suffix[stop]
+            bounds.append((lo + self.rate * right, hi - self.rate * right))
+        return min(hi for _, hi in bounds), max(lo for lo, _ in bounds)
 
     @staticmethod
     def segment_extreme(left, right, lines, envelope, extremum):
@@ -206,8 +225,11 @@ def audit(path, expected=None):
         span = min(travel, hi - lo, (travel + endpoint_delta) / 2)
         band_ok = allowed_lo <= lo and hi <= allowed_hi
         span_ok = span <= request["maximum_span_K"]
+        inner = evidence.inward_extrema(a, b)
         request.update(
             extremal_temperature_K=(lo, hi),
+            inward_extrema_K=inner,
+            guaranteed_visited_temperature_K=inner if inner[0] <= inner[1] else None,
             endpoint_temperature_K=((a_lo, a_hi), (b_lo, b_hi)),
             signed_temperature_change_K=signed,
             endpoint_difference_upper_K=endpoint_delta,
