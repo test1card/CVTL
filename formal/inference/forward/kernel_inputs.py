@@ -47,6 +47,9 @@ def freeze():
     return {
         "step_grid_s": step_grid.tolist(),
         "stage_abscissae": [0.0, *diffrax.Kvaerno5.tableau.c.tolist()],
+        "tableau_lower": [row.tolist() for row in diffrax.Kvaerno5.tableau.a_lower],
+        "tableau_diagonal": diffrax.Kvaerno5.tableau.a_diagonal.tolist(),
+        "tableau_output": diffrax.Kvaerno5.tableau.b_sol.tolist(),
         "decoder_cell_K": [float(lo), float(hi)],
         "prefix_cell_nodes_K": (lo + width * physics._GL8_X).tolist(),
         "prefix_cell_weights_K": (width * physics._GL8_W).tolist(),

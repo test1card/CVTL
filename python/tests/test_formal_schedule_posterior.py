@@ -173,6 +173,14 @@ def test_form07_fixture_and_adapter_reproduce_in_standard_pytest(tmp_path):
     assert kernel_inputs == json.loads(
         (INFERENCE / "forward/kernel-inputs.json").read_text()
     )
+    steps = json.loads(run("forward/certify_steps.py"))
+    assert steps["conductance_cells"] == 30
+    assert steps["temperature_cells"] == 32
+    assert len(steps["steps"]) == 20
+    assert F(steps["steps"][-1]["end_s"]) == 30
+    assert F(steps["global_initial_error_gain"]) < F("1.074")
+    assert F(steps["global_uniform_stage_defect_weight"]) < 67
+    assert F(steps["global_uniform_output_defect_weight"]) < 21
     thermal = json.loads(run("forward/certify.py", fixture_path, reference_path))
     kernels = thermal["real_kernel"]
     assert F(kernels["gl8_precomputed_cell_error_J_kg"]) < F("3.3e-17")
