@@ -146,9 +146,11 @@ def pair(box):
     return [box.lo, box.hi]
 
 
-def certify(case, cells, forward=None):
+def certify(case, cells, forward=None, *, screen_envelopes=()):
     if cells < 1:
         raise ValueError("positive cell count required")
+    if screen_envelopes and forward is None:
+        raise ValueError("screen transfer requires the certified continuous archive")
     knots, predictions, values = archive_grid(case, forward)
     rates = rate_coefficients(case, knots, predictions)
     edges = [knots[0]]
@@ -271,6 +273,7 @@ def certify(case, cells, forward=None):
         }
 
     outputs = {}
+    screen_reports = [envelope.report() for envelope in screen_envelopes]
     for i, rows in enumerate(values):
         for target in rows[0]:
             ys = tuple(F(row[target]) for row in rows)
@@ -323,7 +326,26 @@ def certify(case, cells, forward=None):
                     raw[0] - event[1],
                     raw[1] - event[0],
                 ]
-            outputs[f"{i + 1}:{target}"] = row
+            key = f"{i + 1}:{target}"
+            outputs[key] = row
+            for envelope, report in zip(screen_envelopes, screen_reports, strict=True):
+                by_schedule = {
+                    law: envelope.quantile(
+                        lambda watts, law=law, ys=ys: cdf(
+                            law, interpolate(ys, knots, watts)
+                        ),
+                        (ys[0], ys[-1]),
+                        i,
+                        target,
+                        F(19, 20),
+                    )
+                    for law in LAWS
+                }
+                raw, event = by_schedule["raw"], by_schedule["event"]
+                report["targets"][key] = {
+                    "q95_W": by_schedule,
+                    "q95_raw_minus_event_W": [raw[0] - event[1], raw[1] - event[0]],
+                }
     return {
         "conditional_gamma_rate_range": conditional_rates,
         "normalized_conductance_density_floor": density_floor,
@@ -334,6 +356,7 @@ def certify(case, cells, forward=None):
         "uniform_target_cdf_difference_upper": tv.hi,
         "targets": outputs,
         **({"conditional_transfer": transfer} if transfer is not None else {}),
+        **({"screen_offset_transfer": screen_reports} if screen_reports else {}),
     }
 
 

@@ -307,6 +307,34 @@ def test_form07_fixture_and_adapter_reproduce_in_standard_pytest(tmp_path):
             )
             assert flow < F(".333e-6")
 
+    screen = json.loads(
+        subprocess.check_output(
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "formal.inference.forward.screen_offset",
+                str(fixture_path),
+                str(reference_path),
+            ],
+            cwd=ROOT,
+            env=env,
+            text=True,
+        )
+    )
+    for mode in ("stress", "control"):
+        [offset] = screen[mode]
+        assert F(offset["screen_offset_sd_K"]) == 1
+        assert F(offset["posterior_tail_probability_upper"]) < F("3.072e-13")
+        assert F(offset["core_observed_temperature_change_K"]) < F("18e-6")
+        assert len(offset["targets"]) == 6
+        for target in offset["targets"].values():
+            lo, hi = map(F, target["q95_raw_minus_event_W"])
+            if mode == "stress":
+                assert F("116.6e-6") < lo <= hi < F("130.2e-6")
+            else:
+                assert -F("2.571e-6") < lo <= 0 <= hi < F("2.571e-6")
+
     reference["retained_prediction_K"][0][0][0] += 1e-6
     reference_path.write_text(json.dumps(reference))
     with pytest.raises(subprocess.CalledProcessError) as failure:

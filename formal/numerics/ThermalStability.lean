@@ -440,4 +440,53 @@ theorem implicitStageResidual (n : Network ι κ) (y x b : ι → ℝ)
   change a * (∑ i, s i * (n.rhs y i - n.rhs x i)) ≤ _ at hd
   rw [mul_neg] at hd
   linarith only [ht, hd]
+
+/-- A componentwise nonpositive additive source preserves ordering against a
+    supersolution. The signed difference may start strictly below zero. -/
+theorem subsolutionBelowNetwork (model : ℝ → Network ι κ) (x y r : ℝ → ι → ℝ)
+    {a b : ℝ} (send : ∀ t e, Monotone ((model t).fromPotential e))
+    (receive : ∀ t e, Monotone ((model t).toPotential e))
+    (loss : ∀ t i, Antitone ((model t).exterior i))
+    (cont : ∀ i, ContinuousOn (fun t => x t i - y t i) (Icc a b))
+    (ode : ∀ t ∈ Ico a b, ∀ i, HasDerivWithinAt (fun u => x u i - y u i)
+      ((model t).rhs (x t) i - (model t).rhs (y t) i + r t i) (Ici t) t)
+    (source : ∀ t ∈ Ico a b, ∀ i, r t i ≤ 0)
+    (initial : ∀ i, x a i ≤ y a i) : ∀ t ∈ Icc a b, ∀ i, x t i ≤ y t i := by
+  let z t i := x t i - y t i
+  let f t i := (model t).rhs (x t) i - (model t).rhs (y t) i
+  let v t i := f t i + r t i
+  let s t i := selector (z t i) (v t i)
+  let excess t := ∑ i, (|z t i| + z t i)
+  let d t := ∑ i, (s t i * v t i + v t i)
+  have hc : ContinuousOn excess (Icc a b) :=
+    continuousOn_finsetSum _ (fun i _ => (cont i).abs.add (cont i))
+  have hd (t) (ht : t ∈ Ico a b) : HasDerivWithinAt excess (d t) (Ici t) t :=
+    HasDerivWithinAt.fun_sum (fun i _ => (abs_rightDerivative (ode t ht i)).add (ode t ht i))
+  have bound (t) (ht : t ∈ Ico a b) : d t ≤ 0 * excess t + 0 := by
+    let ext i := (model t).exterior i (x t i) - (model t).exterior i (y t i)
+    have mass : (∑ i, f t i) = ∑ i, ext i := by
+      simpa [f, ext] using pairing (model t) (x t) (y t) (fun _ => 1)
+    have damp : (∑ i, s t i * f t i) ≤ -(∑ i, |ext i|) :=
+      dissipative (model t) (x t) (y t) (v t) (send t) (receive t) (loss t)
+    have remainder : ∑ i, (s t i + 1) * r t i ≤ 0 := Finset.sum_nonpos (fun i _ =>
+      mul_nonpos_of_nonneg_of_nonpos (by
+        have h : -1 ≤ s t i := (abs_le.mp (selector_bounds _ _)).1
+        linarith only [h]) (source t ht i))
+    have row i : s t i * v t i + v t i =
+        (s t i * f t i + f t i) + (s t i + 1) * r t i := by dsimp [v]; ring
+    dsimp only [d]
+    simp_rw [row]
+    simp only [Finset.sum_add_distrib, zero_mul, add_zero, mass]
+    linarith only [damp, remainder, Finset.sum_le_sum (s := Finset.univ) (fun i _ => le_abs_self (ext i))]
+  have start : excess a ≤ 0 := by simp [excess, z, abs_of_nonpos (sub_nonpos.mpr (initial _))]
+  have h := le_gronwallBound_of_liminf_deriv_right_le hc
+    (fun t ht _ limit => (hd t ht).liminf_right_slope_le limit) start bound
+  intro t ht i
+  have total : excess t ≤ 0 := (h t ht).trans_eq (gronwallBound_ε0_δ0 ..)
+  have single : |z t i| + z t i ≤ excess t := Finset.single_le_sum
+    (f := fun j => |z t j| + z t j) (fun j _ => by linarith only [neg_abs_le (z t j)]) (Finset.mem_univ i)
+  apply sub_nonpos.mp
+  change z t i ≤ 0
+  linarith only [single, total, le_abs_self (z t i)]
+
 end CVTL.ThermalStability

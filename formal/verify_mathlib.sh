@@ -73,7 +73,7 @@ cd -- "$mathlib"
         OUPrecisionGeometry OUMidpoint OUQuantileTransport OUReadoutTransport OUAugmentedStability OUTemperatureBudget OUChebyshev \
         OUClippedNewton OUPrefix QuadratureMoments TableauDifference OURKEnclosure OURKTransport OUFirstExit \
         OUSharpSeed OUAcceptedDefects OUFloatingKernels OUReadoutArithmetic OURoundedDecoder \
-        OUNewtonStep; do
+        OUNewtonStep OUThermalTail OUThermalWindow OUThermalBarrier; do
         lean -DwarningAsError=true -R "$formal/inference" -o "$build/$module.olean" "$formal/inference/$module.lean"
     done
 ' _ "$build" "$root/formal"
