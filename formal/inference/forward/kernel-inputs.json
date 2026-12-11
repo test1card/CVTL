@@ -318,5 +318,29 @@
         ]
       ]
     ]
+  ],
+  "target_window_s": [
+    10.0,
+    30.0
+  ],
+  "stage_capacity_J_K": 2.0,
+  "stage_background_W": 0.24,
+  "stage_forcing_K": [
+    [
+      8.0,
+      7.97,
+      7.94,
+      7.91
+    ],
+    [
+      8.0,
+      8.02,
+      8.04,
+      8.06
+    ]
+  ],
+  "heater_power_W": [
+    0.04,
+    0.07
   ]
 }

@@ -106,7 +106,7 @@ class Material:
     capacity_lipschitz: F
 
 
-def bounds():
+def catalog_rows():
     catalog = Path(__file__).resolve().parents[3] / "data/materials/nist.csv"
     raw = catalog.read_bytes()
     if (
@@ -114,11 +114,15 @@ def bounds():
         != "8fc2db9ac619476918fc8ac51fc9ca201763f64d7350da0e20d6b35c61757801"
     ):
         raise ValueError("expected the frozen NIST material catalog")
-    rows = {
+    return {
         row[1]: list(map(F, row[5:]))
         for row in csv.reader(raw.decode().splitlines())
         if row and row[0] == "ofhc_rrr100"
     }
+
+
+def bounds():
+    rows = catalog_rows()
     t = Series([8, F(1, 2)])
     logt = logconst(2) * 3 + Series(
         [0] + [(-1) ** (j + 1) * F(1, j * 16**j) for j in range(1, DEGREE + 1)],

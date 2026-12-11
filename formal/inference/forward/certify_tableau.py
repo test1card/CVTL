@@ -25,6 +25,7 @@ from formal.inference.forward.defect import (
     thermal_rhs,
     window_certificate,
 )
+from formal.inference.forward.floating_kernels import certify_rhs_prerequisites
 from formal.inference.forward.kernels import KERNEL_INPUTS, TEMPERATURE_SUPPORT
 from formal.inference.forward.material import bounds
 from formal.inference.forward.readout import combine, end_readout
@@ -229,6 +230,7 @@ def certify(data, tableau_trials, continuous_trials):
         "step_bounds": gains,
         "discretization": results,
         "accepted_execution_contract": certify_accepted_execution(data, gains, results),
+        "rhs_primitive_contract": certify_rhs_prerequisites(data, material),
     }
 
 

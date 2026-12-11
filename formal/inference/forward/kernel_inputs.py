@@ -18,7 +18,7 @@ from cvtl_v2.sciml.model import _build_graded_step_grid
 from diffrax import _local_interpolation
 from diffrax._solver import runge_kutta
 from optimistix import _misc
-from reproduce_posterior_fixture import GRID, setup
+from reproduce_posterior_fixture import GRID, STAGE_B, STAGE_C, WINDOW, setup
 
 
 def execution_options(model):
@@ -106,6 +106,11 @@ def freeze():
         "conductivity_panels": physics._PANEL4_FRACS.tolist(),
         "forcing_grid_s": GRID.tolist(),
         "forcing_coefficients": [model._pchip.tolist() for model in models],
+        "target_window_s": WINDOW[0],
+        "stage_capacity_J_K": STAGE_C,
+        "stage_background_W": STAGE_B,
+        "stage_forcing_K": [model.forcing[:, 0].tolist() for model in models],
+        "heater_power_W": [float(model.forcing[0, 3]) for model in models],
     }
 
 

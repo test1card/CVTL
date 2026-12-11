@@ -6,6 +6,7 @@ from math import ceil
 
 from .certify import CAPACITY_FLOOR
 from .certify_steps import read_tableau
+from .defect import EXPERIMENTS
 
 UNIT = F(1, 2**53)
 ABS_ROUNDING = F(1, 2**100)  # overbounds subnormal rounding by a wide margin
@@ -13,8 +14,7 @@ RHS_ERROR_W = F("5e-11")
 INITIAL_ERROR_J = F("1e-12")
 STORED_ENERGY_NORM_J = F(36)
 STORED_RATE_NORM_W = F(".088")
-READOUT_ERROR_K = F("8e-9")
-POWER_READOUT_ERROR_W = F("1e-12")
+DECODER_READOUT_ERROR_K = F("7.999998e-9")
 TEMPERATURE_BUDGET_K = F("0.366e-6")
 POWER_BUDGET_W = F("0.668e-6")
 COORDINATES = 6
@@ -77,17 +77,82 @@ def assembly_limits(grid, tableau):
         gamma(18) * (STORED_ENERGY_NORM_J + max_row * increment_norm)
         + 2**48 * ABS_ROUNDING
     )
-    # Endpoint evaluation of the Hermite polynomial. At a saved step boundary
-    # the normalized argument is exactly 0 or 1. Bound both cubic coefficients,
-    # their Horner evaluation and the absolute initial-state contribution.
-    dense = (
-        gamma(12) * (11 * STORED_ENERGY_NORM_J + 6 * increment_norm)
-        + 2**48 * ABS_ROUNDING
-    )
-    assembly_bound, dense_bound = F("0.1e-12"), F("0.6e-12")
-    if stage > assembly_bound or dense > dense_bound:
-        raise ValueError("cannot establish the assembly/readout arithmetic budgets")
-    return assembly_bound, dense_bound
+    assembly_bound = F("0.1e-12")
+    if stage > assembly_bound:
+        raise ValueError("cannot establish the stage assembly arithmetic budget")
+    return assembly_bound
+
+
+def rounded(magnitude, inherited=0, size=1):
+    """Propagate a sum of absolute errors through one componentwise rounding."""
+    return inherited + UNIT * (magnitude + inherited) + size * ABS_ROUNDING
+
+
+def readout_limits(data, grid, tableau):
+    if (
+        data["target_window_s"] != [10.0, 30.0]
+        or data["forcing_grid_s"] != [0.0, 10.0, 20.0, 30.0]
+        or data["stage_capacity_J_K"] != 2.0
+        or not {0, 10, 20, 30} <= set(grid)
+    ):
+        raise ValueError("unexpected FORM-07 readout window")
+    h = max(F(float(b - a)) for a, b in pairwise(grid))
+    energy = STORED_ENERGY_NORM_J
+    k = h * STORED_RATE_NORM_W
+
+    def rn(magnitude, inherited=0):
+        return rounded(magnitude, inherited, COORDINATES)
+
+    # Exact Hermite identities hold with the same stored h in both
+    # increments. Include the standalone products and contracted lowerings.
+    increment = rn(k)
+    a = rn(2 * k, 2 * increment)
+    a = rn(2 * k + 2 * energy, a + rn(2 * energy))
+    a = rn(2 * k + 4 * energy, a + rn(2 * energy))
+    b = rn(2 * k, 2 * increment)
+    b = rn(3 * k, b + increment)
+    b = rn(3 * k + 3 * energy, b + rn(3 * energy))
+    b = rn(3 * k + 6 * energy, b + rn(3 * energy))
+    partial = rn(k + 2 * energy, a + b)
+    partial = rn(2 * energy, partial + increment)
+    dense = rn(energy, partial)
+
+    # The retained temperature interpolation uses exact time and temperature
+    # differences by Sterbenz, then one division, product and addition.
+    lo, hi = map(F, data["decoder_cell_K"])
+    if not F("7.5") <= lo < hi <= F("8.5"):
+        raise ValueError("unexpected material cell for observation interpolation")
+    interpolation = rounded(9, rounded(1, rounded(1)))
+
+    # The host N uses enthalpy differences. On the exact tableau, conservation
+    # relates this to the counter definition including the output row sum.
+    norm = 2 * (energy + dense)
+    qc = rounded(norm / 20, rounded(norm) / 20)
+    enthalpy_sum = rounded(norm, size=4)
+    for _ in range(3):
+        enthalpy_sum = rounded(norm, enthalpy_sum)
+    mean = rounded(norm / 20, enthalpy_sum / 20)
+    weight_sum = sum(tableau[-1])
+    background = F(".24")
+    background_error = abs(F(data["stage_background_W"]) - background)
+    windows = []
+    for (power, ramp), forcing, heater in zip(
+        EXPERIMENTS, data["stage_forcing_K"], data["heater_power_W"], strict=True
+    ):
+        _, start, _, stop = map(F, forcing)
+        if not (F("7.9") <= start <= F("8.1") and F("7.9") <= stop <= F("8.1")):
+            raise ValueError("unexpected stage temperatures in the host window")
+        # Sterbenz makes the temperature subtraction exact. Scaling its
+        # result by two is exact over this range, leaving one division.
+        stage = F(float(2 * (stop - start) / 20))
+        stage_error = abs(stage - 2 * ramp)
+        net = rounded(power + norm / 20, abs(F(heater) - power) + mean)
+        net = rounded(power + norm / 20 + abs(2 * ramp), net + stage_error)
+        net += power * abs(1 - weight_sum)
+        q2 = rounded(norm / 20 + background, qc + background_error)
+        q2 = rounded(norm / 20 + background + abs(2 * ramp), q2 + stage_error)
+        windows.append({"q_c": qc, "N": net, "Q2": q2})
+    return dense, interpolation, windows
 
 
 def certify_accepted_execution(data, gains, ideal_trials):
@@ -96,14 +161,15 @@ def certify_accepted_execution(data, gains, ideal_trials):
         raise ValueError("expected one common diagonal on the implicit stages")
     gamma_stage = tableau[-1][-1]
     atol, rtol = cauchy_limits(data["execution_options"])
-    assembly, dense = assembly_limits(grid, tableau)
+    assembly = assembly_limits(grid, tableau)
+    dense, interpolation, window_arithmetic = readout_limits(data, grid, tableau)
     lipschitz = gains["field_lipschitz_per_s"]
     residual = COORDINATES * atol
     correction_base = (residual + rtol * (residual + RHS_ERROR_W)) / (1 - rtol)
     correction_slope = rtol / (1 - rtol)
     rate_base = residual + RHS_ERROR_W + correction_base
     cases = []
-    for trial in ideal_trials:
+    for trial, arithmetic in zip(ideal_trials, window_arithmetic, strict=True):
         bounds = []
         previous_error = INITIAL_ERROR_J
         previous_offset = F(0)
@@ -164,8 +230,9 @@ def certify_accepted_execution(data, gains, ideal_trials):
             for row in bounds
             if row["end_s"] in (10, 20, 30)
         }
-        temperature = max(saved.values()) / CAPACITY_FLOOR + READOUT_ERROR_K
-        power = (saved[10] + saved[30]) / 20 + POWER_READOUT_ERROR_W
+        readout = DECODER_READOUT_ERROR_K + interpolation
+        temperature = max(saved.values()) / CAPACITY_FLOOR + readout
+        power = (saved[10] + saved[30]) / 20 + max(arithmetic.values())
         if temperature > TEMPERATURE_BUDGET_K or power > POWER_BUDGET_W:
             raise ValueError("accepted execution budget exceeds the FORM-07 allowance")
         cases.append(
@@ -179,8 +246,9 @@ def certify_accepted_execution(data, gains, ideal_trials):
         "rhs_error_assumption_W": RHS_ERROR_W,
         "initial_error_assumption_J": INITIAL_ERROR_J,
         "absolute_assembly_state_norm_assumption_J": STORED_ENERGY_NORM_J,
-        "temperature_readout_assumption_K": READOUT_ERROR_K,
-        "power_readout_assumption_W": POWER_READOUT_ERROR_W,
+        "temperature_decoder_readout_assumption_K": DECODER_READOUT_ERROR_K,
+        "temperature_interpolation_roundoff_bound_K": interpolation,
+        "power_readout_roundoff_and_bias_bounds_W": window_arithmetic,
         "effective_newton_atol_W": atol,
         "effective_newton_rtol": rtol,
         "assembly_bound_J": assembly,
