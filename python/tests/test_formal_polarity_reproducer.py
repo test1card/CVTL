@@ -1,12 +1,18 @@
 import json
 from fractions import Fraction
+from pathlib import Path
 
 import numpy as np
 import pytest
-from formal.holdout.reproduce_polarity import reproduce
 
 from cvtl_v2.contracts import ContractError
 from cvtl_v2.sciml.adapter import _branch_energy_and_steps
+
+ROOT = Path(__file__).resolve().parents[2]
+
+with pytest.MonkeyPatch.context() as monkeypatch:
+    monkeypatch.syspath_prepend(str(ROOT))
+    from formal.holdout.reproduce_polarity import reproduce
 
 
 def test_contact_flow_polarity_depends_on_unrelated_thermometry_knot(tmp_path):

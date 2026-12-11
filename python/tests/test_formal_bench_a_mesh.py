@@ -1,5 +1,18 @@
+from pathlib import Path
+
 import pytest
-from formal.bench_a.check_mesh import MESH, MESH_SHA256, accepted_steps, certify, load
+
+ROOT = Path(__file__).resolve().parents[2]
+
+with pytest.MonkeyPatch.context() as monkeypatch:
+    monkeypatch.syspath_prepend(str(ROOT))
+    from formal.bench_a.check_mesh import (
+        MESH,
+        MESH_SHA256,
+        accepted_steps,
+        certify,
+        load,
+    )
 
 
 def test_fixed_bench_a_mesh_error_budget():

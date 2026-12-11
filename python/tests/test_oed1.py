@@ -27,11 +27,11 @@ def _timed(fun, *args):
     return compiled, result, compile_s, perf_counter() - start
 
 
-def _central(evaluate, x):
+def _central(evaluate, x, steps):
     # Richardson-extrapolated central differences from independent primal solves.
     rows = []
-    step = 0.01
-    for direction in np.eye(len(x)) * step:
+    for axis, step in zip(np.eye(len(x)), steps, strict=True):
+        direction = axis * step
         wide = (evaluate(x + direction) - evaluate(x - direction)) / (2 * step)
         narrow = (evaluate(x + direction / 2) - evaluate(x - direction / 2)) / step
         rows.append((4 * narrow - wide) / 3)
@@ -163,7 +163,11 @@ def test_thermal_jacfwd_and_grad(cooldown):
         pred = compiled(th, assembly, forcing).temperatures_k[ind]
         return np.r_[np.asarray(pred).ravel(), float(loss_from_prediction(pred))]
 
-    fd = _central(evaluate, theta)
+    steps = np.full(len(theta), 0.01)
+    # The independent LSODA screen tangent in formal/identifiability/OED_SENSITIVITY.md
+    # supports the 20 mK outer perturbation for this coordinate.
+    steps[13] = 0.02
+    fd = _central(evaluate, theta, steps)
     values, scalar = fd[:-1].reshape(jac.shape), fd[-1]
     jac_denom = np.linalg.norm(values, axis=(0, 1))
     assert np.all(jac_denom > 0) and np.all(np.abs(scalar) > 0)

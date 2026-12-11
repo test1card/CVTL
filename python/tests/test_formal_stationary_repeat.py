@@ -4,10 +4,16 @@ import json
 import subprocess
 import sys
 from fractions import Fraction
+from pathlib import Path
 
 import pytest
-from formal.holdout.stationary_repeat import audit, audit_archive
-from test_formal_planned_family import ROOT, write
+from test_formal_planned_family import write
+
+ROOT = Path(__file__).resolve().parents[2]
+
+with pytest.MonkeyPatch.context() as monkeypatch:
+    monkeypatch.syspath_prepend(str(ROOT))
+    from formal.holdout.stationary_repeat import audit, audit_archive
 
 
 def thermometer(base, coordinate, suffix, temperature, window, band, span, journal):

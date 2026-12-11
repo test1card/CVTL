@@ -6,16 +6,21 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from formal.holdout.thermometer_support import (
-    InconsistentBands,
-    TemperatureEnvelope,
-    audit,
-    calibrated_band,
-)
 
 from cvtl_v2._c1_plateaus import _temp_stats, _Trace
 
 ROOT = Path(__file__).resolve().parents[2]
+
+with pytest.MonkeyPatch.context() as monkeypatch:
+    monkeypatch.syspath_prepend(str(ROOT))
+    from formal.holdout.thermometer_support import (
+        InconsistentBands,
+        TemperatureEnvelope,
+        audit,
+        calibrated_band,
+    )
+
+
 TENT = ROOT / "formal/holdout/thermometer-tent-inputs.json"
 
 

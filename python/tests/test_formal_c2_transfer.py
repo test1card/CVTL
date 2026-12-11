@@ -3,12 +3,23 @@
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
-from formal.holdout.c2_transfer import audit, copy_screen, file_sha256, scorer_sha256
-from formal.holdout.reference_watts import build_references
-from formal.holdout.reproduce import channel_metadata, record, synthetic_inputs
-from test_formal_programme_comparison import RECIPE, ROOT, arm, write
+from test_formal_programme_comparison import RECIPE, arm, write
+
+ROOT = Path(__file__).resolve().parents[2]
+
+with pytest.MonkeyPatch.context() as monkeypatch:
+    monkeypatch.syspath_prepend(str(ROOT))
+    from formal.holdout.c2_transfer import (
+        audit,
+        copy_screen,
+        file_sha256,
+        scorer_sha256,
+    )
+    from formal.holdout.reference_watts import build_references
+    from formal.holdout.reproduce import channel_metadata, record, synthetic_inputs
 
 
 def archive(

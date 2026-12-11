@@ -6,9 +6,14 @@ from fractions import Fraction
 from pathlib import Path
 
 import pytest
-from formal.holdout.heater_energy import audit, signed_product
 
 ROOT = Path(__file__).resolve().parents[2]
+
+with pytest.MonkeyPatch.context() as monkeypatch:
+    monkeypatch.syspath_prepend(str(ROOT))
+    from formal.holdout.heater_energy import audit, signed_product
+
+
 FIXTURE = ROOT / "formal/holdout/heater-aperture-inputs.json"
 
 

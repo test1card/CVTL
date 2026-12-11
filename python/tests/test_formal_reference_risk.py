@@ -2,11 +2,18 @@ import json
 import subprocess
 import sys
 from fractions import Fraction
+from pathlib import Path
 
 import pytest
-from formal.holdout.assess_family import audit as audit_conditional
-from formal.holdout.reference_risk import audit
-from test_formal_planned_family import ROOT, ROW, freeze, write
+from test_formal_planned_family import ROW, freeze, write
+
+ROOT = Path(__file__).resolve().parents[2]
+
+with pytest.MonkeyPatch.context() as monkeypatch:
+    monkeypatch.syspath_prepend(str(ROOT))
+    from formal.holdout.assess_family import audit as audit_conditional
+    from formal.holdout.reference_risk import audit
+
 
 ALPHA = Fraction("0.0485")
 

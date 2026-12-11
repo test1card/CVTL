@@ -6,9 +6,14 @@ from fractions import Fraction
 from pathlib import Path
 
 import pytest
-from formal.holdout.reference_background import audit
 
 ROOT = Path(__file__).resolve().parents[2]
+
+with pytest.MonkeyPatch.context() as monkeypatch:
+    monkeypatch.syspath_prepend(str(ROOT))
+    from formal.holdout.reference_background import audit
+
+
 FIXTURE = ROOT / "formal/holdout/reference-anchor-ramp"
 
 

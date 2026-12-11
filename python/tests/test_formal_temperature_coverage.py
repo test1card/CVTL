@@ -4,12 +4,18 @@ import json
 import subprocess
 import sys
 from fractions import Fraction
+from pathlib import Path
 
 import pytest
-from formal.holdout.reference_watts import build_references
-from formal.holdout.temperature_coverage import audit, merge_bands, window_bands
-from formal.holdout.thermometer_support import TemperatureEnvelope
-from test_formal_absolute_accuracy import ROOT, make_frozen_accuracy_case, write
+from test_formal_absolute_accuracy import make_frozen_accuracy_case, write
+
+ROOT = Path(__file__).resolve().parents[2]
+
+with pytest.MonkeyPatch.context() as monkeypatch:
+    monkeypatch.syspath_prepend(str(ROOT))
+    from formal.holdout.reference_watts import build_references
+    from formal.holdout.temperature_coverage import audit, merge_bands, window_bands
+    from formal.holdout.thermometer_support import TemperatureEnvelope
 
 
 @pytest.mark.parametrize("missing", [None, "energy", "measurement"])

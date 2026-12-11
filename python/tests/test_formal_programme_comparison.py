@@ -4,11 +4,18 @@ import hashlib
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
-from formal.holdout.programme_comparison import audit
-from formal.holdout.reference_watts import build_references
-from test_formal_absolute_accuracy import ROOT, make_frozen_accuracy_case, write
+from test_formal_absolute_accuracy import make_frozen_accuracy_case, write
+
+ROOT = Path(__file__).resolve().parents[2]
+
+with pytest.MonkeyPatch.context() as monkeypatch:
+    monkeypatch.syspath_prepend(str(ROOT))
+    from formal.holdout.programme_comparison import audit
+    from formal.holdout.reference_watts import build_references
+
 
 RECIPE = {
     "effective_options_schema": 1,

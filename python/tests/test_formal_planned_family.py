@@ -8,10 +8,15 @@ from fractions import Fraction
 from pathlib import Path
 
 import pytest
-from formal.holdout.assess_family import audit
-from formal.holdout.paired_accuracy import compare, paired_bounds
 
 ROOT = Path(__file__).resolve().parents[2]
+
+with pytest.MonkeyPatch.context() as monkeypatch:
+    monkeypatch.syspath_prepend(str(ROOT))
+    from formal.holdout.assess_family import audit
+    from formal.holdout.paired_accuracy import compare, paired_bounds
+
+
 ROW = {
     "target": "q_c",
     "boundary": "object_to_stage2",

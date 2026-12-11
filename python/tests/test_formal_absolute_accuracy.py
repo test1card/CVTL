@@ -4,13 +4,19 @@ import json
 import subprocess
 import sys
 from fractions import Fraction
+from pathlib import Path
 
 import pytest
-from formal.holdout.absolute_accuracy import audit
-from formal.holdout.assess_family import audit as coverage
-from formal.holdout.reference_watts import BOUNDARIES, build_references
-from test_formal_planned_family import ROOT, freeze, write
+from test_formal_planned_family import freeze, write
 from test_formal_reference_watts import make_case
+
+ROOT = Path(__file__).resolve().parents[2]
+
+with pytest.MonkeyPatch.context() as monkeypatch:
+    monkeypatch.syspath_prepend(str(ROOT))
+    from formal.holdout.absolute_accuracy import audit
+    from formal.holdout.assess_family import audit as coverage
+    from formal.holdout.reference_watts import BOUNDARIES, build_references
 
 
 def group(identifier, fraction="3/4"):

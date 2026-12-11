@@ -8,17 +8,22 @@ from itertools import product
 from pathlib import Path
 
 import pytest
-from formal.holdout.assess_family import audit, read_frozen_family, read_frozen_plan
-from formal.holdout.reference_readiness import audit as reference_readiness
-from formal.holdout.reference_watts import (
-    BOUNDARIES,
-    MissingReference,
-    build_references,
-    compatible_offset,
-    curve_storage,
-)
 
 ROOT = Path(__file__).resolve().parents[2]
+
+with pytest.MonkeyPatch.context() as monkeypatch:
+    monkeypatch.syspath_prepend(str(ROOT))
+    from formal.holdout.assess_family import audit, read_frozen_family, read_frozen_plan
+    from formal.holdout.reference_readiness import audit as reference_readiness
+    from formal.holdout.reference_watts import (
+        BOUNDARIES,
+        MissingReference,
+        build_references,
+        compatible_offset,
+        curve_storage,
+    )
+
+
 TARGETS = ("q_c", "N", "Q_2")
 WINDOW = [0, 10]
 BAND = [7, 9]
