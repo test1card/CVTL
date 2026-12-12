@@ -28,6 +28,7 @@ from formal.adaptive_oed.certify_trace import (
     StepCertificate,
     ThermalEnergySnapshot,
     TraceCertificateCollector,
+    _canonical_sha256,
     build_preseal_generator_manifest,
     check_step_certificate,
     compute_certifier_code_digest,
@@ -702,6 +703,50 @@ def test_preseal_generator_manifest_and_independent_plant_replay_catch_preseal_f
     )
     assert verdict_alt["passed"] is False
     assert any("generator_config_digest_mismatch_with_root" in f for f in verdict_alt["failures"])
+
+
+def test_root_provenance_checks_manifest_code_digest() -> None:
+    _, _, _, manifest, certs, _ = _run_short_certified_trace()
+    changed = replace(manifest, code_digest="sha256:" + "a" * 64)
+    forged = replace(changed, manifest_sha256=_canonical_sha256(changed.canonical_payload()))
+    assert forged.verify_self() == (True, ())
+
+    verdict = verify_thermal_provenance_against_root(certs, expected_manifest=forged)
+    assert verdict["passed"] is False
+    assert verdict["failures"] == ["root_provenance.code_digest_mismatch"]
+
+    pinned = verify_thermal_provenance_against_root(
+        certs, expected_manifest=forged, expected_code_digest=forged.code_digest
+    )
+    assert pinned["passed"] is True, pinned["failures"]
+
+    for blank in ("", " \t"):
+        verdict = verify_thermal_provenance_against_root(
+            certs, expected_manifest=manifest, expected_code_digest=blank
+        )
+        assert verdict["passed"] is False
+        assert verdict["failures"] == ["root_provenance.code_digest_mismatch"]
+
+        blank_manifest = replace(manifest, code_digest=blank)
+        for payload in (blank_manifest, blank_manifest.to_dict()):
+            verdict = verify_thermal_provenance_against_root(certs, expected_manifest=payload)
+            assert verdict["passed"] is False
+            assert "root_provenance.code_digest_mismatch" in verdict["failures"]
+
+
+def test_root_provenance_checks_manifest_power_gain_against_independent_replay() -> None:
+    sc, cfg, _, manifest, certs, _ = _run_short_certified_trace()
+    changed = replace(manifest, expected_power_gain=manifest.expected_power_gain + 0.01)
+    forged = replace(changed, manifest_sha256=_canonical_sha256(changed.canonical_payload()))
+    assert forged.verify_self() == (True, ())
+
+    verifier_plant = CoupledCryoPlant(sc, cfg)
+    verifier_plant.reset(sc)
+    verdict = verify_thermal_provenance_against_root(
+        certs, expected_manifest=forged, independent_replay_plant=verifier_plant
+    )
+    assert verdict["passed"] is False
+    assert verdict["failures"] == ["root_provenance.expected_power_gain_mismatch"]
 
 
 # ---------------------------------------------------------------------------

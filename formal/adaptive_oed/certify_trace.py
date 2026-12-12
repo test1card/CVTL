@@ -5072,6 +5072,7 @@ def verify_thermal_provenance_against_root(
     *,
     expected_manifest: PreSealGeneratorManifest | dict[str, Any] | None = None,
     expected_manifest_sha256: str | None = None,
+    expected_code_digest: str | None = None,
     expected_generator_config_digest: str | None = None,
     expected_initial_snapshot_digest: str | None = None,
     expected_plant_run_id: str | None = None,
@@ -5090,6 +5091,7 @@ def verify_thermal_provenance_against_root(
     Closes the pre-seal fabrication threat (Astra #44 §B4) by verifying certificates against an
     out-of-band root (`PreSealGeneratorManifest`, pinned digests, and/or an independent reset
     `independent_replay_plant` re-executed step-by-step on the certified applied powers and dt).
+    The manifest must match the local certifier code digest unless the verifier pins a digest.
     Explicitly separates all verification scopes in the returned verdict dictionary.
     """
     failures: list[str] = []
@@ -5108,19 +5110,24 @@ def verify_thermal_provenance_against_root(
 
     manifest_obj: PreSealGeneratorManifest | None = None
     if expected_manifest is not None:
+        manifest_code_digest = None
         if isinstance(expected_manifest, PreSealGeneratorManifest):
+            manifest_code_digest = expected_manifest.code_digest
             ok_m, m_fails = expected_manifest.verify_self()
             if not ok_m:
                 failures.extend(f"root_provenance.{f}" for f in m_fails)
             else:
                 manifest_obj = expected_manifest
         elif isinstance(expected_manifest, dict):
+            manifest_code_digest = expected_manifest.get("code_digest")
             try:
                 manifest_obj = PreSealGeneratorManifest.from_dict(expected_manifest)
             except (TypeError, ValueError) as exc:
                 failures.append(f"root_provenance.invalid_manifest:{exc}")
         else:
             failures.append("root_provenance.invalid_manifest_type")
+        if isinstance(manifest_code_digest, str) and not manifest_code_digest.strip():
+            failures.append("root_provenance.code_digest_mismatch")
 
     if expected_manifest_sha256 is not None:
         if manifest_obj is None:
@@ -5133,6 +5140,13 @@ def verify_thermal_provenance_against_root(
     eff_run_id = expected_plant_run_id
 
     if manifest_obj is not None:
+        trusted_code_digest = (
+            expected_code_digest
+            if expected_code_digest is not None
+            else compute_certifier_code_digest()
+        )
+        if manifest_obj.code_digest != trusted_code_digest:
+            failures.append("root_provenance.code_digest_mismatch")
         if eff_gen_digest is not None and eff_gen_digest != manifest_obj.generator_config_digest:
             failures.append("root_provenance.conflicting_expected_generator_config_digest")
         else:
@@ -5212,6 +5226,15 @@ def verify_thermal_provenance_against_root(
     replay_ok: bool | None = None
     if independent_replay_plant is not None:
         replay_fails: list[str] = []
+        if manifest_obj is not None:
+            try:
+                replay_gain = float(independent_replay_plant.effective_power_gain())
+            except (TypeError, ValueError, AttributeError):
+                replay_gain = math.nan
+            if not math.isclose(
+                manifest_obj.expected_power_gain, replay_gain, rel_tol=0.0, abs_tol=1e-12
+            ):
+                replay_fails.append("root_provenance.expected_power_gain_mismatch")
         try:
             replay_gen_digest = compute_plant_generator_config_digest(independent_replay_plant)
         except (TypeError, ValueError, AttributeError) as exc:
