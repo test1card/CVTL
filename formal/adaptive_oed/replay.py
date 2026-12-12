@@ -1,0 +1,2119 @@
+"""M6 — Deterministic Trace Replay Verifier & `journal v1` Shadow-Mode Runner for OED2.
+
+Supports TWO strictly offline, zero-hardware modes:
+1. M6 Trace Replay (`--trace <trace.json>`):
+   Replays a recorded `ObservationLedger` event stream and `PlantState` sequence through
+   a fresh `Oed2Planner` instance and asserts exact bit-for-bit reproducibility of
+   `power_w`, `menu_id`, `stopping_status`, and `window_duration_s` on every tick.
+2. C1 / `journal v1` + `passport v1` Shadow-Mode Replay (`--journal ... --passport ... --output <new_dir>`):
+   Validates public CVTL `journal v1` + `passport v1` (or adapts CryoDAQ v1 / tabular / Rust
+   formats via canonical CVTL adapters), enforces strict anti-leakage (`Tf_check` quarantine,
+   recursive forbidden-key check, `--cooldown-end-s` and `--exclude-intervals` holdout isolation),
+   reconstructs causal branch electrical power (`P_b = s_b * U_b * I_b` with `previous` hold and
+   `bad` propagation), refuses unconfirmed `mass_kg: null` unless `--provisional-prior-masses` is
+   explicitly passed, runs both online `SequentialBayesianEstimator` and `retrospective_map()`,
+   cross-checks read-only `tools.contact_flow.analyze`, and writes atomic write-once outputs:
+   `shadow_summary.json`, `shadow_report.md`, `window_residuals.csv`, `receipt.json`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import math
+import subprocess
+import sys
+import tempfile
+from bisect import bisect_left
+from dataclasses import asdict, dataclass, fields
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .contracts import (
+    AssemblyPriorSpec,
+    ControllerProtocol,
+    InputEvent,
+    ObservationLedger,
+    PlantConfig,
+    PlantState,
+    QualityFlag,
+)
+from .evaluator import extract_assembly_parameter_summary
+from .inference import (
+    _HEATER_CU_KG,
+    IDX_LN_HEATER_G,
+    FastNode0EnthalpyTable,
+    NoiseModelConfig,
+    SequentialBayesianEstimator,
+    build_default_prior,
+    propagate_cartridge_trajectory,
+)
+from .physics import specific_enthalpy_j_kg, specific_heat_j_kg_k
+from .planner import Oed2Planner, PlannerConfig
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_PYTHON_SRC = _REPO_ROOT / "python" / "src"
+_OFF_AB_STATUS = "Unknown (offline shadow-mode replay only; zero hardware access)"
+
+
+def _ensure_cvtl_import_paths() -> None:
+    """Ensure repo root and `python/src` are importable for canonical CVTL adapters/analyzers."""
+    for p in (str(_REPO_ROOT), str(_PYTHON_SRC)):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+
+
+# ---------------------------------------------------------------------------
+# Mode 1: M6 Bit-for-Bit Trace Replay (`--trace`)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ReplayResult:
+    """Result of deterministic M6 trace replay verification."""
+
+    passed: bool
+    total_ticks: int
+    mismatches: tuple[dict[str, Any], ...]
+    unique_conversions: int
+    duplicate_polls_ignored: int
+    controller_name: str
+
+
+def _deserialize_plant_state(raw: dict[str, Any]) -> PlantState:
+    return PlantState(
+        now_s=float(raw["now_s"]),
+        last_applied_power_w=float(raw["last_applied_power_w"]),
+        power_a_w=float(raw["power_a_w"]),
+        power_b_w=float(raw["power_b_w"]),
+        t2_latest_k=None if raw.get("t2_latest_k") is None else float(raw["t2_latest_k"]),
+        t1_latest_k=None if raw.get("t1_latest_k") is None else float(raw["t1_latest_k"]),
+        tf_top_latest_k=None if raw.get("tf_top_latest_k") is None else float(raw["tf_top_latest_k"]),
+        tf_mid_latest_k=None if raw.get("tf_mid_latest_k") is None else float(raw["tf_mid_latest_k"]),
+        tf_bot_latest_k=None if raw.get("tf_bot_latest_k") is None else float(raw["tf_bot_latest_k"]),
+        t_screen_latest_k=None if raw.get("t_screen_latest_k") is None else float(raw["t_screen_latest_k"]),
+        heater_temp_est_k=None if raw.get("heater_temp_est_k") is None else float(raw["heater_temp_est_k"]),
+        virtual_body_t_k=None if raw.get("virtual_body_t_k") is None else float(raw["virtual_body_t_k"]),
+        energy_delivered_j=float(raw.get("energy_delivered_j", 0.0)),
+        done=bool(raw.get("done", False)),
+    )
+
+
+def _deserialize_input_event(raw: dict[str, Any]) -> InputEvent:
+    val_raw = raw.get("value")
+    val = float("nan") if val_raw is None else float(val_raw)
+    quality_raw = str(raw.get("quality", "good"))
+    quality: QualityFlag = (
+        quality_raw if quality_raw in ("good", "suspect", "bad") else "bad"  # type: ignore[assignment]
+    )
+    return InputEvent(
+        channel=str(raw["channel"]),
+        conversion_id=int(raw["conversion_id"]),
+        sample_time_s=float(raw["sample_time_s"]),
+        available_time_s=float(raw["available_time_s"]),
+        aperture_s=float(raw["aperture_s"]),
+        value=val,
+        unit=str(raw["unit"]),
+        quality=quality,
+        calibration_id=str(raw.get("calibration_id", "nominal_dt670")),
+        source_id=str(raw.get("source_id", "sim_plant")),
+    )
+
+
+def _deserialize_plant_config(raw: dict[str, Any] | None) -> PlantConfig:
+    if not raw:
+        return PlantConfig()
+    valid_names = {f.name for f in fields(PlantConfig)}
+    filtered = {k: v for k, v in raw.items() if k in valid_names}
+    ap_raw = filtered.get("assembly_prior")
+    if isinstance(ap_raw, dict):
+        ap_valid = {f.name for f in fields(AssemblyPriorSpec)}
+        filtered["assembly_prior"] = AssemblyPriorSpec(
+            **{k: v for k, v in ap_raw.items() if k in ap_valid}
+        )
+    return PlantConfig(**filtered)
+
+
+def _deserialize_planner_config(raw: dict[str, Any] | None) -> PlannerConfig | None:
+    if not raw:
+        return None
+    valid_names = {f.name for f in fields(PlannerConfig)}
+    filtered = {k: v for k, v in raw.items() if k in valid_names}
+    return PlannerConfig(**filtered)
+
+
+def save_trace_bundle(
+    path: str | Path,
+    *,
+    config: PlantConfig,
+    trace: list[dict[str, Any]],
+    scenario_id: str = "",
+    controller_name: str = "B3_oed2",
+    planner_config: PlannerConfig | None = None,
+) -> Path:
+    """Write a self-contained replayable JSON trace bundle."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    bundle: dict[str, Any] = {
+        "schema_version": "oed2_trace_v1",
+        "scenario_id": str(scenario_id),
+        "controller_name": str(controller_name),
+        "config": asdict(config),
+        "planner_config": asdict(planner_config) if planner_config is not None else None,
+        "ticks": trace,
+    }
+    out_path.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+    return out_path
+
+
+def load_trace_bundle(path: str | Path) -> dict[str, Any]:
+    """Load a trace JSON bundle (or bare tick list) from disk."""
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if isinstance(raw, list):
+        return {
+            "schema_version": "oed2_trace_v1",
+            "scenario_id": "",
+            "controller_name": "B3_oed2",
+            "config": asdict(PlantConfig()),
+            "planner_config": None,
+            "ticks": raw,
+        }
+    if not isinstance(raw, dict) or "ticks" not in raw:
+        raise ValueError(f"Invalid trace bundle format in {path}: expected dict with 'ticks' or list")
+    return raw
+
+
+def _exact_float_eq(a: float | None, b: float | None) -> bool:
+    if a is None and b is None:
+        return True
+    if a is None or b is None:
+        return False
+    fa = float(a)
+    fb = float(b)
+    if math.isnan(fa) and math.isnan(fb):
+        return True
+    return fa == fb
+
+
+def replay_trace(
+    trace: list[dict[str, Any]],
+    config: PlantConfig,
+    *,
+    controller: ControllerProtocol | None = None,
+    planner_config: PlannerConfig | None = None,
+    max_mismatches: int = 20,
+) -> ReplayResult:
+    """Replay recorded per-tick `ObservationLedger` stream and verify bit-for-bit action equality.
+
+    Asserts exact equality of `power_w`, `menu_id`, `stopping_status`, and
+    `window_duration_s` on every tick (wall-clock `tick_ms` is excluded).
+    """
+    if controller is None:
+        controller = Oed2Planner(
+            planner_config=planner_config,
+            clock_fn=lambda: 0.0,
+        )
+
+    ledger = ObservationLedger()
+    controller.reset(config)
+    mismatches: list[dict[str, Any]] = []
+
+    for idx, row in enumerate(trace):
+        state = _deserialize_plant_state(row["state"])
+        raw_events = [_deserialize_input_event(ev) for ev in row.get("raw_events", [])]
+        new_events = ledger.ingest(raw_events, state.now_s)
+        action = controller.step(state, new_events, ledger)
+
+        rec_act = row["action"]
+        rep_power = float(action.power_w)
+        rep_menu = str(action.menu_id)
+        rep_stop = (
+            str(action.stopping_decision.status)
+            if action.stopping_decision is not None
+            else "continue"
+        )
+        rep_win_dur = (
+            float(action.window_decision.duration_s)
+            if action.window_decision is not None
+            else None
+        )
+
+        rec_power = float(rec_act["power_w"])
+        rec_menu = str(rec_act["menu_id"])
+        rec_stop = str(rec_act["stopping_status"])
+        rec_win_dur = (
+            None
+            if rec_act.get("window_duration_s") is None
+            else float(rec_act["window_duration_s"])
+        )
+
+        diffs: dict[str, dict[str, Any]] = {}
+        if not _exact_float_eq(rep_power, rec_power):
+            diffs["power_w"] = {"recorded": rec_power, "replayed": rep_power}
+        if rep_menu != rec_menu:
+            diffs["menu_id"] = {"recorded": rec_menu, "replayed": rep_menu}
+        if rep_stop != rec_stop:
+            diffs["stopping_status"] = {"recorded": rec_stop, "replayed": rep_stop}
+        if not _exact_float_eq(rep_win_dur, rec_win_dur):
+            diffs["window_duration_s"] = {"recorded": rec_win_dur, "replayed": rep_win_dur}
+
+        rec_uniq = row.get("ledger_unique_count")
+        if rec_uniq is not None and int(rec_uniq) != ledger.unique_count:
+            diffs["ledger_unique_count"] = {
+                "recorded": int(rec_uniq),
+                "replayed": ledger.unique_count,
+            }
+        rec_dup = row.get("ledger_duplicate_count")
+        if rec_dup is not None and int(rec_dup) != ledger.duplicate_count:
+            diffs["ledger_duplicate_count"] = {
+                "recorded": int(rec_dup),
+                "replayed": ledger.duplicate_count,
+            }
+
+        if diffs:
+            mismatches.append(
+                {
+                    "tick_index": int(row.get("tick_index", idx)),
+                    "now_s": float(state.now_s),
+                    "diffs": diffs,
+                }
+            )
+            if len(mismatches) >= max_mismatches:
+                break
+
+    return ReplayResult(
+        passed=len(mismatches) == 0,
+        total_ticks=len(trace),
+        mismatches=tuple(mismatches),
+        unique_conversions=ledger.unique_count,
+        duplicate_polls_ignored=ledger.duplicate_count,
+        controller_name=str(getattr(controller, "name", controller.__class__.__name__)),
+    )
+
+
+def replay_trace_file(path: str | Path) -> ReplayResult:
+    """Load a trace JSON bundle and verify exact bit-for-bit replay through `Oed2Planner`."""
+    bundle = load_trace_bundle(path)
+    config = _deserialize_plant_config(bundle.get("config"))
+    planner_cfg = _deserialize_planner_config(bundle.get("planner_config"))
+    return replay_trace(
+        bundle["ticks"],
+        config,
+        planner_config=planner_cfg,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Mode 2: Real `journal v1` + `passport v1` Shadow-Mode Replay (Zero Hardware)
+# ---------------------------------------------------------------------------
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    return _sha256_bytes(path.read_bytes())
+
+
+def _git_sha() -> str:
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(_REPO_ROOT),
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def _parse_exclude_intervals(raw: str | list[list[float]] | list[tuple[float, float]] | None) -> list[tuple[float, float]]:
+    """Parse holdout exclusion intervals from JSON string, JSON file path, or Python sequence."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            p = Path(text)
+            if not p.is_file():
+                raise ValueError(f"Invalid --exclude-intervals value (not JSON or file): {raw!r}") from None
+            parsed = json.loads(p.read_text(encoding="utf-8"))
+    else:
+        parsed = raw
+
+    if not isinstance(parsed, list):
+        raise TypeError("exclude_intervals must be a list of [start_s, end_s] pairs")
+    out: list[tuple[float, float]] = []
+    for item in parsed:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise ValueError(f"Each exclude interval must be [start_s, end_s], got {item!r}")
+        lo, hi = float(item[0]), float(item[1])
+        if not (math.isfinite(lo) and math.isfinite(hi)) or hi < lo:
+            raise ValueError(f"Invalid exclude interval [{lo}, {hi}]")
+        out.append((lo, hi))
+    return sorted(out)
+
+
+def _check_passport_forbids_tf_check(passport: dict[str, Any]) -> None:
+    """Refuse any passport that assigns reserved diagnostic channel `Tf_check` to estimation."""
+    bad_refs: list[str] = []
+
+    def _is_tf_check(ch: Any) -> bool:
+        return isinstance(ch, str) and ch.strip().lower() == "tf_check"
+
+    for part in passport.get("parts", []):
+        if _is_tf_check(part.get("temperature_channel")):
+            bad_refs.append(f"parts.{part.get('id')}.temperature_channel")
+
+    temps = passport.get("temperatures", {}) or {}
+    for role in ("Tf", "T2", "T1"):
+        if _is_tf_check(temps.get(role)):
+            bad_refs.append(f"temperatures.{role}")
+    for scr in temps.get("screens", []) or []:
+        if _is_tf_check(scr):
+            bad_refs.append("temperatures.screens")
+
+    bg = passport.get("background", {}) or {}
+    for idx, term in enumerate(bg.get("radiation", []) or []):
+        if _is_tf_check(term.get("screen")):
+            bad_refs.append(f"background.radiation[{idx}].screen")
+    for idx, term in enumerate(bg.get("conduction", []) or []):
+        if _is_tf_check(term.get("warm_channel")):
+            bad_refs.append(f"background.conduction[{idx}].warm_channel")
+
+    unc = passport.get("uncertainty", {}) or {}
+    for par in unc.get("parameters", []) or []:
+        targets = par.get("targets") or ([par["target"]] if "target" in par else [])
+        for t in targets:
+            if isinstance(t, str) and "tf_check" in t.lower():
+                bad_refs.append(f"uncertainty.{par.get('name')}:{t}")
+
+    if bad_refs:
+        raise ValueError(
+            "Tf_check_forbidden_in_passport: reserved diagnostic channel referenced in "
+            + ", ".join(bad_refs)
+        )
+
+
+_DEFAULT_POWER_MAX_GAP_S = 15.0
+_DEFAULT_OED2_SS304_MASS_KG = 0.020
+_C1_NOMINAL_CU_ZONE_FRACS: dict[str, float] = {
+    "Tf_top": (0.052 + 0.120) / 0.972,
+    "Tf_mid": 0.620 / 0.972,
+    "Tf_bot": 0.180 / 0.972,
+}
+
+
+def _gap_expiry_sample_times(
+    t_prev: float,
+    t_next: float,
+    max_gap_s: float,
+    avail_prev: float,
+) -> list[tuple[float, float]]:
+    """Return strictly causal `(sample_time_s, available_time_s)` bad markers covering `(t_prev, t_next)`.
+
+    Every marker lies strictly inside `(t_prev, t_next)` (so clean windows ending at `t_prev` or
+    starting at `t_next` remain valid) and becomes causally available only at or after
+    `t_prev + max_gap_s`, preventing any window of length >= 1 s from bridging the gap.
+    """
+    gap = t_next - t_prev
+    if gap <= max_gap_s + 1e-9:
+        return []
+    eps = min(1e-3, 0.1 * gap)
+    t_lo = t_prev + eps
+    t_hi = t_next - eps
+    t_causal_min = max(t_prev + max_gap_s, avail_prev)
+    if t_hi <= t_lo + 1e-9:
+        t_mid = 0.5 * (t_prev + t_next)
+        return [(t_mid, max(t_mid, t_causal_min))]
+    step = min(max(0.5 * max_gap_s, 0.5), 1.0)
+    n_interior = max(1, min(64, math.ceil((t_hi - t_lo) / step)))
+    times = [t_lo + (t_hi - t_lo) * (k / n_interior) for k in range(n_interior + 1)]
+    return [(t_m, max(t_m, t_causal_min)) for t_m in times]
+
+
+def _reconstruct_branch_power_events(
+    *,
+    journal: dict[str, Any],
+    passport: dict[str, Any],
+    filtered_records: list[dict[str, Any]],
+) -> tuple[list[InputEvent], dict[str, list[float]]]:
+    """Causally reconstruct `P_b = s_b * U_b * I_b` with `previous` hold, expiry, and `bad` propagation.
+
+    Enforces `max_gap_s` freshness on BOTH sense operands (`U` and `I`) whenever a power sample is
+    emitted: if either operand is expired (`|t_now - t_operand| > max_gap_s`), missing, or has
+    `quality != "good"`, emits `quality="bad"` so stale/unknown heater power never enters clean
+    inference windows. Returns `(power_events, branch_bad_times_by_out_channel)`.
+    Rejects negative dissipative heater power (`P < -1e-6 W`).
+    """
+    channels_meta = journal["channels"]
+    branches = passport["branches"]
+    by_ch: dict[str, list[dict[str, Any]]] = {}
+    for rec in filtered_records:
+        by_ch.setdefault(rec["channel"], []).append(rec)
+    for recs in by_ch.values():
+        recs.sort(key=lambda r: float(r["t_s"]))
+
+    per_branch_series: list[tuple[str, float, list[tuple[float, float, float, float, QualityFlag]]]] = []
+    for br in branches:
+        u_ch = str(br["voltage_channel"])
+        i_ch = str(br["current_channel"])
+        sign = int(br["current_sign"])
+        if sign not in (-1, 1):
+            raise ValueError(f"Invalid current_sign={sign} on branch {br['id']}")
+        for ch_name in (u_ch, i_ch):
+            if ch_name not in channels_meta:
+                raise ValueError(f"Branch {br['id']} references missing channel {ch_name!r}")
+            if channels_meta[ch_name].get("reconstruction") != "previous":
+                raise ValueError(
+                    f"Branch {br['id']} channel {ch_name!r} must use 'previous' reconstruction"
+                )
+
+        u_max_gap_s = float(channels_meta[u_ch].get("max_gap_s", _DEFAULT_POWER_MAX_GAP_S))
+        i_max_gap_s = float(channels_meta[i_ch].get("max_gap_s", _DEFAULT_POWER_MAX_GAP_S))
+        branch_max_gap_s = min(u_max_gap_s, i_max_gap_s)
+
+        u_recs = by_ch.get(u_ch, [])
+        i_recs = by_ch.get(i_ch, [])
+        u_idx = 0
+        i_idx = 0
+        cur_u: dict[str, Any] | None = None
+        cur_i: dict[str, Any] | None = None
+        first_seen_t: float | None = None
+        last_good_t: float | None = None
+        last_good_avail: float | None = None
+        had_bad_since_good: bool = False
+        series: list[tuple[float, float, float, float, QualityFlag]] = []
+
+        while u_idx < len(u_recs) or i_idx < len(i_recs):
+            t_u = float(u_recs[u_idx]["t_s"]) if u_idx < len(u_recs) else math.inf
+            t_i = float(i_recs[i_idx]["t_s"]) if i_idx < len(i_recs) else math.inf
+            t_now = min(t_u, t_i)
+            if first_seen_t is None:
+                first_seen_t = t_now
+            if t_u <= t_now + 1e-12:
+                cur_u = u_recs[u_idx]
+                u_idx += 1
+            if t_i <= t_now + 1e-12:
+                cur_i = i_recs[i_idx]
+                i_idx += 1
+            if cur_u is None or cur_i is None:
+                # Tolerate brief startup stagger within max_gap_s; emit bad once partner is overdue
+                if (t_now - first_seen_t) > branch_max_gap_s + 1e-9:
+                    present = cur_u if cur_u is not None else cur_i
+                    assert present is not None
+                    avail_miss = max(t_now, float(present["available_at_s"]))
+                    ap_miss = max(0.0, float(present["aperture_end_s"]) - float(present["aperture_start_s"]))
+                    series.append((t_now, avail_miss, ap_miss, float("nan"), "bad"))
+                    had_bad_since_good = True
+                continue
+
+            u_sample_t = float(cur_u["t_s"])
+            i_sample_t = float(cur_i["t_s"])
+            avail_t = max(
+                t_now,
+                float(cur_u["available_at_s"]),
+                float(cur_i["available_at_s"]),
+            )
+            ap_u = max(0.0, float(cur_u["aperture_end_s"]) - float(cur_u["aperture_start_s"]))
+            ap_i = max(0.0, float(cur_i["aperture_end_s"]) - float(cur_i["aperture_start_s"]))
+            ap_s = max(ap_u, ap_i)
+
+            # Simultaneous U+I pause exceeding branch_max_gap_s: emit causal expiry marker strictly
+            # inside (last_good_t, t_now) so no window bridges the missing power support.
+            if (
+                last_good_t is not None
+                and last_good_avail is not None
+                and not had_bad_since_good
+                and (t_now - last_good_t) > branch_max_gap_s + 1e-9
+            ):
+                for t_exp, avail_exp in _gap_expiry_sample_times(
+                    last_good_t, t_now, branch_max_gap_s, last_good_avail
+                ):
+                    series.append((t_exp, avail_exp, 0.0, float("nan"), "bad"))
+                had_bad_since_good = True
+
+            u_fresh = abs(t_now - u_sample_t) <= u_max_gap_s + 1e-9
+            i_fresh = abs(t_now - i_sample_t) <= i_max_gap_s + 1e-9
+            u_ok = (
+                u_fresh
+                and cur_u.get("quality") == "good"
+                and cur_u.get("value") is not None
+                and math.isfinite(float(cur_u["value"]))
+            )
+            i_ok = (
+                i_fresh
+                and cur_i.get("quality") == "good"
+                and cur_i.get("value") is not None
+                and math.isfinite(float(cur_i["value"]))
+            )
+            if not (u_ok and i_ok):
+                series.append((t_now, avail_t, ap_s, float("nan"), "bad"))
+                had_bad_since_good = True
+                continue
+
+            p_w = float(sign) * float(cur_u["value"]) * float(cur_i["value"])
+            if p_w < -1e-6:
+                raise ValueError(
+                    f"negative_dissipative_heater_power_check_polarity: "
+                    f"branch={br['id']} P={p_w:.6f} W at t={t_now:.3f} s"
+                )
+            p_w = max(0.0, p_w)
+            series.append((t_now, avail_t, ap_s, p_w, "good"))
+            last_good_t = t_now
+            last_good_avail = avail_t
+            had_bad_since_good = False
+
+        per_branch_series.append((str(br["id"]), branch_max_gap_s, series))
+
+    events: list[InputEvent] = []
+    bad_times: dict[str, list[float]] = {}
+
+    if len(per_branch_series) <= 2:
+        out_names = ("P_a", "P_b")
+        for b_idx, (br_id, _b_gap, series) in enumerate(per_branch_series):
+            out_ch = out_names[b_idx]
+            bad_times[out_ch] = []
+            for conv_id, (t_s, avail_t, ap_s, val, qual) in enumerate(series):
+                if qual != "good":
+                    bad_times[out_ch].append(t_s)
+                events.append(
+                    InputEvent(
+                        channel=out_ch,
+                        conversion_id=conv_id,
+                        sample_time_s=t_s,
+                        available_time_s=avail_t,
+                        aperture_s=ap_s,
+                        value=val,
+                        unit="W",
+                        quality=qual,
+                        calibration_id=f"branch:{br_id}",
+                        source_id=f"journal_branch:{br_id}",
+                    )
+                )
+    else:
+        # >2 branches: causally combine into P_total with right-held values, expiry, and bad propagation
+        out_ch = "P_total"
+        bad_times[out_ch] = []
+        cursors = [0] * len(per_branch_series)
+        cur_vals: list[tuple[float, float, float, float, QualityFlag] | None] = [None] * len(per_branch_series)
+        conv_id = 0
+        while any(cursors[i] < len(per_branch_series[i][2]) for i in range(len(per_branch_series))):
+            next_t = min(
+                per_branch_series[i][2][cursors[i]][0]
+                for i in range(len(per_branch_series))
+                if cursors[i] < len(per_branch_series[i][2])
+            )
+            for i in range(len(per_branch_series)):
+                ser = per_branch_series[i][2]
+                if cursors[i] < len(ser) and ser[cursors[i]][0] <= next_t + 1e-12:
+                    cur_vals[i] = ser[cursors[i]]
+                    cursors[i] += 1
+            if any(v is None for v in cur_vals):
+                continue
+            avail_t = max(next_t, *(v[1] for v in cur_vals if v is not None))
+            ap_s = max(v[2] for v in cur_vals if v is not None)
+            stale_branch = any(
+                v is None or abs(next_t - v[0]) > per_branch_series[i][1] + 1e-9
+                for i, v in enumerate(cur_vals)
+            )
+            if stale_branch or any(v[4] != "good" for v in cur_vals if v is not None):
+                bad_times[out_ch].append(next_t)
+                val, qual = float("nan"), "bad"
+            else:
+                val = float(sum(v[3] for v in cur_vals if v is not None))
+                qual = "good"
+            events.append(
+                InputEvent(
+                    channel=out_ch,
+                    conversion_id=conv_id,
+                    sample_time_s=next_t,
+                    available_time_s=avail_t,
+                    aperture_s=ap_s,
+                    value=val,
+                    unit="W",
+                    quality=qual,
+                    calibration_id="branches_sum",
+                    source_id="journal_branches_sum",
+                )
+            )
+            conv_id += 1
+
+    return events, bad_times
+
+
+def _build_channel_map(passport: dict[str, Any], journal: dict[str, Any]) -> dict[str, str]:
+    """Map public `journal v1` temperature channel names onto canonical OED2 channels."""
+    cmap: dict[str, str] = {}
+    temps = passport.get("temperatures", {}) or {}
+    if temps.get("T2"):
+        cmap[str(temps["T2"])] = "T2"
+    if temps.get("T1"):
+        cmap[str(temps["T1"])] = "T1"
+    screens = temps.get("screens") or []
+    if screens:
+        cmap[str(screens[0])] = "T_screen"
+
+    # Fixture channels from passport parts & nominal Tf
+    tf_ref = temps.get("Tf")
+    for ch in journal.get("channels", {}):
+        low = ch.strip().lower()
+        if low == "tf_check":
+            continue
+        if ch in cmap:
+            continue
+        if low in ("tf_hot", "tf_top"):
+            cmap[ch] = "Tf_top"
+        elif low in ("tf_mid", "tf"):
+            cmap[ch] = "Tf_mid"
+        elif low in ("tf_tail", "tf_bot"):
+            cmap[ch] = "Tf_bot"
+        elif low in ("t_screen", "screen", "t_screen_1") and "T_screen" not in cmap.values():
+            cmap[ch] = "T_screen"
+
+    if tf_ref and str(tf_ref) not in cmap and str(tf_ref).strip().lower() != "tf_check":
+        cmap[str(tf_ref)] = "Tf_mid"
+    return cmap
+
+
+def _load_or_adapt_journal(
+    journal_path: Path,
+    *,
+    input_format: str,
+    mapping_path: Path | None,
+) -> dict[str, Any]:
+    _ensure_cvtl_import_paths()
+    from cvtl_v2.contracts import load_journal, validate_journal
+
+    if input_format == "journal":
+        return load_journal(journal_path)
+    if mapping_path is None:
+        raise ValueError(f"--mapping is required when --format={input_format!r}")
+    if input_format == "cryodaq-v1":
+        from cvtl_v2._c1_cryodaq_v1 import adapt_cryodaq_v1_to_journal
+
+        j = adapt_cryodaq_v1_to_journal(journal_path, mapping_path)
+        validate_journal(j)
+        return j
+    if input_format == "tabular":
+        from cvtl_v2._c1_tabular import adapt_tabular_to_journal
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_out = Path(tmpdir) / "adapted-journal.json"
+            j = adapt_tabular_to_journal(journal_path, mapping_path, tmp_out)
+        validate_journal(j)
+        return j
+    if input_format == "rust":
+        from tools.contact_flow.adapters import adapt_rust
+
+        j = adapt_rust(str(journal_path), str(mapping_path))
+        snap = j.get("snapshot")
+        if isinstance(snap, dict) and isinstance(snap.get("software"), dict):
+            snap["software"] = json.dumps(snap["software"], sort_keys=True)
+        validate_journal(j)
+        return j
+    raise ValueError(f"Unsupported --format {input_format!r}")
+
+
+def _classify_passport_part_model(part: dict[str, Any]) -> tuple[str, str]:
+    """Classify a passport part's enthalpy/cp model as `copper_ofhc`, `ss304`, `null`, or `unsupported`.
+
+    Uses quantitative agreement against NIST `copper_ofhc` and `ss304` tables on [4, 300] K so
+    non-copper/non-SS304 materials (constant_cp, Al6061, G10, ceramic heaters, etc.) are never
+    silently collapsed into OFHC copper mass.
+    """
+    model = part.get("model")
+    if model is None:
+        return "null", "model is null"
+    if not isinstance(model, dict):
+        return "unsupported", f"non-dict model {type(model).__name__}"
+
+    kind = str(model.get("kind", "")).strip()
+    if kind == "constant_cp":
+        cp_val = model.get("cp_J_kg_K")
+        return (
+            "unsupported",
+            f"constant_cp({cp_val} J/(kg*K)) does not match cryogenic NIST copper_ofhc or ss304",
+        )
+
+    if kind == "cp_table":
+        t_arr = np.asarray(model.get("T_K", []), dtype=np.float64)
+        cp_arr = np.asarray(model.get("cp_J_kg_K", []), dtype=np.float64)
+        mask = (t_arr >= 4.0) & (t_arr <= 300.0)
+        t_ov = t_arr[mask]
+        cp_ov = cp_arr[mask]
+        if t_ov.size < 2:
+            return "unsupported", "cp_table has insufficient overlap with NIST [4, 300] K domain"
+        if t_ov.size > 48:
+            idx = np.linspace(0, t_ov.size - 1, 48, dtype=int)
+            t_ov = t_ov[idx]
+            cp_ov = cp_ov[idx]
+        cu_ref = np.array([specific_heat_j_kg_k("copper_ofhc", float(t)) for t in t_ov], dtype=np.float64)
+        ss_ref = np.array([specific_heat_j_kg_k("ss304", float(t)) for t in t_ov], dtype=np.float64)
+        cu_rel = np.abs(cp_ov - cu_ref) / np.maximum(cu_ref, 1e-12)
+        ss_rel = np.abs(cp_ov - ss_ref) / np.maximum(ss_ref, 1e-12)
+        cu_max, cu_med = float(np.max(cu_rel)), float(np.median(cu_rel))
+        ss_max, ss_med = float(np.max(ss_rel)), float(np.median(ss_rel))
+        cu_ok = cu_max <= 0.12 and cu_med <= 0.05
+        ss_ok = ss_max <= 0.12 and ss_med <= 0.05
+        if cu_ok and (not ss_ok or cu_med <= ss_med):
+            return "copper_ofhc", f"cp_table matches NIST copper_ofhc (med_rel={cu_med:.2%}, max_rel={cu_max:.2%})"
+        if ss_ok:
+            return "ss304", f"cp_table matches NIST ss304 (med_rel={ss_med:.2%}, max_rel={ss_max:.2%})"
+        return (
+            "unsupported",
+            f"cp_table diverges from both NIST copper_ofhc (max={cu_max:.1%}) and ss304 (max={ss_max:.1%})",
+        )
+
+    if kind == "H_table":
+        t_arr = np.asarray(model.get("T_K", []), dtype=np.float64)
+        h_arr = np.asarray(model.get("H_J_kg", []), dtype=np.float64)
+        mask = (t_arr >= 4.0) & (t_arr <= 300.0)
+        t_ov = t_arr[mask]
+        h_ov = h_arr[mask]
+        if t_ov.size < 2:
+            return "unsupported", "H_table has insufficient overlap with NIST [4, 300] K domain"
+        if t_ov.size > 48:
+            idx = np.linspace(0, t_ov.size - 1, 48, dtype=int)
+            t_ov = t_ov[idx]
+            h_ov = h_ov[idx]
+        dh_tab = np.diff(h_ov)
+        cu_h = np.array([specific_enthalpy_j_kg("copper_ofhc", float(t)) for t in t_ov], dtype=np.float64)
+        ss_h = np.array([specific_enthalpy_j_kg("ss304", float(t)) for t in t_ov], dtype=np.float64)
+        dh_cu = np.diff(cu_h)
+        dh_ss = np.diff(ss_h)
+        cu_rel = np.abs(dh_tab - dh_cu) / np.maximum(np.abs(dh_cu), 1e-12)
+        ss_rel = np.abs(dh_tab - dh_ss) / np.maximum(np.abs(dh_ss), 1e-12)
+        cu_max, cu_med = float(np.max(cu_rel)), float(np.median(cu_rel))
+        ss_max, ss_med = float(np.max(ss_rel)), float(np.median(ss_rel))
+        cu_ok = cu_max <= 0.12 and cu_med <= 0.05
+        ss_ok = ss_max <= 0.12 and ss_med <= 0.05
+        if cu_ok and (not ss_ok or cu_med <= ss_med):
+            return "copper_ofhc", f"H_table matches NIST copper_ofhc (med_rel={cu_med:.2%}, max_rel={cu_max:.2%})"
+        if ss_ok:
+            return "ss304", f"H_table matches NIST ss304 (med_rel={ss_med:.2%}, max_rel={ss_max:.2%})"
+        return (
+            "unsupported",
+            f"H_table diverges from both NIST copper_ofhc (max={cu_max:.1%}) and ss304 (max={ss_max:.1%})",
+        )
+
+    return "unsupported", f"unsupported model kind {kind!r}"
+
+
+def _translate_passport_inventory(
+    *,
+    passport: dict[str, Any],
+    channel_map: dict[str, str],
+    provisional_prior_masses: bool,
+) -> dict[str, Any]:
+    """Validate and translate `passport['parts']` into OED2 fixture Cu/SS304 masses with audit trail."""
+    parts = passport.get("parts", []) or []
+    missing_mass_parts: list[str] = []
+    missing_model_parts: list[str] = []
+    unsupported_parts: list[dict[str, Any]] = []
+    part_translations: list[dict[str, Any]] = []
+    warnings: list[str] = []
+
+    cu_mass_kg = 0.0
+    ss304_mass_kg = 0.0
+    known_other_mass_kg = 0.0
+    cu_mass_by_zone: dict[str, float] = {"Tf_top": 0.0, "Tf_mid": 0.0, "Tf_bot": 0.0}
+
+    for part in parts:
+        pid = str(part.get("id", "<unnamed>"))
+        mass_raw = part.get("mass_kg")
+        temp_ch = str(part.get("temperature_channel", ""))
+        mapped_ch = channel_map.get(temp_ch)
+        mat_class, mat_detail = _classify_passport_part_model(part)
+        model_obj = part.get("model")
+        model_kind = str(model_obj.get("kind")) if isinstance(model_obj, dict) else None
+
+        if mass_raw is None:
+            missing_mass_parts.append(pid)
+        if mat_class == "null":
+            missing_model_parts.append(pid)
+
+        mass_val = None if mass_raw is None else float(mass_raw)
+        if mat_class == "copper_ofhc":
+            mapped_role = f"fixture_copper:{mapped_ch or temp_ch or 'unmapped'}"
+            if mass_val is not None:
+                cu_mass_kg += mass_val
+                if mapped_ch in cu_mass_by_zone:
+                    cu_mass_by_zone[mapped_ch] += mass_val
+        elif mat_class == "ss304":
+            mapped_role = f"fixture_ss304:{mapped_ch or temp_ch or 'unmapped'}"
+            if mass_val is not None:
+                ss304_mass_kg += mass_val
+        elif mat_class == "unsupported":
+            mapped_role = "unsupported_material_provisional"
+            unsupported_parts.append(
+                {
+                    "id": pid,
+                    "model_kind": model_kind,
+                    "temperature_channel": temp_ch,
+                    "mass_kg": mass_val,
+                    "detail": mat_detail,
+                }
+            )
+            if mass_val is not None:
+                known_other_mass_kg += mass_val
+        else:
+            mapped_role = "unconfirmed_null_model"
+
+        part_translations.append(
+            {
+                "id": pid,
+                "model_kind": model_kind,
+                "material_class": mat_class,
+                "material_detail": mat_detail,
+                "mass_kg": mass_val,
+                "temperature_channel": temp_ch,
+                "mapped_channel": mapped_ch,
+                "mapped_role": mapped_role,
+            }
+        )
+
+    if (missing_mass_parts or missing_model_parts) and not provisional_prior_masses:
+        raise ValueError(
+            "unconfirmed_passport_masses_or_models: parts with null mass_kg="
+            f"{missing_mass_parts}, null model={missing_model_parts}. "
+            "Supply weighed passport masses or pass --provisional-prior-masses explicitly."
+        )
+
+    if unsupported_parts and not provisional_prior_masses:
+        desc = ", ".join(
+            f"{u['id']}({u['model_kind']}: {u['detail']})" for u in unsupported_parts
+        )
+        raise ValueError(
+            f"unsupported_passport_material_model: OED2 fixture prior supports NIST copper_ofhc "
+            f"and ss304 only; found unsupported part(s): {desc}. "
+            "Supply NIST Cu/SS304 passport models or pass --provisional-prior-masses explicitly."
+        )
+
+    stamps: list[str] = []
+    if missing_mass_parts or missing_model_parts:
+        stamps.append("PROVISIONAL_UNCONFIRMED_MASSES")
+    if unsupported_parts:
+        stamps.append("PROVISIONAL_UNSUPPORTED_MATERIAL_MODEL")
+        warnings.append(
+            "Unsupported material model(s) provisionally overridden via --provisional-prior-masses: "
+            + ", ".join(f"{u['id']} ({u['detail']})" for u in unsupported_parts)
+        )
+    provisional_stamp = "+".join(stamps) if stamps else None
+
+    # Determine copper mass passed into OED2's copper fixture prior
+    if cu_mass_kg > 0.0:
+        m_fix_cu_kg = cu_mass_kg
+    elif provisional_prior_masses:
+        m_fix_cu_kg = known_other_mass_kg if known_other_mass_kg > 0.0 else 0.972
+        warnings.append(
+            f"No confirmed copper_ofhc parts in passport; provisionally assigning "
+            f"{m_fix_cu_kg:.4f} kg to OED2 copper fixture prior."
+        )
+    else:
+        raise ValueError(
+            "no_copper_parts_in_passport: passport contains zero confirmed copper_ofhc mass "
+            f"(ss304_mass_kg={ss304_mass_kg:.4f} kg). Pass --provisional-prior-masses explicitly "
+            "to override."
+        )
+
+    # Flag SS304 mass discrepancy vs OED2's fixed 0.020 kg heater-sheath assumption
+    if ss304_mass_kg > 0.0 and abs(ss304_mass_kg - _DEFAULT_OED2_SS304_MASS_KG) > 0.005:
+        warnings.append(
+            f"Passport contains {ss304_mass_kg:.4f} kg confirmed ss304 vs OED2 default "
+            f"{_DEFAULT_OED2_SS304_MASS_KG:.4f} kg SS304 heater sheath; sub-10 K fixture heat "
+            f"capacity may be understated by OED2's default C1 SS304 assumption."
+        )
+
+    # Flag non-C1 copper zone distribution when zone channels are mapped
+    zoned_cu = sum(cu_mass_by_zone.values())
+    if cu_mass_kg > 0.0 and zoned_cu > 0.0:
+        unmapped_cu = cu_mass_kg - zoned_cu
+        if unmapped_cu > 1e-6:
+            warnings.append(
+                f"{unmapped_cu:.4f} kg of copper_ofhc sits on non-C1 temperature channel(s) "
+                "outside (Tf_top, Tf_mid, Tf_bot)."
+            )
+        for z_ch, nom_frac in _C1_NOMINAL_CU_ZONE_FRACS.items():
+            actual_frac = cu_mass_by_zone[z_ch] / cu_mass_kg
+            if abs(actual_frac - nom_frac) > 0.12:
+                warnings.append(
+                    f"Non-C1 copper zone fraction on {z_ch}: passport={actual_frac:.3f} vs "
+                    f"OED2 C1 default={nom_frac:.3f}."
+                )
+
+    return {
+        "provisional_stamp": provisional_stamp,
+        "fixture_mass_cu_kg": float(m_fix_cu_kg),
+        "confirmed_cu_mass_kg": float(cu_mass_kg),
+        "fixture_mass_ss304_kg": float(ss304_mass_kg),
+        "default_oed2_ss304_kg": _DEFAULT_OED2_SS304_MASS_KG,
+        "missing_mass_parts": missing_mass_parts,
+        "missing_model_parts": missing_model_parts,
+        "unsupported_material_parts": unsupported_parts,
+        "parts": part_translations,
+        "warnings": warnings,
+    }
+
+
+def _evaluate_contact_flow_exact_window(
+    *,
+    cf_indexed_journal: dict[str, Any],
+    cf_passport: dict[str, Any],
+    a_s: float,
+    b_s: float,
+) -> dict[str, Any]:
+    """Evaluate `tools.contact_flow.analyze` directly on the exact OED2 window `[a_s, b_s]`."""
+    from tools.contact_flow.analyze import NotDetermined, evaluate, prepare
+
+    a = float(a_s)
+    b = float(b_s)
+    length_s = b - a
+    if length_s <= 0.0:
+        return {
+            "window_id": f"exact:{a:.3f}-{b:.3f}",
+            "a_s": a,
+            "b_s": b,
+            "L_s": length_s,
+            "status": "not_determined",
+            "reasons": ["nonpositive_window_length"],
+            "measurable_combination_W": None,
+            "qc_W": None,
+        }
+
+    base, weights, reasons, _available = prepare(cf_indexed_journal, cf_passport, a, b, math.inf)
+    measurement_ok = not reasons
+    u_pars = (cf_passport.get("uncertainty") or {}).get("parameters", []) or []
+    d = len(u_pars)
+    bg_known = cf_passport["background"]["status"] == "known"
+    field_ok = cf_passport["field_correction"]["status"] in ("validated", "test_only")
+    owner_ok = (
+        cf_indexed_journal["origin"]["kind"] == "test_only"
+        or cf_passport["status"] == "owner_accepted"
+    )
+    unc_ok = (cf_passport.get("uncertainty") or {}).get("kind") != "unknown"
+
+    all_reasons = list(reasons)
+    if not bg_known:
+        all_reasons.append("unknown_object_background")
+    if not field_ok:
+        all_reasons.append("unknown_transient_field_correction")
+    if not owner_ok:
+        all_reasons.append("assembly_passport_not_owner_accepted")
+    if not unc_ok:
+        all_reasons.append("unknown_uncertainty_model")
+
+    meas_comb: float | None = None
+    qc_w: float | None = None
+    status = "not_determined"
+    if measurement_ok:
+        try:
+            nominal = evaluate(base, weights, cf_passport, length_s, np.zeros((1, d)))[0]
+            eh, eb, dh, _dur = nominal
+            if field_ok:
+                meas_comb = float((eh - dh) / length_s)
+            if not all_reasons:
+                qc_w = float((eh + eb - dh) / length_s)
+                status = "conditional_estimate"
+        except (NotDetermined, FloatingPointError, ValueError) as exc:
+            all_reasons.append(str(exc))
+            meas_comb = None
+            qc_w = None
+            status = "not_determined"
+
+    return {
+        "window_id": f"exact:{a:.3f}-{b:.3f}",
+        "a_s": a,
+        "b_s": b,
+        "L_s": length_s,
+        "status": status,
+        "reasons": all_reasons,
+        "measurable_combination_W": meas_comb,
+        "qc_W": qc_w,
+    }
+
+
+def _match_exact_cf_row(
+    cf_rows: list[dict[str, Any]],
+    a_s: float,
+    b_s: float,
+    *,
+    tol_s: float = 1e-6,
+) -> dict[str, Any] | None:
+    """Return a `contact_flow` grid row ONLY when both endpoints `[a_s, b_s]` match within `tol_s`."""
+    for cr in cf_rows:
+        if abs(float(cr["a_s"]) - a_s) <= tol_s and abs(float(cr["b_s"]) - b_s) <= tol_s:
+            return cr
+    return None
+
+
+def _audit_channel_gaps_and_bads(
+    journal: dict[str, Any],
+    passport: dict[str, Any],
+    filtered_records: list[dict[str, Any]],
+    channel_map: dict[str, str],
+    power_bad_times: dict[str, list[float]],
+) -> tuple[list[tuple[str, float, float]], list[tuple[str, float]]]:
+    """Identify inter-sample gaps > `max_gap_s` and `bad` timestamps on mapped temp & sense channels."""
+    channels_meta = journal["channels"]
+    by_ch: dict[str, list[dict[str, Any]]] = {}
+    for rec in filtered_records:
+        by_ch.setdefault(rec["channel"], []).append(rec)
+
+    gaps: list[tuple[str, float, float]] = []
+    bads: list[tuple[str, float]] = []
+    checked_channels: list[str] = [
+        orig_ch
+        for orig_ch, canon_ch in channel_map.items()
+        if canon_ch in ("T2", "Tf_top", "Tf_mid", "Tf_bot", "T_screen")
+    ]
+    for br in passport.get("branches", []) or []:
+        for sense_ch in (str(br["voltage_channel"]), str(br["current_channel"])):
+            if sense_ch not in checked_channels and sense_ch in channels_meta:
+                checked_channels.append(sense_ch)
+
+    for orig_ch in checked_channels:
+        recs = sorted(by_ch.get(orig_ch, []), key=lambda r: float(r["t_s"]))
+        max_gap = float(channels_meta[orig_ch]["max_gap_s"])
+        prev_good_t: float | None = None
+        for rec in recs:
+            t_s = float(rec["t_s"])
+            if rec.get("quality") != "good" or rec.get("value") is None:
+                bads.append((orig_ch, t_s))
+                continue
+            if prev_good_t is not None and (t_s - prev_good_t) > max_gap + 1e-9:
+                gaps.append((orig_ch, prev_good_t, t_s))
+            prev_good_t = t_s
+
+    for p_ch, ts in power_bad_times.items():
+        for t_s in ts:
+            bads.append((p_ch, float(t_s)))
+    return gaps, bads
+
+
+def _interp_linear_channel_with_gap(
+    times: list[float],
+    vals: list[float],
+    t_target: float,
+    max_gap_s: float,
+) -> float | None:
+    """Linearly interpolate a sorted good temperature series at `t_target` enforcing `max_gap_s`."""
+    if not times or t_target < times[0] - 1e-9 or t_target > times[-1] + 1e-9:
+        return None
+    idx = bisect_left(times, t_target)
+    if idx < len(times) and abs(times[idx] - t_target) <= 1e-9:
+        return float(vals[idx])
+    if idx == 0 or idx >= len(times):
+        return None
+    t0, t1 = times[idx - 1], times[idx]
+    dt = t1 - t0
+    if dt <= 0.0 or dt > max_gap_s + 1e-9:
+        return None
+    frac = (t_target - t0) / dt
+    return float(vals[idx - 1] + frac * (vals[idx] - vals[idx - 1]))
+
+
+def _render_shadow_markdown(summary: dict[str, Any]) -> str:
+    """Render concise researcher shadow-mode Markdown report."""
+    lines: list[str] = [
+        f"# OED2 Shadow-Mode Replay Report — `{summary['run_id']}`",
+        "",
+    ]
+    if summary.get("provisional_stamp"):
+        lines.append(
+            f"> **WARNING: `{summary['provisional_stamp']}`** — Passport had unconfirmed "
+            "`mass_kg: null`, `model: null`, or unsupported non-Cu/non-SS304 material model(s); "
+            "run used explicit provisional prior override."
+        )
+        lines.append("")
+
+    lines.extend(
+        [
+            f"- **Assembly ID:** `{summary['assembly_id']}`",
+            f"- **Origin Kind:** `{summary['origin_kind']}` | **Passport Status:** `{summary['passport_status']}`",
+            f"- **Background Status:** `{summary['background_status']}` | **Field Correction:** `{summary['field_correction_status']}`",
+            f"- **Q2 / q_c Qualification:** `{summary['q2_qualification']}` / `{summary['qc_qualification']}`",
+            f"- **Unvalidated Aperture:** `{summary['unvalidated_aperture']}`",
+            f"- **Hardware Enabled:** `False` | **OFF A/B Status:** `{summary['off_ab_status']}`",
+            "",
+            "## 1. Anti-Leakage, Holdout Isolation & Real Denominators",
+            f"- Quarantined `Tf_check` records (dropped BEFORE `ObservationLedger`): **{summary['quarantined_tf_check_records']}**",
+            f"- Excluded post-cooldown records (`cooldown_end_s={summary['cooldown_end_s']}`): **{summary['excluded_cooldown_records']}**",
+            f"- Excluded holdout-interval records (`intervals={summary['exclude_intervals']}`): **{summary['excluded_interval_records']}**",
+            f"- Ledger unique conversions ingested: **{summary['ledger_unique_conversions']}** (bad rejected: {summary['ledger_rejected_bad']})",
+            f"- OED2 windows sealed: **{summary['windows_sealed']}** (clean: {summary['windows_clean']}, spanning gap/bad: {summary['windows_spanning_gap_or_bad']})",
+            f"- `T1` regime summary: `{summary['t1_summary']}`",
+            f"- `P_vac` summary: `{summary['p_vac_summary']}`",
+            "",
+            "## 2. Online vs Retrospective Posterior Summary",
+            f"- **Online `NIS chi2`:** `{summary['online']['nis_chi2']:.3f}` | **Miscalibration Flag:** `{summary['online']['miscalibration_flag']}`",
+            f"- **Online Gauge-Invariant `N` (latest):** `{summary['online']['net_latest_mean_w']:.4f} ± {summary['online']['net_latest_sd_w']:.4f} W`",
+            f"- **Online `q_c` (latest, {summary['qc_qualification']}):** `{summary['online']['qc_latest_mean_w']:.4f} ± {summary['online']['qc_latest_sd_w']:.4f} W`",
+            f"- **Retrospective `NIS chi2`:** `{summary['retrospective']['nis_chi2']:.3f}` | **Discrepancy SD:** `{summary['retrospective']['discrepancy_sd_w']:.4f} W`",
+            "",
+            "### Q2(T) Grid Estimates (Retrospective MAP + Laplace)",
+            "| T2 (K) | Visited | Q2 Mean (W) | Q2 SD (W) | Qualification |",
+            "|---:|:---:|---:|---:|---|",
+        ]
+    )
+    retro = summary["retrospective"]
+    for t_k, vis, qm, qs in zip(
+        retro["t_grid_k"],
+        retro["visited_mask"],
+        retro["q2_mean_w"],
+        retro["q2_sd_w"],
+    ):
+        lines.append(
+            f"| {t_k:.1f} | {'yes' if vis else 'no'} | {qm:.4f} | {qs:.4f} | {summary['q2_qualification']} |"
+        )
+
+    asm = summary.get("prior_vs_posterior_assembly", {}) or {}
+    lines.extend(
+        [
+            "",
+            "## 3. Prior vs Posterior: Physical Assembly Parameters & Identifiability",
+            "| Parameter | Prior (mean ± SD) | Posterior (mean ± SD) | Compression (σ_post/σ_prior) | Q2 Sens (W/SD) | Status |",
+            "|---|---|---|---|---:|---|",
+        ]
+    )
+    for row in asm.get("parameters", []):
+        pr = (
+            f"{row['prior_mean']:.4g} ± {row['prior_sd']:.4g}"
+            if row.get("prior_mean") is not None
+            else "—"
+        )
+        po = (
+            f"{row['post_mean']:.4g} ± {row['post_sd']:.4g}"
+            if row.get("post_mean") is not None
+            else "—"
+        )
+        rat = f"{row['sd_ratio']:.3f}" if row.get("sd_ratio") is not None else "—"
+        sens = (
+            f"{row['q2_sensitivity_w_per_sd']:.4f}"
+            if row.get("q2_sensitivity_w_per_sd") is not None
+            else "—"
+        )
+        st = "Unidentifiable/Prior-dominated" if row.get("unidentifiable") else "Data-informed"
+        lines.append(f"| `{row['name']}` | {pr} | {po} | {rat} | {sens} | {st} |")
+
+    lines.extend(
+        [
+            "",
+            "### Schur Conditional Q2 SD Gain by Group (mW — Non-Additive!)",
+            f"> {asm.get('schur_gain_non_additive_note', 'Correlated groups overlap and are NOT additive.')}",
+            "",
+            "| Parameter Group | Conditional Q2 SD Gain (mW) |",
+            "|---|---:|",
+        ]
+    )
+    for gname, gval in sorted(
+        (asm.get("q2_conditional_sd_gain_by_group_mw") or {}).items(),
+        key=lambda kv: -(float(kv[1]) if kv[1] is not None else -1.0),
+    ):
+        val_s = f"{float(gval):.2f}" if gval is not None else "—"
+        lines.append(f"| `{gname}` | {val_s} |")
+
+    lines.append("")
+    lines.append("### Unidentifiable / Prior-Dominated Parameters")
+    unident = asm.get("unidentifiable_params", [])
+    if unident:
+        for p in unident:
+            lines.append(f"- `{p}`")
+    else:
+        lines.append("- None flagged.")
+
+    inv = summary.get("inventory_translation", {}) or {}
+    if inv:
+        lines.extend(
+            [
+                "",
+                "## 3b. Passport Inventory & Material Model Translation",
+                f"- Confirmed copper OFHC mass: **{inv.get('confirmed_cu_mass_kg', 0.0):.4f} kg** (prior Cu mass used: `{inv.get('fixture_mass_cu_kg', 0.0):.4f} kg`)",
+                f"- Confirmed SS304 mass: **{inv.get('fixture_mass_ss304_kg', 0.0):.4f} kg** (OED2 default SS304 sheath: `{inv.get('default_oed2_ss304_kg', 0.02):.4f} kg`)",
+            ]
+        )
+        for warn in inv.get("warnings", []) or []:
+            lines.append(f"- **Warning:** {warn}")
+        lines.extend(
+            [
+                "",
+                "| Part ID | Model Kind | Material Class | Mass (kg) | Passport Channel | Mapped Role |",
+                "|---|---|---|---:|---|---|",
+            ]
+        )
+        for pr in inv.get("parts", []) or []:
+            ms = f"{float(pr['mass_kg']):.4f}" if pr.get("mass_kg") is not None else "null"
+            lines.append(
+                f"| `{pr['id']}` | `{pr.get('model_kind')}` | `{pr.get('material_class')}` | {ms} | `{pr.get('temperature_channel')}` | `{pr.get('mapped_role')}` |"
+            )
+
+    cf = summary.get("contact_flow_comparison", {}) or {}
+    lines.extend(
+        [
+            "",
+            "## 4. Side-by-Side `tools.contact_flow.analyze` Cross-Check (Exact Same-Window Only)",
+            f"- Comparison status: **`{cf.get('status', 'unknown')}`** | Boundary model: `{cf.get('boundary_model', '4node_full_fixture_E_minus_dH0_minus_dH123')}` | `model_assisted_node0`: `{cf.get('model_assisted_node0')}`",
+            f"- `contact_flow` fixed-grid windows: **{cf.get('total_windows', 0)}** (determined: {cf.get('determined_windows', 0)}, with measurable combination `(E_h - dH_obj)/L`: {cf.get('measurable_combination_windows', 0)})",
+            f"- Exact same-window paired OED2 vs `contact_flow` windows: **{cf.get('n_exact_paired_windows', cf.get('paired_windows', 0))}** (unpaired: {cf.get('n_unpaired_windows', 0)}, unresolved: {cf.get('n_unresolved_windows', 0)})",
+            f"- Median `|(q_c - B_obj)_OED2 - (E_h - dH_obj)/L_cf|` (exact resolved windows only): **{cf.get('median_abs_diff_measurable_comb_w')}** W",
+            f"- Max `|(q_c - B_obj)_OED2 - (E_h - dH_obj)/L_cf|` (exact resolved windows only): **{cf.get('max_abs_diff_measurable_comb_w')}** W",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def run_journal_shadow_replay_objects(
+    journal: dict[str, Any],
+    passport: dict[str, Any],
+    output_dir: str | Path,
+    *,
+    cooldown_end_s: float | None = None,
+    exclude_intervals: str | list[list[float]] | list[tuple[float, float]] | None = None,
+    target_window_s: float = 12.0,
+    provisional_prior_masses: bool = False,
+    input_hashes: dict[str, str] | None = None,
+    cli_command: str = "",
+) -> dict[str, Any]:
+    """Run strictly offline, write-once OED2 shadow-mode replay on validated `journal v1` + `passport v1`."""
+    _ensure_cvtl_import_paths()
+    from cvtl_v2.contracts import validate_journal, validate_pair, validate_passport
+
+    from tools.contact_flow.analyze import InputError as CfInputError
+    from tools.contact_flow.analyze import analyze as cf_analyze
+
+    out = Path(output_dir)
+    if out.exists() and any(out.iterdir()):
+        raise FileExistsError(
+            f"Write-once output directory already exists and is non-empty: {out}"
+        )
+
+    # 1. Canonical contract & recursive anti-leakage validation
+    validate_journal(journal)
+    validate_passport(passport)
+    validate_pair(journal, passport)
+    _check_passport_forbids_tf_check(passport)
+
+    # 2. Validate passport part masses, material models, and temperature channels explicitly
+    channel_map = _build_channel_map(passport, journal)
+    inventory_translation = _translate_passport_inventory(
+        passport=passport,
+        channel_map=channel_map,
+        provisional_prior_masses=provisional_prior_masses,
+    )
+    provisional_stamp: str | None = inventory_translation["provisional_stamp"]
+    m_fix_kg: float = float(inventory_translation["fixture_mass_cu_kg"])
+
+    # 3. Quarantine Tf_check & enforce cooldown / holdout exclusion intervals BEFORE ObservationLedger
+    excl_intervals = _parse_exclude_intervals(exclude_intervals)
+    quarantined_tf_check = 0
+    excluded_cooldown = 0
+    excluded_interval = 0
+    filtered_records: list[dict[str, Any]] = []
+
+    for rec in journal["records"]:
+        ch = str(rec["channel"])
+        if ch.strip().lower() == "tf_check":
+            quarantined_tf_check += 1
+            continue
+        t_s = float(rec["t_s"])
+        avail_s = float(rec["available_at_s"])
+        if cooldown_end_s is not None and (t_s > float(cooldown_end_s) + 1e-12 or avail_s > float(cooldown_end_s) + 1e-12):
+            excluded_cooldown += 1
+            continue
+        if any((lo - 1e-12 <= t_s <= hi + 1e-12) or (lo - 1e-12 <= avail_s <= hi + 1e-12) for lo, hi in excl_intervals):
+            excluded_interval += 1
+            continue
+        filtered_records.append(rec)
+
+    # 4. Passport-driven electrical power reconstruction & canonical channel mapping
+    power_events, power_bad_times = _reconstruct_branch_power_events(
+        journal=journal,
+        passport=passport,
+        filtered_records=filtered_records,
+    )
+    gaps, bads = _audit_channel_gaps_and_bads(
+        journal, passport, filtered_records, channel_map, power_bad_times
+    )
+
+    # T1, P_vac, and optional measured T_heater diagnostics (without mutating theta)
+    t1_ch_name = str(passport["temperatures"]["T1"])
+    t1_vals: list[float] = []
+    pvac_vals: list[float] = []
+    t_heater_good_pairs: list[tuple[float, float]] = []
+    t_heater_bad_times: list[float] = []
+    t_heater_max_gap_s: float = _DEFAULT_POWER_MAX_GAP_S
+    channels_meta = journal["channels"]
+
+    # Record per-channel max_gap_s for temperature & power sense channels
+    channel_max_gap_s: dict[str, float] = {}
+    req_temp_max_gaps: list[float] = []
+    for orig_ch, canon_ch in channel_map.items():
+        ch_info = channels_meta.get(orig_ch)
+        if ch_info is not None and ch_info.get("max_gap_s") is not None:
+            mg = float(ch_info["max_gap_s"])
+            channel_max_gap_s[orig_ch] = mg
+            if canon_ch in ("T2", "Tf_top", "Tf_mid", "Tf_bot"):
+                req_temp_max_gaps.append(mg)
+    for br in passport.get("branches", []) or []:
+        for sense_ch in (str(br["voltage_channel"]), str(br["current_channel"])):
+            ch_info = channels_meta.get(sense_ch)
+            if ch_info is not None and ch_info.get("max_gap_s") is not None:
+                channel_max_gap_s[sense_ch] = float(ch_info["max_gap_s"])
+
+    # Per-channel tracking for causal pre-sealing gap-expiry markers on required temp channels
+    last_good_temp: dict[str, tuple[float, float]] = {}
+    had_bad_temp_since_good: dict[str, bool] = {}
+    temp_events: list[InputEvent] = []
+    conv_counter: dict[str, int] = {}
+
+    for rec in sorted(filtered_records, key=lambda r: (float(r["t_s"]), str(r["channel"]))):
+        orig_ch = str(rec["channel"])
+        t_s = float(rec["t_s"])
+        avail_s = max(t_s, float(rec["available_at_s"]))
+        ap_s = max(0.0, float(rec["aperture_end_s"]) - float(rec["aperture_start_s"]))
+        qual: QualityFlag = "good" if rec.get("quality") == "good" else "bad"
+        raw_val = rec.get("value")
+        val = float(raw_val) if (qual == "good" and raw_val is not None) else float("nan")
+        if orig_ch == t1_ch_name and qual == "good" and math.isfinite(val):
+            t1_vals.append(val)
+        if orig_ch.strip().lower() == "p_vac" and qual == "good" and math.isfinite(val):
+            pvac_vals.append(val)
+        if orig_ch.strip().lower() == "t_heater":
+            ch_info = channels_meta.get(orig_ch)
+            if ch_info is not None and ch_info.get("max_gap_s") is not None:
+                t_heater_max_gap_s = float(ch_info["max_gap_s"])
+            if qual == "good" and math.isfinite(val):
+                t_heater_good_pairs.append((t_s, val))
+            else:
+                t_heater_bad_times.append(t_s)
+
+        canon_ch = channel_map.get(orig_ch)
+        if canon_ch is None:
+            continue
+
+        # Enforce channel-specific max_gap_s BEFORE window sealing on required temperature channels:
+        # if a gap exceeds this channel's declared max_gap_s, emit a causal `bad` expiry marker
+        # strictly inside (prev_good_t, t_s) so `_CausalWindowBuilder` never bridges the gap.
+        ch_mg = channel_max_gap_s.get(orig_ch)
+        if (
+            canon_ch in ("T2", "Tf_top", "Tf_mid", "Tf_bot")
+            and ch_mg is not None
+            and orig_ch in last_good_temp
+            and not had_bad_temp_since_good.get(orig_ch, False)
+        ):
+            prev_t, prev_avail = last_good_temp[orig_ch]
+            if (t_s - prev_t) > ch_mg + 1e-9:
+                for t_exp, avail_exp in _gap_expiry_sample_times(prev_t, t_s, ch_mg, prev_avail):
+                    cid_exp = conv_counter.get(canon_ch, 0)
+                    conv_counter[canon_ch] = cid_exp + 1
+                    temp_events.append(
+                        InputEvent(
+                            channel=canon_ch,
+                            conversion_id=cid_exp,
+                            sample_time_s=t_exp,
+                            available_time_s=avail_exp,
+                            aperture_s=0.0,
+                            value=float("nan"),
+                            unit=str(journal["channels"][orig_ch]["unit"]),
+                            quality="bad",
+                            calibration_id=f"journal:{orig_ch}",
+                            source_id=f"gap_expiry:{orig_ch}",
+                        )
+                    )
+                had_bad_temp_since_good[orig_ch] = True
+
+        cid = conv_counter.get(canon_ch, 0)
+        conv_counter[canon_ch] = cid + 1
+        temp_events.append(
+            InputEvent(
+                channel=canon_ch,
+                conversion_id=cid,
+                sample_time_s=t_s,
+                available_time_s=avail_s,
+                aperture_s=ap_s,
+                value=val,
+                unit=str(journal["channels"][orig_ch]["unit"]),
+                quality=qual,
+                calibration_id=f"journal:{orig_ch}",
+                source_id=f"journal:{journal['run_id']}",
+            )
+        )
+        if qual == "good" and math.isfinite(val):
+            last_good_temp[orig_ch] = (t_s, avail_s)
+            had_bad_temp_since_good[orig_ch] = False
+        else:
+            had_bad_temp_since_good[orig_ch] = True
+
+    t_heater_good_pairs.sort(key=lambda kv: kv[0])
+    t_heater_times = [kv[0] for kv in t_heater_good_pairs]
+    t_heater_vals = [kv[1] for kv in t_heater_good_pairs]
+
+    # 5. Causal streaming through ObservationLedger + SequentialBayesianEstimator + retrospective_map
+    bg_status = str(passport["background"]["status"])
+    field_status = str(passport["field_correction"]["status"])
+    origin_kind = str(journal["origin"]["kind"])
+    unvalidated_aperture = bool(
+        origin_kind != "test_only"
+        and any(ch.get("aperture_model") == "effective_midpoint" for ch in journal["channels"].values())
+    )
+    q2_qual = "prior_conditional_only" if bg_status == "unknown" else "conditional_on_passport_background"
+    qc_qual = "prior_conditional_only" if bg_status == "unknown" else "conditional_on_passport_background"
+
+    bg_prior_mean = (
+        float(passport["background"]["constant_W"])
+        if bg_status == "known" and passport["background"].get("constant_W") is not None
+        else AssemblyPriorSpec().background_b0_w_mean
+    )
+    ap_spec = AssemblyPriorSpec(
+        origin=f"shadow_passport:{passport['assembly_id']}",
+        fixture_mass_cu_kg_mean=m_fix_kg,
+        background_b0_w_mean=bg_prior_mean,
+    )
+    config = PlantConfig(
+        nominal_fixture_mass_cu_kg=m_fix_kg,
+        assembly_prior=ap_spec,
+    )
+    prior = build_default_prior(assembly_prior=ap_spec)
+    default_noise_cfg = NoiseModelConfig()
+    # Forward tighter journal max_gap_s into NoiseModelConfig (using max across required temp
+    # channels so a tighter channel never falsely breaks a looser channel's cadence, while every
+    # tighter channel is also gated pre-sealing via causal gap-expiry events above).
+    effective_temp_max_gap_s = (
+        min(float(default_noise_cfg.max_gap_s), max(req_temp_max_gaps))
+        if req_temp_max_gaps
+        else float(default_noise_cfg.max_gap_s)
+    )
+    ss304_cfg_kg = (
+        float(inventory_translation["fixture_mass_ss304_kg"])
+        if provisional_stamp is None
+        else float(default_noise_cfg.ss304_fixture_kg)
+    )
+    # `_reconstruct_branch_power_events` requires both U and I sense channels to use
+    # `reconstruction == "previous"`, so the estimator MUST integrate right-held ZOH power
+    # to match `journal v1` and `tools/contact_flow/analyze.py`.
+    noise = NoiseModelConfig(
+        target_window_span_k=config.target_resolution_k,
+        max_gap_s=effective_temp_max_gap_s,
+        ss304_fixture_kg=ss304_cfg_kg,
+        power_reconstruction="zoh",
+    )
+    estimator = SequentialBayesianEstimator(
+        config,
+        prior=prior,
+        noise=noise,
+        target_window_s=float(target_window_s),
+    )
+    ledger = ObservationLedger()
+
+    all_events = sorted(
+        [*temp_events, *power_events],
+        key=lambda e: (e.available_time_s, e.sample_time_s, e.channel, e.conversion_id),
+    )
+    latest_good: dict[str, float] = {}
+    last_avail_s = 0.0
+    idx = 0
+    n_ev = len(all_events)
+    while idx < n_ev:
+        t_avail = float(all_events[idx].available_time_s)
+        batch: list[InputEvent] = []
+        while idx < n_ev and abs(float(all_events[idx].available_time_s) - t_avail) <= 1e-12:
+            ev = all_events[idx]
+            batch.append(ev)
+            if ev.quality == "good" and math.isfinite(ev.value):
+                latest_good[ev.channel] = float(ev.value)
+            elif ev.channel in ("P_a", "P_b", "P_total"):
+                # Clear expired/bad branch power so stale values never persist in PlantState
+                latest_good.pop(ev.channel, None)
+            idx += 1
+
+        accepted = ledger.ingest(batch, t_avail)
+        p_a = latest_good.get("P_a", 0.0)
+        p_b = latest_good.get("P_b", 0.0)
+        p_tot = latest_good.get("P_total", p_a + p_b)
+        st = PlantState(
+            now_s=t_avail,
+            last_applied_power_w=p_tot,
+            power_a_w=p_a,
+            power_b_w=p_b,
+            t2_latest_k=latest_good.get("T2"),
+            t1_latest_k=latest_good.get("T1"),
+            tf_top_latest_k=latest_good.get("Tf_top"),
+            tf_mid_latest_k=latest_good.get("Tf_mid"),
+            tf_bot_latest_k=latest_good.get("Tf_bot"),
+            t_screen_latest_k=latest_good.get("T_screen"),
+            heater_temp_est_k=None,
+            done=False,
+        )
+        estimator.update(st, accepted, ledger, target_window_s=float(target_window_s))
+        last_avail_s = t_avail
+
+    online_belief = estimator.snapshot()
+    retro_res = estimator.retrospective_map(now_s=last_avail_s)
+    retro_belief = retro_res.snapshot
+    asm_summary = extract_assembly_parameter_summary(retro_belief, posterior_cov=retro_res.cov)
+
+    # 6. Side-by-side read-only `tools.contact_flow.analyze` on filtered journal
+    cf_journal = {**journal, "records": filtered_records}
+    cf_passport = dict(passport)
+    if cooldown_end_s is not None and float(cooldown_end_s) < float(cf_passport["end_s"]):
+        cf_passport["end_s"] = max(float(cf_passport["start_s"]) + float(cf_passport["step_s"]), float(cooldown_end_s))
+
+    cf_rows: list[dict[str, Any]] = []
+    cf_error: str | None = None
+    cf_indexed_journal: dict[str, Any] | None = None
+    try:
+        cf_res = cf_analyze(cf_journal, cf_passport, mode="offline")
+        cf_rows = list(cf_res.get("windows", [])) if isinstance(cf_res, dict) else list(cf_res)
+        grouped_cf: dict[str, list[dict[str, Any]]] = {name: [] for name in cf_journal["channels"]}
+        for rec in cf_journal["records"]:
+            grouped_cf[rec["channel"]].append(rec)
+        cf_indexed_journal = {
+            **cf_journal,
+            "_series_index": {
+                name: (recs, np.asarray([float(r["t_s"]) for r in recs], dtype=np.float64))
+                for name, recs in grouped_cf.items()
+            },
+        }
+    except (CfInputError, ValueError) as exc:
+        cf_error = str(exc)
+
+    # 7. Audit each OED2 sealed window for gaps/bads & cross-check contact_flow on IDENTICAL [a, b]
+    #    using the matched 4-node fixture boundary (E_abs - dH_0 - dH_123) / L.
+    fix_scale = max(m_fix_kg, 1e-6) / 0.972
+    m_cu_node0 = _HEATER_CU_KG * fix_scale
+    m_ss_node0 = float(noise.ss304_fixture_kg)
+    node0_table = FastNode0EnthalpyTable(
+        m_cu_kg=round(m_cu_node0, 8),
+        m_ss_kg=round(m_ss_node0, 8),
+    )
+    ln_gh_post = (
+        float(retro_res.theta_map[prior.n_knots + IDX_LN_HEATER_G])
+        if retro_res.theta_map.size > prior.n_knots + IDX_LN_HEATER_G
+        else math.log(max(float(ap_spec.heater_contact_w_per_k_mean), 1e-3))
+    )
+    cart_outputs = (
+        propagate_cartridge_trajectory(
+            estimator.windows,
+            s_cp=1.0,
+            ln_gh=ln_gh_post,
+            ln_pg=0.0,
+            table=node0_table,
+        )
+        if estimator.windows
+        else []
+    )
+    inventory_unsupported_or_unconfirmed = provisional_stamp is not None
+
+    win_csv_rows: list[dict[str, Any]] = []
+    abs_diffs_meas: list[float] = []
+    clean_count = 0
+    bad_or_gap_count = 0
+    n_exact_paired = 0
+    n_unpaired = 0
+    n_unresolved = 0
+    direct_measured_node0_windows = 0
+    model_assisted_node0_windows = 0
+
+    for w_idx, w in enumerate(estimator.windows):
+        reasons: list[str] = []
+        for ch_name, g_a, g_b in gaps:
+            if g_a < w.t_end_s and g_b > w.t_start_s:
+                reasons.append(f"gap:{ch_name}[{g_a:.1f},{g_b:.1f}]")
+        for ch_name, b_t in bads:
+            if w.t_start_s - 1e-9 <= b_t <= w.t_end_s + 1e-9:
+                reasons.append(f"bad:{ch_name}@{b_t:.1f}")
+        spans_issue = bool(reasons)
+        if spans_issue:
+            bad_or_gap_count += 1
+        else:
+            clean_count += 1
+
+        # Compute Node-0 enthalpy rate dH_0 / L for full 4-node boundary parity (E_abs - dH_0 - dH_123)/L
+        dh_node0_inferred_w: float | None = None
+        dh_node0_measured_w: float | None = None
+        if not w.has_fixture_sensor:
+            # Single-node fallback already integrates all 4 nodes lumped at T2 inside w.dh_fixture_rate_w
+            dh_node0_used_w = 0.0
+            model_assisted_node0 = False
+            node0_source = "lumped_in_single_node_fixture"
+        else:
+            dh_node0_inferred_w = float(w.power_avg_w - cart_outputs[w_idx].q01_bar_w)
+            t_h_bad_in_win = any(
+                w.t_start_s - 1e-9 <= tb <= w.t_end_s + 1e-9 for tb in t_heater_bad_times
+            )
+            if t_heater_times and not t_h_bad_in_win and w.duration_s > 0.0:
+                th_a = _interp_linear_channel_with_gap(
+                    t_heater_times, t_heater_vals, float(w.t_start_s), t_heater_max_gap_s
+                )
+                th_b = _interp_linear_channel_with_gap(
+                    t_heater_times, t_heater_vals, float(w.t_end_s), t_heater_max_gap_s
+                )
+                if th_a is not None and th_b is not None:
+                    dh0_j = m_cu_node0 * (
+                        specific_enthalpy_j_kg("copper_ofhc", th_b)
+                        - specific_enthalpy_j_kg("copper_ofhc", th_a)
+                    ) + (
+                        m_ss_node0
+                        * (
+                            specific_enthalpy_j_kg("ss304", th_b)
+                            - specific_enthalpy_j_kg("ss304", th_a)
+                        )
+                        if m_ss_node0 > 0.0
+                        else 0.0
+                    )
+                    dh_node0_measured_w = float(dh0_j / float(w.duration_s))
+
+            if dh_node0_measured_w is not None:
+                dh_node0_used_w = dh_node0_measured_w
+                model_assisted_node0 = False
+                node0_source = "measured_t_heater"
+            else:
+                dh_node0_used_w = dh_node0_inferred_w
+                model_assisted_node0 = True
+                node0_source = "inferred_unified_cartridge"
+
+        oed2_meas_comb = float(w.power_avg_w - dh_node0_used_w - w.dh_fixture_rate_w)
+
+        # Strict identical-window cross-check: use exact-endpoint grid row if present, else evaluate
+        # contact_flow directly on the exact OED2 endpoints [w.t_start_s, w.t_end_s]. Never subtract
+        # averages across mismatched overlapping intervals, and never mix unsupported inventories.
+        exact_cf: dict[str, Any] | None = _match_exact_cf_row(
+            cf_rows, float(w.t_start_s), float(w.t_end_s), tol_s=1e-6
+        )
+        if exact_cf is None and cf_indexed_journal is not None:
+            exact_cf = _evaluate_contact_flow_exact_window(
+                cf_indexed_journal=cf_indexed_journal,
+                cf_passport=cf_passport,
+                a_s=float(w.t_start_s),
+                b_s=float(w.t_end_s),
+            )
+
+        cf_meas = exact_cf.get("measurable_combination_W") if exact_cf is not None else None
+        cf_qc = exact_cf.get("qc_W") if exact_cf is not None else None
+        endpoints_exact = (
+            exact_cf is not None
+            and abs(float(exact_cf["a_s"]) - float(w.t_start_s)) <= 1e-6
+            and abs(float(exact_cf["b_s"]) - float(w.t_end_s)) <= 1e-6
+        )
+        if inventory_unsupported_or_unconfirmed:
+            pairing_status = "unresolved_unsupported_inventory"
+            resid_meas: float | None = None
+            n_unresolved += 1
+        elif spans_issue:
+            pairing_status = "unresolved_stale_inputs"
+            resid_meas = None
+            n_unresolved += 1
+        elif endpoints_exact and cf_meas is not None and math.isfinite(float(cf_meas)):
+            pairing_status = "exact_same_window"
+            resid_meas = float(oed2_meas_comb - float(cf_meas))
+            abs_diffs_meas.append(abs(resid_meas))
+            n_exact_paired += 1
+            if model_assisted_node0:
+                model_assisted_node0_windows += 1
+            elif node0_source == "measured_t_heater":
+                direct_measured_node0_windows += 1
+        elif exact_cf is not None and endpoints_exact:
+            pairing_status = "unpaired_contact_flow_not_determined"
+            resid_meas = None
+            n_unpaired += 1
+        else:
+            pairing_status = "unpaired_window_mismatch"
+            resid_meas = None
+            n_unpaired += 1
+
+        win_csv_rows.append(
+            {
+                "window_idx": int(w.window_idx),
+                "t_start_s": float(w.t_start_s),
+                "t_end_s": float(w.t_end_s),
+                "duration_s": float(w.duration_s),
+                "t2_mid_k": float(w.t2_mid_k),
+                "power_avg_w": float(w.power_avg_w),
+                "dh_node0_rate_w": float(dh_node0_used_w),
+                "dh_node0_measured_rate_w": dh_node0_measured_w,
+                "dh_node0_inferred_rate_w": dh_node0_inferred_w,
+                "model_assisted_node0": model_assisted_node0,
+                "node0_source": node0_source,
+                "dh_fixture_rate_w": float(w.dh_fixture_rate_w),
+                "dh_stage2_rate_w": float(w.dh_stage2_rate_w),
+                "oed2_qc_minus_b_obj_w": oed2_meas_comb,
+                "contact_flow_pairing_status": pairing_status,
+                "contact_flow_window_id": exact_cf["window_id"] if exact_cf is not None else "",
+                "contact_flow_a_s": float(exact_cf["a_s"]) if exact_cf is not None else None,
+                "contact_flow_b_s": float(exact_cf["b_s"]) if exact_cf is not None else None,
+                "contact_flow_status": exact_cf["status"] if exact_cf is not None else "",
+                "contact_flow_measurable_comb_w": cf_meas,
+                "contact_flow_qc_w": cf_qc,
+                "residual_vs_measurable_comb_w": resid_meas,
+                "spans_gap_or_bad": spans_issue,
+                "gap_or_bad_reasons": ";".join(reasons),
+                "provisional_stamp": provisional_stamp or "",
+            }
+        )
+
+    t1_summary = {
+        "count": len(t1_vals),
+        "min_k": min(t1_vals) if t1_vals else None,
+        "max_k": max(t1_vals) if t1_vals else None,
+        "mean_k": float(sum(t1_vals) / len(t1_vals)) if t1_vals else None,
+    }
+    p_vac_summary = {
+        "count": len(pvac_vals),
+        "min_pa": min(pvac_vals) if pvac_vals else None,
+        "max_pa": max(pvac_vals) if pvac_vals else None,
+        "mean_pa": float(sum(pvac_vals) / len(pvac_vals)) if pvac_vals else None,
+        "exceeds_5e_4_pa": bool(pvac_vals and max(pvac_vals) > 5e-4),
+    }
+
+    abs_diffs_sorted = sorted(abs_diffs_meas)
+    med_diff = (
+        abs_diffs_sorted[len(abs_diffs_sorted) // 2]
+        if abs_diffs_sorted
+        else None
+    )
+    if inventory_unsupported_or_unconfirmed:
+        cf_status = "unresolved"
+        cf_unresolved_reason: str | None = "unsupported_or_unconfirmed_inventory"
+    elif n_exact_paired > 0:
+        cf_status = "resolved"
+        cf_unresolved_reason = None
+    elif n_unresolved > 0:
+        cf_status = "unresolved"
+        cf_unresolved_reason = "stale_or_bad_inputs"
+    elif not estimator.windows:
+        cf_status = "no_windows"
+        cf_unresolved_reason = None
+    else:
+        cf_status = "unresolved"
+        cf_unresolved_reason = "no_exact_determined_contact_flow_windows"
+
+    cf_summary = {
+        "status": cf_status,
+        "unresolved_reason": cf_unresolved_reason,
+        "boundary_model": "4node_full_fixture_E_minus_dH0_minus_dH123",
+        "model_assisted_node0": bool(model_assisted_node0_windows > 0),
+        "direct_measured_node0_windows": direct_measured_node0_windows,
+        "model_assisted_node0_windows": model_assisted_node0_windows,
+        "error": cf_error,
+        "window_pairing_mode": "exact_same_window_only",
+        "total_windows": len(cf_rows),
+        "determined_windows": sum(1 for r in cf_rows if r.get("status") == "conditional_estimate"),
+        "measurable_combination_windows": sum(
+            1 for r in cf_rows if r.get("measurable_combination_W") is not None
+        ),
+        "paired_windows": n_exact_paired,
+        "n_exact_paired_windows": n_exact_paired,
+        "n_unpaired_windows": n_unpaired,
+        "n_unresolved_windows": n_unresolved,
+        "median_abs_diff_measurable_comb_w": med_diff,
+        "max_abs_diff_measurable_comb_w": max(abs_diffs_meas) if abs_diffs_meas else None,
+    }
+
+    summary: dict[str, Any] = {
+        "schema_version": "oed2_shadow_replay_v1",
+        "run_id": str(journal["run_id"]),
+        "assembly_id": str(journal["assembly_id"]),
+        "origin_kind": origin_kind,
+        "passport_status": str(passport["status"]),
+        "background_status": bg_status,
+        "field_correction_status": field_status,
+        "q2_qualification": q2_qual,
+        "qc_qualification": qc_qual,
+        "unvalidated_aperture": unvalidated_aperture,
+        "provisional_stamp": provisional_stamp,
+        "fixture_mass_used_kg": m_fix_kg,
+        "fixture_mass_cu_kg": float(inventory_translation["fixture_mass_cu_kg"]),
+        "fixture_mass_ss304_kg": float(inventory_translation["fixture_mass_ss304_kg"]),
+        "effective_max_gap_s": float(effective_temp_max_gap_s),
+        "channel_max_gap_s": channel_max_gap_s,
+        "inventory_translation": inventory_translation,
+        "warnings": list(inventory_translation["warnings"]),
+        "hardware_enabled": False,
+        "off_ab_status": _OFF_AB_STATUS,
+        "quarantined_tf_check_records": quarantined_tf_check,
+        "cooldown_end_s": cooldown_end_s,
+        "excluded_cooldown_records": excluded_cooldown,
+        "exclude_intervals": [[a, b] for a, b in excl_intervals],
+        "excluded_interval_records": excluded_interval,
+        "ledger_unique_conversions": ledger.unique_count,
+        "ledger_duplicate_polls_ignored": ledger.duplicate_count,
+        "ledger_rejected_bad": ledger.rejected_bad_count,
+        "windows_sealed": len(estimator.windows),
+        "windows_clean": clean_count,
+        "windows_spanning_gap_or_bad": bad_or_gap_count,
+        "t1_summary": t1_summary,
+        "p_vac_summary": p_vac_summary,
+        "online": {
+            "now_s": float(online_belief.now_s),
+            "unique_conversions": int(online_belief.unique_conversions),
+            "t_grid_k": list(online_belief.t_grid_k),
+            "q2_mean_w": list(online_belief.q2_mean_w),
+            "q2_sd_w": list(online_belief.q2_sd_w),
+            "visited_mask": list(online_belief.visited_mask),
+            "net_latest_mean_w": float(online_belief.net_latest_mean_w),
+            "net_latest_sd_w": float(online_belief.net_latest_sd_w),
+            "qc_latest_mean_w": float(online_belief.qc_latest_mean_w),
+            "qc_latest_sd_w": float(online_belief.qc_latest_sd_w),
+            "nis_chi2": float(online_belief.nis_chi2),
+            "miscalibration_flag": bool(online_belief.miscalibration_flag),
+        },
+        "retrospective": {
+            "now_s": float(retro_belief.now_s),
+            "unique_conversions": int(retro_belief.unique_conversions),
+            "t_grid_k": list(retro_belief.t_grid_k),
+            "q2_mean_w": list(retro_belief.q2_mean_w),
+            "q2_sd_w": list(retro_belief.q2_sd_w),
+            "visited_mask": list(retro_belief.visited_mask),
+            "net_latest_mean_w": float(retro_belief.net_latest_mean_w),
+            "net_latest_sd_w": float(retro_belief.net_latest_sd_w),
+            "qc_latest_mean_w": float(retro_belief.qc_latest_mean_w),
+            "qc_latest_sd_w": float(retro_belief.qc_latest_sd_w),
+            "nis_chi2": float(retro_res.nis_chi2),
+            "discrepancy_sd_w": float(retro_res.discrepancy_sd_w),
+            "miscalibration_flag": bool(retro_res.miscalibration_flag),
+        },
+        "prior_vs_posterior_assembly": asm_summary,
+        "contact_flow_comparison": cf_summary,
+    }
+
+    # 8. Write-once atomic directory creation & artifact emission
+    out.mkdir(parents=True, exist_ok=True)
+    summary_path = out / "shadow_summary.json"
+    report_path = out / "shadow_report.md"
+    residuals_path = out / "window_residuals.csv"
+    receipt_path = out / "receipt.json"
+
+    summary_bytes = json.dumps(summary, indent=2).encode("utf-8")
+    summary_path.write_bytes(summary_bytes)
+
+    report_bytes = _render_shadow_markdown(summary).encode("utf-8")
+    report_path.write_bytes(report_bytes)
+
+    csv_headers = [
+        "window_idx",
+        "t_start_s",
+        "t_end_s",
+        "duration_s",
+        "t2_mid_k",
+        "power_avg_w",
+        "dh_node0_rate_w",
+        "dh_node0_measured_rate_w",
+        "dh_node0_inferred_rate_w",
+        "model_assisted_node0",
+        "node0_source",
+        "dh_fixture_rate_w",
+        "dh_stage2_rate_w",
+        "oed2_qc_minus_b_obj_w",
+        "contact_flow_pairing_status",
+        "contact_flow_window_id",
+        "contact_flow_a_s",
+        "contact_flow_b_s",
+        "contact_flow_status",
+        "contact_flow_measurable_comb_w",
+        "contact_flow_qc_w",
+        "residual_vs_measurable_comb_w",
+        "spans_gap_or_bad",
+        "gap_or_bad_reasons",
+        "provisional_stamp",
+    ]
+    with residuals_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=csv_headers)
+        writer.writeheader()
+        writer.writerows(win_csv_rows)
+
+    receipt: dict[str, Any] = {
+        "schema_version": "oed2_shadow_receipt_v1",
+        "timestamp_utc": datetime.now(UTC).isoformat(),
+        "git_sha": _git_sha(),
+        "cli_command": cli_command,
+        "run_id": summary["run_id"],
+        "assembly_id": summary["assembly_id"],
+        "provisional_stamp": provisional_stamp,
+        "hardware_enabled": False,
+        "off_ab_status": _OFF_AB_STATUS,
+        "input_sha256": input_hashes or {},
+        "output_sha256": {
+            "shadow_summary.json": _sha256_file(summary_path),
+            "shadow_report.md": _sha256_file(report_path),
+            "window_residuals.csv": _sha256_file(residuals_path),
+        },
+        "prior_vs_posterior_assembly": asm_summary,
+    }
+    receipt_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    return summary
+
+
+def run_journal_shadow_replay(
+    journal_path: str | Path,
+    passport_path: str | Path,
+    output_dir: str | Path,
+    *,
+    input_format: str = "journal",
+    mapping_path: str | Path | None = None,
+    cooldown_end_s: float | None = None,
+    exclude_intervals: str | list[list[float]] | list[tuple[float, float]] | None = None,
+    target_window_s: float = 12.0,
+    provisional_prior_masses: bool = False,
+    cli_command: str = "",
+) -> dict[str, Any]:
+    """Load/adapt public CVTL `journal v1` + `passport v1` from disk and run offline shadow replay."""
+    _ensure_cvtl_import_paths()
+    from cvtl_v2.contracts import load_passport
+
+    j_path = Path(journal_path)
+    p_path = Path(passport_path)
+    m_path = Path(mapping_path) if mapping_path is not None else None
+
+    journal = _load_or_adapt_journal(j_path, input_format=input_format, mapping_path=m_path)
+    passport = load_passport(p_path)
+
+    hashes: dict[str, str] = {"passport": _sha256_file(p_path)}
+    if j_path.is_file():
+        hashes["journal"] = _sha256_file(j_path)
+    if m_path is not None and m_path.is_file():
+        hashes["mapping"] = _sha256_file(m_path)
+
+    return run_journal_shadow_replay_objects(
+        journal,
+        passport,
+        output_dir,
+        cooldown_end_s=cooldown_end_s,
+        exclude_intervals=exclude_intervals,
+        target_window_s=target_window_s,
+        provisional_prior_masses=provisional_prior_masses,
+        input_hashes=hashes,
+        cli_command=cli_command,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Replay an OED2 M6 trace (--trace) OR run offline C1 shadow-mode replay "
+            "on public CVTL journal v1 + passport v1 (--journal --passport --output)."
+        )
+    )
+    parser.add_argument(
+        "--trace",
+        type=Path,
+        default=None,
+        help="Path to recorded M6 JSON trace bundle (bit-for-bit verification mode)",
+    )
+    parser.add_argument(
+        "--journal",
+        type=Path,
+        default=None,
+        help="Path to public journal v1 JSON (or CryoDAQ v1 / tabular / Rust input with --format)",
+    )
+    parser.add_argument(
+        "--passport",
+        type=Path,
+        default=None,
+        help="Path to public passport v1 JSON",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("journal", "cryodaq-v1", "tabular", "rust"),
+        default="journal",
+        help="Input journal format (default: journal)",
+    )
+    parser.add_argument(
+        "--mapping",
+        type=Path,
+        default=None,
+        help="Channel mapping JSON/YAML (required when --format != journal)",
+    )
+    parser.add_argument(
+        "--cooldown-end-s",
+        type=float,
+        default=None,
+        help="Exclude records after this cooldown cutoff [s] to isolate held-out plateaus",
+    )
+    parser.add_argument(
+        "--exclude-intervals",
+        type=str,
+        default=None,
+        help="JSON list of [start_s, end_s] holdout intervals (or path to JSON file)",
+    )
+    parser.add_argument(
+        "--target-window-s",
+        type=float,
+        default=12.0,
+        help="Target enthalpy-balance readout window duration [s] (default: 12.0)",
+    )
+    parser.add_argument(
+        "--provisional-prior-masses",
+        action="store_true",
+        help="Explicitly allow provisional prior masses when passport has null mass_kg/model",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Write-once output directory for shadow-mode replay artifacts",
+    )
+    args = parser.parse_args(argv)
+
+    if args.trace is not None:
+        result = replay_trace_file(args.trace)
+        print(json.dumps(asdict(result), indent=2))
+        return 0 if result.passed else 1
+
+    if args.journal is not None or args.passport is not None:
+        if args.journal is None or args.passport is None or args.output is None:
+            parser.error("--journal, --passport, and --output are all required in shadow-replay mode")
+        cli_cmd = " ".join(["python -m formal.adaptive_oed.replay", *(argv or sys.argv[1:])])
+        summary = run_journal_shadow_replay(
+            args.journal,
+            args.passport,
+            args.output,
+            input_format=args.format,
+            mapping_path=args.mapping,
+            cooldown_end_s=args.cooldown_end_s,
+            exclude_intervals=args.exclude_intervals,
+            target_window_s=args.target_window_s,
+            provisional_prior_masses=bool(args.provisional_prior_masses),
+            cli_command=cli_cmd,
+        )
+        print(
+            json.dumps(
+                {
+                    "run_id": summary["run_id"],
+                    "windows_sealed": summary["windows_sealed"],
+                    "quarantined_tf_check_records": summary["quarantined_tf_check_records"],
+                    "output_dir": str(args.output),
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    parser.error("Provide either --trace <trace.json> OR --journal <path> --passport <path> --output <dir>")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+__all__ = [
+    "ReplayResult",
+    "load_trace_bundle",
+    "main",
+    "replay_trace",
+    "replay_trace_file",
+    "run_journal_shadow_replay",
+    "run_journal_shadow_replay_objects",
+    "save_trace_bundle",
+]
