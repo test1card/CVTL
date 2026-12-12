@@ -945,9 +945,50 @@ _UNIQUE_THERMAL_ROLES: frozenset[str] = frozenset(
     {"T2", "T1", "Tf_top", "Tf_mid", "Tf_bot", "T_screen", "T_heater"}
 )
 _ACTIVE_CMAP_ROLES: frozenset[str] = frozenset(
-    {"T2", "T1", "Tf_top", "Tf_mid", "Tf_bot", "T_screen"}
+    {"T2", "T1", "Tf_top", "Tf_mid", "Tf_bot", "T_screen", "T_heater"}
 )
 _FIXTURE_ZONE_ROLES: tuple[str, str, str] = ("Tf_top", "Tf_mid", "Tf_bot")
+_OED2_PASSPORT_ROLE_EXTENSION_TOP_KEYS: frozenset[str] = frozenset(
+    {
+        "channel_role_map",
+        "channel_roles",
+        "sensor_wiring",
+        "conduction",
+        "tf_check_channel",
+        "quarantined_channels",
+    }
+)
+_OED2_PASSPORT_ROLE_EXTENSION_TEMP_KEYS: frozenset[str] = frozenset(
+    {
+        "Tf_hot",
+        "Tf_top",
+        "Tf_mid",
+        "Tf_tail",
+        "Tf_bot",
+        "Tf_check",
+    }
+)
+
+
+def _project_canonical_passport_v1(passport: Any) -> Any:
+    """Return a non-mutating projection stripping ONLY known OED2 role-extension fields.
+
+    Preserves every unknown/unexpected key so `passport.schema.json`'s strict
+    `additionalProperties: false` still rejects any unrecognized fields.
+    """
+    if not isinstance(passport, Mapping):
+        return passport
+    projected: dict[str, Any] = {
+        k: v for k, v in passport.items() if k not in _OED2_PASSPORT_ROLE_EXTENSION_TOP_KEYS
+    }
+    raw_temps = projected.get("temperatures")
+    if isinstance(raw_temps, Mapping):
+        projected["temperatures"] = {
+            k: v
+            for k, v in raw_temps.items()
+            if k not in _OED2_PASSPORT_ROLE_EXTENSION_TEMP_KEYS
+        }
+    return projected
 
 
 def _normalize_role_token(raw: Any) -> str | None:
@@ -1262,7 +1303,9 @@ def _check_passport_forbids_tf_check(
         for t in targets:
             if isinstance(t, str):
                 t_low = t.strip().lower()
-                tokens = [tok.strip().lower() for tok in t.split(":") if tok.strip()]
+                tokens = {tok for tok in re.split(r"[^a-z0-9_]+", t_low) if tok}
+                tokens.update(tok.strip() for tok in t_low.split(":") if tok.strip())
+                tokens.add(t_low)
                 if "tf_check" in t_low or any(tok in quarantined for tok in tokens):
                     bad_refs.append(f"uncertainty.{par.get('name')}:{t}")
 
@@ -1710,6 +1753,8 @@ def _build_channel_map(
             literal_role = "Tf_bot"
         elif low in ("t_screen", "screen", "t_screen_1"):
             literal_role = "T_screen"
+        elif low in ("t_heater", "t_htr"):
+            literal_role = "T_heater"
         if literal_role is not None and literal_role not in mapped_roles:
             cmap[ch_str] = literal_role
             mapped_lows.add(low)
@@ -3191,7 +3236,12 @@ def run_journal_shadow_replay_objects(
     """Run strictly offline, write-once OED2 shadow-mode replay on validated `journal v1` + `passport v1`."""
     grid_eff = None if t_grid_k is None else validate_t_grid_k(t_grid_k)
     _ensure_cvtl_import_paths()
-    from cvtl_v2.contracts import validate_journal, validate_pair, validate_passport
+    from cvtl_v2.contracts import (
+        _check_json,
+        validate_journal,
+        validate_pair,
+        validate_passport,
+    )
 
     from tools.contact_flow.analyze import InputError as CfInputError
     from tools.contact_flow.analyze import analyze as cf_analyze
@@ -3204,8 +3254,10 @@ def run_journal_shadow_replay_objects(
 
     # 1. Canonical contract & recursive anti-leakage validation
     validate_journal(journal)
-    validate_passport(passport)
-    validate_pair(journal, passport)
+    _check_json(passport, public=True)
+    canonical_passport = _project_canonical_passport_v1(passport)
+    validate_passport(canonical_passport)
+    validate_pair(journal, canonical_passport)
     quarantined_channels = _check_passport_forbids_tf_check(
         passport,
         journal=journal,
@@ -3347,7 +3399,8 @@ def run_journal_shadow_replay_objects(
             t1_vals.append(val)
         if orig_ch.strip().lower() == "p_vac" and qual == "good" and math.isfinite(val):
             pvac_vals.append(val)
-        if orig_ch.strip().lower() == "t_heater":
+        canon_ch = channel_map.get(orig_ch)
+        if orig_ch.strip().lower() == "t_heater" or canon_ch == "T_heater":
             ch_info = channels_meta.get(orig_ch)
             if ch_info is not None and ch_info.get("max_gap_s") is not None:
                 t_heater_max_gap_s = float(ch_info["max_gap_s"])
@@ -3356,8 +3409,7 @@ def run_journal_shadow_replay_objects(
             else:
                 t_heater_bad_times.append(t_s)
 
-        canon_ch = channel_map.get(orig_ch)
-        if canon_ch is None:
+        if canon_ch is None or canon_ch == "T_heater":
             continue
 
         # Enforce channel-specific max_gap_s BEFORE window sealing on required temperature channels:
@@ -3583,7 +3635,7 @@ def run_journal_shadow_replay_objects(
 
     # 6. Side-by-side read-only `tools.contact_flow.analyze` on filtered journal
     cf_journal = {**journal, "records": filtered_records}
-    cf_passport = dict(passport)
+    cf_passport = dict(canonical_passport)
     if cooldown_end_s is not None and float(cooldown_end_s) < float(cf_passport["end_s"]):
         cf_passport["end_s"] = max(float(cf_passport["start_s"]) + float(cf_passport["step_s"]), float(cooldown_end_s))
 
@@ -4011,14 +4063,14 @@ def run_journal_shadow_replay(
 ) -> dict[str, Any]:
     """Load/adapt public CVTL `journal v1` + `passport v1` from disk and run offline shadow replay."""
     _ensure_cvtl_import_paths()
-    from cvtl_v2.contracts import load_passport
+    from cvtl_v2.contracts import _decode
 
     j_path = Path(journal_path)
     p_path = Path(passport_path)
     m_path = Path(mapping_path) if mapping_path is not None else None
 
     journal = _load_or_adapt_journal(j_path, input_format=input_format, mapping_path=m_path)
-    passport = load_passport(p_path)
+    passport = _decode(p_path.read_bytes(), p_path)
 
     hashes: dict[str, str] = {"passport": _sha256_file(p_path)}
     if j_path.is_file():
@@ -4127,12 +4179,19 @@ def main(argv: list[str] | None = None) -> int:
         cli_role_map: dict[str, str] | None = None
         if args.channel_role_map is not None:
             raw_crm = str(args.channel_role_map).strip()
-            crm_path = Path(raw_crm)
-            parsed_crm = (
-                json.loads(crm_path.read_text(encoding="utf-8"))
-                if crm_path.is_file()
-                else json.loads(raw_crm)
-            )
+            try:
+                parsed_crm = json.loads(raw_crm)
+            except json.JSONDecodeError:
+                crm_path = Path(raw_crm)
+                try:
+                    is_crm_file = crm_path.is_file()
+                except OSError:
+                    is_crm_file = False
+                if not is_crm_file:
+                    raise ValueError(
+                        f"invalid_channel_role_map_cli: not valid JSON or readable file: {args.channel_role_map!r}"
+                    ) from None
+                parsed_crm = json.loads(crm_path.read_text(encoding="utf-8"))
             if not hasattr(parsed_crm, "items") or not isinstance(parsed_crm, Mapping):
                 raise ValueError(
                     f"invalid_channel_role_map_cli: expected JSON object, got {type(parsed_crm).__name__}"
