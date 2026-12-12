@@ -97,6 +97,10 @@ class ReplayResult:
 
 
 def _deserialize_plant_state(raw: dict[str, Any]) -> PlantState:
+    raw_mode = raw.get("actuator_mode", "UNKNOWN")
+    actuator_mode = raw_mode if type(raw_mode) is str and raw_mode in ("TRACK", "TRIP", "UNKNOWN") else "UNKNOWN"
+    raw_tripped = raw.get("tripped")
+    tripped = raw_tripped if isinstance(raw_tripped, bool) else None
     return PlantState(
         now_s=float(raw["now_s"]),
         last_applied_power_w=float(raw["last_applied_power_w"]),
@@ -112,6 +116,8 @@ def _deserialize_plant_state(raw: dict[str, Any]) -> PlantState:
         virtual_body_t_k=None if raw.get("virtual_body_t_k") is None else float(raw["virtual_body_t_k"]),
         energy_delivered_j=float(raw.get("energy_delivered_j", 0.0)),
         done=bool(raw.get("done", False)),
+        actuator_mode=actuator_mode,  # type: ignore[arg-type]
+        tripped=tripped,
     )
 
 

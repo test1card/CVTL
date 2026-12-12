@@ -47,6 +47,7 @@ from .contracts import (
     ControllerProtocol,
     InputEvent,
     ObservationLedger,
+    PlantActuatorStatus,
     PlantConfig,
     PlantState,
     QualityFlag,
@@ -153,8 +154,61 @@ def _json_float(value: float | None) -> float | None:
     return f if math.isfinite(f) else None
 
 
+def _coerce_plant_actuator_status(
+    raw_mode: Any,
+    raw_tripped: Any,
+) -> tuple[PlantActuatorStatus, bool | None]:
+    """Coerce serialized plant actuator fields fail-closed (`UNKNOWN` / `None` on missing/invalid)."""
+    mode: PlantActuatorStatus = (
+        raw_mode
+        if type(raw_mode) is str and raw_mode in ("TRACK", "TRIP", "UNKNOWN")
+        else "UNKNOWN"  # type: ignore[assignment]
+    )
+    tripped: bool | None = raw_tripped if isinstance(raw_tripped, bool) else None
+    return mode, tripped
+
+
+def _validate_live_actuator_state_for_control(state: Any) -> tuple[bool, str | None]:
+    """Strictly fail-closed validator over public `PlantState` actuator status only.
+
+    Never inspects private attributes (`_tripped`) or wrapper class/field names.
+    Authorizes control ONLY when `done is False`, `actuator_mode == "TRACK"` (exact `str`),
+    `tripped is False`, and `now_s` is a strict finite number. Any `TRIP`, `done`,
+    `UNKNOWN`, missing, non-finite clock, or non-canonical value fails closed immediately.
+    """
+    if state is None:
+        return False, "live_plant_actuator_status_unknown"
+
+    done_raw = getattr(state, "done", None)
+    if not isinstance(done_raw, bool):
+        return False, "live_plant_actuator_status_unknown"
+    if done_raw is True:
+        return False, "live_plant_tripped_or_done"
+
+    mode_raw = getattr(state, "actuator_mode", None)
+    tripped_raw = getattr(state, "tripped", None)
+
+    if type(mode_raw) is str and mode_raw == "TRIP":
+        return False, "live_plant_tripped_or_done"
+    if isinstance(tripped_raw, bool) and tripped_raw is True:
+        return False, "live_plant_tripped_or_done"
+
+    if type(mode_raw) is not str or mode_raw != "TRACK":
+        return False, "live_plant_actuator_status_unknown"
+    if not isinstance(tripped_raw, bool) or tripped_raw is not False:
+        return False, "live_plant_actuator_status_unknown"
+    if not _is_strict_finite_number(getattr(state, "now_s", None)):
+        return False, "live_plant_actuator_status_unknown"
+
+    return True, None
+
+
 def serialize_plant_state(state: PlantState) -> dict[str, Any]:
     """Serialize `PlantState` into a JSON-safe dict for deterministic trace replay."""
+    mode, tripped = _coerce_plant_actuator_status(
+        getattr(state, "actuator_mode", "UNKNOWN"),
+        getattr(state, "tripped", None),
+    )
     return {
         "now_s": float(state.now_s),
         "last_applied_power_w": float(state.last_applied_power_w),
@@ -170,6 +224,8 @@ def serialize_plant_state(state: PlantState) -> dict[str, Any]:
         "virtual_body_t_k": _json_float(state.virtual_body_t_k),
         "energy_delivered_j": float(state.energy_delivered_j),
         "done": bool(state.done),
+        "actuator_mode": mode,
+        "tripped": tripped,
     }
 
 
@@ -865,6 +921,10 @@ def verify_belief_provenance(
 def _coerce_plant_state_for_replay(raw: PlantState | dict[str, Any]) -> PlantState:
     if isinstance(raw, PlantState):
         return raw
+    mode, tripped = _coerce_plant_actuator_status(
+        raw.get("actuator_mode", "UNKNOWN"),
+        raw.get("tripped", None),
+    )
     return PlantState(
         now_s=float(raw["now_s"]),
         last_applied_power_w=float(raw["last_applied_power_w"]),
@@ -880,6 +940,8 @@ def _coerce_plant_state_for_replay(raw: PlantState | dict[str, Any]) -> PlantSta
         virtual_body_t_k=None if raw.get("virtual_body_t_k") is None else float(raw["virtual_body_t_k"]),
         energy_delivered_j=float(raw.get("energy_delivered_j", 0.0)),
         done=bool(raw.get("done", False)),
+        actuator_mode=mode,
+        tripped=tripped,
     )
 
 
@@ -2832,15 +2894,11 @@ def run_terminal_stationary_shelves_post_freeze(
     # Suppress unused-variable warning while retaining frozen mean snapshot for immutability check
     _ = frozen_mean_copy
 
-    # 2. MANDATORY LIVE CONTROL-ENTRY STATE & OFF GATE (BEFORE any plant.advance, regardless of flags!)
+    # 2. MANDATORY LIVE CONTROL-ENTRY PUBLIC ACTUATOR & OFF GATE (BEFORE any plant.advance!)
     entry_state = plant.state()
     entry_clock_ok = _is_strict_finite_number(getattr(entry_state, "now_s", None))
-    entry_tripped_or_done = bool(
-        bool(getattr(entry_state, "done", False))
-        or bool(getattr(plant, "_tripped", False))
-        or bool(getattr(getattr(plant, "_plant", None), "_tripped", False))
-        or bool(getattr(getattr(plant, "_inner", None), "_tripped", False))
-        or str(getattr(entry_state, "actuator_mode", "TRACK")).upper() == "TRIP"
+    entry_actuator_ok, entry_actuator_reason = _validate_live_actuator_state_for_control(
+        entry_state
     )
     entry_off_ok = bool(
         entry_clock_ok
@@ -2912,11 +2970,12 @@ def run_terminal_stationary_shelves_post_freeze(
             "post_shelf_refined_posterior": frozen_descent,
         }
 
-    # Live entry state/OFF failures ALWAYS fail closed regardless of require_initial_settlement or aba_return_check!
-    if entry_tripped_or_done:
+    # Live entry public actuator/OFF failures ALWAYS fail closed regardless of flags!
+    if not entry_actuator_ok:
+        entry_block_reason = f"{entry_actuator_reason or 'live_plant_actuator_status_unknown'}_at_control_entry"
         return _fail_closed_entry(
-            "live_plant_tripped_or_done_at_control_entry",
-            witness_reason=initial_witness_block_reason or "live_plant_tripped_or_done_at_control_entry",
+            entry_block_reason,
+            witness_reason=initial_witness_block_reason or entry_block_reason,
         )
     if not entry_off_ok:
         return _fail_closed_entry(
@@ -2973,7 +3032,19 @@ def run_terminal_stationary_shelves_post_freeze(
     control_heating_blocked_reason: str | None = None
 
     for label, p_cmd in schedule:
-        t_enter = float(plant.state().now_s)
+        st = plant.state()
+        shelf_entry_ok, shelf_entry_reason = _validate_live_actuator_state_for_control(st)
+        if shelf_entry_ok and not _is_strict_finite_number(getattr(st, "now_s", None)):
+            shelf_entry_ok = False
+            shelf_entry_reason = "live_plant_actuator_status_unknown"
+        if not shelf_entry_ok:
+            control_heating_allowed = False
+            control_heating_blocked_reason = (
+                f"{shelf_entry_reason or 'live_plant_actuator_status_unknown'}_during_shelves"
+            )
+            break
+
+        t_enter = float(st.now_s)
         t2_ring: list[tuple[float, float, float, float]] = []  # (sample_t, t2, h_tot_j, p_app)
         t1_ring: list[tuple[float, float]] = []
         tscr_ring: list[tuple[float, float]] = []
@@ -2985,15 +3056,46 @@ def run_terminal_stationary_shelves_post_freeze(
         power_arrived = False
         stable_accum = 0.0
         settled = False
+        aborted_mid_shelf = False
         last_good_t2_s: float | None = None
         max_p_applied_on_shelf = 0.0
-        st = plant.state()
 
         while (st.now_s - t_enter) < max_s - 1e-9:
+            step_pre_ok, step_pre_reason = _validate_live_actuator_state_for_control(plant.state())
+            if not step_pre_ok:
+                settled = False
+                aborted_mid_shelf = True
+                control_heating_allowed = False
+                control_heating_blocked_reason = (
+                    f"{step_pre_reason or 'live_plant_actuator_status_unknown'}_during_shelves"
+                )
+                break
+
             st = plant.advance(p_cmd, dt_s=dt_s, actuator_mode="TRACK")
-            raw_ev = plant.observe()
-            new_ev = ledger.ingest(raw_ev, st.now_s)
-            estimator.update(st, new_ev, ledger)
+            st_clock_ok = _is_strict_finite_number(getattr(st, "now_s", None))
+            if st_clock_ok:
+                raw_ev = plant.observe()
+                new_ev = ledger.ingest(raw_ev, st.now_s)
+                estimator.update(st, new_ev, ledger)
+            else:
+                new_ev = []
+
+            step_post_ok, step_post_reason = _validate_live_actuator_state_for_control(st)
+            if step_post_ok and not st_clock_ok:
+                step_post_ok = False
+                step_post_reason = "live_plant_actuator_status_unknown"
+            if step_post_ok:
+                step_post_ok, step_post_reason = _validate_live_actuator_state_for_control(
+                    plant.state()
+                )
+            if not step_post_ok:
+                settled = False
+                aborted_mid_shelf = True
+                control_heating_allowed = False
+                control_heating_blocked_reason = (
+                    f"{step_post_reason or 'live_plant_actuator_status_unknown'}_during_shelves"
+                )
+                break
 
             p_app_now = float(st.last_applied_power_w)
             if math.isfinite(p_app_now) and p_app_now > max_p_applied_on_shelf:
@@ -3115,12 +3217,16 @@ def run_terminal_stationary_shelves_post_freeze(
                     settled = True
                     break
 
+        now_end_s = (
+            float(st.now_s)
+            if _is_strict_finite_number(getattr(st, "now_s", None))
+            else t_enter
+        )
         if p_cmd > 1e-6 and max_p_applied_on_shelf > 1e-6:
             intervening_heating_occurred = True
-            last_heat_end_s = float(st.now_s)
+            last_heat_end_s = now_end_s
 
         # Final freshness + gap re-verification over the FULL dwell window (NO min(dwell_req, 45.0)!)
-        now_end_s = float(st.now_s)
         fresh_final, full_tail = _check_fresh_dwell_window(
             t2_ring,
             now_s=now_end_s,
@@ -3161,16 +3267,20 @@ def run_terminal_stationary_shelves_post_freeze(
         else:
             dur = 0.0
             dh_dt = 0.0
-            p_mean = float(st.last_applied_power_w)
+            p_mean = (
+                float(st.last_applied_power_w)
+                if _is_strict_finite_number(getattr(st, "last_applied_power_w", None))
+                else 0.0
+            )
             t2_settled = float(t2_ring[-1][1]) if t2_ring else float("nan")
             t2_sd = float("nan")
             n_stat_w = float(p_mean)
             n_stat_sd_w = 0.10
 
         both_branches_off = (
-            math.isfinite(st.power_a_w)
+            _is_strict_finite_number(getattr(st, "power_a_w", None))
             and abs(float(st.power_a_w)) <= 1e-6
-            and math.isfinite(st.power_b_w)
+            and _is_strict_finite_number(getattr(st, "power_b_w", None))
             and abs(float(st.power_b_w)) <= 1e-6
             and abs(p_mean) <= 1e-4
         )
@@ -3269,6 +3379,11 @@ def run_terminal_stationary_shelves_post_freeze(
                 verdict = "unresolved"
                 unresolved_reason = "contrast_ci_straddles_tolerance"
 
+        if aborted_mid_shelf:
+            settled = False
+            verdict = "unresolved"
+            unresolved_reason = control_heating_blocked_reason
+
         shelf_records.append(
             {
                 "label": label,
@@ -3309,6 +3424,9 @@ def run_terminal_stationary_shelves_post_freeze(
             }
         )
 
+        if aborted_mid_shelf:
+            break
+
         # Astra #10 §3 bypass #2 closure: abort before ANY positive-power heating whenever a
         # scheduled `0_pre` shelf fails to settle OR fails to reconfirm uninterrupted A/B OFF!
         if aba_return_check and label == "0_pre":
@@ -3337,13 +3455,14 @@ def run_terminal_stationary_shelves_post_freeze(
     aba_summary: dict[str, Any] | None = None
 
     if control_heating_blocked_reason is not None:
-        pre_off_flag = bool(shelf_meta[0]["both_branches_off"]) if shelf_meta else False
-        power_return_check, temp_return_check, aba_summary = _blocked_aba_return_checks(
-            control_heating_blocked_reason,
-            temp_equivalence_margin_k=temp_equivalence_margin_k,
-            environment_budget_k=environment_budget_k,
-            pre_off_confirmed=pre_off_flag,
-        )
+        if aba_return_check:
+            pre_off_flag = bool(shelf_meta[0]["both_branches_off"]) if shelf_meta else False
+            power_return_check, temp_return_check, aba_summary = _blocked_aba_return_checks(
+                control_heating_blocked_reason,
+                temp_equivalence_margin_k=temp_equivalence_margin_k,
+                environment_budget_k=environment_budget_k,
+                pre_off_confirmed=pre_off_flag,
+            )
     elif aba_return_check and len(shelf_records) >= 2:
         pre = shelf_records[0]
         post = shelf_records[-1]
