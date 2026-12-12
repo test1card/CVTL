@@ -274,6 +274,7 @@ def test_evaluator_exact_metrics_and_unified_external_certification() -> None:
         fallback_count=0,
         wall_time_s=1.2,
         decision_period_s=2.0,
+        applied_powers=[(float(i), 1.0) for i in range(1, 31)],
     )
     assert math.isclose(out_ok.mae_q2_w, float(np.mean(np.abs(offsets))), rel_tol=1e-12)
     assert math.isclose(out_ok.rmse_q2_w, float(np.sqrt(np.mean(offsets**2))), rel_tol=1e-12)
@@ -633,6 +634,7 @@ def test_report_renders_full_assembly_prior_vs_posterior_section() -> None:
         fallback_count=0,
         wall_time_s=1.0,
         decision_period_s=2.0,
+        applied_powers=[(float(i), 1.0) for i in range(1, 31)],
     )
     pareto, summary = build_benchmark_analytics([out], [0.20], bootstrap_samples=100)
     manifest = {
@@ -841,6 +843,7 @@ def test_evaluator_rejects_endpoint_only_and_interior_gap_belief_masks() -> None
         fallback_count=0,
         wall_time_s=1.0,
         decision_period_s=2.0,
+        applied_powers=[(float(i), 1.0) for i in range(1, 31)],
     )
     assert out_ctrl.succeeded is True
     assert out_ctrl.extra["external_certified"] is True
@@ -1446,7 +1449,11 @@ def test_post_freeze_terminal_stationary_shelves_keeps_descent_immutable() -> No
     for sh in controls["shelves"]:
         assert sh["verdict"] in ("equivalent", "excluded", "unresolved")
         assert math.isfinite(sh["n_stationary_w"])
-        assert math.isfinite(sh["contrast_d_w"])
+        if sh["in_descent_support"]:
+            assert math.isfinite(sh["contrast_d_w"])
+        else:
+            assert sh["contrast_d_w"] is None
+            assert sh["verdict"] == "unresolved"
     aba = controls["aba_return_check"]
     assert aba is not None
     assert aba["pre_label"] == "0_pre"
@@ -2387,7 +2394,7 @@ def test_compute_achievability_map_forwards_config_to_cold_tail(
 def test_terminal_stationary_shelves_unsettled_forces_unresolved_verdict_and_aba() -> None:
     """Unsettled shelves preserve diagnostics yet force `verdict == 'unresolved'` and unsettled A-B-A."""
     sc = make_benchmark_scenarios()[0]
-    cfg = PlantConfig(t_init_k=8.0, dt_control_s=0.2, max_horizon_s=600.0)
+    cfg = PlantConfig(t_init_k=80.0, dt_control_s=0.2, max_horizon_s=600.0)
     plant = CoupledCryoPlant()
     st = plant.reset(sc, cfg)
     ledger = ObservationLedger()
@@ -2396,6 +2403,8 @@ def test_terminal_stationary_shelves_unsettled_forces_unresolved_verdict_and_aba
         new_evs = ledger.ingest(plant.observe(), st.now_s)
         est.update(st, new_evs, ledger)
         st = plant.advance(0.0, dt_s=cfg.dt_control_s)
+    # Mark core grid knots visited so the ~6–8 K shelves are inside descent support while unsettled
+    est._cached_snapshot = replace(est.snapshot(), visited_mask=(True,) * len(DEFAULT_T_GRID_K))
 
     # Impossible dwell requirement (shelf_dwell_s=60s > max_shelf_s=4s) guarantees settled=False
     res = run_terminal_stationary_shelves_post_freeze(
@@ -2414,6 +2423,7 @@ def test_terminal_stationary_shelves_unsettled_forces_unresolved_verdict_and_aba
     for sh in shelves:
         assert sh["settled"] is False
         assert sh["verdict"] == "unresolved"
+        assert sh["unresolved_reason"] == "shelf_not_settled"
         assert sh["n_stationary_w"] is not None
         assert sh["contrast_d_w"] is not None
 
@@ -2899,3 +2909,172 @@ def test_verify_closed_loop_decisions_by_replay_next63_positive_tie_and_all_10_b
     assert "unexpected_candidate_field:mode_id" in r8_reasons
     assert "unexpected_candidate_field:cost_tol" in r8_reasons
     assert "unexpected_decision_record_keys:cost_tol" in r8_reasons
+
+
+def test_continuous_protocol_rejects_missing_applied_powers_and_checks_trip_independently() -> None:
+    """P1 regression: missing `applied_powers` fails continuous protocol; `TRIP` checked independently."""
+    sc = make_benchmark_scenarios()[0]
+    cfg = PlantConfig(target_sd_w=0.20)
+    truth, ledger = _make_full_truth_and_ledger(sc, t_min_reached_k=4.5, t_max_reached_k=280.0)
+    belief = _make_belief(
+        tuple(float(v) for v in truth.q2_true_w),
+        (0.08,) * len(DEFAULT_T_GRID_K),
+        visited_mask=(True,) * len(DEFAULT_T_GRID_K),
+        with_assembly_params=True,
+    )
+    valid_witness = SettlementWitness(
+        settled=True,
+        status="settled",
+        t_min_initial_k=2.890,
+        t_min_initial_sd_k=0.001,
+        t_raw_min_k=2.875,
+        block_drift_k=0.0005,
+        block_drift_upper_95_k=0.0025,
+        env_displacement_upper_k=0.001,
+        zero_load_duration_s=240.0,
+        branch_a_off_confirmed=True,
+        branch_b_off_confirmed=True,
+        t1_at_settle_k=45.0,
+        t_screen_at_settle_k=85.0,
+        reason="settled_within_bounds",
+    )
+
+    # (a) Clean lifecycle_events but applied_powers=None -> MUST reject continuous_six_phase!
+    out_missing = evaluate_belief_against_truth(
+        scenario=sc,
+        config=cfg,
+        method="Arm_Missing_Power",
+        stopping_status="target_reached",
+        stopping_reason="claimed",
+        total_time_s=1800.0,
+        belief=belief,
+        truth=truth,
+        ledger=ledger,
+        latencies_ms=[1.0],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.1,
+        applied_powers=None,
+        lifecycle_events={"phases_seen": ["PRE_ENGAGE", "ACTIVE_CONTINUOUS_HEATING", "RUN_COMPLETE"], "trip_count": 0},
+        settlement_witness=valid_witness,
+        required_protocol_profile="continuous_six_phase",
+    )
+    pa_miss = out_missing.extra["protocol_adherence"]
+    assert pa_miss["passed"] is False
+    assert pa_miss["continuity_passed"] is False
+    assert "missing_applied_powers_evidence" in pa_miss["violations"]
+    assert "protocol_adherence_failed" in out_missing.extra["certification_failures"]
+    assert out_missing.succeeded is False
+
+    # (b) Recorded TRIP with applied_powers=None -> MUST explicitly flag TRIP violation!
+    out_trip_none = evaluate_belief_against_truth(
+        scenario=sc,
+        config=cfg,
+        method="Arm_Trip_No_Power",
+        stopping_status="target_reached",
+        stopping_reason="claimed",
+        total_time_s=1800.0,
+        belief=belief,
+        truth=truth,
+        ledger=ledger,
+        latencies_ms=[1.0],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.1,
+        applied_powers=None,
+        lifecycle_events={"trip_count": 1, "trip_time_s": 2.0, "phases_seen": ["PRE_ENGAGE", "TRIP"]},
+        settlement_witness=valid_witness,
+        required_protocol_profile="continuous_six_phase",
+    )
+    pa_trip = out_trip_none.extra["protocol_adherence"]
+    assert pa_trip["passed"] is False
+    assert "trip_occurred" in pa_trip["violations"]
+    assert "safety_trip_blocks_nominal_certification" in pa_trip["violations"]
+    assert "missing_applied_powers_evidence" in pa_trip["violations"]
+    assert "protocol_adherence_failed" in out_trip_none.extra["certification_failures"]
+    assert out_trip_none.succeeded is False
+
+    # (c) TRIP recorded solely via phases_seen=["PRE_ENGAGE", "TRIP"] on legacy profile -> still caught!
+    out_trip_phase = evaluate_belief_against_truth(
+        scenario=sc,
+        config=cfg,
+        method="B1_free_with_m2_bayes",
+        stopping_status="target_reached",
+        stopping_reason="claimed",
+        total_time_s=1800.0,
+        belief=belief,
+        truth=truth,
+        ledger=ledger,
+        latencies_ms=[1.0],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.1,
+        applied_powers=None,
+        lifecycle_events={"phases_seen": ["PRE_ENGAGE", "TRIP"]},
+    )
+    assert out_trip_phase.extra["protocol_adherence"]["passed"] is False
+    assert "safety_trip_blocks_nominal_certification" in out_trip_phase.extra["protocol_adherence"]["violations"]
+    assert out_trip_phase.succeeded is False
+
+
+def test_terminal_stationary_shelves_out_of_support_2p9k_is_unresolved_not_excluded() -> None:
+    """P2 regression: settled 2.9 K shelf (< 4.5 K lowest knot) is `unresolved`, never `excluded`."""
+    sc = make_benchmark_scenarios()[0]
+    cfg = PlantConfig(t_init_k=3.2, dt_control_s=0.2, max_horizon_s=2000.0)
+    plant = CoupledCryoPlant()
+    st = plant.reset(sc, cfg)
+    ledger = ObservationLedger()
+    est = SequentialBayesianEstimator(cfg)
+
+    # Let plant cool down to ~2.9 K base equilibrium under zero power
+    for _ in range(300):
+        new_evs = ledger.ingest(plant.observe(), st.now_s)
+        est.update(st, new_evs, ledger)
+        st = plant.advance(0.0, dt_s=cfg.dt_control_s)
+
+    # Mark all core [4.5, 280 K] knots visited with realistic curve so 4.5+ K shelves ARE in support
+    est._cached_snapshot = replace(est.snapshot(), visited_mask=(True,) * len(DEFAULT_T_GRID_K))
+
+    # Run A-B-A shelves: 0_pre (~2.9 K, < 4.5 K), 2.5 W (warms >= 4.5 K inside support), 0_post (~2.9 K)
+    res = run_terminal_stationary_shelves_post_freeze(
+        plant=plant,
+        ledger=ledger,
+        estimator=est,
+        config=cfg,
+        shelf_powers_w=(2.5,),
+        aba_return_check=True,
+        shelf_dwell_s=15.0,
+        max_shelf_s=180.0,
+        slope_limit_k_per_min=0.08,
+        tol_w=0.05,
+    )
+    shelves = res["terminal_stationary_controls"]["shelves"]
+    assert len(shelves) == 3
+    sh_pre, sh_warm, sh_post = shelves
+
+    # 2.9 K zero-load base shelves are settled, below 4.5 K -> MUST be unresolved (never excluded!)
+    for sh_zero in (sh_pre, sh_post):
+        assert sh_zero["settled"] is True
+        assert sh_zero["t2_settled_k"] is not None and sh_zero["t2_settled_k"] < 4.5
+        assert sh_zero["in_descent_support"] is False
+        assert sh_zero["verdict"] == "unresolved"
+        assert sh_zero["unresolved_reason"] == "shelf_temp_outside_descent_support"
+        assert sh_zero["descent_n_pred_w"] is None
+        assert sh_zero["descent_n_sd_w"] is None
+        assert sh_zero["contrast_d_w"] is None
+        assert sh_zero["contrast_z"] is None
+        assert sh_zero["n_stationary_w"] is not None
+
+    # A-B-A return check on the two settled 0 W endpoints remains fully intact!
+    aba = res["terminal_stationary_controls"]["aba_return_check"]
+    assert aba is not None
+    assert aba["both_settled"] is True
+    assert aba["return_consistent"] is True
+
+    # In-support heated shelf (>= 4.5 K) still computes matched-temperature contrast cleanly
+    assert sh_warm["t2_settled_k"] is not None and sh_warm["t2_settled_k"] >= 4.5
+    assert sh_warm["in_descent_support"] is True
+    assert sh_warm["descent_n_pred_w"] is not None
+    assert sh_warm["descent_n_sd_w"] is not None
+    assert sh_warm["contrast_d_w"] is not None
+    assert sh_warm["contrast_z"] is not None

@@ -1499,10 +1499,14 @@ def run_journal_shadow_replay_objects(
         if provisional_stamp is None
         else float(default_noise_cfg.ss304_fixture_kg)
     )
+    # `_reconstruct_branch_power_events` requires both U and I sense channels to use
+    # `reconstruction == "previous"`, so the estimator MUST integrate right-held ZOH power
+    # to match `journal v1` and `tools/contact_flow/analyze.py`.
     noise = NoiseModelConfig(
         target_window_span_k=config.target_resolution_k,
         max_gap_s=effective_temp_max_gap_s,
         ss304_fixture_kg=ss304_cfg_kg,
+        power_reconstruction="zoh",
     )
     estimator = SequentialBayesianEstimator(
         config,

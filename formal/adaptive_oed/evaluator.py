@@ -1633,14 +1633,42 @@ def compute_achievability_map(
     }
 
 
+def _frozen_descent_supports_temp(
+    belief: BeliefSnapshot,
+    temp_k: float,
+) -> bool:
+    """Return True iff `temp_k` lies inside `belief.t_grid_k` and its bracketing knots were visited."""
+    if not math.isfinite(float(temp_k)):
+        return False
+    grid = np.asarray(belief.t_grid_k, dtype=np.float64)
+    if grid.size < 2 or len(belief.visited_mask) != grid.size:
+        return False
+    t = float(temp_k)
+    if t < float(grid[0]) - 1e-9 or t > float(grid[-1]) + 1e-9:
+        return False
+    if abs(t - float(grid[0])) <= 1e-9:
+        return bool(belief.visited_mask[0])
+    if abs(t - float(grid[-1])) <= 1e-9:
+        return bool(belief.visited_mask[-1])
+    hi = int(np.searchsorted(grid, t, side="right"))
+    lo = max(0, hi - 1)
+    hi = min(int(grid.size) - 1, hi)
+    if abs(t - float(grid[lo])) <= 1e-9:
+        return bool(belief.visited_mask[lo])
+    return bool(belief.visited_mask[lo]) and bool(belief.visited_mask[hi])
+
+
 def _interp_frozen_q2_and_sd(
     belief: BeliefSnapshot,
     temp_k: float,
 ) -> tuple[float, float]:
     grid = np.asarray(belief.t_grid_k, dtype=np.float64)
     log_g = np.log(np.maximum(grid, 1e-6))
-    lt = math.log(min(max(float(temp_k), float(grid[0])), float(grid[-1])))
-    q2_m = float(np.interp(lt, log_g, np.asarray(belief.q2_mean_w, dtype=np.float64)))
+    t = float(temp_k)
+    lt = math.log(min(max(t, float(grid[0])), float(grid[-1])))
+    q2_m = float(
+        q2_basis_weights(t, belief.t_grid_k) @ np.asarray(belief.q2_mean_w, dtype=np.float64)
+    )
     q2_s = float(np.interp(lt, log_g, np.asarray(belief.q2_sd_w, dtype=np.float64)))
     return q2_m, q2_s
 
@@ -1784,21 +1812,46 @@ def run_terminal_stationary_shelves_post_freeze(
             n_stat_sd_w = 0.10
 
         # Matched-temperature contrast D = N_descent - N_stationary
-        q2_desc, q2_desc_sd = _interp_frozen_q2_and_sd(frozen_descent, t2_settled)
-        n_desc_w = float(q2_desc - float(frozen_descent.background_mean_w))
-        n_desc_sd_w = float(math.hypot(q2_desc_sd, float(frozen_descent.background_sd_w)))
-        contrast_d = float(n_desc_w - n_stat_w)
-        sigma_d = float(math.hypot(n_desc_sd_w, n_stat_sd_w))
-        u95_d = 1.96 * sigma_d
+        # Never clamp an out-of-grid or unvisited shelf (e.g. 2.9 K base < 4.5 K knot) onto grid[0]!
+        in_support = _frozen_descent_supports_temp(frozen_descent, t2_settled)
+        n_desc_w: float | None
+        n_desc_sd_w: float | None
+        contrast_d: float | None
+        sigma_d: float | None
+        u95_d: float | None
+        contrast_z: float | None
+        unresolved_reason: str | None
 
-        if not settled:
+        if not in_support:
+            n_desc_w = None
+            n_desc_sd_w = None
+            contrast_d = None
+            sigma_d = None
+            u95_d = None
+            contrast_z = None
             verdict = "unresolved"
-        elif abs(contrast_d) + u95_d <= tol_w:
-            verdict = "equivalent"
-        elif abs(contrast_d) - u95_d > tol_w:
-            verdict = "excluded"
+            unresolved_reason = "shelf_temp_outside_descent_support"
         else:
-            verdict = "unresolved"
+            q2_desc, q2_desc_sd = _interp_frozen_q2_and_sd(frozen_descent, t2_settled)
+            n_desc_w = float(q2_desc - float(frozen_descent.background_mean_w))
+            n_desc_sd_w = float(math.hypot(q2_desc_sd, float(frozen_descent.background_sd_w)))
+            contrast_d = float(n_desc_w - n_stat_w)
+            sigma_d = float(math.hypot(n_desc_sd_w, n_stat_sd_w))
+            u95_d = 1.96 * sigma_d
+            contrast_z = float(contrast_d / sigma_d) if sigma_d > 1e-12 else None
+
+            if not settled:
+                verdict = "unresolved"
+                unresolved_reason = "shelf_not_settled"
+            elif abs(contrast_d) + u95_d <= tol_w:
+                verdict = "equivalent"
+                unresolved_reason = None
+            elif abs(contrast_d) - u95_d > tol_w:
+                verdict = "excluded"
+                unresolved_reason = None
+            else:
+                verdict = "unresolved"
+                unresolved_reason = "contrast_ci_straddles_tolerance"
 
         shelf_records.append(
             {
@@ -1812,9 +1865,14 @@ def run_terminal_stationary_shelves_post_freeze(
                 "n_stationary_sd_w": n_stat_sd_w,
                 "n_descent_frozen_w": n_desc_w,
                 "n_descent_frozen_sd_w": n_desc_sd_w,
+                "descent_n_pred_w": n_desc_w,
+                "descent_n_sd_w": n_desc_sd_w,
                 "contrast_d_w": contrast_d,
                 "contrast_sd_w": sigma_d,
                 "contrast_u95_w": u95_d,
+                "contrast_z": contrast_z,
+                "in_descent_support": bool(in_support),
+                "unresolved_reason": unresolved_reason,
                 "tolerance_w": float(tol_w),
                 "verdict": verdict,
             }
@@ -2202,7 +2260,7 @@ def evaluate_belief_against_truth(
         or bool(lc_ev.get("uses_6phase_lifecycle", False))
         or (settlement_witness is not None)
     )
-    continuity_passed = (
+    continuity_passed: bool | None = (
         bool(continuity_audit.get("strictly_continuous_positive", False))
         if continuity_audit is not None
         else None
@@ -2216,12 +2274,27 @@ def evaluate_belief_against_truth(
         and math.isfinite(float(settlement_witness.env_displacement_upper_k))
     )
     protocol_violations: list[str] = []
-    if continuous_required and applied_powers is not None:
-        if int(lc_ev.get("trip_count", 0)) > 0 or lc_ev.get("trip_time_s") is not None:
-            protocol_violations.append("trip_occurred")
-        if continuity_audit is not None and not bool(
+
+    # Check safety TRIP independently of whether `applied_powers` was supplied!
+    phases_seen_raw = lc_ev.get("phases_seen") or ()
+    trip_recorded = bool(
+        int(lc_ev.get("trip_count", 0)) > 0
+        or lc_ev.get("trip_time_s") is not None
+        or any(str(p).upper() == "TRIP" for p in phases_seen_raw)
+    )
+    if trip_recorded:
+        protocol_violations.append("trip_occurred")
+        protocol_violations.append("safety_trip_blocks_nominal_certification")
+
+    # Continuous-protocol runs MUST supply non-empty applied_powers evidence (never skip continuity!)
+    if continuous_required:
+        if applied_powers is None or len(applied_powers) == 0:
+            continuity_passed = False
+            protocol_violations.append("missing_applied_powers_evidence")
+        elif continuity_audit is None or not bool(
             continuity_audit.get("strictly_continuous_positive", False)
         ):
+            continuity_passed = False
             protocol_violations.append("premature_zero_or_step_violation")
         if ledger.unique_count < EXT_CERT_MIN_LEDGER_T2_SAMPLES:
             protocol_violations.append("missing_ledger_evidence")

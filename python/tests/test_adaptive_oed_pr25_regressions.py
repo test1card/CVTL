@@ -1099,3 +1099,44 @@ def test_shadow_replay_4node_contact_flow_parity_node0_metadata_and_unresolved(
         rows_unsup = list(csv.DictReader(fh))
     assert all(r["contact_flow_pairing_status"] == "unresolved_unsupported_inventory" for r in rows_unsup)
     assert all(r["residual_vs_measurable_comb_w"] == "" for r in rows_unsup)
+
+
+def test_shadow_replay_uses_zoh_previous_power_matching_contact_flow(tmp_path: Path) -> None:
+    """replay.py integrates `previous`-held ZOH power (matching journal v1 & contact_flow <= 1 uW)."""
+    journal, passport = _build_4node_isothermal_journal_and_passport(
+        t_end_s=50,
+        dt_s=1.0,
+        rate_k_per_s=0.10,
+        include_t_heater=True,
+    )
+    # Apply stepped electrical power on `reconstruction="previous"` sense channels:
+    # P(t) = 0 W for t in [0..5], 2 W for t in [6..19], 0 W for t in [20..31], 2 W for t >= 32.
+    # On window [1.0, 11.0] (L=10 s), right-held ZOH gives (5*0 + 5*2)/10 = 1.0 W exactly,
+    # whereas trapezoidal integration would bias it to (4*0 + 1*1 + 5*2)/10 = 1.1 W (+100 mW!).
+    for rec in journal["records"]:
+        t_s = float(rec["t_s"])
+        p_on = (6.0 <= t_s <= 19.0) or (t_s >= 32.0)
+        if rec["channel"] == "U_A":
+            rec["value"] = 2.0
+        elif rec["channel"] == "I_A":
+            rec["value"] = 1.0 if p_on else 0.0
+
+    out_dir = tmp_path / "zoh_stepped_power_parity"
+    summary = run_journal_shadow_replay_objects(journal, passport, out_dir, target_window_s=12.0)
+    cf_cmp = summary["contact_flow_comparison"]
+    assert cf_cmp["status"] == "resolved"
+    assert cf_cmp["model_assisted_node0"] is False
+    assert cf_cmp["n_exact_paired_windows"] >= 3
+    # Under trapezoidal integration this stepped power produces ~100 mW residual vs contact_flow;
+    # with `power_reconstruction="zoh"` it MUST agree to <= 1 uW!
+    assert cf_cmp["median_abs_diff_measurable_comb_w"] <= 1e-6
+    assert cf_cmp["max_abs_diff_measurable_comb_w"] <= 1e-6
+
+    with (out_dir / "window_residuals.csv").open(encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) >= 3
+    win0 = rows[0]
+    assert float(win0["t_start_s"]) == pytest.approx(1.0, abs=1e-9)
+    assert float(win0["t_end_s"]) == pytest.approx(11.0, abs=1e-9)
+    assert float(win0["power_avg_w"]) == pytest.approx(1.0, abs=1e-12)
+    assert abs(float(win0["residual_vs_measurable_comb_w"])) <= 1e-6
