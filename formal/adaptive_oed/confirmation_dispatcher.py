@@ -96,7 +96,7 @@ def enforce_confirmation_lock(
     *,
     panel: str,
     planned_seeds: Iterable[int],
-    scenario_id: str | None = None,
+    scenario_id: str = "dev_01_nominal",
     unlock_confirmation_panels: bool = False,
     stage_review_receipt: Path | None = None,
     stage_review_receipt_sha256: str | None = None,
@@ -109,16 +109,18 @@ def enforce_confirmation_lock(
     at /etc/cvtl/oed2-stage-review.allowed_signers. The invocation supplies the
     approved receipt, its SHA-256, and the detached signature. The signed
     receipt binds the panel, literal seed set, job configuration and clean HEAD.
+    The scenario is a nonempty string, defaulting to the nominal open scenario.
+    Only open requests may omit the SHA-256.
     """
     if not isinstance(panel, str):
         raise ConfirmationLockError("panel must be a string")
-    if scenario_id is not None and not isinstance(scenario_id, str):
-        raise ConfirmationLockError("scenario_id must be a string when supplied")
+    if not isinstance(scenario_id, str) or not scenario_id.strip():
+        raise ConfirmationLockError("scenario_id must be a nonempty string")
     if stage_review_receipt_sha256 is not None and not isinstance(stage_review_receipt_sha256, str):
         raise ConfirmationLockError("stage_review_receipt_sha256 must be a string when supplied")
 
     selected = _canonical_panel(panel)
-    if any(re.search(r"(?<![a-z0-9])c2(?![a-z0-9])", name) for name in (selected, (scenario_id or "").lower())):
+    if any(re.search(r"(?<![a-z0-9])c2(?![a-z0-9])", name) for name in (selected, scenario_id.lower())):
         raise ConfirmationLockError("C2 is outside this research dispatcher")
     if selected != "open" and selected not in _SEALED_PANELS:
         raise ConfirmationLockError(f"unknown confirmation panel: {panel!r}")
@@ -128,6 +130,8 @@ def enforce_confirmation_lock(
         raise ConfirmationLockError("a nonempty set of distinct nonnegative integer seeds is required")
     if any(_sealed_panel(seed) != (None if selected == "open" else selected) for seed in seeds):
         raise ConfirmationLockError("requested seeds do not belong to the selected panel")
+    if stage_review_receipt_sha256 is not None and not re.fullmatch(r"[a-fA-F0-9]{64}", stage_review_receipt_sha256):
+        raise ConfirmationLockError("stage_review_receipt_sha256 must contain exactly 64 hexadecimal digits")
     if selected == "open":
         return seeds
     if unlock_confirmation_panels is not True:
@@ -168,25 +172,67 @@ def classify_resources(
     elapsed_s: float | None,
     reference_energy_j: float | None,
     reference_elapsed_s: float | None,
+    *,
+    stopping_rule_id: str | None = None,
+    reference_stopping_rule_id: str | None = None,
+    cadence_hz: float | None = None,
+    reference_cadence_hz: float | None = None,
+    protocol_digest: str | None = None,
+    reference_protocol_digest: str | None = None,
+    completed: bool = False,
+    reference_completed: bool = False,
 ) -> dict[str, float | str | None]:
-    """Classify unrounded total applied energy and elapsed RUN_COMPLETE time."""
+    """Check protocol equivalence before comparing unrounded resources at RUN_COMPLETE."""
+    for field, measured, reference in (
+        ("stopping_rule_id", stopping_rule_id, reference_stopping_rule_id),
+        ("cadence_hz", cadence_hz, reference_cadence_hz),
+        ("protocol_digest", protocol_digest, reference_protocol_digest),
+    ):
+        for side, value in (("run", measured), ("reference", reference)):
+            if field == "cadence_hz":
+                valid = _finite_resource(value) and value > 0
+            else:
+                valid = isinstance(value, str) and bool(value.strip())
+            if not valid:
+                return {
+                    "status": "PROTOCOL_INCOMPARABLE", "reason": f"{side}_{field}_missing_or_invalid",
+                    "r_E": None, "r_t": None,
+                }
+        if measured != reference:
+            return {
+                "status": "PROTOCOL_INCOMPARABLE", "reason": f"{field}_mismatch",
+                "r_E": None, "r_t": None,
+            }
+
     undefined = {"status": "UNDEFINED", "r_E": None, "r_t": None}
+    if completed is not True:
+        return {**undefined, "reason": "run_incomplete"}
+    if reference_completed is not True:
+        return {**undefined, "reason": "reference_incomplete"}
+
     values = (energy_j, elapsed_s, reference_energy_j, reference_elapsed_s)
-    if any(not isinstance(value, Real) or isinstance(value, bool) or not math.isfinite(value) for value in values):
-        return undefined
-    if energy_j < 0 or elapsed_s < 0 or reference_energy_j <= 0 or reference_elapsed_s <= 0:
-        return undefined
+    if not all(map(_finite_resource, values)):
+        return {**undefined, "reason": "resources_missing_or_nonfinite"}
+    if energy_j < 0 or elapsed_s <= 0 or reference_energy_j <= 0 or reference_elapsed_s <= 0:
+        return {**undefined, "reason": "invalid_energy_or_duration"}
     r_e = float(energy_j) / float(reference_energy_j)
     r_t = float(elapsed_s) / float(reference_elapsed_s)
     if not (math.isfinite(r_e) and math.isfinite(r_t)):
-        return undefined
+        return {**undefined, "reason": "nonfinite_resource_ratio"}
     status = "RESOURCE_UNMATCHED"
     if 0.98 <= r_t <= 1.02:
         if 0.98 <= r_e <= 1.02:
             status = "MATCHED_RESOURCES"
         elif 0.90 <= r_e <= 1.10:
             status = "NEAR_BUDGET_UNMATCHED"
-    return {"status": status, "r_E": r_e, "r_t": r_t}
+    return {"status": status, "reason": None, "r_E": r_e, "r_t": r_t}
+
+
+def _finite_resource(value: Any) -> bool:
+    try:
+        return isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def log_temperature_grid(low_k: float, high_k: float) -> np.ndarray:
@@ -194,6 +240,28 @@ def log_temperature_grid(low_k: float, high_k: float) -> np.ndarray:
     if not (math.isfinite(low_k) and math.isfinite(high_k) and 0 < low_k < high_k):
         raise ValueError("temperature band must have finite, positive, increasing endpoints")
     return np.geomspace(low_k, high_k, LOG_T_POINTS)
+
+
+def _interpolate_first_crossings(
+    temperatures: np.ndarray,
+    first_minimum: np.ndarray,
+    values: np.ndarray,
+    grid: np.ndarray,
+) -> np.ndarray:
+    right = np.searchsorted(-first_minimum, -grid, side="left")
+    left = np.maximum(0, right - 1)
+    log_t = np.log(temperatures)
+    span = log_t[left] - log_t[right]
+    fraction = np.divide(log_t[left] - np.log(grid), span, out=np.zeros_like(grid), where=span > 0)
+    return values[left] + fraction * (values[right] - values[left])
+
+
+def _log_band_errors(estimate: np.ndarray, reference: np.ndarray) -> tuple[float, float]:
+    error = estimate - reference
+    return (
+        float(np.max(np.abs(error))),
+        float(np.sqrt(np.trapezoid(error**2, dx=1 / (error.size - 1)))),
+    )
 
 
 def evaluate_temperature_bands(
@@ -222,7 +290,6 @@ def evaluate_temperature_bands(
 
     results = {}
     first_min = np.minimum.accumulate(temps)
-    log_t = np.log(temps)
     for (band, (lo, hi)), (target_inf, target_2) in zip(
         TEMPERATURE_BANDS.items(), _BAND_TARGETS_W[product], strict=True,
     ):
@@ -237,23 +304,293 @@ def evaluate_temperature_bands(
         if first_min.size < 2 or first_min[0] < hi or first_min[-1] > lo:
             continue
         grid = log_temperature_grid(lo, hi)
-        right = np.searchsorted(-first_min, -grid, side="left")
-        left = np.maximum(0, right - 1)
-        span = log_t[left] - log_t[right]
-        frac = np.divide(log_t[left] - np.log(grid), span, out=np.zeros_like(grid), where=span > 0)
-        q_ref = reference[left] + frac * (reference[right] - reference[left])
+        q_ref = _interpolate_first_crossings(temps, first_min, reference, grid)
         if callable(estimate_w):
             q_est = np.asarray(estimate_w(grid), dtype=float)
         else:
-            q_est = estimate[left] + frac * (estimate[right] - estimate[left])
+            q_est = _interpolate_first_crossings(temps, first_min, estimate, grid)
         if q_est.shape != grid.shape or not np.all(np.isfinite(q_est)):
             raise ValueError("curve estimate must be finite at every temperature-grid point")
-        error = q_est - q_ref
-        e_inf = float(np.max(np.abs(error)))
-        e_2 = float(np.sqrt(np.trapezoid(error**2, dx=1 / (LOG_T_POINTS - 1))))
+        e_inf, e_2 = _log_band_errors(q_est, q_ref)
         score.update(
             status="SCORED", e_inf_w=e_inf, e_2_w=e_2, targets_met=e_inf <= target_inf and e_2 <= target_2,
         )
+    return results
+
+
+def _snapshot_json(value: Any) -> Any:
+    """Produce detached, JSON-stable data, preserving nonfinite values explicitly."""
+    from dataclasses import is_dataclass
+
+    if is_dataclass(value):
+        return _snapshot_json(asdict(value))
+    if isinstance(value, np.generic):
+        return _snapshot_json(value.item())
+    if isinstance(value, np.ndarray):
+        return _snapshot_json(value.tolist())
+    if isinstance(value, dict):
+        if not all(isinstance(key, str) for key in value):
+            raise TypeError("snapshot mapping keys must be strings")
+        if "nonfinite_number" in value:
+            raise ValueError("nonfinite_number is reserved in snapshot data")
+        return {key: _snapshot_json(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_snapshot_json(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return {"nonfinite_number": str(value)}
+    return value
+
+
+def descent_snapshot_bindings(
+    *,
+    run_id: str,
+    arm: str,
+    scenario_id: str,
+    seed: int,
+    tick_index: int,
+    t_s: float,
+    ledger: Any,
+    configuration: Any,
+) -> dict[str, Any]:
+    """Compute the freeze coordinates and hashes of the configuration and causal ledger slice."""
+    from formal.adaptive_oed.evaluator import _sha256_json, serialize_input_event
+
+    events = [serialize_input_event(event) for event in ledger.events if event.available_time_s <= t_s]
+    bad = [record for record in ledger.bad_event_records if record[2] <= t_s]
+    return {
+        "run_id": run_id, "arm": arm, "scenario_id": scenario_id, "seed": seed,
+        "tick_index": tick_index, "t_s": t_s,
+        "journal_prefix_count": len(events),
+        "journal_prefix_sha256": _sha256_json({"events": events, "bad_event_records": bad}),
+        "configuration_sha256": _sha256_json(_snapshot_json(configuration)),
+    }
+
+
+def capture_descent_snapshot(
+    controller: Any,
+    *,
+    run_id: str,
+    arm: str,
+    scenario_id: str,
+    seed: int,
+    tick_index: int,
+    t_s: float,
+    ledger: Any,
+    configuration: Any,
+) -> dict[str, Any]:
+    """Freeze the live estimator belief as a JSON receipt on the first BASE_SETTLED tick."""
+    from copy import deepcopy
+    from dataclasses import is_dataclass
+
+    from formal.adaptive_oed.evaluator import _sha256_json
+
+    belief = deepcopy(controller.belief())
+    if not is_dataclass(belief) and not isinstance(belief, dict):
+        belief = vars(belief)
+    payload = {
+        "schema_version": 1,
+        **descent_snapshot_bindings(
+            run_id=run_id, arm=arm, scenario_id=scenario_id, seed=seed, tick_index=tick_index,
+            t_s=t_s, ledger=ledger, configuration=configuration,
+        ),
+        "belief": _snapshot_json(belief),
+    }
+    return {"snapshot_sha256": _sha256_json(payload), "payload": payload}
+
+
+def _is_finite_snapshot_number(value: Any) -> bool:
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def validate_descent_snapshot(
+    snapshot: dict[str, Any],
+    *,
+    expected_bindings: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Verify digest and freeze identity and return the validated payload."""
+    from formal.adaptive_oed.evaluator import _sha256_json
+    from formal.adaptive_oed.physics import validate_t_grid_k
+
+    if not isinstance(snapshot, dict) or set(snapshot) != {"snapshot_sha256", "payload"}:
+        raise ValueError("invalid descent snapshot envelope")
+    payload = snapshot["payload"]
+    if not isinstance(payload, dict) or type(payload.get("schema_version")) is not int or payload["schema_version"] != 1:
+        raise ValueError("invalid descent snapshot schema")
+    try:
+        expected_digest = _sha256_json(payload)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("invalid snapshot JSON payload") from exc
+    if snapshot["snapshot_sha256"] != expected_digest:
+        raise ValueError("descent snapshot digest mismatch")
+    for key in ("run_id", "arm", "scenario_id"):
+        if not isinstance(payload.get(key), str) or not payload[key].strip():
+            raise ValueError(f"invalid descent snapshot {key}")
+    for key in ("seed", "tick_index", "journal_prefix_count"):
+        if type(payload.get(key)) is not int or payload[key] < 0:
+            raise ValueError(f"invalid descent snapshot {key}")
+    time_s = payload.get("t_s")
+    if not _is_finite_snapshot_number(time_s) or time_s < 0:
+        raise ValueError("invalid descent snapshot t_s")
+    for key in ("journal_prefix_sha256", "configuration_sha256"):
+        if not isinstance(payload.get(key), str) or not re.fullmatch(r"[a-f0-9]{64}", payload[key]):
+            raise ValueError(f"invalid descent snapshot {key}")
+    if expected_bindings is not None:
+        for key, value in expected_bindings.items():
+            if key not in payload or _sha256_json(payload[key]) != _sha256_json(value):
+                raise ValueError(f"descent snapshot binding mismatch: {key}")
+    belief = payload.get("belief")
+    if not isinstance(belief, dict) or not {"t_grid_k", "q2_mean_w", "visited_mask"} <= belief.keys():
+        raise ValueError("invalid descent snapshot belief")
+    try:
+        knots = validate_t_grid_k(belief["t_grid_k"])
+    except OverflowError as exc:
+        raise ValueError("invalid descent snapshot knot") from exc
+    means = belief["q2_mean_w"]
+    visited = belief["visited_mask"]
+    if (
+        not isinstance(means, list) or len(means) != len(knots)
+        or not isinstance(visited, list) or len(visited) != len(knots)
+        or any(type(value) is not bool for value in visited)
+    ):
+        raise ValueError("invalid descent snapshot belief dimensions")
+    return payload
+
+
+def _descent_timing_mask(
+    times_s: Sequence[float] | np.ndarray | None, shape: tuple[int, ...], freeze_time_s: float | None,
+) -> np.ndarray:
+    if times_s is None:
+        return np.ones(shape, dtype=bool)
+    times = np.asarray(times_s, dtype=float)
+    if times.shape != shape or times.ndim != 1 or not np.all(np.isfinite(times)) or np.any(np.diff(times) < 0):
+        raise ValueError("descent timestamps must be finite, chronological and aligned")
+    if freeze_time_s is None:
+        return np.ones(shape, dtype=bool)
+    return times <= freeze_time_s
+
+
+def score_frozen_descent(
+    snapshot: dict[str, Any] | None,
+    temperature_k: Sequence[float] | np.ndarray,
+    reference_w: Sequence[float] | np.ndarray,
+    *,
+    tripped_or_inhibited: bool,
+    completed: bool,
+    expected_bindings: dict[str, Any] | None = None,
+    observed_temperature_k: Sequence[float] | np.ndarray | None = None,
+    time_s: Sequence[float] | np.ndarray | None = None,
+    observed_times_s: Sequence[float] | np.ndarray | None = None,
+    observed_available_s: Sequence[float] | np.ndarray | None = None,
+    product: str = "path",
+) -> dict[str, dict[str, Any]]:
+    """Score only the first descent and report observed coverage independently of scoring.
+
+    With timestamps, history is clipped at the validated freeze. An untimed
+    series must already be the prefix to be scored. Window-supported knots
+    are reported separately from the native spline domain.
+    """
+    from formal.adaptive_oed.inference import q2_basis_weights
+
+    if product not in _BAND_TARGETS_W:
+        raise ValueError(f"unknown curve product: {product!r}")
+    payload = None
+    invalid_reason = None
+    if tripped_or_inhibited:
+        run_status = "TRIP_OR_INHIBITED"
+    elif not completed:
+        run_status = "RUN_INCOMPLETE"
+    elif snapshot is None:
+        run_status = "SNAPSHOT_MISSING"
+    else:
+        try:
+            payload = validate_descent_snapshot(snapshot, expected_bindings=expected_bindings)
+        except ValueError as exc:
+            run_status = "SNAPSHOT_INVALID"
+            invalid_reason = str(exc)
+        else:
+            run_status = None
+
+    freeze_time = payload["t_s"] if payload is not None else (expected_bindings or {}).get("t_s")
+    temps = np.asarray(temperature_k, dtype=float)
+    observed = temps if observed_temperature_k is None else np.asarray(observed_temperature_k, dtype=float)
+    if observed.ndim != 1:
+        raise ValueError("observed temperatures must be a chronological vector")
+    obs_times = time_s if observed_temperature_k is None else observed_times_s
+    obs_mask = _descent_timing_mask(obs_times, observed.shape, freeze_time)
+    if freeze_time is not None and observed_available_s is not None:
+        arrival = np.asarray(observed_available_s, dtype=float)
+        if arrival.shape != observed.shape:
+            raise ValueError("observation availability timestamps must align with temperatures")
+        obs_mask &= np.isfinite(arrival) & (arrival <= freeze_time)
+    observed = observed[obs_mask & np.isfinite(observed) & (observed > 0)]
+    obs_start = float(observed[0]) if observed.size else None
+    obs_min = float(np.min(observed)) if observed.size else None
+
+    if payload is not None and run_status is None:
+        belief = payload["belief"]
+        knots = tuple(belief["t_grid_k"])
+        wire_means = belief["q2_mean_w"]
+        means = np.asarray(wire_means, dtype=float) if all(map(_is_finite_snapshot_number, wire_means)) else None
+        visited = [float(t) for t, supported in zip(knots, belief["visited_mask"], strict=True) if supported]
+        reference = np.asarray(reference_w, dtype=float)
+        if temps.ndim != 1 or reference.shape != temps.shape:
+            raise ValueError("reference temperature and power must be aligned vectors")
+        mask = _descent_timing_mask(time_s, temps.shape, freeze_time)
+        temps, reference = temps[mask], reference[mask]
+        trace_valid = bool(temps.size >= 2 and np.all(np.isfinite(temps) & (temps > 0)))
+        first_min = np.minimum.accumulate(temps) if trace_valid else None
+
+    results = {}
+    for (band, (lo, hi)), (target_inf, target_2) in zip(
+        TEMPERATURE_BANDS.items(), _BAND_TARGETS_W[product], strict=True,
+    ):
+        coverage = None
+        covered = False
+        if obs_min is not None and obs_start is not None:
+            lower, upper = max(lo, obs_min), min(hi, obs_start)
+            coverage = [lower, upper] if lower <= upper else None
+            covered = bool(observed.size >= 2 and obs_min <= lo and obs_start >= hi)
+        score = {
+            "status": run_status, "support_k": [lo, hi], "n_points": LOG_T_POINTS,
+            "e_inf_w": None, "e_2_w": None, "rmse_w": None, "targets_met": None, "n_scored": 0,
+            "target_e_inf_w": target_inf, "target_e_2_w": target_2,
+            "observed_temperature_coverage_k": coverage, "observed_temperature_band_fully_covered": covered,
+        }
+        results[band] = score
+        if band == "3_6K":
+            score["unsupported_cold_continuation_k"] = [3.0, 4.5]
+        if run_status is not None:
+            if run_status == "SNAPSHOT_INVALID":
+                score["reason"] = invalid_reason
+            continue
+        score["window_supported_knots_k"] = [t for t in visited if lo <= t <= hi]
+        if not covered or first_min is None or first_min[0] < hi or first_min[-1] > lo:
+            score["status"] = "NO_TEMPERATURE_SUPPORT"
+        elif means is None or lo < knots[0] or hi > knots[-1]:
+            score["status"] = "NO_ESTIMATE_SUPPORT"
+        else:
+            if not score["window_supported_knots_k"]:
+                score.update(status="NO_ESTIMATE_SUPPORT", reason="no_window_supported_knot_in_band")
+                continue
+            grid = log_temperature_grid(lo, hi)
+            q_est = np.asarray([q2_basis_weights(t, knots) @ means for t in grid], dtype=float)
+            q_ref = _interpolate_first_crossings(temps, first_min, reference, grid)
+            if not np.all(np.isfinite(q_ref)):
+                score.update(status="NO_ESTIMATE_SUPPORT", reason="nonfinite_reference_at_crossing")
+                continue
+            e_inf, e_2 = _log_band_errors(q_est, q_ref)
+            if not (math.isfinite(e_inf) and math.isfinite(e_2)):
+                score["status"] = "NO_ESTIMATE_SUPPORT"
+                continue
+            score.update(
+                status="EVALUATED", e_inf_w=e_inf, e_2_w=e_2, rmse_w=e_2,
+                targets_met=e_inf <= target_inf and e_2 <= target_2, n_scored=grid.size,
+            )
     return results
 
 
@@ -277,23 +614,266 @@ def check_localized_feature_response(t_grid_k: Sequence[float] = DEFAULT_T_GRID_
     }
 
 
-class _RecordAppliedEnergy:
-    """Read the plant's interval-integrated energy at each evaluator step."""
+def _build_classic_feedback_controller(config: Any) -> Any:
+    """Build the frozen pareto_L2_24p5kj PI comparator on the current safety lifecycle."""
+    from collections import deque
 
-    def __init__(self, controller: Any):
+    from formal.adaptive_oed.contracts import ActionMode
+    from formal.adaptive_oed.inference import PredictedGain, _normalize_channel
+    from formal.adaptive_oed.planner import (
+        GuardResult,
+        Oed2Planner,
+        _interp_q2_and_sd,
+        _MenuCandidateEval,
+    )
+
+    def sigmoid(value: float) -> float:
+        return 1.0 / (1.0 + math.exp(-max(-60.0, min(60.0, value))))
+
+    class ClassicFeedbackController(Oed2Planner):
+        """Causal feed-forward plus PI control. Live M2 remains available for scoring."""
+
+        name = "ClassicFeedback"
+        protocol_profile = "continuous_six_phase"
+        profile_id = "pareto_L2_24p5kj"
+
+        def reset(self, config: Any) -> None:
+            super().reset(replace(config, p_max_w=min(config.p_max_w, 20.0)))
+
+        def _reset_internal(self) -> None:
+            super()._reset_internal()
+            self._classic_t2: deque[tuple[float, float]] = deque(maxlen=400)
+            self._classic_rate_k_per_s = 0.0
+            self._classic_integral_k = 0.0
+            self._classic_prior_mean = self.estimator.prior.mean.copy()
+            self._classic_prior_cov = self.estimator.prior.cov.copy()
+
+        def _ingest_lifecycle_samples(self, state: Any, new_events: Any) -> bool:
+            fresh = {
+                event.conversion_id: (event.sample_time_s, event.value)
+                for event in new_events
+                if _normalize_channel(event.channel) == "t2"
+                and event.quality == "good" and math.isfinite(event.value)
+                and event.available_time_s <= state.now_s
+                and event.conversion_id not in self._seen_t2_conv_ids
+            }
+            self._classic_t2.extend(fresh.values())
+            self._classic_rate_k_per_s = self._raw_classic_rate(state)
+            return super()._ingest_lifecycle_samples(state, new_events)
+
+        def _raw_classic_rate(self, state: Any) -> float:
+            temp = self._classic_temp(state)
+            cold = sigmoid((25.0 - temp) / 4.0)
+            oldest = state.now_s - (10.0 - 4.0 * cold)
+            points = sorted({t: value for t, value in self._classic_t2 if t >= oldest - 1e-9}.items())
+            if len(points) < 3 or points[-1][0] - points[0][0] < 0.8:
+                return 0.0
+            times, values = np.asarray(points, dtype=float).T
+            centered_times = times - np.mean(times)
+            return float(-np.dot(centered_times, values - np.mean(values)) / np.dot(centered_times, centered_times))
+
+        def _classic_temp(self, state: Any) -> float:
+            temp = state.t2_latest_k
+            return float(temp) if temp is not None and math.isfinite(temp) else self._config.t_init_k
+
+        def _design_belief_and_posterior(self, live_belief: Any) -> tuple[Any, np.ndarray, np.ndarray]:
+            return self._frozen_prior_snapshot, self._classic_prior_mean, self._classic_prior_cov
+
+        def _update_engagement_state(self, state: Any, t2_cur: float, obs_cool_rate: float) -> None:
+            super()._update_engagement_state(state, t2_cur, self._classic_rate_k_per_s)
+
+        def _evaluate_terminal_ramp_onset(
+            self, state: Any, design_belief: Any, design_cov: Any, obs_cool_rate: float,
+        ) -> tuple[bool, float]:
+            t2 = self._classic_temp(state)
+            predicted = t2 - 2.0 * max(self._classic_rate_k_per_s, 0.0)
+            return (
+                self._emitted_active_tick and state.last_applied_power_w > 0.0
+                and state.power_a_w > 0.0 and state.power_b_w > 0.0
+                and (t2 <= 5.4 or predicted <= 4.75),
+                120.0,
+            )
+
+        def _build_admissible_menu(
+            self, state: Any, belief: Any, posterior_cov: Any, vb_power_w: float, obs_cool_rate: float,
+        ) -> list[tuple[str, ActionMode, GuardResult]]:
+            name, mode = ("classic_pareto_L2_24p5kj", "hold_pace") if self._engaged else ("pre_engage_free", "free")
+            target = self._classic_demand(state, self._config.dt_control_s)[0] if self._engaged else 0.0
+            return [(name, mode, GuardResult(target, False, False, False, False, "classic_single_policy"))]
+
+        def _evaluate_menu(self, state: Any, live_belief: Any, admissible: Any) -> list[_MenuCandidateEval]:
+            menu_id, mode, guard = admissible[0]
+            prior = self._frozen_prior_snapshot
+            window = self._certifiable_active_window(
+                state=state, belief=prior, cooling_rate_k_per_s=self._classic_rate_k_per_s,
+            )
+            gain = PredictedGain(
+                predicted_q2_sd_w=prior.q2_sd_w,
+                predicted_rms_sd_w=float(np.sqrt(np.mean(np.square(prior.q2_sd_w)))),
+                predicted_max_sd_w=max(prior.q2_sd_w),
+                sd_reduction_rms_w=0.0,
+                sd_reduction_max_w=0.0,
+                predicted_cooling_rate_k_per_s=window.cooling_rate_k_per_s,
+                predicted_t2_end_k=self._classic_temp(state),
+                predicted_span_k=0.0,
+                predicted_visited_mask=prior.visited_mask,
+                predicted_window_s=window.duration_s,
+            )
+            return [_MenuCandidateEval(menu_id, mode, guard.power_w, guard.power_w, guard, window, gain, 0.0, 0.0)]
+
+        def _certifiable_active_window(self, *, state: Any, belief: Any, cooling_rate_k_per_s: float) -> Any:
+            return super()._certifiable_active_window(
+                state=state, belief=self._frozen_prior_snapshot, cooling_rate_k_per_s=self._classic_rate_k_per_s,
+            )
+
+        def _live_best_marginal_gain(self, state: Any, live_belief: Any, evals: Any) -> float:
+            return 0.0
+
+        def _deadline_fallback(
+            self, state: Any, belief: Any, dt_s: float, obs_cool_rate: float, ledger: Any,
+            t0: float, applied_interval_s: tuple[float, float],
+        ) -> Any:
+            return super()._deadline_fallback(
+                state, belief, dt_s, self._classic_rate_k_per_s, ledger, t0, applied_interval_s,
+            )
+
+        def _classic_demand(self, state: Any, elapsed: float) -> tuple[float, float, float, float]:
+            temp = self._classic_temp(state)
+            rate = self._classic_rate_k_per_s
+            previous = max(0.0, state.last_applied_power_w)
+
+            lead_s = 4.0 - sigmoid((25.0 - temp) / 5.0)
+            predicted = max(3.0, temp - lead_s * max(rate, 0.0))
+            warm = sigmoid((predicted - 115.0) / 20.0)
+            cold = sigmoid((20.0 - predicted) / 4.0)
+            if warm + cold > 1.0:
+                warm, cold = warm / (warm + cold), cold / (warm + cold)
+            mid = max(0.0, 1.0 - warm - cold)
+            alpha = 0.138 * warm + 0.190 * mid + 0.80 * cold
+            target_rate = 0.087 * warm + 0.066 * mid + 0.030 * cold
+            kp = 6.0 * warm + 8.0 * mid + 7.0 * cold
+            ki = 0.08 * warm + 0.15 * mid + 0.38 * cold
+            q2_w, _ = _interp_q2_and_sd(max(predicted, 4.5), self._frozen_prior_snapshot, self._classic_prior_cov)
+            net = max(0.0, q2_w - max(0.0, self._frozen_prior_snapshot.background_mean_w))
+            net *= min(1.0, max(0.0, predicted - 2.9) / (4.5 - 2.9))
+            error = rate - target_rate
+            desired = alpha * net + kp * error + ki * self._classic_integral_k
+            floor = self._p_min_active_w(net, temp)
+            target = min(self._config.p_max_w, 1.28 * max(net, 0.15), max(floor, desired))
+            if rate < 0.006:
+                backoff = min(1.0, 50.0 * (0.006 - rate))
+                target = min(target, max(floor, previous - backoff * elapsed))
+            return target, desired, error, ki
+
+        def _compute_smooth_command(
+            self, *, target_power_w: float, state: Any, live_belief: Any, mode: ActionMode, dt_s: float,
+            obs_cool_rate: float, mutate: bool = True,
+        ) -> GuardResult:
+            rate = self._classic_rate_k_per_s
+            elapsed = max(dt_s, 1e-3)
+            active = self._lifecycle_phase == "ACTIVE_CONTINUOUS_HEATING"
+            if active:
+                target_power_w, desired, error, ki = self._classic_demand(state, elapsed)
+            elif self._lifecycle_phase == "TERMINAL_RAMP_DOWN" and rate < 0.008:
+                previous = max(0.0, state.last_applied_power_w)
+                backoff = min(1.8, 0.4 + 140.0 * (0.008 - rate))
+                target_power_w = min(target_power_w, max(0.0, previous - backoff * elapsed))
+            guard = super()._compute_smooth_command(
+                target_power_w=target_power_w, state=state, live_belief=live_belief, mode=mode,
+                dt_s=dt_s, obs_cool_rate=rate, mutate=mutate,
+            )
+            if active and mutate and not self._tripped:
+                if self._engagement_ramp_factor(state.now_s) >= 0.99:
+                    saturation = guard.power_w - desired
+                    integrate_error = (saturation >= -1e-6 or error < 0.0) and (saturation <= 1e-6 or error > 0.0)
+                    rate_i = saturation / (ki * 4.0) + (error if integrate_error else 0.0)
+                    self._classic_integral_k = max(-3.0, min(3.0, self._classic_integral_k + elapsed * rate_i))
+                else:
+                    self._classic_integral_k *= math.exp(-elapsed / 4.0)
+            return guard
+
+    controller = ClassicFeedbackController(clock_fn=lambda: 0.0)
+    controller.reset(config)
+    return controller
+
+
+COMPARISON_ARMS = (
+    "B3_oed2", "B3_frozen", "B2_preopt", "Snodgrass_deriv_with_m2_bayes", "ClassicFeedback",
+)
+DEFAULT_REFERENCE_ARM = "B3_oed2"
+_LEGACY_METHODS = {
+    "B0": "B0_stationary", "B1": "B1_free", "B2": "B2_cvtl",
+    "B0_stationary": "B0_stationary", "B1_free": "B1_free", "B2_cvtl": "B2_cvtl",
+    "B0_stationary_with_m2_bayes": "B0_stationary_with_m2_bayes",
+    "B1_free_with_m2_bayes": "B1_free_with_m2_bayes",
+    "B2_cvtl_with_m2_bayes": "B2_cvtl_with_m2_bayes",
+}
+
+
+def build_dispatcher_controller(arm: str, config: Any) -> Any:
+    """Build an offline arm with the common R4 rule, or a labelled legacy diagnostic."""
+    from formal.adaptive_oed.benchmark import build_controller
+    from formal.adaptive_oed.settlement_v2 import wrap_r4_controller
+
+    if arm not in COMPARISON_ARMS:
+        if arm not in _LEGACY_METHODS:
+            raise ValueError(f"unknown dispatcher arm: {arm!r}")
+        return build_controller(_LEGACY_METHODS[arm], config)
+
+    if arm == "ClassicFeedback":
+        controller = _build_classic_feedback_controller(config)
+    else:
+        controller = build_controller(arm, config, enable_terminal_settle=True)
+    if hasattr(controller, "set_clock_fn"):
+        # Open comparisons use the same deterministic virtual compute clock.
+        controller.set_clock_fn(lambda: 0.0)
+    return wrap_r4_controller(controller, config)
+
+
+class _RecordDescent:
+    """Observe the evaluator's actions and freeze one posterior at BASE_SETTLED."""
+
+    def __init__(
+        self, controller: Any, *, run_id: str, arm: str, scenario_id: str, seed: int,
+        configuration: dict[str, Any],
+    ) -> None:
         self.controller = controller
+        self.identity = {"run_id": run_id, "arm": arm, "scenario_id": scenario_id, "seed": seed}
+        self.configuration = configuration
+        self._reset_record()
+
+    def _reset_record(self) -> None:
         self.energy_j = 0.0
+        self.tick_index = -1
+        self.freeze_tick_index: int | None = None
+        self.snapshot: dict[str, Any] | None = None
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.controller, name)
 
+    def reset(self, config: Any) -> None:
+        self._reset_record()
+        self.controller.reset(config)
+
     def step(self, state: Any, new_events: Any, ledger: Any) -> Any:
+        self.tick_index += 1
         self.energy_j = state.energy_delivered_j
-        return self.controller.step(state, new_events, ledger)
+        action = self.controller.step(state, new_events, ledger)
+        if action.lifecycle_phase == "BASE_SETTLED" and self.freeze_tick_index is None:
+            self.freeze_tick_index = self.tick_index
+            try:
+                self.snapshot = capture_descent_snapshot(
+                    self.controller, **self.identity, tick_index=self.tick_index,
+                    t_s=state.now_s, ledger=ledger, configuration=self.configuration,
+                )
+            except (TypeError, ValueError) as exc:
+                self.snapshot = {"capture_error": str(exc)}
+        return action
 
 
-def _run_descent(scenario: Any, arm: str, horizon_s: float) -> dict[str, Any]:
-    from formal.adaptive_oed.benchmark import build_controller
+def _run_descent(
+    scenario: Any, arm: str, horizon_s: float, *, t_init_k: float | None = None,
+) -> dict[str, Any]:
     from formal.adaptive_oed.certify_trace import (
         RationalEvent,
         has_cooling_direction,
@@ -301,52 +881,74 @@ def _run_descent(scenario: Any, arm: str, horizon_s: float) -> dict[str, Any]:
     )
     from formal.adaptive_oed.contracts import PlantConfig
     from formal.adaptive_oed.evaluator import _execute_closed_loop_core
-    from formal.adaptive_oed.inference import q2_basis_weights
     from formal.adaptive_oed.rmax_blackman import evaluate_rmax_blackman_v2
     from formal.adaptive_oed.settlement_v2 import (
+        R4_HORIZON_S,
         R4_SAMPLE_INTERVAL_S,
-        build_sequential_r4_planner_class,
     )
 
     config = PlantConfig(max_horizon_s=horizon_s, ls218_poll_interval_s=R4_SAMPLE_INTERVAL_S)
-    if arm == "B3_oed2":
-        controller = build_sequential_r4_planner_class()(clock_fn=lambda: 0.0)
-    else:
-        controller = build_controller(arm, config, enable_terminal_settle=True)
-    recorder = _RecordAppliedEnergy(controller)
+    if t_init_k is not None:
+        config = replace(config, t_init_k=t_init_k)
+    controller = build_dispatcher_controller(arm, config)
+    common = arm in COMPARISON_ARMS
+    group = "common_r4" if common and horizon_s == R4_HORIZON_S else (
+        "open_diagnostic_r4" if common else "legacy_diagnostic"
+    )
+    protocol = controller.protocol if common else {
+        "stopping_rule_id": f"legacy:{arm}", "simulator": asdict(config),
+    }
+    configuration = {
+        "protocol": protocol,
+        "scenario": asdict(scenario),
+        "planner": asdict(controller._planner_cfg) if hasattr(controller, "_planner_cfg") else None,
+    }
+    if arm == "ClassicFeedback":
+        configuration["classic_feedback"] = {
+            "profile_id": controller.profile_id,
+            "p_max_w": controller._config.p_max_w,
+        }
+    run_key = json.dumps(
+        [scenario.scenario_id, scenario.seed, arm, configuration], sort_keys=True, separators=(",", ":"),
+    ).encode()
+    run_id = hashlib.sha256(run_key).hexdigest()
+    recorder = _RecordDescent(
+        controller, run_id=run_id, arm=arm, scenario_id=scenario.scenario_id,
+        seed=scenario.seed, configuration=configuration,
+    )
     outcome, _, ledger, truth, _, _ = _execute_closed_loop_core(scenario, config, recorder)
-    lifecycle = outcome.extra["protocol_adherence"]["lifecycle_events"]
+    adherence = outcome.extra["protocol_adherence"]
+    lifecycle = adherence["lifecycle_events"]
     start_s, end_s = lifecycle["engage_time_s"], lifecycle["zero_confirmed_s"]
     settled_s = lifecycle["base_settled_s"]
     looks = getattr(controller, "sequential_looks", ())
     legacy_settlement_status = outcome.extra["settlement_status"]
+    tripped_or_inhibited = lifecycle["trip_time_s"] is not None or bool(lifecycle.get("external_inhibit_count"))
     nominal_completion = (
-        "RUN_COMPLETE" in lifecycle["phases_seen"] and lifecycle["trip_time_s"] is None
+        "RUN_COMPLETE" in lifecycle["phases_seen"] and not tripped_or_inhibited
         and start_s is not None and end_s is not None and settled_s is not None
         and start_s < end_s < settled_s < outcome.total_time_s
     )
     run_complete = nominal_completion and legacy_settlement_status == "settled"
-    if arm == "B3_oed2":
+    if common:
         # The base evaluator retains its legacy window witness. Its distinct
         # certification result cannot substitute for or veto the R4 verdict.
         witness = controller.settlement_witness
         run_complete = (
-            nominal_completion and bool(looks) and looks[-1].settled_accepted
+            nominal_completion and controller.r4_completed and bool(looks) and looks[-1].settled_accepted
             and witness is not None and witness.settled
             and witness.branch_a_off_confirmed and witness.branch_b_off_confirmed
         )
-    observations = sorted(ledger.channel_series("T2"), key=lambda event: event.sample_time_s)
+    observations = ledger.channel_series("T2")
+    times = np.asarray([event.sample_time_s for event in observations])
+    available = np.asarray([event.available_time_s for event in observations])
+    temperatures = np.asarray([event.value for event in observations])
+    good = np.asarray([event.quality == "good" for event in observations], dtype=bool) & np.isfinite(temperatures)
+    t_truth = np.asarray(truth.history_t_s)
+    t2_truth = np.asarray(truth.history_t2_k)
     rmax = {"verdict_full": "UNRESOLVED", "reason": "missing_engagement_or_zero_load"}
     direction_ok = False
-    bands = evaluate_temperature_bands([], [], [])
-    # This accessor provides the frozen descent posterior only after settlement.
-    frozen = getattr(controller, "settlement_belief", None)
     if start_s is not None and end_s is not None:
-        times = np.asarray([event.sample_time_s for event in observations])
-        temperatures = np.asarray([event.value for event in observations])
-        good = np.asarray([event.quality == "good" for event in observations], dtype=bool) & np.isfinite(temperatures)
-        t_truth = np.asarray(truth.history_t_s)
-        t2_truth = np.asarray(truth.history_t2_k)
         rmax = evaluate_rmax_blackman_v2(
             times, temperatures, good_mask=good,
             t_eval_start_s=start_s, t_eval_end_s=end_s, truth_times_s=t_truth, truth_vals_k=t2_truth,
@@ -361,25 +963,46 @@ def _run_descent(scenario: Any, arm: str, horizon_s: float) -> dict[str, Any]:
                 for event, keep in zip(observations, good, strict=True) if keep and event.sample_time_s <= end_s
             ]),
         ])
-        if run_complete and frozen is not None:
-            # Score the retrospective descent from launch through the initial
-            # freeze, including the early unheated segment and excluding shelves.
-            during = t_truth <= settled_s
-            bands = evaluate_temperature_bands(
-                t2_truth[during],
-                lambda grid: np.asarray([q2_basis_weights(t, frozen.t_grid_k) @ frozen.q2_mean_w for t in grid]),
-                np.asarray(truth.history_q2_w)[during],
-            )
+    expected_bindings = None
+    if settled_s is not None and recorder.freeze_tick_index is not None:
+        expected_bindings = descent_snapshot_bindings(
+            **recorder.identity, tick_index=recorder.freeze_tick_index, t_s=settled_s,
+            ledger=ledger, configuration=configuration,
+        )
+    bands = score_frozen_descent(
+        recorder.snapshot, t2_truth, np.asarray(truth.history_q2_w),
+        tripped_or_inhibited=tripped_or_inhibited, completed=run_complete, expected_bindings=expected_bindings,
+        observed_temperature_k=temperatures[good], time_s=t_truth, observed_times_s=times[good],
+        observed_available_s=available[good],
+    )
+    localized_response = None
+    if run_complete and recorder.snapshot is not None:
+        try:
+            payload = validate_descent_snapshot(recorder.snapshot, expected_bindings=expected_bindings)
+        except ValueError:
+            pass
+        else:
+            localized_response = check_localized_feature_response(payload["belief"]["t_grid_k"])
+    stopping_rule_id = protocol["stopping_rule_id"]
+    cadence_hz = getattr(controller, "cadence_hz", None)
+    protocol_digest = getattr(controller, "protocol_digest", None)
     return {
-        "scenario": scenario.scenario_id, "seed": scenario.seed, "arm": arm, "origin": "test_only",
+        "run_id": run_id, "scenario": scenario.scenario_id, "seed": scenario.seed, "arm": arm, "origin": "test_only",
         "elapsed_s": outcome.total_time_s, "energy_j": recorder.energy_j,
         "run_complete": run_complete, "legacy_settlement_status": legacy_settlement_status,
-        "settlement_rule": "R4_seq1500" if arm == "B3_oed2" else "legacy",
+        "legacy_settlement_failure_reason": adherence["settlement_failure_reason"],
+        "comparison_group": group, "tripped_or_inhibited": tripped_or_inhibited,
+        "stopping_rule_id": stopping_rule_id, "cadence_hz": cadence_hz, "protocol_digest": protocol_digest,
+        "r4_decision": protocol.get("decision"),
+        "common_protocol": protocol if common else None,
+        "snapshot": recorder.snapshot,
+        "snapshot_sha256": recorder.snapshot.get("snapshot_sha256") if recorder.snapshot else None,
+        "lifecycle": lifecycle,
         "descent_quality_ok": direction_ok and rmax["verdict_full"].lower() == "pass",
         "rmax": rmax, "settlement_looks": [asdict(look) for look in looks],
         "temperature_bands": bands,
         "temperature_band_scope": "first_downward_crossings_from_launch_through_initial_base_settlement",
-        "localized_feature_response": check_localized_feature_response(controller.belief().t_grid_k),
+        "localized_feature_response": localized_response,
     }
 
 
@@ -394,6 +1017,50 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
+def compare_dispatcher_runs(runs: list[dict[str, Any]], *, reference_arm: str) -> dict[str, Any]:
+    """Compare within a scenario and seed against the declared reference arm."""
+    references = {
+        (run["scenario"], run["seed"]): run for run in runs if run["arm"] == reference_arm
+    }
+    denominators = {
+        group: {"launched": 0, "completed": 0, "evaluated": 0, "evaluated_by_band": dict.fromkeys(TEMPERATURE_BANDS, 0)}
+        for group in ("common_r4", "open_diagnostic_r4", "legacy_diagnostic")
+    }
+    for run in runs:
+        ref = references.get((run["scenario"], run["seed"]))
+        run["resources_vs_reference"] = {
+            "status": "PROTOCOL_INCOMPARABLE", "reason": "reference_arm_not_launched", "r_E": None, "r_t": None,
+        }
+        if ref is None:
+            continue
+        comparison = classify_resources(
+            run["energy_j"], run["elapsed_s"], ref["energy_j"], ref["elapsed_s"],
+            stopping_rule_id=run["stopping_rule_id"], reference_stopping_rule_id=ref["stopping_rule_id"],
+            cadence_hz=run["cadence_hz"], reference_cadence_hz=ref["cadence_hz"],
+            protocol_digest=run["protocol_digest"], reference_protocol_digest=ref["protocol_digest"],
+            completed=run["run_complete"], reference_completed=ref["run_complete"],
+        )
+        run["resources_vs_reference"] = comparison
+        if run is ref:
+            continue
+        group = run["comparison_group"]
+        counts = denominators[group]
+        counts["launched"] += 1
+        if not (run["run_complete"] and ref["run_complete"]):
+            continue
+        counts["completed"] += 1
+        if comparison["status"] in ("PROTOCOL_INCOMPARABLE", "UNDEFINED") or group != ref["comparison_group"]:
+            continue
+        evaluated = [
+            band for band in TEMPERATURE_BANDS
+            if run["temperature_bands"][band]["status"] == ref["temperature_bands"][band]["status"] == "EVALUATED"
+        ]
+        counts["evaluated"] += bool(evaluated)
+        for band in evaluated:
+            counts["evaluated_by_band"][band] += 1
+    return denominators
+
+
 def main(argv: list[str] | None = None) -> int:
     from formal.adaptive_oed.settlement_v2 import R4_HORIZON_S
 
@@ -403,6 +1070,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, action="append")
     parser.add_argument("--scenario", default="dev_01_nominal")
     parser.add_argument("--arm", action="append")
+    parser.add_argument("--reference-arm", default=DEFAULT_REFERENCE_ARM)
     parser.add_argument("--horizon-s", type=float, default=R4_HORIZON_S)
     parser.add_argument("--sbc-mode", choices=("matched", "production"), default="matched")
     parser.add_argument("--output-dir", type=Path, help="Fresh artifact directory for Panel D")
@@ -413,7 +1081,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     panel = _canonical_panel(args.panel)
     arms = args.arm or (["b3_oed2"] if panel == "panel-d" else ["B3_oed2"])
-    request = {"scenario": args.scenario, "arms": arms, "horizon_s": args.horizon_s, "sbc_mode": args.sbc_mode}
+    request = {
+        "scenario": args.scenario, "arms": arms, "reference_arm": args.reference_arm,
+        "horizon_s": args.horizon_s, "sbc_mode": args.sbc_mode,
+    }
     try:
         seeds = enforce_confirmation_lock(
             panel=panel, planned_seeds=args.seed or ([1001] if panel == "open" else []), scenario_id=args.scenario,
@@ -430,6 +1101,14 @@ def main(argv: list[str] | None = None) -> int:
         else:
             from formal.adaptive_oed.plant import make_benchmark_scenarios
 
+            if len(arms) != len(set(arms)) or any(arm not in COMPARISON_ARMS and arm not in _LEGACY_METHODS for arm in arms):
+                raise ValueError("use distinct registered dispatcher arms")
+            if args.reference_arm not in COMPARISON_ARMS and args.reference_arm not in _LEGACY_METHODS:
+                raise ValueError("use a registered reference arm")
+            if panel != "open" and (
+                args.horizon_s != R4_HORIZON_S or args.reference_arm not in arms
+            ):
+                raise ValueError("confirmation requires the full R4 horizon and a declared reference in the run")
             scenario = next((item for item in make_benchmark_scenarios() if item.scenario_id == args.scenario), None)
             if scenario is None or scenario.origin != "test_only" or (panel == "open" and scenario.split != "dev"):
                 raise ValueError("unknown or non-development scenario for this panel")
@@ -445,17 +1124,11 @@ def main(argv: list[str] | None = None) -> int:
                 output_dir=args.output_dir, max_horizon_s=args.horizon_s, mode=args.sbc_mode,
             )
         else:
-            runs = []
-            for seed in seeds:
-                paired = [_run_descent(replace(scenario, seed=seed), arm, args.horizon_s) for arm in arms]
-                for run in paired:
-                    ref = paired[0]
-                    run["resources_vs_first_arm"] = classify_resources(
-                        run["energy_j"], run["elapsed_s"] if run["run_complete"] else None,
-                        ref["energy_j"], ref["elapsed_s"] if ref["run_complete"] else None,
-                    )
-                runs.extend(paired)
-            result = {"panel": panel, **request, "runs": runs}
+            runs = [
+                _run_descent(replace(scenario, seed=seed), arm, args.horizon_s) for seed in seeds for arm in arms
+            ]
+            denominators = compare_dispatcher_runs(runs, reference_arm=args.reference_arm)
+            result = {"panel": panel, **request, "runs": runs, "pair_denominators": denominators}
     except (ConfirmationLockError, ValueError) as exc:
         parser.exit(2, f"{exc}\n")
     print(json.dumps(_json_safe(result), allow_nan=False))

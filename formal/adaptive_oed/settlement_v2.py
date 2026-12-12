@@ -8,16 +8,36 @@ separately. Bound B uses the discrete two-pole response on the actual timestamps
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal
 
 import numpy as np
 
+from formal.adaptive_oed.contracts import (
+    DEFAULT_OFF_READBACK_TOL_W,
+    DEFAULT_SIM_ZERO_POWER_TOL_W,
+    BeliefSnapshot,
+    ControlAction,
+    ControllerProtocol,
+    DualBranchOffWitness,
+    InputEvent,
+    ObservationLedger,
+    PlantConfig,
+    PlantState,
+    SettlementWitness,
+    StoppingDecision,
+    validate_external_actuator_permission,
+    verify_dual_branch_off,
+)
+
 SIGMA_SB = 5.670374419e-8
 R4_SAMPLE_INTERVAL_S = 0.125
 R4_HORIZON_S = 7200.0
+_R4_SAMPLE_GRID_TOL_S = 1e-8
 
 # Phi^{-1}(1 - 0.049 / 3) = 2.1361563963... (reserves alpha_init = 0.001, splits 0.049 over 3 looks)
 Z_SEQ_R4_3LOOKS = 2.1361563963421863
@@ -235,6 +255,24 @@ def _extract_causal_dedup_sorted(
             ts_out.append(ts)
             vs_out.append(v)
     return np.asarray(ts_out, dtype=np.float64), np.asarray(vs_out, dtype=np.float64)
+
+
+def _r4_measured_cadence_hz(times: Sequence[float] | np.ndarray) -> float | None:
+    """Qualify observed T2 samples against the 8 Hz clock, permitting missing ticks."""
+    ordered = np.unique(times)
+    if ordered.size < 3 or not np.all(np.isfinite(ordered)):
+        return None
+    offsets = ordered - ordered[0]
+    ticks = np.rint(offsets / R4_SAMPLE_INTERVAL_S)
+    # Ten nanoseconds accommodates binary64 clock arithmetic over 7200 s.
+    # Require the typical observed interval to be one tick. A single adjacent
+    # pair does not qualify a stream that otherwise samples on alternate ticks.
+    if (
+        np.any(np.abs(offsets - ticks * R4_SAMPLE_INTERVAL_S) > _R4_SAMPLE_GRID_TOL_S)
+        or np.median(np.diff(ticks)) != 1
+    ):
+        return None
+    return 1.0 / R4_SAMPLE_INTERVAL_S
 
 
 def compute_ols_drift_weights(t: np.ndarray, drift_unit_s: float = 300.0) -> np.ndarray:
@@ -874,15 +912,19 @@ def evaluate_r4_seq1500_look(
         return _fail("failed", "unqualified_descent_lifecycle")
     if branch_a_off_confirmed is not True or branch_b_off_confirmed is not True:
         return _fail("failed", "branches_not_confirmed_off")
+    if ls218_poll_interval_s != R4_SAMPLE_INTERVAL_S:
+        return _fail("failed", "unqualified_t2_cadence_for_r4")
 
     max_gap_s = max(2.0, 4.0 * float(ls218_poll_interval_s))
     w_start = float(t_now_s) - float(c.ols_window_s)
     if w_start < float(t_off_s) - 1e-6:
         return _fail("insufficient_data", "ols_window_precedes_t_off")
 
-    t_ols, y_ols = _extract_causal_dedup_sorted(
-        t2_samples, t_now_s=float(t_now_s), t_min_sample_s=w_start
+    t_post_off, y_post_off = _extract_causal_dedup_sorted(
+        t2_samples, t_now_s=float(t_now_s), t_min_sample_s=float(t_off_s),
     )
+    in_ols = t_post_off >= w_start - 1e-9
+    t_ols, y_ols = t_post_off[in_ols], y_post_off[in_ols]
     ok_ols_gaps, max_obs_gap = _check_window_gaps(
         t_ols,
         start_s=w_start,
@@ -895,6 +937,8 @@ def evaluate_r4_seq1500_look(
             "insufficient_data",
             f"ols_window_gap_or_short:n={len(t_ols)},max_gap={max_obs_gap:.2f}s>{max_gap_s:.2f}s",
         )
+    if _r4_measured_cadence_hz(t_post_off) is None or _r4_measured_cadence_hz(t_ols) is None:
+        return _fail("failed", "unqualified_t2_cadence_for_r4")
 
     # 1. Full 1500 s OLS drift + exact O(n) OU+white SE + b_init + certified frequency-robust b_GM
     w_full = compute_ols_drift_weights(t_ols, drift_unit_s=c.drift_unit_s)
@@ -1151,26 +1195,358 @@ def evaluate_r4_seq1500_look(
     )
 
 
+R4_STOPPING_RULE_ID = "R4_seq1500"
+_R4_CHANNELS = ("T2", "T_screen", "T1", "Tf_top")
+
+
+def r4_protocol_manifest(config: PlantConfig) -> dict[str, Any]:
+    """Record the arm-independent protocol used for the resource comparison."""
+    passport = SequentialSettlementConfig()
+    return {
+        "stopping_rule_id": R4_STOPPING_RULE_ID,
+        "decision": {
+            "drift_max_k": passport.drift_tol_k,
+            "equilibrium_bound": "A",
+            "equilibrium_max_k": passport.eq_tol_primary_k,
+            "conditional_tau_max_s": passport.tau_max_t2_s,
+            "diagnostics_only": ["bound_b", "equilibrium_15_mk", "t_min_initial_uncertainty"],
+        },
+        "settlement": asdict(passport),
+        "simulator": asdict(config),
+        "temperature_clock": {
+            "interval_s": R4_SAMPLE_INTERVAL_S, "grid_tolerance_s": _R4_SAMPLE_GRID_TOL_S,
+            "median_interval_ticks": 1,
+        },
+        "dual_branch_off": {
+            "readback_tol_w": DEFAULT_OFF_READBACK_TOL_W,
+            "applied_tol_w": DEFAULT_SIM_ZERO_POWER_TOL_W,
+            "max_gap_s": max(2.0, 4.0 * config.keithley_poll_interval_s),
+        },
+    }
+
+
+class R4SettlementController:
+    """Attach the same observed-OFF stopping rule to supported native lifecycles."""
+
+    stopping_rule_id = R4_STOPPING_RULE_ID
+
+    def __init__(self, controller: ControllerProtocol, config: PlantConfig) -> None:
+        self._controller = controller
+        self._prepare_run(config)
+
+    def __getattr__(self, field: str) -> Any:
+        return getattr(self._controller, field)
+
+    def _prepare_run(self, config: PlantConfig) -> None:
+        from formal.adaptive_oed.benchmark import _TerminalZeroLoadSettleFSM
+        from formal.adaptive_oed.planner import Oed2Planner
+
+        self._look_times = SequentialSettlementConfig().look_times_s
+        if (
+            config.ls218_poll_interval_s != R4_SAMPLE_INTERVAL_S
+            or not math.isfinite(config.dt_control_s)
+            or config.dt_control_s <= 0.0
+            or any(
+                not math.isclose(
+                    look / config.dt_control_s, round(look / config.dt_control_s), rel_tol=0.0, abs_tol=1e-8,
+                )
+                for look in self._look_times
+            )
+            or not 0.0 < config.max_horizon_s <= R4_HORIZON_S
+        ):
+            raise ValueError("R4 requires an 8 Hz tract, exact look ticks, and a horizon no greater than 7200 s")
+        self.config = config
+        self._look_ticks = tuple(round(look / config.dt_control_s) for look in self._look_times)
+        self.protocol = r4_protocol_manifest(config)
+        self._off_max_gap_s = self.protocol["dual_branch_off"]["max_gap_s"]
+        encoded = json.dumps(self.protocol, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        self.protocol_digest = hashlib.sha256(encoded.encode()).hexdigest()
+        self.tick_index = -1
+        self.off_tick_idx: int | None = None
+        self.off_time_s: float | None = None
+        self.r4_completed = False
+        self._looks: list[SequentialLookResult] = []
+        self._abort_action: ControlAction | None = None
+        self._t2_times: list[float] = []
+        self._t_raw_min_k: float | None = None
+        self._zero_candidate_since_s: float | None = None
+        self._terminal_started = False
+        self._active_seen = False
+        self._witness: SettlementWitness | None = None
+        self._current_ledger: ObservationLedger | None = None
+        self._comparator = getattr(self._controller, "_settle_fsm", None)
+        if isinstance(self._controller, Oed2Planner):
+            self._controller._planner_cfg = replace(
+                self._controller._planner_cfg, max_settle_s=self._look_times[-1],
+            )
+            self._controller._evaluate_zero_load_settlement = self._planner_witness  # type: ignore[method-assign]
+        elif isinstance(self._comparator, _TerminalZeroLoadSettleFSM) and self._controller._enable_terminal_settle:
+            self._controller._planner_cfg = replace(
+                self._controller._planner_cfg, max_settle_s=self._look_times[-1],
+            )
+            self._comparator._evaluate_zero_load_settlement = self._comparator_witness
+        else:
+            raise ValueError("controller does not have a supported terminal settlement lifecycle")
+
+    def reset(self, config: PlantConfig) -> None:
+        self._controller.reset(config)
+        self._prepare_run(config)
+
+    def belief(self) -> BeliefSnapshot:
+        return self._controller.belief()
+
+    @property
+    def sequential_looks(self) -> list[SequentialLookResult]:
+        return list(self._looks)
+
+    @property
+    def settlement_witness(self) -> SettlementWitness | None:
+        return self._witness
+
+    @property
+    def cadence_hz(self) -> float | None:
+        """8 Hz if supported by the observed T2 clock throughout the run."""
+        return _r4_measured_cadence_hz(self._t2_times)
+
+    def _observe(self, state: PlantState, new_events: list[InputEvent]) -> None:
+        for event in new_events:
+            if (
+                event.channel == "T2" and event.unit == "K" and event.quality == "good"
+                and math.isfinite(event.sample_time_s) and math.isfinite(event.value)
+                and event.sample_time_s <= event.available_time_s <= state.now_s
+            ):
+                self._t2_times.append(event.sample_time_s)
+                self._t_raw_min_k = (
+                    float(event.value)
+                    if self._t_raw_min_k is None else min(self._t_raw_min_k, event.value)
+                )
+
+    @staticmethod
+    def _applied_off(state: PlantState) -> bool:
+        return all(
+            math.isfinite(power) and abs(power) <= DEFAULT_SIM_ZERO_POWER_TOL_W
+            for power in (state.power_a_w, state.power_b_w, state.last_applied_power_w)
+        )
+
+    def _off_measurement(
+        self, ledger: ObservationLedger, start_s: float, end_s: float, *, continuous: bool,
+    ) -> DualBranchOffWitness:
+        return verify_dual_branch_off(
+            ledger, t_off_s=start_s, t_end_s=end_s,
+            max_gap_s=self._off_max_gap_s, require_continuous=continuous,
+        )
+
+    def _confirm_off(self, state: PlantState, ledger: ObservationLedger) -> bool:
+        if self.off_time_s is not None:
+            return True
+        if not self._applied_off(state):
+            self._zero_candidate_since_s = None
+            return False
+        if self._zero_candidate_since_s is None:
+            return False
+        if not self._off_measurement(
+            ledger, self._zero_candidate_since_s, state.now_s, continuous=False,
+        ).confirmed:
+            return False
+        self.off_time_s = float(state.now_s)
+        self.off_tick_idx = self.tick_index
+        if self._comparator is not None:
+            self._comparator.zero_confirmed_at_s = self.off_time_s
+        else:
+            self._controller._zero_load_start_s = self.off_time_s
+        return True
+
+    def _settlement_result(
+        self, state: PlantState, reason: str, *, look: SequentialLookResult | None = None,
+        branch_a: bool = False, branch_b: bool = False, waiting: bool = False,
+    ) -> SettlementWitness:
+        accepted = look is not None and look.settled_accepted
+        return SettlementWitness(
+            settled=accepted,
+            status="settled" if accepted else ("not_reached" if waiting else "unresolved_settlement"),
+            t_min_initial_k=look.t_min_est_k if look else None,
+            t_min_initial_sd_k=look.t_min_stat_sd_k if look else None,
+            t_raw_min_k=self._t_raw_min_k,
+            block_drift_k=look.two_block_abs_k if look else None,
+            block_drift_upper_95_k=look.u_seq_guarded_k if look else None,
+            env_displacement_upper_k=(
+                look.eq_bounds.r_eq_upper_t2_1200_k
+                if look and look.eq_bounds is not None and look.channels_complete else None
+            ),
+            zero_load_duration_s=(
+                round(float(state.now_s) - self.off_time_s, 6) if self.off_time_s is not None else 0.0
+            ),
+            branch_a_off_confirmed=branch_a,
+            branch_b_off_confirmed=branch_b,
+            t1_at_settle_k=state.t1_latest_k,
+            t_screen_at_settle_k=state.t_screen_latest_k,
+            reason=reason,
+        )
+
+    def _planner_witness(
+        self, state: PlantState, live_belief: BeliefSnapshot, ledger: ObservationLedger | None = None,
+    ) -> SettlementWitness:
+        return self._evaluate_look(state, live_belief, ledger if ledger is not None else self._current_ledger)
+
+    def _comparator_witness(
+        self, *, state: PlantState, live_belief: BeliefSnapshot, **_: Any,
+    ) -> SettlementWitness:
+        return self._evaluate_look(state, live_belief, self._current_ledger)
+
+    def _evaluate_look(
+        self, state: PlantState, belief: BeliefSnapshot, ledger: ObservationLedger | None,
+    ) -> SettlementWitness:
+        from formal.adaptive_oed.benchmark import _TerminalZeroLoadSettleFSM
+        from formal.adaptive_oed.inference import IDX_LN_RAD, N_ASSEMBLY_PARAMS
+        from formal.adaptive_oed.planner import _interp_q2_and_sd
+
+        if ledger is None or not self._confirm_off(state, ledger):
+            return self._settlement_result(state, "awaiting_causal_off_a_b", waiting=True)
+
+        assert self.off_tick_idx is not None and self.off_time_s is not None
+        elapsed_ticks = self.tick_index - self.off_tick_idx
+        if elapsed_ticks not in self._look_ticks:
+            return self._settlement_result(state, "awaiting_r4_look", waiting=True)
+        index = self._look_ticks.index(elapsed_ticks)
+        off = self._off_measurement(ledger, self.off_time_s, state.now_s, continuous=True)
+        samples: dict[str, list[CausalSample]] = {channel: [] for channel in _R4_CHANNELS}
+        for event in ledger.events:
+            if (
+                event.channel in samples and event.unit == "K" and event.quality == "good"
+                and self.off_time_s <= event.sample_time_s <= event.available_time_s <= state.now_s
+            ):
+                samples[event.channel].append((
+                    event.sample_time_s, event.available_time_s, event.value,
+                    event.conversion_id, event.aperture_s,
+                ))
+        mean, sd = _interp_q2_and_sd(4.5, belief)
+        look = evaluate_r4_seq1500_look(
+            look_index=index, scheduled_s_k=self._look_times[index],
+            t_off_s=self.off_time_s, t_now_s=float(state.now_s),
+            t2_samples=samples["T2"], t_scr_samples=samples["T_screen"],
+            t1_samples=samples["T1"], tf_top_samples=samples["Tf_top"],
+            branch_a_off_confirmed=off.branch_a_confirmed, branch_b_off_confirmed=off.branch_b_confirmed,
+            ls218_poll_interval_s=self.config.ls218_poll_interval_s,
+            eval_tick_idx=self.tick_index,
+            descent_qualified=self._active_seen and self._terminal_started,
+            q2_4p5_mean_w=mean, q2_4p5_sd_w=sd,
+            bg_mean_w=belief.background_mean_w, bg_sd_w=belief.background_sd_w,
+            ln_rad_mean=(
+                belief.param_post_mean[IDX_LN_RAD] if len(belief.param_post_mean) == N_ASSEMBLY_PARAMS else None
+            ),
+            ln_rad_sd=(
+                belief.param_post_sd[IDX_LN_RAD] if len(belief.param_post_sd) == N_ASSEMBLY_PARAMS else None
+            ),
+            c_fix_cold_upper_j_per_k=1.5 * _TerminalZeroLoadSettleFSM._local_updated_capacity_j_per_k(
+                3.0, belief, self.config,
+            ),
+        )
+        if not off.confirmed:
+            look = replace(look, reason="dual_branch_off_unconfirmed:" + off.reason)
+        self._looks.append(look)
+        return self._settlement_result(
+            state, f"r4_seq1500_v22_look{index}:{look.reason}",
+            look=look, branch_a=off.branch_a_confirmed, branch_b=off.branch_b_confirmed,
+        )
+
+    def _abort(
+        self, state: PlantState, ledger: ObservationLedger, reason: str, *, trip: bool = False, inhibit: bool = False,
+    ) -> ControlAction:
+        self.r4_completed = False
+        self._witness = self._settlement_result(state, reason)
+        belief = self.belief()
+        sds = belief.q2_sd_w
+        self._abort_action = ControlAction(
+            power_w=0.0, mode="stop", reason=reason,
+            menu_id="external_status_inhibit" if inhibit else ("trip" if trip else "r4_unresolved"),
+            actuator_mode="TRIP" if trip or inhibit else "TRACK", lifecycle_phase="RUN_COMPLETE",
+            evidence_event_count=ledger.unique_count, settlement_witness=self._witness,
+            stopping_decision=StoppingDecision(
+                status="incomplete", reason=reason,
+                achieved_max_sd_w=max(sds, default=math.inf),
+                achieved_rms_sd_w=math.sqrt(sum(sd**2 for sd in sds) / len(sds)) if sds else math.inf,
+                target_sd_w=self.config.target_sd_w,
+                domain_coverage_frac=sum(belief.visited_mask) / len(belief.visited_mask) if belief.visited_mask else 0.0,
+                marginal_gain_w_per_hr=None,
+            ),
+        )
+        return self._abort_action
+
+    def step(
+        self, state: PlantState, new_events: list[InputEvent], ledger: ObservationLedger,
+    ) -> ControlAction:
+        self.tick_index += 1
+        permission = validate_external_actuator_permission(state)
+        if self._abort_action is not None and not permission.latch_trip:
+            return self._abort_action
+        if not permission.nominal_completion_allowed:
+            return self._abort(
+                state, ledger, permission.reason or "unsafe_external_status",
+                trip=permission.latch_trip, inhibit=permission.inhibit,
+            )
+        self._observe(state, new_events)
+        if self._terminal_started:
+            if self._applied_off(state):
+                if self._zero_candidate_since_s is None:
+                    self._zero_candidate_since_s = max(0.0, state.now_s - self.config.dt_control_s)
+            else:
+                self._zero_candidate_since_s = None
+                if self.off_time_s is not None:
+                    return self._abort(state, ledger, "applied_power_resumed_after_confirmed_off", trip=True)
+
+        self._current_ledger = ledger
+        try:
+            action = self._controller.step(state, new_events, ledger)
+        finally:
+            self._current_ledger = None
+        if not permission.heat_allowed and action.power_w != 0.0:
+            return self._abort(state, ledger, "nonzero_command_after_plant_done")
+        phase = action.lifecycle_phase
+        if phase == "ACTIVE_CONTINUOUS_HEATING" and action.power_w > 0.0:
+            self._active_seen = True
+        if phase in ("TERMINAL_RAMP_DOWN", "ZERO_LOAD_COOLDOWN_SETTLE"):
+            self._terminal_started = True
+
+        if action.actuator_mode == "TRIP" or action.menu_id == "external_status_inhibit":
+            self.r4_completed = False
+        elif phase == "ZERO_LOAD_COOLDOWN_SETTLE":
+            if action.power_w != 0.0:
+                return self._abort(state, ledger, "nonzero_command_during_zero_load", trip=True)
+            if not self._confirm_off(state, ledger):
+                action = replace(
+                    action, mode="terminal_ramp", menu_id="terminal_ramp_waiting_off",
+                    reason="awaiting_causal_off_a_b", lifecycle_phase="TERMINAL_RAMP_DOWN", settlement_witness=None,
+                )
+        elif phase == "BASE_SETTLED" and (
+            action.power_w != 0.0 or not self._applied_off(state)
+            or self.off_time_s is None or not self._looks or not self._looks[-1].settled_accepted
+        ):
+            return self._abort(state, ledger, "base_settled_without_r4_witness")
+        elif phase == "RUN_COMPLETE" and action.settlement_witness is not None and action.settlement_witness.settled:
+            if (
+                self.off_time_s is None or action.power_w != 0.0 or not self._applied_off(state)
+                or not self._looks or not self._looks[-1].settled_accepted
+                or not self._off_measurement(ledger, self.off_time_s, state.now_s, continuous=True).confirmed
+            ):
+                return self._abort(state, ledger, "dual_branch_off_unconfirmed_at_completion")
+            self.r4_completed = True
+
+        if action.settlement_witness is not None:
+            self._witness = action.settlement_witness
+        return action
+
+
+def wrap_r4_controller(controller: ControllerProtocol, config: PlantConfig) -> R4SettlementController:
+    """Use one R4 confirmation protocol with the controller's existing active policy."""
+    return R4SettlementController(controller, config)
+
+
 def build_sequential_r4_planner_class() -> type[Any]:
-    """Create the research planner variant without changing the existing planner."""
-    from formal.adaptive_oed.contracts import (
-        BeliefSnapshot,
-        InputEvent,
-        ObservationLedger,
-        PlantState,
-        SettlementWitness,
-    )
-    from formal.adaptive_oed.inference import IDX_LN_RAD, N_ASSEMBLY_PARAMS
-    from formal.adaptive_oed.planner import (
-        Oed2Planner,
-        PlannerConfig,
-        _interp_q2_and_sd,
-    )
+    """Compatibility factory using the shared R4 protocol and native cooling-rate estimator."""
+    from formal.adaptive_oed.planner import Oed2Planner, PlannerConfig
 
-    class SequentialR4Oed2Planner(Oed2Planner):
-        """In-memory Oed2Planner subclass implementing v2.2 R4_seq1500 (Astra #42/#44 + Phase2.md)."""
-
-        name: str = "B3_oed2_R4_seq1500_v22"
+    class SequentialR4Oed2Planner(R4SettlementController):
+        name = "B3_oed2_R4_seq1500_v22"
 
         def __init__(
             self,
@@ -1183,245 +1559,19 @@ def build_sequential_r4_planner_class() -> type[Any]:
             planner_config: PlannerConfig | None = None,
             **kwargs: Any,
         ) -> None:
-            self._seq_cfg = seq_cfg if seq_cfg is not None else SequentialSettlementConfig()
-            self._require_eq_proximity = bool(require_eq_proximity_for_settle)
-            self._cool_rate_min_span_s = (
-                None if cool_rate_min_span_s is None else float(cool_rate_min_span_s)
-            )
-            p_cfg = planner_config if planner_config is not None else PlannerConfig()
+            if (
+                settlement_cap_s != 2400.0 or not require_eq_proximity_for_settle
+                or seq_cfg not in (None, SequentialSettlementConfig())
+                or cool_rate_min_span_s not in (None, 4.2)
+            ):
+                raise ValueError("cannot change the frozen R4 stopping rule")
             p_cfg = replace(
-                p_cfg,
+                planner_config or PlannerConfig(),
                 planning_settle_reserve_s=planning_settle_reserve_s,
-                max_settle_s=settlement_cap_s,
             )
-            super().__init__(planner_config=p_cfg, **kwargs)
-
-        def _init_seq_v22_state(self) -> None:
-            self._seq_looks_completed: list[SequentialLookResult] = []
-            self._seq_next_look_idx: int = 0
-            self._tick_idx: int = -1
-            self._off_tick_idx: int | None = None
-            self._causal_seen_ids: set[tuple[str, int]] = set()
-            # Full causal tuples (sample_time_s, available_time_s, value, conversion_id, aperture_s)
-            self._zl_causal_t2: list[CausalSample] = []
-            self._zl_causal_tscr: list[CausalSample] = []
-            self._zl_causal_t1: list[CausalSample] = []
-            self._zl_causal_tft: list[CausalSample] = []
-
-        def _patch_cool_rate_if_requested(self) -> None:
-            """Causal elapsed-span >= min_span_s cooling-rate estimator with freshness & uniqueness (Phase2.md:101)."""
-            if self._cool_rate_min_span_s is None:
-                return
-            min_span = float(self._cool_rate_min_span_s)
-            builder = self._estimator._builder
-            cfg_ref = self._config
-
-            def _time_span_cool_rate() -> float:
-                t_list = builder._t2_times
-                v_list = builder._t2_vals
-                n = len(t_list)
-                if n < 2:
-                    return 0.0
-                t_end = float(t_list[-1])
-                now_clk = float(getattr(builder, "_latest_clock_s", t_end))
-                max_stale = max(2.0, 4.0 * float(cfg_ref.ls218_poll_interval_s))
-                if math.isfinite(now_clk) and (now_clk - t_end) > max_stale + 1e-9:
-                    return 0.0
-                # Walk back to cover >= min_span with unique strictly increasing timestamps
-                ts_rev: list[float] = []
-                vs_rev: list[float] = []
-                last_t = math.inf
-                for i in range(n - 1, -1, -1):
-                    ti = float(t_list[i])
-                    vi = float(v_list[i])
-                    if not (math.isfinite(ti) and math.isfinite(vi)):
-                        continue
-                    if ti >= last_t - 1e-12:
-                        continue
-                    ts_rev.append(ti)
-                    vs_rev.append(vi)
-                    last_t = ti
-                    if (t_end - ti) >= min_span and len(ts_rev) >= 8:
-                        break
-                if len(ts_rev) < 8 or ts_rev[0] - ts_rev[-1] < min_span:
-                    return 0.0
-                ts = np.asarray(ts_rev[::-1], dtype=np.float64)
-                vs = np.asarray(vs_rev[::-1], dtype=np.float64)
-                u = ts - float(np.mean(ts))
-                den = float(np.dot(u, u))
-                if den <= 1e-12:
-                    return 0.0
-                slope = float(np.dot(u, vs - float(np.mean(vs)))) / den
-                return float(-slope)
-
-            builder.latest_cooling_rate_k_per_s = _time_span_cool_rate  # type: ignore[method-assign]
-
-        def _reset_internal(self) -> None:
-            super()._reset_internal()
-            self._patch_cool_rate_if_requested()
-            self._init_seq_v22_state()
-
-        def step(
-            self,
-            state: PlantState,
-            new_events: list[InputEvent],
-            ledger: ObservationLedger,
-        ) -> Any:
-            self._tick_idx += 1
-            for ev in new_events:
-                if (
-                    ev.quality != "good"
-                    or not math.isfinite(ev.value)
-                    or not math.isfinite(ev.sample_time_s)
-                    or not math.isfinite(ev.available_time_s)
-                ):
-                    continue
-                if ev.available_time_s > float(state.now_s):
-                    continue
-                key = (ev.channel, int(ev.conversion_id))
-                if key in self._causal_seen_ids:
-                    continue
-                self._causal_seen_ids.add(key)
-                rec: CausalSample = (
-                    float(ev.sample_time_s),
-                    float(ev.available_time_s),
-                    float(ev.value),
-                    ev.conversion_id,
-                    float(ev.aperture_s),
-                )
-                if ev.channel == "T2":
-                    self._zl_causal_t2.append(rec)
-                elif ev.channel == "T_screen":
-                    self._zl_causal_tscr.append(rec)
-                elif ev.channel == "T1":
-                    self._zl_causal_t1.append(rec)
-                elif ev.channel == "Tf_top":
-                    self._zl_causal_tft.append(rec)
-            return super().step(state, new_events, ledger)
-
-        @property
-        def sequential_looks(self) -> list[SequentialLookResult]:
-            return list(self._seq_looks_completed)
-
-        @property
-        def off_tick_idx(self) -> int | None:
-            return self._off_tick_idx
-
-        def _evaluate_zero_load_settlement(
-            self,
-            state: PlantState,
-            live_belief: BeliefSnapshot,
-        ) -> SettlementWitness:
-            if self._off_tick_idx is None:
-                self._off_tick_idx = self._tick_idx
-                # Retain causal conversions with sample_time_s >= zero_load_start_s
-                t0_zl = float(self._zero_load_start_s)
-                self._zl_causal_t2 = [r for r in self._zl_causal_t2 if r[0] >= t0_zl - 1e-9]
-                self._zl_causal_tscr = [r for r in self._zl_causal_tscr if r[0] >= t0_zl - 1e-9]
-                self._zl_causal_t1 = [r for r in self._zl_causal_t1 if r[0] >= t0_zl - 1e-9]
-                self._zl_causal_tft = [r for r in self._zl_causal_tft if r[0] >= t0_zl - 1e-9]
-
-            t_now = float(state.now_s)
-            dt_ctrl = float(self._config.dt_control_s)
-            elapsed_ticks = (
-                max(0, self._tick_idx - self._off_tick_idx)
-                if self._off_tick_idx is not None
-                else 0
-            )
-            # Use exact integer-tick elapsed seconds to prevent 0.2 s float-drift slip (Astra #44 §C2)!
-            zero_load_dur = round(elapsed_ticks * dt_ctrl, 6)
-            branch_a_off = math.isfinite(state.power_a_w) and abs(state.power_a_w) <= 1e-6
-            branch_b_off = math.isfinite(state.power_b_w) and abs(state.power_b_w) <= 1e-6
-            t_raw_min = float(self._t2_raw_min_k) if math.isfinite(self._t2_raw_min_k) else None
-
-            looks_s = self._seq_cfg.look_times_s
-            look_ticks = tuple(round(s / dt_ctrl) for s in looks_s)
-            if self._seq_next_look_idx >= len(looks_s) or elapsed_ticks < look_ticks[self._seq_next_look_idx]:
-                return SettlementWitness(
-                    settled=False,
-                    status="not_reached",
-                    t_min_initial_k=None,
-                    t_min_initial_sd_k=None,
-                    t_raw_min_k=t_raw_min,
-                    block_drift_k=None,
-                    block_drift_upper_95_k=None,
-                    env_displacement_upper_k=None,
-                    zero_load_duration_s=zero_load_dur,
-                    branch_a_off_confirmed=branch_a_off,
-                    branch_b_off_confirmed=branch_b_off,
-                    t1_at_settle_k=float(state.t1_latest_k) if state.t1_latest_k is not None else None,
-                    t_screen_at_settle_k=float(state.t_screen_latest_k) if state.t_screen_latest_k is not None else None,
-                    reason=f"awaiting_scheduled_look:{self._seq_next_look_idx}",
-                )
-
-            look_idx = self._seq_next_look_idx
-            s_k = float(looks_s[look_idx])
-            self._seq_next_look_idx += 1
-
-            q2_4p5_m, q2_4p5_s = _interp_q2_and_sd(4.5, live_belief)
-            ln_rad_m = (
-                float(live_belief.param_post_mean[IDX_LN_RAD])
-                if len(live_belief.param_post_mean) == N_ASSEMBLY_PARAMS
-                else None
-            )
-            ln_rad_s = (
-                float(live_belief.param_post_sd[IDX_LN_RAD])
-                if len(live_belief.param_post_sd) == N_ASSEMBLY_PARAMS
-                else None
-            )
-            c_fix_cold = self._local_updated_capacity_j_per_k(3.0, live_belief) * 1.5
-            descent_ok = bool(self._engaged and self._ramp_duration_s > 0.0)
-
-            look_res = evaluate_r4_seq1500_look(
-                look_index=look_idx,
-                scheduled_s_k=s_k,
-                t_off_s=float(self._zero_load_start_s),
-                t_now_s=t_now,
-                t2_samples=self._zl_causal_t2,
-                t_scr_samples=self._zl_causal_tscr,
-                t1_samples=self._zl_causal_t1,
-                tf_top_samples=self._zl_causal_tft,
-                branch_a_off_confirmed=branch_a_off,
-                branch_b_off_confirmed=branch_b_off,
-                ls218_poll_interval_s=float(self._config.ls218_poll_interval_s),
-                eval_tick_idx=self._tick_idx,
-                descent_qualified=descent_ok,
-                q2_4p5_mean_w=float(q2_4p5_m),
-                q2_4p5_sd_w=float(q2_4p5_s),
-                bg_mean_w=float(live_belief.background_mean_w),
-                bg_sd_w=float(live_belief.background_sd_w),
-                ln_rad_mean=ln_rad_m,
-                ln_rad_sd=ln_rad_s,
-                c_fix_cold_upper_j_per_k=float(c_fix_cold),
-                cfg=self._seq_cfg,
-            )
-            self._seq_looks_completed.append(look_res)
-
-            accept = (
-                look_res.settled_accepted
-                if self._require_eq_proximity
-                else look_res.drift_verified_5mK
-            )
-            env_u = (
-                look_res.eq_bounds.r_eq_upper_t2_1200_k
-                if (look_res.eq_bounds is not None and look_res.channels_complete)
-                else None
-            )
-            return SettlementWitness(
-                settled=bool(accept),
-                status="settled" if accept else "unresolved_settlement",
-                t_min_initial_k=look_res.t_min_est_k,
-                t_min_initial_sd_k=look_res.t_min_stat_sd_k,
-                t_raw_min_k=t_raw_min,
-                block_drift_k=look_res.two_block_abs_k,
-                block_drift_upper_95_k=look_res.u_seq_guarded_k,
-                env_displacement_upper_k=env_u,
-                zero_load_duration_s=zero_load_dur,
-                branch_a_off_confirmed=branch_a_off,
-                branch_b_off_confirmed=branch_b_off,
-                t1_at_settle_k=float(state.t1_latest_k) if state.t1_latest_k is not None else None,
-                t_screen_at_settle_k=float(state.t_screen_latest_k) if state.t_screen_latest_k is not None else None,
-                reason=f"r4_seq1500_v22_look{look_idx}_{int(s_k)}s:{look_res.reason}",
+            super().__init__(
+                Oed2Planner(planner_config=p_cfg, **kwargs),
+                PlantConfig(ls218_poll_interval_s=R4_SAMPLE_INTERVAL_S, max_horizon_s=R4_HORIZON_S),
             )
 
     return SequentialR4Oed2Planner

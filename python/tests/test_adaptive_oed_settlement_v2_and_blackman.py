@@ -6,9 +6,13 @@ import hashlib
 import inspect
 import json
 import math
+import os
 import struct
+import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -19,7 +23,10 @@ if str(_REPO_ROOT) not in sys.path:
 
 from formal.adaptive_oed import confirmation_dispatcher as dispatcher
 from formal.adaptive_oed import rmax_blackman, settlement_v2
+from formal.adaptive_oed.contracts import InputEvent, ObservationLedger, PlantConfig
 from formal.adaptive_oed.physics import B2A_NAT17_MID_T_GRID_K
+from formal.adaptive_oed.planner import Oed2Planner
+from formal.adaptive_oed.plant import CoupledCryoPlant, make_benchmark_scenarios
 
 
 @pytest.mark.parametrize("case", ["CE1", "CE2"])
@@ -199,6 +206,75 @@ def test_settlement_requires_explicit_lifecycle_and_the_frozen_passport(settleme
     assert not result.settled_accepted
 
 
+@pytest.mark.parametrize("change", ["mixed_timestamp_grid", "almost_all_4hz", "wrong_reported_interval"])
+def test_settlement_rejects_an_unqualified_8hz_tract(settlement_samples, change):
+    samples = settlement_samples
+    qualification = {}
+    if change == "mixed_timestamp_grid":
+        times = np.round(np.r_[np.arange(0.0, 900.0, 0.125), np.arange(900.0, 2000.01, 0.2)], 9)
+    elif change == "almost_all_4hz":
+        times = np.r_[0.0, 0.125, np.arange(0.25, 2000.01, 0.25)]
+    else:
+        qualification["ls218_poll_interval_s"] = 0.2
+        times = None
+    if times is not None:
+        samples = {
+            channel: [(float(t), float(t), rows[0][2], i, 0.0) for i, t in enumerate(times)]
+            for channel, rows in settlement_samples.items()
+        }
+    result = _settlement_look(samples, **qualification)
+    assert result.status == "failed"
+    assert result.reason == "unqualified_t2_cadence_for_r4"
+    assert not result.settled_accepted
+
+
+@pytest.mark.parametrize("arm", dispatcher.COMPARISON_ARMS)
+def test_common_r4_inhibits_live_heating_and_latches_the_abort(arm):
+    scenario = next(item for item in make_benchmark_scenarios() if item.scenario_id == "dev_01_nominal")
+    config = PlantConfig(
+        ls218_poll_interval_s=settlement_v2.R4_SAMPLE_INTERVAL_S, max_horizon_s=settlement_v2.R4_HORIZON_S,
+    )
+    controller = dispatcher.build_dispatcher_controller(arm, config)
+    plant = CoupledCryoPlant(scenario, config)
+    ledger = ObservationLedger()
+    for _ in range(10):
+        state = plant.advance(5.0)
+    assert state.last_applied_power_w > 0.0
+    unknown = replace(state, actuator_mode="UNKNOWN", tripped=None)
+    action = controller.step(unknown, [], ledger)
+    assert action.power_w == 0.0
+    assert action.actuator_mode == "TRIP"
+    assert action.menu_id == "external_status_inhibit"
+    assert action.stopping_decision.status == "incomplete"
+    assert not controller.r4_completed
+    assert controller.step(state, [], ledger) == action
+    interrupted = plant.advance(action.power_w, actuator_mode=action.actuator_mode)
+    assert interrupted.power_a_w == interrupted.power_b_w == 0.0
+
+
+def test_common_r4_trips_if_applied_power_resumes_after_confirmed_off():
+    scenario = next(item for item in make_benchmark_scenarios() if item.scenario_id == "dev_01_nominal")
+    config = PlantConfig(
+        t_init_k=24.0, ls218_poll_interval_s=settlement_v2.R4_SAMPLE_INTERVAL_S,
+        max_horizon_s=settlement_v2.R4_HORIZON_S,
+    )
+    controller = dispatcher.build_dispatcher_controller("ClassicFeedback", config)
+    plant = CoupledCryoPlant(replace(scenario, seed=1001), config)
+    ledger = ObservationLedger()
+    state = plant.state()
+    while controller.off_time_s is None and state.now_s < 200.0:
+        action = controller.step(state, ledger.ingest(plant.observe(), state.now_s), ledger)
+        state = plant.advance(action.power_w, actuator_mode=action.actuator_mode)
+    assert controller.off_time_s is not None
+    assert state.power_a_w == state.power_b_w == 0.0
+    resumed = replace(state, power_b_w=0.25, last_applied_power_w=0.25)
+    action = controller.step(resumed, [], ledger)
+    assert action.actuator_mode == "TRIP"
+    assert action.power_w == 0.0
+    assert action.reason == "applied_power_resumed_after_confirmed_off"
+    assert not controller.r4_completed
+
+
 def _blackman(
     end_s: float, left_s: float, right_s: float, *, rebound_at_s: float = math.inf, protocol: str = "E1",
 ):
@@ -298,11 +374,20 @@ def test_dispatcher_locks_panel_selection_and_seed_namespaces(panel: str, seed: 
 
 
 @pytest.mark.parametrize("field", ["panel", "scenario_id", "stage_review_receipt_sha256"])
-@pytest.mark.parametrize("value", [True, False, b"open"])
-def test_dispatcher_rejects_nonstring_lock_arguments(field: str, value: bool | bytes) -> None:
+@pytest.mark.parametrize("value", [True, False, 8, b"open"])
+def test_dispatcher_rejects_nonstring_lock_arguments(field: str, value: bool | int | bytes) -> None:
     arguments = {"panel": "open", field: value}
     with pytest.raises(dispatcher.ConfirmationLockError, match=field):
         dispatcher.enforce_confirmation_lock(planned_seeds=(1001,), **arguments)
+
+
+def test_dispatcher_open_lock_has_explicit_optional_digest_contract() -> None:
+    assert dispatcher.enforce_confirmation_lock(
+        panel="open", planned_seeds=(1001,), scenario_id="dev_01_nominal", stage_review_receipt_sha256=None,
+    ) == (1001,)
+    for bad_scenario in (None, "", " "):
+        with pytest.raises(dispatcher.ConfirmationLockError, match="scenario_id"):
+            dispatcher.enforce_confirmation_lock(panel="open", planned_seeds=(1001,), scenario_id=bad_scenario)
 
 
 @pytest.mark.parametrize("with_fake_signature", [False, True])
@@ -331,12 +416,16 @@ def test_dispatcher_open_cli_runs_only_open_synthetic_telemetry(capsys) -> None:
     assert dispatcher.main(["--panel", "open", "--horizon-s", "2"]) == 0
     run, = json.loads(capsys.readouterr().out)["runs"]
     assert (run["seed"], run["origin"], run["run_complete"]) == (1001, "test_only", False)
-    assert run["resources_vs_first_arm"]["status"] == "UNDEFINED"
+    assert run["run_complete"] is False
+    assert all(band["status"] == "RUN_INCOMPLETE" for band in run["temperature_bands"].values())
+    assert run["resources_vs_reference"]["status"] in ("UNDEFINED", "PROTOCOL_INCOMPARABLE")
     assert run["rmax"]["verdict_full"].upper() == "UNRESOLVED"
 
 
 @pytest.mark.parametrize(("energy", "elapsed", "reference_energy", "status"), [
     (98.0, 102.0, 100.0, "MATCHED_RESOURCES"),
+    (102.0, 98.0, 100.0, "MATCHED_RESOURCES"),
+    (102.000001, 100.0, 100.0, "NEAR_BUDGET_UNMATCHED"),
     (110.0, 98.0, 100.0, "NEAR_BUDGET_UNMATCHED"),
     (111.0, 100.0, 100.0, "RESOURCE_UNMATCHED"),
     (100.0, 103.0, 100.0, "RESOURCE_UNMATCHED"),
@@ -344,11 +433,60 @@ def test_dispatcher_open_cli_runs_only_open_synthetic_telemetry(capsys) -> None:
     (100.0, math.nan, 100.0, "UNDEFINED"),
 ])
 def test_dispatcher_classifies_resources(energy: float, elapsed: float, reference_energy: float, status: str) -> None:
-    result = dispatcher.classify_resources(energy, elapsed, reference_energy, 100.0)
+    result = dispatcher.classify_resources(energy, elapsed, reference_energy, 100.0, **_SAME_PROTOCOL)
     assert result["status"] == status
     if status != "UNDEFINED":
         assert result["r_E"] == energy / reference_energy
         assert result["r_t"] == elapsed / 100.0
+
+
+_SAME_PROTOCOL = {
+    "stopping_rule_id": "R4_seq1500", "reference_stopping_rule_id": "R4_seq1500",
+    "cadence_hz": 8.0, "reference_cadence_hz": 8.0,
+    "protocol_digest": "a" * 64, "reference_protocol_digest": "a" * 64,
+    "completed": True, "reference_completed": True,
+}
+
+
+@pytest.mark.parametrize(("override", "status", "reason"), [
+    ({"stopping_rule_id": "legacy"}, "PROTOCOL_INCOMPARABLE", "stopping_rule_id_mismatch"),
+    ({"cadence_hz": 5.0}, "PROTOCOL_INCOMPARABLE", "cadence_hz_mismatch"),
+    ({"cadence_hz": None, "completed": False}, "PROTOCOL_INCOMPARABLE", "run_cadence_hz_missing_or_invalid"),
+    ({"reference_protocol_digest": "b" * 64}, "PROTOCOL_INCOMPARABLE", "protocol_digest_mismatch"),
+    ({"reference_protocol_digest": None}, "PROTOCOL_INCOMPARABLE", "reference_protocol_digest_missing_or_invalid"),
+    ({"completed": False}, "UNDEFINED", "run_incomplete"),
+    ({"reference_completed": False}, "UNDEFINED", "reference_incomplete"),
+])
+def test_dispatcher_resource_protocol_precedes_energy_and_time(override, status, reason) -> None:
+    result = dispatcher.classify_resources(100.0, 100.0, 100.0, 100.0, **(_SAME_PROTOCOL | override))
+    assert result == {"status": status, "reason": reason, "r_E": None, "r_t": None}
+
+
+def test_dispatcher_separates_pair_denominators_and_legacy_group() -> None:
+    def run(arm, *, completed=True, evaluated=True, group="common_r4"):
+        return {
+            "scenario": "dev_01_nominal", "seed": 1001, "arm": arm, "comparison_group": group,
+            "energy_j": 100.0, "elapsed_s": 100.0, "run_complete": completed,
+            "cadence_hz": 8.0, "protocol_digest": "a" * 64,
+            "stopping_rule_id": "legacy" if group == "legacy_diagnostic" else "R4_seq1500",
+            "temperature_bands": {
+                band: {"status": "EVALUATED" if evaluated and band == "3_6K" else "NO_TEMPERATURE_SUPPORT"}
+                for band in dispatcher.TEMPERATURE_BANDS
+            },
+        }
+
+    runs = [
+        run("ClassicFeedback"), run("B2_preopt", completed=False), run("B3_frozen", evaluated=False),
+        run("B3_oed2"), run("B0", group="legacy_diagnostic"),
+    ]
+    counts = dispatcher.compare_dispatcher_runs(runs, reference_arm="B3_oed2")
+    assert counts["common_r4"] == {
+        "launched": 3, "completed": 2, "evaluated": 1,
+        "evaluated_by_band": {"3_6K": 1, "6_20K": 0, "20_80K": 0, "80_280K": 0},
+    }
+    assert counts["legacy_diagnostic"]["launched"] == 1
+    assert counts["legacy_diagnostic"]["evaluated"] == 0
+    assert runs[-1]["resources_vs_reference"]["status"] == "PROTOCOL_INCOMPARABLE"
 
 
 def test_dispatcher_scores_four_log_temperature_bands_at_first_crossing() -> None:
@@ -374,3 +512,189 @@ def test_dispatcher_reports_localized_feature_loss() -> None:
     assert response["fwhm_k"] == 5.0
     assert response["retained_peak"] == pytest.approx(0.2190851, abs=1e-6)
     assert response["response_at_center"] == pytest.approx(0.2189675, abs=1e-6)
+
+
+_OBSERVED_DESCENT = (300.0, 80.0, 20.0, 6.0, 4.5)
+
+
+def _snap_belief(*, supported: bool = True):
+    belief = Oed2Planner().belief()
+    return replace(
+        belief, q2_mean_w=(1.05,) * len(belief.t_grid_k),
+        visited_mask=(supported,) * len(belief.t_grid_k), q2_sensitivity_by_param={"original": 10.0},
+    )
+
+
+def _snapshot_probe(controller, ledger):
+    return dispatcher.capture_descent_snapshot(
+        controller, run_id="run-open", arm="B3_frozen", scenario_id="dev_01_nominal", seed=1001,
+        tick_index=4, t_s=4.0, ledger=ledger, configuration={"rule": "R4_seq1500"},
+    )
+
+
+def test_dispatcher_freezes_first_base_settled_across_mutation_shelves_and_json() -> None:
+    class Controller:
+        def __init__(self):
+            self.live = _snap_belief()
+            self.phase = "ACTIVE_CONTINUOUS_HEATING"
+
+        def belief(self):
+            return self.live
+
+        def step(self, state, new_events, ledger):
+            return SimpleNamespace(lifecycle_phase=self.phase)
+
+    controller = Controller()
+    recorder = dispatcher._RecordDescent(
+        controller, run_id="run-open", arm="B3_frozen", scenario_id="dev_01_nominal",
+        seed=1001, configuration={"rule": "R4_seq1500"},
+    )
+    ledger = ObservationLedger()
+    for i, t2 in enumerate(_OBSERVED_DESCENT):
+        events = ledger.ingest([InputEvent("T2", i, float(i), float(i), 0.0, t2, "K")], float(i))
+        if i == 4:
+            controller.phase = "BASE_SETTLED"
+        recorder.step(SimpleNamespace(now_s=float(i), energy_delivered_j=float(i)), events, ledger)
+    snap = recorder.snapshot
+    assert snap == _snapshot_probe(controller, ledger)
+    expected = dispatcher.descent_snapshot_bindings(
+        **recorder.identity, tick_index=4, t_s=4.0, ledger=ledger, configuration=recorder.configuration,
+    )
+    original_digest = snap["snapshot_sha256"]
+    before = dispatcher.score_frozen_descent(
+        snap, _OBSERVED_DESCENT, [1.0] * 5, tripped_or_inhibited=False, completed=True,
+        expected_bindings=expected, time_s=np.arange(5.0),
+    )
+    controller.live.q2_sensitivity_by_param["original"] = -100.0
+    controller.live = replace(controller.live, q2_mean_w=(10.0,) * len(controller.live.t_grid_k))
+    for i, phase in enumerate(("BASE_SETTLED", "RUN_COMPLETE", "POST_HEAT"), start=5):
+        events = ledger.ingest([InputEvent("T2", i, float(i), float(i), 0.0, 9.0, "K")], float(i))
+        controller.phase = phase
+        recorder.step(SimpleNamespace(now_s=float(i), energy_delivered_j=1000.0), events, ledger)
+    assert recorder.freeze_tick_index == 4
+    assert recorder.snapshot["snapshot_sha256"] == original_digest
+    assert recorder.snapshot["payload"]["belief"]["q2_sensitivity_by_param"] == {"original": 10.0}
+    round_trip = json.loads(json.dumps(recorder.snapshot, allow_nan=False))
+    assert dispatcher.descent_snapshot_bindings(
+        **recorder.identity, tick_index=4, t_s=4.0, ledger=ledger, configuration=recorder.configuration,
+    ) == expected
+    after = dispatcher.score_frozen_descent(
+        round_trip, [*_OBSERVED_DESCENT, 9.0, 8.0, 7.0], [1.0] * 5 + [99.0] * 3,
+        tripped_or_inhibited=False, completed=True, expected_bindings=expected, time_s=np.arange(8.0),
+    )
+    assert before == after
+    assert {band["status"] for band in after.values()} == {"EVALUATED"}
+    assert all(band["rmse_w"] == pytest.approx(0.05) and band["n_scored"] == 2049 for band in after.values())
+
+
+@pytest.mark.parametrize(("problem", "expected"), [
+    ("tripped", "TRIP_OR_INHIBITED"), ("incomplete", "RUN_INCOMPLETE"),
+    ("missing", "SNAPSHOT_MISSING"), ("tampered", "SNAPSHOT_INVALID"), ("foreign", "SNAPSHOT_INVALID"),
+    ("coverage", "NO_TEMPERATURE_SUPPORT"), ("support", "NO_ESTIMATE_SUPPORT"),
+    ("above_target", "EVALUATED"),
+])
+def test_dispatcher_band_statuses_preserve_measured_coverage(problem: str, expected: str) -> None:
+    belief = _snap_belief(supported=problem != "support")
+    snapshot = _snapshot_probe(SimpleNamespace(belief=lambda: belief), ObservationLedger())
+    if problem in ("tripped", "incomplete", "missing"):
+        snapshot = None
+    elif problem == "tampered":
+        snapshot["payload"]["belief"]["q2_mean_w"][0] = 100.0
+    observed = [*_OBSERVED_DESCENT[:-1], 4.75] if problem == "coverage" else _OBSERVED_DESCENT
+    bands = dispatcher.score_frozen_descent(
+        snapshot, _OBSERVED_DESCENT, [4.0 if problem == "above_target" else 1.0] * 5,
+        tripped_or_inhibited=problem == "tripped", completed=problem not in ("tripped", "incomplete"),
+        expected_bindings={"arm": "ClassicFeedback"} if problem == "foreign" else None,
+        observed_temperature_k=observed,
+    )
+    band = bands["3_6K"]
+    assert band["status"] == expected
+    assert band["observed_temperature_coverage_k"] == [observed[-1], 6.0]
+    if expected == "EVALUATED":
+        assert band["targets_met"] is False
+        assert band["rmse_w"] == pytest.approx(2.95)
+        assert band["n_scored"] == 2049
+    else:
+        assert (band["rmse_w"], band["targets_met"], band["n_scored"]) == (None, None, 0)
+
+
+def test_dispatcher_coverage_excludes_conversions_unavailable_at_freeze() -> None:
+    snapshot = _snapshot_probe(SimpleNamespace(belief=_snap_belief), ObservationLedger())
+    band = dispatcher.score_frozen_descent(
+        snapshot, _OBSERVED_DESCENT, [1.0] * 5, tripped_or_inhibited=False, completed=True,
+        observed_temperature_k=_OBSERVED_DESCENT, time_s=np.arange(5.0),
+        observed_times_s=np.arange(5.0), observed_available_s=[0.0, 1.0, 2.0, 3.0, 4.1],
+    )["3_6K"]
+    assert band["status"] == "NO_TEMPERATURE_SUPPORT"
+    assert band["observed_temperature_coverage_k"] == [6.0, 6.0]
+
+
+def test_dispatcher_does_not_count_an_adjacent_knot_as_estimate_support() -> None:
+    belief = _snap_belief()
+    belief = replace(belief, visited_mask=tuple(t == 70.0 for t in belief.t_grid_k))
+    snapshot = _snapshot_probe(SimpleNamespace(belief=lambda: belief), ObservationLedger())
+    band = dispatcher.score_frozen_descent(
+        snapshot, _OBSERVED_DESCENT, [1.0] * 5, tripped_or_inhibited=False, completed=True,
+    )["80_280K"]
+    assert band["status"] == "NO_ESTIMATE_SUPPORT"
+    assert band["observed_temperature_band_fully_covered"] is True
+    assert band["window_supported_knots_k"] == []
+
+
+def test_dispatcher_real_open_comparison_freezes_and_scores_all_five_arms() -> None:
+    # Use a cold start to keep qualification quick. The simulator still runs
+    # the complete native descent and the full, unshortened 8 Hz R4 protocol.
+    code = """
+import json
+from dataclasses import replace
+from formal.adaptive_oed.confirmation_dispatcher import (
+    COMPARISON_ARMS, _json_safe, _run_descent, compare_dispatcher_runs,
+)
+from formal.adaptive_oed.plant import make_benchmark_scenarios
+
+scenario = next(item for item in make_benchmark_scenarios() if item.scenario_id == "dev_01_nominal")
+runs = [_run_descent(replace(scenario, seed=1001), arm, 7200.0, t_init_k=24.0) for arm in COMPARISON_ARMS]
+counts = compare_dispatcher_runs(runs, reference_arm="B3_oed2")
+print(json.dumps(_json_safe({"runs": runs, "counts": counts}), allow_nan=False))
+"""
+    env = {**os.environ, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+    process = subprocess.run(
+        [sys.executable, "-B", "-c", code], cwd=_REPO_ROOT, env=env,
+        check=True, capture_output=True, text=True, timeout=180,
+    )
+    result = json.loads(process.stdout)
+    runs = result["runs"]
+    assert tuple(run["arm"] for run in runs) == dispatcher.COMPARISON_ARMS
+    assert len({run["protocol_digest"] for run in runs}) == 1
+    assert len({run["snapshot_sha256"] for run in runs}) == len(runs)
+    for run in runs:
+        arm = run["arm"]
+        assert run["run_complete"] is True, (arm, run["lifecycle"], run["settlement_looks"])
+        assert run["tripped_or_inhibited"] is False
+        assert run["cadence_hz"] == 8.0
+        assert run["stopping_rule_id"] == "R4_seq1500"
+        assert run["r4_decision"]["equilibrium_bound"] == "A"
+        assert run["r4_decision"]["equilibrium_max_k"] == 0.010
+        accepted = run["settlement_looks"][-1]
+        assert accepted["settled_accepted"] is True
+        assert accepted["scheduled_s_k"] in (2000.0, 2200.0, 2400.0)
+        snapshot = run["snapshot"]
+        payload = dispatcher.validate_descent_snapshot(
+            snapshot, expected_bindings={
+                "run_id": run["run_id"], "arm": arm, "scenario_id": run["scenario"], "seed": run["seed"],
+                "t_s": run["lifecycle"]["base_settled_s"], "tick_index": accepted["eval_tick_idx"],
+            },
+        )
+        assert payload["journal_prefix_count"] > 0
+        assert any(payload["belief"]["visited_mask"])
+        bands = run["temperature_bands"]
+        for name in ("3_6K", "6_20K"):
+            assert bands[name]["status"] == "EVALUATED", (arm, bands[name])
+            assert bands[name]["n_scored"] == 2049
+            assert math.isfinite(bands[name]["rmse_w"])
+        for name in ("20_80K", "80_280K"):
+            assert bands[name]["status"] == "NO_TEMPERATURE_SUPPORT", (arm, bands[name])
+    assert result["counts"]["common_r4"] == {
+        "launched": 4, "completed": 4, "evaluated": 4,
+        "evaluated_by_band": {"3_6K": 4, "6_20K": 4, "20_80K": 0, "80_280K": 0},
+    }
