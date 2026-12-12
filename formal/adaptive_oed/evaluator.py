@@ -85,6 +85,7 @@ from .inference import (
     copper_cp_j_per_kg_k,
     estimate_local_cold_tail,
     q2_basis_weights,
+    resolve_fixture_cu_masses,
     ss304_cp_j_per_kg_k,
 )
 from .physics import (
@@ -2968,6 +2969,7 @@ def _recompute_env_displacement_upper_k(
     t1_recent: Sequence[tuple[float, float]],
     tf_recent: Sequence[tuple[float, float]],
     recomp_t_min: float,
+    noise_config: NoiseModelConfig | None = None,
 ) -> float:
     """Recompute environmental displacement upper bound [K] from settlement-time belief & tail."""
     eps_a = (
@@ -2989,7 +2991,12 @@ def _recompute_env_displacement_upper_k(
     tf_tail = float(np.mean([v for _, v in tf_recent[len(tf_recent) // 2 :]]))
     dt_tf_s = max(0.5 * (tf_recent[-1][0] - tf_recent[0][0]), 5.0)
     tf_cool_rate = max(0.0, (tf_head - tf_tail) / dt_tf_s)
-    c_fix_cold = _local_updated_capacity_for_settlement(max(recomp_t_min, 2.5), belief, config)
+    c_fix_cold = _local_updated_capacity_for_settlement(
+        max(recomp_t_min, 2.5),
+        belief,
+        config,
+        noise_config=noise_config,
+    )
     dq_tail_rem = c_fix_cold * tf_cool_rate
 
     phi_4p5 = np.asarray(q2_basis_weights(4.5, belief.t_grid_k), dtype=np.float64)
@@ -3121,6 +3128,8 @@ def _local_updated_capacity_for_settlement(
     temp_k: float,
     belief: BeliefSnapshot,
     config: PlantConfig,
+    *,
+    noise_config: NoiseModelConfig | None = None,
 ) -> float:
     """Match `Oed2Planner._local_updated_capacity_j_per_k` identically for settlement validation."""
     s_cp = (
@@ -3133,10 +3142,16 @@ def _local_updated_capacity_for_settlement(
         if belief.stage2_mass_post_mean_kg is not None
         else max(float(config.assembly_prior.stage2_mass_cu_kg_mean), 0.02)
     )
-    m_fix = max(float(config.assembly_prior.fixture_mass_cu_kg_mean), 0.05)
+    nm = noise_config if isinstance(noise_config, NoiseModelConfig) else NoiseModelConfig()
+    m_cu_n0, m_cu_top, m_cu_mid, m_cu_bot = resolve_fixture_cu_masses(
+        config.assembly_prior.fixture_mass_cu_kg_mean,
+        nm,
+    )
+    m_fix = max(m_cu_n0 + m_cu_top + m_cu_mid + m_cu_bot, 0.05)
+    m_ss_tot = float(nm.ss304_fixture_kg + nm.ss304_fixture_body_kg + nm.ss304_stage2_kg)
     cp_cu = copper_cp_j_per_kg_k(temp_k)
     cp_ss = ss304_cp_j_per_kg_k(temp_k)
-    return max((s_cp * m_fix + m_s2) * cp_cu + s_cp * 0.10 * cp_ss, 0.08)
+    return max((s_cp * m_fix + m_s2) * cp_cu + s_cp * m_ss_tot * cp_ss, 0.08)
 
 
 def _extract_causal_channel_samples(
@@ -3737,6 +3752,7 @@ def validate_settlement_witness(
                     t1_recent=t1_recent,
                     tf_recent=tf_recent,
                     recomp_t_min=recomp_t_min,
+                    noise_config=n_cfg,
                 )
                 if recomp_env_u > env_tol_k + 1e-12:
                     return False, "recomputed_env_displacement_exceeds_tol", None

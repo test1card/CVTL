@@ -51,7 +51,6 @@ from .evaluator import (
     extract_assembly_parameter_summary,
 )
 from .inference import (
-    _HEATER_CU_KG,
     IDX_LN_HEATER_G,
     FastNode0EnthalpyTable,
     NoiseModelConfig,
@@ -65,6 +64,7 @@ from .inference import (
     build_default_prior,
     build_prior_from_assembly,
     propagate_cartridge_trajectory,
+    resolve_fixture_cu_masses,
     solve_map_laplace,
 )
 from .physics import (
@@ -81,6 +81,7 @@ _OFF_AB_STATUS = "Unknown (offline shadow-mode replay only; zero hardware access
 T_MIN_ADMISSIBLE_K: float = 1.0
 T_MAX_ADMISSIBLE_K: float = 500.0
 _SUPPORT_TOL_S: float = 1e-9
+DEFAULT_CONTACT_FLOW_AGREEMENT_TOL_W: float = 1e-2
 
 
 def _ensure_cvtl_import_paths() -> None:
@@ -1932,8 +1933,8 @@ def _classify_passport_part_model(part: dict[str, Any]) -> tuple[str, str]:
     return "unsupported", f"unsupported model kind {kind!r}"
 
 
-def _resolve_ss304_attachment(temp_ch: str, mapped_ch: str | None) -> str | None:
-    """Resolve an SS304 passport part's temperature channel onto Node0 or (Tf_top, Tf_mid, Tf_bot).
+def _resolve_fixture_zone_attachment(temp_ch: str, mapped_ch: str | None) -> str | None:
+    """Resolve a fixture passport part's temperature channel onto Node0 or (Tf_top, Tf_mid, Tf_bot).
 
     Explicit `mapped_ch` from `channel_map` takes precedence over raw `temp_ch`.
     Returns `"Node0"`, `"Tf_top"`, `"Tf_mid"`, `"Tf_bot"`, or `None` if unmapped.
@@ -1961,6 +1962,11 @@ def _resolve_ss304_attachment(temp_ch: str, mapped_ch: str | None) -> str | None
     return None
 
 
+def _resolve_ss304_attachment(temp_ch: str, mapped_ch: str | None) -> str | None:
+    """Resolve an SS304 passport part's temperature channel onto Node0 or (Tf_top, Tf_mid, Tf_bot)."""
+    return _resolve_fixture_zone_attachment(temp_ch, mapped_ch)
+
+
 def _translate_passport_inventory(
     *,
     passport: dict[str, Any],
@@ -1972,16 +1978,18 @@ def _translate_passport_inventory(
     missing_mass_parts: list[str] = []
     missing_model_parts: list[str] = []
     unsupported_parts: list[dict[str, Any]] = []
+    unmapped_cu_parts: list[dict[str, Any]] = []
     unmapped_ss304_parts: list[dict[str, Any]] = []
     part_translations: list[dict[str, Any]] = []
     warnings: list[str] = []
 
     cu_mass_kg = 0.0
+    cu_node0_kg = 0.0
+    cu_mass_by_zone: dict[str, float] = {"Tf_top": 0.0, "Tf_mid": 0.0, "Tf_bot": 0.0}
     ss304_mass_kg = 0.0
     ss304_node0_kg = 0.0
     ss304_mass_by_zone: dict[str, float] = {"Tf_top": 0.0, "Tf_mid": 0.0, "Tf_bot": 0.0}
     known_other_mass_kg = 0.0
-    cu_mass_by_zone: dict[str, float] = {"Tf_top": 0.0, "Tf_mid": 0.0, "Tf_bot": 0.0}
 
     cmap_by_low = {k.strip().lower(): v for k, v in channel_map.items()}
     for part in parts:
@@ -2002,11 +2010,23 @@ def _translate_passport_inventory(
 
         mass_val = None if mass_raw is None else float(mass_raw)
         if mat_class == "copper_ofhc":
-            mapped_role = f"fixture_copper:{mapped_ch or temp_ch or 'unmapped'}"
+            cu_target = _resolve_fixture_zone_attachment(temp_ch, mapped_ch)
+            mapped_role = f"fixture_copper:{cu_target or mapped_ch or temp_ch or 'unmapped'}"
             if mass_val is not None:
                 cu_mass_kg += mass_val
-                if mapped_ch in cu_mass_by_zone:
-                    cu_mass_by_zone[mapped_ch] += mass_val
+                if cu_target == "Node0":
+                    cu_node0_kg += mass_val
+                elif cu_target in cu_mass_by_zone:
+                    cu_mass_by_zone[cu_target] += mass_val
+                elif mass_val > 0.0:
+                    unmapped_cu_parts.append(
+                        {
+                            "id": pid,
+                            "temperature_channel": temp_ch,
+                            "mapped_channel": mapped_ch,
+                            "mass_kg": mass_val,
+                        }
+                    )
         elif mat_class == "ss304":
             ss_target = _resolve_ss304_attachment(temp_ch, mapped_ch)
             mapped_role = f"fixture_ss304:{ss_target or mapped_ch or temp_ch or 'unmapped'}"
@@ -2071,6 +2091,17 @@ def _translate_passport_inventory(
             "Supply NIST Cu/SS304 passport models or pass --provisional-prior-masses explicitly."
         )
 
+    if unmapped_cu_parts and not provisional_prior_masses:
+        desc = ", ".join(
+            f"{u['id']}(channel={u['temperature_channel']!r}, mass_kg={u['mass_kg']:.4f})"
+            for u in unmapped_cu_parts
+        )
+        raise ValueError(
+            "unmapped_cu_temperature_channel: confirmed copper_ofhc part(s) attached to unmapped "
+            f"temperature channel outside (T_heater, Tf_top/Tf_hot, Tf_mid/Tf, Tf_bot/Tf_tail): "
+            f"{desc}. Map to a supported fixture channel or pass --provisional-prior-masses explicitly."
+        )
+
     if unmapped_ss304_parts and not provisional_prior_masses:
         desc = ", ".join(
             f"{u['id']}(channel={u['temperature_channel']!r}, mass_kg={u['mass_kg']:.4f})"
@@ -2090,6 +2121,15 @@ def _translate_passport_inventory(
         warnings.append(
             "Unsupported material model(s) provisionally overridden via --provisional-prior-masses: "
             + ", ".join(f"{u['id']} ({u['detail']})" for u in unsupported_parts)
+        )
+    if unmapped_cu_parts:
+        stamps.append("PROVISIONAL_UNMAPPED_CU_CHANNEL")
+        warnings.append(
+            "Unmapped copper_ofhc part(s) provisionally overridden via --provisional-prior-masses: "
+            + ", ".join(
+                f"{u['id']} (channel={u['temperature_channel']!r}, mass_kg={u['mass_kg']:.4f})"
+                for u in unmapped_cu_parts
+            )
         )
     if unmapped_ss304_parts:
         stamps.append("PROVISIONAL_UNMAPPED_SS304_CHANNEL")
@@ -2127,16 +2167,20 @@ def _translate_passport_inventory(
         )
 
     # Flag non-C1 copper zone distribution when zone channels are mapped
-    zoned_cu = sum(cu_mass_by_zone.values())
+    zoned_cu = cu_node0_kg + sum(cu_mass_by_zone.values())
     if cu_mass_kg > 0.0 and zoned_cu > 0.0:
         unmapped_cu = cu_mass_kg - zoned_cu
         if unmapped_cu > 1e-6:
             warnings.append(
                 f"{unmapped_cu:.4f} kg of copper_ofhc sits on non-C1 temperature channel(s) "
-                "outside (Tf_top, Tf_mid, Tf_bot)."
+                "outside (T_heater, Tf_top, Tf_mid, Tf_bot)."
             )
         for z_ch, nom_frac in _C1_NOMINAL_CU_ZONE_FRACS.items():
-            actual_frac = cu_mass_by_zone[z_ch] / cu_mass_kg
+            actual_frac = (
+                (cu_node0_kg + cu_mass_by_zone[z_ch]) / cu_mass_kg
+                if z_ch == "Tf_top"
+                else cu_mass_by_zone[z_ch] / cu_mass_kg
+            )
             if abs(actual_frac - nom_frac) > 0.12:
                 warnings.append(
                     f"Non-C1 copper zone fraction on {z_ch}: passport={actual_frac:.3f} vs "
@@ -2147,6 +2191,9 @@ def _translate_passport_inventory(
         "provisional_stamp": provisional_stamp,
         "fixture_mass_cu_kg": float(m_fix_cu_kg),
         "confirmed_cu_mass_kg": float(cu_mass_kg),
+        "cu_node0_kg": float(cu_node0_kg),
+        "cu_mass_by_zone": {k: float(v) for k, v in cu_mass_by_zone.items()},
+        "unmapped_cu_parts": unmapped_cu_parts,
         "fixture_mass_ss304_kg": float(ss304_mass_kg),
         "ss304_node0_kg": float(ss304_node0_kg),
         "ss304_mass_by_zone": {k: float(v) for k, v in ss304_mass_by_zone.items()},
@@ -3110,7 +3157,7 @@ def _render_shadow_markdown(summary: dict[str, Any]) -> str:
         [
             "",
             "## 4. Side-by-Side `tools.contact_flow.analyze` Cross-Check (Exact Same-Window Only)",
-            f"- Comparison status: **`{cf.get('status', 'unknown')}`** | Boundary model: `{cf.get('boundary_model', '4node_full_fixture_E_minus_dH0_minus_dH123')}` | `model_assisted_node0`: `{cf.get('model_assisted_node0')}`",
+            f"- Comparison status: **`{cf.get('status', 'unknown')}`** | `paired`: `{cf.get('paired')}` | `numeric_agreement_passed`: `{cf.get('numeric_agreement_passed')}` (tol: `{cf.get('agreement_tol_w')}` W) | Boundary model: `{cf.get('boundary_model', '4node_full_fixture_E_minus_dH0_minus_dH123')}` | `model_assisted_node0`: `{cf.get('model_assisted_node0')}`",
             f"- `contact_flow` fixed-grid windows: **{cf.get('total_windows', 0)}** (determined: {cf.get('determined_windows', 0)}, with measurable combination `(E_h - dH_obj)/L`: {cf.get('measurable_combination_windows', 0)})",
             f"- Exact same-window paired OED2 vs `contact_flow` windows: **{cf.get('n_exact_paired_windows', cf.get('paired_windows', 0))}** (unpaired: {cf.get('n_unpaired_windows', 0)}, unresolved: {cf.get('n_unresolved_windows', 0)})",
             f"- Median `|(q_c - B_obj)_OED2 - (E_h - dH_obj)/L_cf|` (exact resolved windows only): **{cf.get('median_abs_diff_measurable_comb_w')}** W",
@@ -3230,10 +3277,22 @@ def run_journal_shadow_replay_objects(
     provisional_prior_masses: bool = False,
     t_grid_k: Sequence[float] | None = None,
     channel_role_map: Mapping[str, str] | None = None,
+    contact_flow_agreement_tol_w: float = DEFAULT_CONTACT_FLOW_AGREEMENT_TOL_W,
     input_hashes: dict[str, str] | None = None,
     cli_command: str = "",
 ) -> dict[str, Any]:
     """Run strictly offline, write-once OED2 shadow-mode replay on validated `journal v1` + `passport v1`."""
+    if (
+        isinstance(contact_flow_agreement_tol_w, (bool, np.bool_))
+        or not isinstance(contact_flow_agreement_tol_w, (int, float, np.number))
+        or not math.isfinite(float(contact_flow_agreement_tol_w))
+        or float(contact_flow_agreement_tol_w) <= 0.0
+    ):
+        raise ValueError(
+            "contact_flow_agreement_tol_w must be a strictly positive finite number, "
+            f"got {contact_flow_agreement_tol_w!r}"
+        )
+    cf_tol_w = float(contact_flow_agreement_tol_w)
     grid_eff = None if t_grid_k is None else validate_t_grid_k(t_grid_k)
     _ensure_cvtl_import_paths()
     from cvtl_v2.contracts import (
@@ -3516,6 +3575,31 @@ def run_journal_shadow_replay_objects(
     else:
         ss304_node0_cfg_kg = float(default_noise_cfg.ss304_fixture_kg)
         ss304_zone_cfg = {"Tf_top": 0.0, "Tf_mid": 0.0, "Tf_bot": 0.0}
+
+    inv_cu_node0_kg = float(inventory_translation["cu_node0_kg"])
+    inv_cu_zones = {
+        z: float(inventory_translation["cu_mass_by_zone"].get(z, 0.0))
+        for z in ("Tf_top", "Tf_mid", "Tf_bot")
+    }
+    inv_confirmed_cu_kg = float(inventory_translation["confirmed_cu_mass_kg"])
+    inv_mapped_cu_tot = inv_cu_node0_kg + sum(inv_cu_zones.values())
+    has_complete_mapped_cu = (
+        inv_confirmed_cu_kg > 0.0
+        and inv_mapped_cu_tot > 0.0
+        and not inventory_translation["unmapped_cu_parts"]
+        and abs(inv_mapped_cu_tot - inv_confirmed_cu_kg) <= 1e-9
+    )
+    if has_complete_mapped_cu:
+        cu_node0_cfg_kg: float | None = inv_cu_node0_kg
+        cu_tf_top_cfg_kg: float | None = inv_cu_zones["Tf_top"]
+        cu_tf_mid_cfg_kg: float | None = inv_cu_zones["Tf_mid"]
+        cu_tf_bot_cfg_kg: float | None = inv_cu_zones["Tf_bot"]
+    else:
+        cu_node0_cfg_kg = None
+        cu_tf_top_cfg_kg = None
+        cu_tf_mid_cfg_kg = None
+        cu_tf_bot_cfg_kg = None
+
     # `_reconstruct_branch_power_events` requires both U and I sense channels to use
     # `reconstruction == "previous"`, so the estimator MUST integrate right-held ZOH power
     # to match `journal v1` and `tools/contact_flow/analyze.py`.
@@ -3526,8 +3610,13 @@ def run_journal_shadow_replay_objects(
         ss304_tf_top_kg=ss304_zone_cfg["Tf_top"],
         ss304_tf_mid_kg=ss304_zone_cfg["Tf_mid"],
         ss304_tf_bot_kg=ss304_zone_cfg["Tf_bot"],
+        cu_node0_kg=cu_node0_cfg_kg,
+        cu_tf_top_kg=cu_tf_top_cfg_kg,
+        cu_tf_mid_kg=cu_tf_mid_cfg_kg,
+        cu_tf_bot_kg=cu_tf_bot_cfg_kg,
         power_reconstruction="zoh",
     )
+    eff_cu_n0, eff_cu_top, eff_cu_mid, eff_cu_bot = resolve_fixture_cu_masses(m_fix_kg, noise)
     declared_p_chs = _declared_power_channels_for_passport(passport)
     estimator = SequentialBayesianEstimator(
         config,
@@ -3660,8 +3749,7 @@ def run_journal_shadow_replay_objects(
 
     # 7. Audit each OED2 sealed window for gaps/bads & cross-check contact_flow on IDENTICAL [a, b]
     #    using the matched 4-node fixture boundary (E_abs - dH_0 - dH_123) / L.
-    fix_scale = max(m_fix_kg, 1e-6) / 0.972
-    m_cu_node0 = _HEATER_CU_KG * fix_scale
+    m_cu_node0 = float(eff_cu_n0)
     m_ss_node0 = float(noise.ss304_fixture_kg)
     node0_table = FastNode0EnthalpyTable(
         m_cu_kg=round(m_cu_node0, 8),
@@ -3843,12 +3931,24 @@ def run_journal_shadow_replay_objects(
     }
 
     med_diff = float(np.median(abs_diffs_meas)) if abs_diffs_meas else None
+    max_diff = float(max(abs_diffs_meas)) if abs_diffs_meas else None
+    cf_paired = bool(n_exact_paired > 0 and not inventory_unsupported_or_unconfirmed)
+    n_exceeding_tol = (
+        sum(1 for d in abs_diffs_meas if d > cf_tol_w) if cf_paired else 0
+    )
+    numeric_agreement_passed: bool | None = (
+        bool(max_diff <= cf_tol_w) if (cf_paired and max_diff is not None) else None
+    )
     if inventory_unsupported_or_unconfirmed:
         cf_status = "unresolved"
         cf_unresolved_reason: str | None = "unsupported_or_unconfirmed_inventory"
-    elif n_exact_paired > 0:
-        cf_status = "resolved"
-        cf_unresolved_reason = None
+    elif cf_paired:
+        if numeric_agreement_passed:
+            cf_status = "resolved"
+            cf_unresolved_reason = None
+        else:
+            cf_status = "numeric_mismatch"
+            cf_unresolved_reason = f"max_abs_diff_exceeds_tol:{max_diff:.6g}>{cf_tol_w:.6g}"
     elif n_unresolved > 0:
         cf_status = "unresolved"
         cf_unresolved_reason = "stale_or_bad_inputs"
@@ -3861,6 +3961,10 @@ def run_journal_shadow_replay_objects(
 
     cf_summary = {
         "status": cf_status,
+        "paired": cf_paired,
+        "numeric_agreement_passed": numeric_agreement_passed,
+        "agreement_tol_w": cf_tol_w,
+        "n_windows_exceeding_agreement_tol": n_exceeding_tol,
         "unresolved_reason": cf_unresolved_reason,
         "boundary_model": "4node_full_fixture_E_minus_dH0_minus_dH123",
         "model_assisted_node0": bool(model_assisted_node0_windows > 0),
@@ -3878,7 +3982,8 @@ def run_journal_shadow_replay_objects(
         "n_unpaired_windows": n_unpaired,
         "n_unresolved_windows": n_unresolved,
         "median_abs_diff_measurable_comb_w": med_diff,
-        "max_abs_diff_measurable_comb_w": max(abs_diffs_meas) if abs_diffs_meas else None,
+        "max_abs_diff_measurable_comb_w": max_diff,
+        "max_abs_diff_w": max_diff,
     }
 
     summary: dict[str, Any] = {
@@ -3895,6 +4000,14 @@ def run_journal_shadow_replay_objects(
         "provisional_stamp": provisional_stamp,
         "fixture_mass_used_kg": m_fix_kg,
         "fixture_mass_cu_kg": float(inventory_translation["fixture_mass_cu_kg"]),
+        "cu_node0_kg": float(inventory_translation["cu_node0_kg"]),
+        "cu_mass_by_zone": dict(inventory_translation["cu_mass_by_zone"]),
+        "effective_cu_node0_kg": float(eff_cu_n0),
+        "effective_cu_mass_by_zone": {
+            "Tf_top": float(eff_cu_top),
+            "Tf_mid": float(eff_cu_mid),
+            "Tf_bot": float(eff_cu_bot),
+        },
         "fixture_mass_ss304_kg": float(inventory_translation["fixture_mass_ss304_kg"]),
         "ss304_node0_kg": float(inventory_translation["ss304_node0_kg"]),
         "ss304_mass_by_zone": dict(inventory_translation["ss304_mass_by_zone"]),
@@ -4059,6 +4172,7 @@ def run_journal_shadow_replay(
     provisional_prior_masses: bool = False,
     t_grid_k: Sequence[float] | None = None,
     channel_role_map: Mapping[str, str] | None = None,
+    contact_flow_agreement_tol_w: float = DEFAULT_CONTACT_FLOW_AGREEMENT_TOL_W,
     cli_command: str = "",
 ) -> dict[str, Any]:
     """Load/adapt public CVTL `journal v1` + `passport v1` from disk and run offline shadow replay."""
@@ -4088,6 +4202,7 @@ def run_journal_shadow_replay(
         provisional_prior_masses=provisional_prior_masses,
         t_grid_k=t_grid_k,
         channel_role_map=channel_role_map,
+        contact_flow_agreement_tol_w=contact_flow_agreement_tol_w,
         input_hashes=hashes,
         cli_command=cli_command,
     )
