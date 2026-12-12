@@ -3422,7 +3422,7 @@ def test_stationary_contrast_includes_radiative_background_at_165k_screen() -> N
     est = SequentialBayesianEstimator(cfg)
     st = plant.state()
     for _ in range(10):
-        st = plant.advance(2.5, dt_s=cfg.dt_control_s, actuator_mode="TRACK")
+        st = plant.advance(0.0, dt_s=cfg.dt_control_s, actuator_mode="TRACK")
         new_evs = ledger.ingest(plant.observe(), st.now_s)
         est.update(st, new_evs, ledger)
 
@@ -4224,3 +4224,264 @@ def test_astra11_strict_power_trace_cadence_alignment_and_exact_tolerances() -> 
     )
     assert ok_bel is False
     assert reason_bel == "insufficient_evidence:missing_settlement_belief"
+
+
+def test_clock104_two_sided_clock_seam_live_entry_off_and_diag_noab_separation() -> None:
+    """Astra #12 + clock104: two-sided clock seam, mandatory live entry OFF, diag_noab, & +1 tick completion."""
+    # 1. `later` (20 s unrecorded zero-load drift past t_B) -> blocked at BOTH gates
+    run_later = _build_producer_settled_six_phase_run()
+    cfg = run_later["config"]
+    for _ in range(100):
+        run_later["plant"].advance(0.0, dt_s=cfg.dt_control_s, actuator_mode="TRACK")
+    now_later = float(run_later["plant"].state().now_s)
+    out_later = evaluate_belief_against_truth(
+        scenario=run_later["scenario"],
+        config=cfg,
+        method="B2_preopt",
+        stopping_status="target_reached",
+        stopping_reason="clock104_later",
+        total_time_s=now_later,
+        belief=run_later["settle_belief"],
+        truth=run_later["plant"].truth_for_evaluator(),
+        ledger=run_later["ledger"],
+        latencies_ms=[0.5],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.05,
+        applied_powers=run_later["applied_powers"],
+        branch_powers=run_later["branch_powers"],
+        lifecycle_events=run_later["lifecycle_events"],
+        settlement_witness=run_later["witness"],
+        required_protocol_profile="comparator_with_terminal_settle",
+        planner_config=run_later["planner_cfg"],
+        noise_config=run_later["estimator"].noise,
+        settlement_belief=run_later["settle_belief"],
+    )
+    pa_later = out_later.extra["protocol_adherence"]
+    assert pa_later["settlement_verified"] is False
+    assert pa_later["settlement_failure_reason"] == "settlement_clock_gap_to_completion"
+    assert out_later.extra["t_min_initial_k"] is None
+
+    run_later["plant"].advance_powers.clear()
+    res_later = run_terminal_stationary_shelves_post_freeze(
+        run_later["plant"],
+        run_later["ledger"],
+        run_later["estimator"],
+        cfg,
+        shelf_powers_w=(2.5,),
+        aba_return_check=True,
+        shelf_dwell_s=15.0,
+        max_shelf_s=180.0,
+        tol_w=0.05,
+        settlement_witness=run_later["witness"],
+        planner_config=run_later["planner_cfg"],
+        applied_powers=run_later["applied_powers"],
+        branch_powers=run_later["branch_powers"],
+        lifecycle_events=run_later["lifecycle_events"],
+    )
+    ctrl_later = res_later["terminal_stationary_controls"]
+    assert ctrl_later["control_heating_allowed"] is False
+    assert ctrl_later["control_heating_blocked_reason"] == "settlement_clock_gap_to_completion"
+    assert ctrl_later["initial_settlement_certified"] is False
+    assert res_later["initial_settlement_certified"] is False
+    assert len(run_later["plant"].advance_powers) == 0
+    assert res_later["t_min_initial_k"] is None
+    assert res_later["delta_t_min_hysteresis_k"] is None
+
+    # 2. `hidden_heat` & `stale_noaba` (live plant heated 0.3 W past t_B) -> ALWAYS blocked, even with aba_return_check=False or require_initial_settlement=False!
+    for aba_flag, req_flag in ((True, True), (False, True), (False, False)):
+        run_hh = _build_producer_settled_six_phase_run()
+        for _ in range(100):
+            run_hh["plant"].advance(0.3, dt_s=run_hh["config"].dt_control_s, actuator_mode="TRACK")
+        run_hh["plant"].advance_powers.clear()
+        res_hh = run_terminal_stationary_shelves_post_freeze(
+            run_hh["plant"],
+            run_hh["ledger"],
+            run_hh["estimator"],
+            run_hh["config"],
+            shelf_powers_w=(2.5,),
+            aba_return_check=aba_flag,
+            require_initial_settlement=req_flag,
+            shelf_dwell_s=15.0,
+            max_shelf_s=180.0,
+            tol_w=0.05,
+            settlement_witness=run_hh["witness"],
+            planner_config=run_hh["planner_cfg"],
+            applied_powers=run_hh["applied_powers"],
+            branch_powers=run_hh["branch_powers"],
+            lifecycle_events=run_hh["lifecycle_events"],
+        )
+        ctrl_hh = res_hh["terminal_stationary_controls"]
+        assert ctrl_hh["control_heating_allowed"] is False
+        assert ctrl_hh["control_heating_blocked_reason"] == "live_plant_not_confirmed_off_at_control_entry"
+        assert ctrl_hh["initial_settlement_certified"] is False
+        assert len(run_hh["plant"].advance_powers) == 0
+        assert res_hh["t_min_initial_k"] is None
+        assert res_hh["delta_t_min_hysteresis_k"] is None
+        if aba_flag:
+            assert ctrl_hh["aba_return_check"]["status"] == "unresolved"
+        else:
+            assert ctrl_hh["aba_return_check"] is None
+
+    # Tripped live plant ALSO blocked even in diagnostic mode!
+    run_trip = _build_producer_settled_six_phase_run()
+    run_trip["raw_plant"]._tripped = True
+    run_trip["plant"].advance_powers.clear()
+    res_trip = run_terminal_stationary_shelves_post_freeze(
+        run_trip["plant"],
+        run_trip["ledger"],
+        run_trip["estimator"],
+        run_trip["config"],
+        shelf_powers_w=(2.5,),
+        aba_return_check=False,
+        require_initial_settlement=False,
+        settlement_witness=run_trip["witness"],
+        planner_config=run_trip["planner_cfg"],
+        applied_powers=run_trip["applied_powers"],
+        branch_powers=run_trip["branch_powers"],
+        lifecycle_events=run_trip["lifecycle_events"],
+    )
+    assert res_trip["terminal_stationary_controls"]["control_heating_allowed"] is False
+    assert (
+        res_trip["terminal_stationary_controls"]["control_heating_blocked_reason"]
+        == "live_plant_tripped_or_done_at_control_entry"
+    )
+    assert len(run_trip["plant"].advance_powers) == 0
+
+    # 3. `diag_noab` (require_initial_settlement=False, branch_powers=None, live plant OFF):
+    #    Diagnostic shelves run, YET initial_settlement_certified=False and t_min_initial_k / hysteresis stay None!
+    run_diag = _build_producer_settled_six_phase_run()
+    res_diag = run_terminal_stationary_shelves_post_freeze(
+        run_diag["plant"],
+        run_diag["ledger"],
+        run_diag["estimator"],
+        run_diag["config"],
+        shelf_powers_w=(2.5,),
+        aba_return_check=True,
+        require_initial_settlement=False,
+        shelf_dwell_s=15.0,
+        max_shelf_s=180.0,
+        slope_limit_k_per_min=0.08,
+        tol_w=0.05,
+        settlement_witness=run_diag["witness"],
+        planner_config=run_diag["planner_cfg"],
+        applied_powers=run_diag["applied_powers"],
+        branch_powers=None,
+        lifecycle_events=run_diag["lifecycle_events"],
+    )
+    ctrl_diag = res_diag["terminal_stationary_controls"]
+    assert res_diag["initial_settlement_certified"] is False
+    assert ctrl_diag["initial_settlement_certified"] is False
+    assert ctrl_diag["initial_settlement_failure_reason"] == "insufficient_evidence:missing_branch_powers"
+    assert ctrl_diag["control_heating_allowed"] is True
+    assert res_diag["t_min_initial_k"] is None
+    assert res_diag["t_min_initial_sd_k"] is None
+    assert res_diag["delta_t_min_hysteresis_k"] is None
+    assert ctrl_diag["t_min_initial_k"] is None
+    assert ctrl_diag["t_min_initial_sd_k"] is None
+    assert ctrl_diag["delta_t_min_hysteresis_k"] is None
+    assert ctrl_diag["aba_return_check"] is not None
+    assert ctrl_diag["aba_return_check"]["delta_t2_k"] is not None
+
+    # 4. Nominal +1 tick RUN_COMPLETE (`E = t_B + dt`): passes intact, rejects deleted final tick,
+    #    rejects positive power on the completion step, rejects missing total_time_s & bad stop_time_s!
+    run_p1 = _build_producer_settled_six_phase_run()
+    dt_p1 = float(run_p1["config"].dt_control_s)
+    t_b = float(run_p1["lifecycle_events"]["base_settled_s"])
+    t_e_plus1 = t_b + dt_p1
+    lc_plus1 = dict(run_p1["lifecycle_events"], stop_time_s=t_e_plus1)
+    applied_plus1 = list(run_p1["applied_powers"]) + [(t_e_plus1, 0.0)]
+    branch_plus1 = list(run_p1["branch_powers"]) + [(t_e_plus1, 0.0, 0.0)]
+
+    ok_p1, reason_p1, _ = validate_settlement_witness(
+        run_p1["witness"],
+        config=run_p1["config"],
+        planner_config=run_p1["planner_cfg"],
+        noise_config=run_p1["estimator"].noise,
+        ledger=run_p1["ledger"],
+        applied_powers=applied_plus1,
+        branch_powers=branch_plus1,
+        lifecycle_events=lc_plus1,
+        belief=run_p1["settle_belief"],
+        total_time_s=t_e_plus1,
+        require_tail_binding=True,
+    )
+    assert ok_p1 is True and reason_p1 is None
+
+    # Deleting the final completion tick from applied_powers (or branch_powers) MUST fail!
+    ok_del_a, reason_del_a, _ = validate_settlement_witness(
+        run_p1["witness"],
+        config=run_p1["config"],
+        planner_config=run_p1["planner_cfg"],
+        noise_config=run_p1["estimator"].noise,
+        ledger=run_p1["ledger"],
+        applied_powers=applied_plus1[:-1],
+        branch_powers=branch_plus1,
+        lifecycle_events=lc_plus1,
+        belief=run_p1["settle_belief"],
+        total_time_s=t_e_plus1,
+        require_tail_binding=True,
+    )
+    assert ok_del_a is False and reason_del_a == "zero_load_applied_power_clock_mismatch"
+
+    ok_del_b, reason_del_b, _ = validate_settlement_witness(
+        run_p1["witness"],
+        config=run_p1["config"],
+        planner_config=run_p1["planner_cfg"],
+        noise_config=run_p1["estimator"].noise,
+        ledger=run_p1["ledger"],
+        applied_powers=applied_plus1,
+        branch_powers=branch_plus1[:-1],
+        lifecycle_events=lc_plus1,
+        belief=run_p1["settle_belief"],
+        total_time_s=t_e_plus1,
+        require_tail_binding=True,
+    )
+    assert ok_del_b is False and reason_del_b == "zero_load_branch_power_clock_mismatch"
+
+    # Reheating on the +1 tick completion step [t_B, t_B + dt] MUST fail!
+    ok_reheat_p1, reason_reheat_p1, _ = validate_settlement_witness(
+        run_p1["witness"],
+        config=run_p1["config"],
+        planner_config=run_p1["planner_cfg"],
+        noise_config=run_p1["estimator"].noise,
+        ledger=run_p1["ledger"],
+        applied_powers=list(run_p1["applied_powers"]) + [(t_e_plus1, 0.2)],
+        branch_powers=list(run_p1["branch_powers"]) + [(t_e_plus1, 0.1, 0.1)],
+        lifecycle_events=lc_plus1,
+        belief=run_p1["settle_belief"],
+        total_time_s=t_e_plus1,
+        require_tail_binding=True,
+    )
+    assert ok_reheat_p1 is False and reason_reheat_p1 == "reheating_or_gap_in_zero_load_applied_powers"
+
+    # Missing total_time_s under require_tail_binding=True & mismatched stop_time_s MUST fail!
+    ok_no_e, reason_no_e, _ = validate_settlement_witness(
+        run_p1["witness"],
+        config=run_p1["config"],
+        planner_config=run_p1["planner_cfg"],
+        noise_config=run_p1["estimator"].noise,
+        ledger=run_p1["ledger"],
+        applied_powers=applied_plus1,
+        branch_powers=branch_plus1,
+        lifecycle_events=lc_plus1,
+        belief=run_p1["settle_belief"],
+        total_time_s=None,
+        require_tail_binding=True,
+    )
+    assert ok_no_e is False and reason_no_e == "insufficient_evidence:missing_total_time_s"
+
+    ok_bad_stop, reason_bad_stop, _ = validate_settlement_witness(
+        run_p1["witness"],
+        config=run_p1["config"],
+        planner_config=run_p1["planner_cfg"],
+        noise_config=run_p1["estimator"].noise,
+        ledger=run_p1["ledger"],
+        applied_powers=applied_plus1,
+        branch_powers=branch_plus1,
+        lifecycle_events=dict(lc_plus1, stop_time_s=t_e_plus1 + 5.0),
+        belief=run_p1["settle_belief"],
+        total_time_s=t_e_plus1,
+        require_tail_binding=True,
+    )
+    assert ok_bad_stop is False and reason_bad_stop == "settlement_clock_gap_to_completion"

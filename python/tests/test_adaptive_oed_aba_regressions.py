@@ -1713,7 +1713,7 @@ def test_tail94_numerical_tampers_fail_closed_identically_at_both_gates(
         ("duplicate_branch_timestamp", "nonfinite_or_nonmonotonic_branch_powers"),
         ("missing_1_branch_tick", "reheating_or_gap_in_zero_load_branch_powers"),
         ("branch_timestamp_offset_0p5ms", "branch_vs_applied_power_mismatch"),
-        ("power_ends_0p4s_early", "insufficient_zero_load_applied_power_tail"),
+        ("power_ends_0p4s_early", "zero_load_applied_power_clock_mismatch"),
         ("missing_lifecycle_anchors", "insufficient_evidence:missing_lifecycle_anchors"),
     ],
 )
@@ -2030,3 +2030,210 @@ def test_out_of_order_t1_and_t_screen_arrival_matches_reducer_chronology(
     assert w_fsm.t_screen_at_settle_k is not None
     assert abs(w_fsm.t1_at_settle_k - expected_t1_mean) == 0.0
     assert abs(w_fsm.t_screen_at_settle_k - expected_tscr_mean) == 0.0
+
+
+# ===========================================================================
+# 7. Consultation #12 & `clock104.py` clock-gap & live-plant OFF regressions
+# ===========================================================================
+
+
+@pytest.mark.parametrize(
+    "case_name",
+    [
+        "nominal",
+        "later",
+        "hidden_heat",
+        "stale_noaba",
+        "diag_noab",
+        "diag_bad",
+        "diag_nothing",
+    ],
+)
+def test_clock104_all_seven_cases_strict_clock_and_diagnostic_separation(
+    producer_settled_template: _ProducerSettledBundle,
+    case_name: str,
+) -> None:
+    """All 7 `clock104.py` cases: strict clock binding, live OFF check, and diagnostic non-certification."""
+    (
+        cfg,
+        pcfg,
+        raw_plant,
+        ledger,
+        est,
+        witness,
+        settle_belief,
+        applied_powers,
+        branch_powers,
+        lifecycle_events,
+        _total_time_s,
+    ) = _clone_bundle(producer_settled_template)
+
+    mut_app: list[tuple[float, float]] | None = applied_powers
+    mut_br: list[tuple[float, float, float]] | None = branch_powers
+    mut_lc: dict[str, Any] | None = lifecycle_events
+    mut_w: SettlementWitness | None = witness
+
+    if case_name in ("later", "hidden_heat", "stale_noaba"):
+        p_extra = 0.0 if case_name == "later" else 0.3
+        for _ in range(100):
+            raw_plant.advance(p_extra, dt_s=cfg.dt_control_s, actuator_mode="TRACK")
+    elif case_name == "diag_noab":
+        mut_br = None
+    elif case_name == "diag_bad":
+        mut_w = replace(witness, t_min_initial_k=-5.0)
+    elif case_name == "diag_nothing":
+        mut_app = None
+        mut_br = None
+        mut_lc = None
+        mut_w = None
+
+    now_s = float(raw_plant.state().now_s)
+    eval_out = evaluate_belief_against_truth(
+        scenario=producer_settled_template.scenario,
+        config=cfg,
+        method="B2_preopt",
+        stopping_status="target_reached",
+        stopping_reason=f"clock104_{case_name}",
+        total_time_s=now_s,
+        belief=settle_belief,
+        truth=raw_plant.truth_for_evaluator(),
+        ledger=ledger,
+        latencies_ms=[0.5],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.1,
+        applied_powers=mut_app,
+        branch_powers=mut_br,
+        lifecycle_events=mut_lc,
+        settlement_witness=mut_w,
+        required_protocol_profile="comparator_with_terminal_settle",
+        planner_config=pcfg,
+        noise_config=est.noise,
+        settlement_belief=settle_belief,
+    )
+    pa = eval_out.extra["protocol_adherence"]
+
+    proxy = _AbaPlantProxy(
+        raw_plant,
+        shift_post_t2_k=0.0,
+        match_env_t1_k=40.0,
+        match_env_t_screen_k=45.0,
+    )
+    res = run_terminal_stationary_shelves_post_freeze(
+        proxy,  # type: ignore[arg-type]
+        ledger,
+        est,
+        cfg,
+        shelf_powers_w=(2.5,),
+        shelf_dwell_s=20.0,
+        max_shelf_s=180.0,
+        slope_limit_k_per_min=0.08,
+        tol_w=0.05,
+        require_initial_settlement=not case_name.startswith("diag"),
+        aba_return_check=case_name != "stale_noaba",
+        applied_powers=mut_app,
+        branch_powers=mut_br,
+        lifecycle_events=mut_lc,
+        settlement_witness=mut_w,
+        planner_config=pcfg,
+    )
+    ctrl = res["terminal_stationary_controls"]
+
+    if case_name == "nominal":
+        assert pa["settlement_verified"] is True
+        assert pa["settlement_failure_reason"] is None
+        assert ctrl["control_heating_allowed"] is True
+        assert proxy._heated is True
+        assert res["initial_settlement_certified"] is True
+        assert ctrl["initial_settlement_certified"] is True
+        assert isinstance(res["t_min_initial_k"], float)
+        assert isinstance(res["t_min_initial_sd_k"], float)
+        assert isinstance(res["delta_t_min_hysteresis_k"], float)
+        assert abs(res["delta_t_min_hysteresis_k"]) < 0.020
+        assert ctrl["aba_return_check"]["status"] == "equivalent"
+    elif case_name in ("later", "hidden_heat", "stale_noaba"):
+        assert pa["settlement_verified"] is False
+        assert pa["settlement_failure_reason"] == "settlement_clock_gap_to_completion"
+        assert ctrl["control_heating_allowed"] is False
+        assert proxy._heated is False
+        assert res["initial_settlement_certified"] is False
+        assert ctrl["initial_settlement_certified"] is False
+        assert res["t_min_initial_k"] is None
+        assert res["t_min_initial_sd_k"] is None
+        assert res["delta_t_min_hysteresis_k"] is None
+        if case_name == "stale_noaba":
+            assert ctrl["aba_return_check"] is None
+        else:
+            assert ctrl["aba_return_check"]["status"] == "unresolved"
+    else:
+        # Diagnostic mode (`diag_noab`, `diag_bad`, `diag_nothing`):
+        # NEVER certifies or leaks initial minima/hysteresis, yet preserves diagnostic A-B-A delta_t2_k!
+        assert pa["settlement_verified"] is False
+        assert res["initial_settlement_certified"] is False
+        assert ctrl["initial_settlement_certified"] is False
+        assert res["t_min_initial_k"] is None
+        assert res["t_min_initial_sd_k"] is None
+        assert res["delta_t_min_hysteresis_k"] is None
+        aba = ctrl["aba_return_check"]
+        assert aba is not None
+        assert isinstance(aba["delta_t2_k"], float)
+        assert math.isfinite(aba["delta_t2_k"])
+        assert abs(aba["delta_t2_k"]) < 0.020
+
+
+def test_clock104_live_powered_plant_blocks_heating_even_in_diagnostic_no_aba_mode(
+    producer_settled_template: _ProducerSettledBundle,
+) -> None:
+    """Live powered plant (`P_a=0.2, P_b=0.1 W`) blocks heating even with `require_initial_settlement=False, aba_return_check=False`."""
+    (
+        cfg,
+        pcfg,
+        raw_plant,
+        ledger,
+        est,
+        _witness,
+        _settle_belief,
+        _applied_powers,
+        _branch_powers,
+        _lifecycle_events,
+        _total_time_s,
+    ) = _clone_bundle(producer_settled_template)
+
+    # Ramp smoothly to 0.3 W (slew 0.5 W/s -> 0.1 W/tick; 5 ticks reaches exact P_a = 0.2 W, P_b = 0.1 W)
+    for _ in range(5):
+        raw_plant.advance(0.3, dt_s=cfg.dt_control_s, actuator_mode="TRACK")
+    assert raw_plant.state().power_a_w == pytest.approx(0.2, abs=1e-6)
+    assert raw_plant.state().power_b_w == pytest.approx(0.1, abs=1e-6)
+
+    proxy = _AbaPlantProxy(
+        raw_plant,
+        shift_post_t2_k=0.0,
+        match_env_t1_k=40.0,
+        match_env_t_screen_k=45.0,
+    )
+    res = run_terminal_stationary_shelves_post_freeze(
+        proxy,  # type: ignore[arg-type]
+        ledger,
+        est,
+        cfg,
+        shelf_powers_w=(2.5,),
+        shelf_dwell_s=20.0,
+        max_shelf_s=180.0,
+        slope_limit_k_per_min=0.08,
+        tol_w=0.05,
+        require_initial_settlement=False,
+        aba_return_check=False,
+        planner_config=pcfg,
+    )
+    ctrl = res["terminal_stationary_controls"]
+
+    assert ctrl["control_heating_allowed"] is False
+    assert ctrl["control_heating_blocked_reason"] == "live_plant_not_confirmed_off_at_control_entry"
+    assert proxy._heated is False
+    assert ctrl["shelves"] == []
+    assert res["initial_settlement_certified"] is False
+    assert ctrl["initial_settlement_certified"] is False
+    assert res["t_min_initial_k"] is None
+    assert res["t_min_initial_sd_k"] is None
+    assert res["t_min_post_heat_k"] is None
+    assert res["delta_t_min_hysteresis_k"] is None

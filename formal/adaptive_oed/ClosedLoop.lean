@@ -2174,7 +2174,7 @@ def checkPhysicalDescentCompletion
     (maxAllowedTempGap : ℚ := 5)
     (requireFreshStart : Bool := true)
     (coolingNoiseTol : ℚ := 1)
-    (requireSettlementEvidence : Bool := false)
+    (requireSettlementEvidence : Bool := true)
     (settleMinBlockSamples : ℕ := 10)
     (settleMaxGap : ℚ := 5)
     (settleDriftTol : ℚ := mkRat 1 200) : Bool :=
@@ -2199,7 +2199,7 @@ def checkPhysicalDescentCompletion
 theorem checkPhysicalDescentCompletion_sound
     (certs : List StepCertificate) (tColdMax tWarmMin maxAllowedTempGap : ℚ)
     (requireFreshStart : Bool) (coolingNoiseTol : ℚ)
-    (requireSettlementEvidence : Bool := false)
+    (requireSettlementEvidence : Bool := true)
     (settleMinBlockSamples : ℕ := 10)
     (settleMaxGap : ℚ := 5)
     (settleDriftTol : ℚ := mkRat 1 200)
@@ -2252,7 +2252,7 @@ def checkTerminalRelease
     (requireFreshStart : Bool := true)
     (requireNominalDescent : Bool := true)
     (coolingNoiseTol : ℚ := 1)
-    (requireSettlementEvidence : Bool := false)
+    (requireSettlementEvidence : Bool := true)
     (settleMinBlockSamples : ℕ := 10)
     (settleMaxGap : ℚ := 5)
     (settleDriftTol : ℚ := mkRat 1 200) : Bool :=
@@ -2276,7 +2276,7 @@ def checkTerminalRelease
 theorem checkTerminalRelease_sound
     (certs : List StepCertificate) (tColdMax tWarmMin maxAllowedTempGap : ℚ)
     (requireFreshStart requireNominalDescent : Bool) (coolingNoiseTol : ℚ)
-    (requireSettlementEvidence : Bool := false)
+    (requireSettlementEvidence : Bool := true)
     (settleMinBlockSamples : ℕ := 10)
     (settleMaxGap : ℚ := 5)
     (settleDriftTol : ℚ := mkRat 1 200)
@@ -2519,9 +2519,10 @@ theorem sampleValidNominal6PhaseDescent_passes :
     checkNominalDescent sampleNominal6PhaseChain = true := by
   decide +kernel
 
-/-- Valid 6-phase nominal terminal release passes `checkTerminalRelease` in the Lean kernel. -/
+/-- Valid 6-phase nominal terminal release (compact pre-settlement unit fixture, explicit
+    `requireSettlementEvidence := false`) passes `checkTerminalRelease` in the Lean kernel. -/
 theorem sampleValidNominal6PhaseRelease_passes :
-    checkTerminalRelease sampleNominal6PhaseChain 20 200 30 true true 1 = true := by
+    checkTerminalRelease sampleNominal6PhaseChain 20 200 30 true true 1 false = true := by
   decide +kernel
 
 /-- Astra `release04.py` & `review-06` counterexample 1: final `TRACK` step at `powerW = 5 W`
@@ -3665,6 +3666,71 @@ theorem sampleMidRunTripIncompleteHorizonFalse_verified :
     checkTraceChain tripChain true = true ∧
     checkNominalDescent tripChain = false ∧
     checkTerminalRelease tripChain 20 200 30 true true 1 false = false := by
+  decide +kernel
+
+/-- `clock104` safe-default regression (`decide +kernel`):
+    Calling `checkTerminalRelease` with its DEFAULT `requireSettlementEvidence` (omitted, now `true`!)
+    ACCEPTS a valid settled 6-phase chain while REJECTING:
+    - `A2/C1`: stretched `RUN_COMPLETE` (`[210, 240]`, `dt = 30 s > maxGap = 20 s`, `0` events),
+    - `C3`: multi-step empty dwell (`[210, 220] → [220, 230] → [230, 240]`, `0` events),
+    - `B4`: hidden `6 J` in `eIn`/`dHReal` on stretched `RUN_COMPLETE` (`[210, 240]`, `0 W`, `0` events)! -/
+theorem sampleClock104DefaultRelease_rejects_stretched_and_hidden_heat :
+    let s3 : StepCertificate :=
+      { sampleNominalStep3ZeroSettle with
+        now := 100, intervalStart := 18,
+        events := [mkT2Sample 801 40 60, mkT2Sample 802 80 35],
+        priorUniqueCount := 6, minRequiredSamples := 16 }
+    let s4 : StepCertificate :=
+      { sampleNominalStep4BaseSettled with
+        now := 210, intervalStart := 100,
+        events :=
+          [ mkT2Sample 803 110 15, mkT2Sample 804 125 (mkRat 15001 1000),
+            mkT2Sample 805 140 (mkRat 14999 1000), mkT2Sample 806 155 15,
+            mkT2Sample 807 170 15, mkT2Sample 808 185 (mkRat 14998 1000),
+            mkT2Sample 809 200 15,
+            mkPowerSample "P_a" 903 110 0, mkPowerSample "P_b" 903 110 0,
+            mkPowerSample "P_a" 904 125 0, mkPowerSample "P_b" 904 125 0,
+            mkPowerSample "P_a" 905 140 0, mkPowerSample "P_b" 905 140 0,
+            mkPowerSample "P_a" 906 155 0, mkPowerSample "P_b" 906 155 0,
+            mkPowerSample "P_a" 907 170 0, mkPowerSample "P_b" 907 170 0,
+            mkPowerSample "P_a" 908 185 0, mkPowerSample "P_b" 908 185 0,
+            mkPowerSample "P_a" 909 200 0, mkPowerSample "P_b" 909 200 0 ],
+        priorUniqueCount := 8, minRequiredSamples := 16 }
+    let s5Ok : StepCertificate :=
+      { sampleNominalStep5RunComplete with
+        now := 220, intervalStart := 210,
+        events :=
+          [ mkT2Sample 810 215 (mkRat 14998 1000),
+            mkPowerSample "P_a" 910 215 0,
+            mkPowerSample "P_b" 910 215 0 ],
+        priorUniqueCount := 29, minRequiredSamples := 16 }
+    let validChain : List StepCertificate :=
+      [sampleNominalStep0PreEngage, sampleNominalStep1Active, sampleNominalStep2RampDown, s3, s4, s5Ok]
+    let s5Stretched : StepCertificate :=
+      { s5Ok with intervalStart := 210, now := 240, events := [] }
+    let a2c1Chain : List StepCertificate :=
+      [sampleNominalStep0PreEngage, sampleNominalStep1Active, sampleNominalStep2RampDown, s3, s4, s5Stretched]
+    let s4Empty1 : StepCertificate :=
+      { s4 with intervalStart := 210, now := 220, maxStepDt := 10, events := [], priorUniqueCount := 29 }
+    let s4Empty2 : StepCertificate :=
+      { s4 with intervalStart := 220, now := 230, maxStepDt := 10, events := [], priorUniqueCount := 29 }
+    let s5Empty3 : StepCertificate :=
+      { s5Ok with intervalStart := 230, now := 240, maxStepDt := 10, events := [], priorUniqueCount := 29 }
+    let c3Chain : List StepCertificate :=
+      [sampleNominalStep0PreEngage, sampleNominalStep1Active, sampleNominalStep2RampDown, s3, s4,
+        s4Empty1, s4Empty2, s5Empty3]
+    let s5Hidden6J : StepCertificate :=
+      { s5Stretched with dHReal := 6, eIn := 6, eOut := 0 }
+    let b4Chain : List StepCertificate :=
+      [sampleNominalStep0PreEngage, sampleNominalStep1Active, sampleNominalStep2RampDown, s3, s4, s5Hidden6J]
+    checkTerminalRelease validChain (tColdMax := 20) (tWarmMin := 200) (maxAllowedTempGap := 30)
+      (settleMinBlockSamples := 4) (settleMaxGap := 20) = true ∧
+    checkTerminalRelease a2c1Chain (tColdMax := 20) (tWarmMin := 200) (maxAllowedTempGap := 30)
+      (settleMinBlockSamples := 4) (settleMaxGap := 20) = false ∧
+    checkTerminalRelease c3Chain (tColdMax := 20) (tWarmMin := 200) (maxAllowedTempGap := 30)
+      (settleMinBlockSamples := 4) (settleMaxGap := 20) = false ∧
+    checkTerminalRelease b4Chain (tColdMax := 20) (tWarmMin := 200) (maxAllowedTempGap := 30)
+      (settleMinBlockSamples := 4) (settleMaxGap := 20) = false := by
   decide +kernel
 
 end CVTL.AdaptiveOED.ClosedLoop

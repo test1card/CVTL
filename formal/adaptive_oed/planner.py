@@ -2434,12 +2434,10 @@ class Oed2Planner(ControllerProtocol):
             state, belief, self._estimator.posterior_cov
         )
 
-        if (self._clock() - t0) * 1000.0 > self._planner_cfg.deadline_ms:
-            return self._deadline_fallback(
-                state, belief, dt_s, obs_cool_rate, ledger, t0, applied_interval
-            )
-
-        # 4. Phase: BASE_SETTLED -> emit RUN_COMPLETE and freeze run cleanly
+        # 4. Phase: BASE_SETTLED -> emit RUN_COMPLETE and freeze run cleanly (O(1) deterministic
+        #    completion runs AHEAD of the computational deadline fallback so nominal completion
+        #    always occurs in strictly +1 tick `E = t_B + dt`, while unconditional TRIP above
+        #    retains top priority!).
         if self._lifecycle_phase == "BASE_SETTLED":
             self._lifecycle_phase = "RUN_COMPLETE"
             self._stopped = True
@@ -2485,6 +2483,11 @@ class Oed2Planner(ControllerProtocol):
                 applied_interval_s=applied_interval,
             )
             return action
+
+        if (self._clock() - t0) * 1000.0 > self._planner_cfg.deadline_ms:
+            return self._deadline_fallback(
+                state, belief, dt_s, obs_cool_rate, ledger, t0, applied_interval
+            )
 
         # 5. Phase: ZERO_LOAD_COOLDOWN_SETTLE -> record zero-load descent until BASE_SETTLED
         if self._lifecycle_phase == "ZERO_LOAD_COOLDOWN_SETTLE":

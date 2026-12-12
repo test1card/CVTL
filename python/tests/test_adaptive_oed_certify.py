@@ -1398,6 +1398,7 @@ def test_astra_audit_four_counterexamples_python_and_lean(tmp_path: Path) -> Non
     rep_no_pub = audit_certificates(
         nominal_release_chain,
         require_terminal_release=True,
+        require_settlement_evidence=False,
         t_cold_max_k=20.0,
         t_warm_min_k=200.0,
         max_allowed_temp_gap_k=30.0,
@@ -1442,6 +1443,7 @@ def test_astra_audit_four_counterexamples_python_and_lean(tmp_path: Path) -> Non
         sealed_certs,
         publication=sealed_pub,
         require_terminal_release=True,
+        require_settlement_evidence=False,
         t_cold_max_k=20.0,
         t_warm_min_k=200.0,
         max_allowed_temp_gap_k=30.0,
@@ -1507,6 +1509,7 @@ def test_astra_audit_four_counterexamples_python_and_lean(tmp_path: Path) -> Non
         "--out",
         str(out_good),
         "--require-terminal-release",
+        "--no-require-settlement-evidence",
     ]
     if use_lean:
         cli_good_args.append("--run-lean")
@@ -1650,6 +1653,7 @@ def test_astra_discussion02_three_counterexamples_python_and_lean() -> None:
     rep_rep_ok = audit_certificates(
         ch_rep_ok,
         require_terminal_release=True,
+        require_settlement_evidence=False,
         t_cold_max_k=20.0,
         t_warm_min_k=200.0,
         max_allowed_temp_gap_k=30.0,
@@ -1844,11 +1848,11 @@ def test_stage2c_nominal_6phase_lifecycle_release04_and_warming_python_and_lean(
     assert st_trip.settlement_verified is True
     assert st_trip.frozen_before_post_heat is True
 
-    # 1. Positive: full 6-phase nominal release passes at strict core defaults (4.5, 280.0, 5.0)
+    # 1. Positive: compact pre-settlement 6-phase nominal release passes at strict core bounds
     core_chain = _make_valid_nominal_6phase_release_chain(core_bounds=True)
     assert check_nominal_descent(core_chain) == (True, ())
     assert has_cooling_direction(core_chain) == (True, ())
-    assert check_terminal_release(core_chain) == (True, ())
+    assert check_terminal_release(core_chain, require_settlement_evidence=False) == (True, ())
 
     core_pub = {
         "t_grid_k": [4.5, 6.0, 8.0, 10.0, 14.0, 20.0, 30.0, 50.0, 80.0, 120.0, 170.0, 220.0, 280.0],
@@ -1865,6 +1869,7 @@ def test_stage2c_nominal_6phase_lifecycle_release04_and_warming_python_and_lean(
     rep_core = audit_certificates(
         sealed_core,
         require_terminal_release=True,
+        require_settlement_evidence=False,
         publication=sealed_core_pub,
         require_replay_verified=True,
         run_lean=use_lean,
@@ -1886,6 +1891,7 @@ def test_stage2c_nominal_6phase_lifecycle_release04_and_warming_python_and_lean(
     rep_rec_gap = audit_certificates(
         sealed_rec_gap,
         require_terminal_release=True,
+        require_settlement_evidence=False,
         publication=pub_rec_gap,
         run_lean=False,
     )
@@ -4055,3 +4061,193 @@ def test_gap_a_zero_load_power_evidence_and_gap_c_t_raw_min_k_python_and_lean() 
                 ).passed
                 is True
             )
+
+
+# ---------------------------------------------------------------------------
+# 18. `clock104` safe-default `require_settlement_evidence=True` regressions
+# ---------------------------------------------------------------------------
+
+
+def test_clock104_default_terminal_release_rejects_stretched_and_hidden_heat_python_and_lean() -> None:
+    """By DEFAULT (without passing `require_settlement_evidence=True`), `check_terminal_release`,
+    `audit_certificates(..., require_terminal_release=True)`, and Lean `ClosedLoop.checkTerminalRelease`
+    (`decide +kernel`) MUST accept a valid settled chain AND reject all 3 `clock104` attacks:
+      - `A2/C1`: stretched 20 s `RUN_COMPLETE` (`[220, 240]`, `0` events, `max_step_dt=0`);
+      - `C3`: 10x2s empty steps (`220 -> 240`, `dt=2s <= max_step_dt=5s`, `0` events);
+      - `B4`: hidden `6 J` in `e_in`/`d_h_real` on `0 W` stretched `RUN_COMPLETE` (`0` events).
+    """
+    use_lean = _has_lean_mathlib()
+    base = _make_valid_nominal_6phase_release_chain(core_bounds=False)
+    s0, s1, s2, b3, b4, b5 = base
+
+    # Build a production-cadence settled 6-phase chain (`t_off=100`, `BASE_SETTLED@220`,
+    # `RUN_COMPLETE@220.2`, dense 4 s `T2`/`P_a`/`P_b` in `[104..220]`, default `max_gap=5s`, `min=10`)
+    s3 = replace(
+        b3,
+        now=Fraction(100),
+        interval_start=Fraction(18),
+        events=(
+            _mk_t2_ev(801, Fraction(40), Fraction(60)),
+            _mk_t2_ev(802, Fraction(80), Fraction(35)),
+        ),
+        prior_unique_count=6,
+        min_required_samples=16,
+    )
+    settle_evs: list[RationalEvent] = []
+    cid = 1000
+    for ts_i in range(104, 221, 4):
+        ts = Fraction(ts_i)
+        # Keep available_time_s <= 220 so the final sample at t=220 is strictly causal on s4 (now=220)
+        settle_evs.append(
+            RationalEvent("T2", cid, ts, ts, Fraction(1, 50), Fraction(15), True, "K", "ls218")
+        )
+        settle_evs.append(
+            RationalEvent("P_a", cid, ts, ts, Fraction(1, 50), Fraction(0), True, "W", "keithley2604b")
+        )
+        settle_evs.append(
+            RationalEvent("P_b", cid, ts, ts, Fraction(1, 50), Fraction(0), True, "W", "keithley2604b")
+        )
+        cid += 1
+    s4 = replace(
+        b4,
+        now=Fraction(220),
+        interval_start=Fraction(100),
+        events=tuple(settle_evs),
+        prior_unique_count=8,
+        min_required_samples=16,
+    )
+    s5_ok = replace(
+        b5,
+        now=Fraction(1101, 5),  # 220.2 s
+        interval_start=Fraction(220),
+        events=(),
+        prior_unique_count=8 + len(settle_evs),
+        min_required_samples=16,
+    )
+    valid_chain = [s0, s1, s2, s3, s4, s5_ok]
+
+    pub_ok = {
+        "t_grid_k": [4.5, 6.0, 8.0, 10.0, 14.0, 20.0, 30.0, 50.0, 80.0, 120.0, 170.0, 220.0, 280.0],
+        "q2_mean_w": [1.2 + 0.5 * i for i in range(13)],
+        "q2_sd_w": [0.08] * 13,
+        "visited_mask": [True] * 13,
+        "recovered_mask": [True] * 13,
+        "replay_verified": True,
+        "replay_max_mean_diff_w": 1e-5,
+        "replay_min_sd_ratio": 0.9995,
+        "replay_max_sd_ratio": 1.0004,
+    }
+
+    # Positive control: DEFAULT `require_settlement_evidence` (omitted!) + production `min=10, max_gap=5s`
+    assert (
+        check_terminal_release(
+            valid_chain,
+            t_cold_max_k=20.0,
+            t_warm_min_k=200.0,
+            max_allowed_temp_gap_k=30.0,
+        )
+        == (True, ())
+    )
+    sealed_valid, sealed_pub = seal_publication_bundle(valid_chain, pub_ok)
+    rep_valid = audit_certificates(
+        sealed_valid,
+        require_terminal_release=True,
+        t_cold_max_k=20.0,
+        t_warm_min_k=200.0,
+        max_allowed_temp_gap_k=30.0,
+        publication=sealed_pub,
+        require_replay_verified=True,
+        run_lean=use_lean,
+    )
+    assert rep_valid.passed is True
+    assert rep_valid.settlement_evidence_ok is True
+    if use_lean:
+        assert rep_valid.lean_passed is True
+
+    # Attack A2/C1: stretched 20 s RUN_COMPLETE ([220, 240], 0 events, default max_step_dt=0)
+    a2_c1_chain = [
+        s0,
+        s1,
+        s2,
+        s3,
+        s4,
+        replace(s5_ok, interval_start=Fraction(220), now=Fraction(240), events=()),
+    ]
+
+    # Attack C3: 10 x 2 s empty steps (220 -> 240, each dt=2s <= max_step_dt=5s, 0 events)
+    c3_chain: list[StepCertificate] = [s0, s1, s2, s3, s4]
+    for k in range(10):
+        t0 = Fraction(220 + 2 * k)
+        t1 = Fraction(220 + 2 * (k + 1))
+        is_last = k == 9
+        c3_chain.append(
+            replace(
+                s5_ok if is_last else s4,
+                interval_start=t0,
+                now=t1,
+                max_step_dt=Fraction(5),
+                events=(),
+                prior_unique_count=s5_ok.prior_unique_count,
+                claimed_stop="target_reached" if is_last else "continue",
+            )
+        )
+
+    # Attack B4: hidden 6 J in e_in/d_h_real on 0 W stretched RUN_COMPLETE ([220, 240], 0 events)
+    b4_chain = [
+        s0,
+        s1,
+        s2,
+        s3,
+        s4,
+        replace(
+            s5_ok,
+            interval_start=Fraction(220),
+            now=Fraction(240),
+            events=(),
+            d_h_real=Fraction(6),
+            e_in=Fraction(6),
+            e_out=Fraction(0),
+        ),
+    ]
+
+    for label, attack_chain in (
+        ("A2_C1_stretched_20s", a2_c1_chain),
+        ("C3_10x2s_empty_steps", c3_chain),
+        ("B4_hidden_6J_stretched", b4_chain),
+    ):
+        # Call with DEFAULT `require_settlement_evidence` (omitted — must be True!)
+        ok_atk, fails_atk = check_terminal_release(
+            attack_chain,
+            t_cold_max_k=20.0,
+            t_warm_min_k=200.0,
+            max_allowed_temp_gap_k=30.0,
+        )
+        assert ok_atk is False, label
+        assert any("stale_or_future_latest_t2" in f for f in fails_atk), (label, fails_atk)
+        assert any("block2_gap_exceeded" in f for f in fails_atk), (label, fails_atk)
+
+        sealed_atk, pub_atk = seal_publication_bundle(attack_chain, pub_ok)
+        rep_atk = audit_certificates(
+            sealed_atk,
+            require_terminal_release=True,
+            t_cold_max_k=20.0,
+            t_warm_min_k=200.0,
+            max_allowed_temp_gap_k=30.0,
+            publication=pub_atk,
+            require_replay_verified=True,
+            run_lean=False,
+        )
+        assert rep_atk.passed is False, label
+        assert rep_atk.settlement_evidence_ok is False, label
+
+        if use_lean:
+            assert (
+                verify_terminal_release_in_lean(
+                    attack_chain,
+                    t_cold_max_k=20.0,
+                    t_warm_min_k=200.0,
+                    max_allowed_temp_gap_k=30.0,
+                    expected=False,
+                ).passed
+                is True
+            ), label

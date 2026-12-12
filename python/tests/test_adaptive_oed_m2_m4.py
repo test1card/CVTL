@@ -2739,8 +2739,9 @@ def test_deadline_fallback_all_phases_empty_corridor_and_protective_zero() -> No
     assert p_ramp.last_decision_record["evaluated_candidates"] == ()
     assert p_ramp.last_decision_record["window_choice"] is None
 
-    # (e) ZERO_LOAD_COOLDOWN_SETTLE / BASE_SETTLED / RUN_COMPLETE stay at 0.0 W
-    for phase_name in ("ZERO_LOAD_COOLDOWN_SETTLE", "BASE_SETTLED", "RUN_COMPLETE"):
+    # (e) ZERO_LOAD_COOLDOWN_SETTLE / RUN_COMPLETE stay at 0.0 W on deadline fallback
+    #     (BASE_SETTLED runs O(1) deterministic RUN_COMPLETE dispatch ahead of deadline fallback!)
+    for phase_name in ("ZERO_LOAD_COOLDOWN_SETTLE", "RUN_COMPLETE"):
         p_zl = _make_always_late_planner()
         p_zl._engaged = True
         p_zl._lifecycle_phase = phase_name
@@ -3365,3 +3366,79 @@ def test_settlement_entry_tick_retention_and_exact_validator_parity_astra_c11() 
         abs(float(settled_witness.block_drift_upper_95_k) - float(recomp.block_drift_upper_95_k))
         == 0.0
     )
+
+
+def test_base_settled_completes_in_one_tick_despite_deadline_spike_astra_c12() -> None:
+    """Astra #12 §2 regression: wall-clock spike after BASE_SETTLED still completes in 1 tick (t_B + dt)."""
+    cfg = PlantConfig(dt_control_s=0.2, max_horizon_s=9000.0)
+    spike_armed = [False]
+    call_cnt = [0]
+
+    def _spike_clock() -> float:
+        if not spike_armed[0]:
+            return 0.0
+        call_cnt[0] += 1
+        return 0.0 if call_cnt[0] == 1 else 0.50  # 500 ms > 180 ms deadline
+
+    pl = Oed2Planner(planner_config=PlannerConfig(deadline_ms=180.0), clock_fn=_spike_clock)
+    pl.reset(cfg)
+    ledger = ObservationLedger()
+
+    t_b = 3600.0
+    pl._engaged = True
+    pl._lifecycle_phase = "BASE_SETTLED"
+    pl._active_mode = "zero_load_settle"
+    pl._zero_load_start_s = 3000.0
+    pl._last_tick_s = t_b
+    pl._record_lifecycle_event(t_b, "BASE_SETTLED")
+
+    # Arm wall-clock deadline spike on the exact tick immediately after BASE_SETTLED (t = t_B + dt)
+    spike_armed[0] = True
+    t_complete = round(t_b + cfg.dt_control_s, 6)
+    st_next = PlantState(
+        now_s=t_complete,
+        last_applied_power_w=0.0,
+        power_a_w=0.0,
+        power_b_w=0.0,
+        t2_latest_k=2.90,
+        t1_latest_k=48.0,
+        tf_top_latest_k=2.95,
+        tf_mid_latest_k=2.94,
+        tf_bot_latest_k=2.92,
+        t_screen_latest_k=58.0,
+        heater_temp_est_k=2.95,
+    )
+    act = pl.step(st_next, [], ledger)
+    assert act.lifecycle_phase == "RUN_COMPLETE"
+    assert act.fallback_used is False
+    assert act.power_w == 0.0
+    assert act.actuator_mode == "TRACK"
+    assert act.menu_id == "run_complete"
+    assert act.stopping_decision is not None
+    assert act.stopping_decision.status in ("target_reached", "diminishing_returns", "incomplete")
+    assert pl.last_decision_record["now_s"] == pytest.approx(t_b + cfg.dt_control_s, abs=1e-9)
+    assert pl.last_decision_record["fallback_used"] is False
+    # Verify unconditional TRIP still beats BASE_SETTLED -> RUN_COMPLETE when heater ceiling is violated!
+    pl_trip = Oed2Planner(planner_config=PlannerConfig(deadline_ms=180.0), clock_fn=_spike_clock)
+    pl_trip.reset(cfg)
+    pl_trip._engaged = True
+    pl_trip._lifecycle_phase = "BASE_SETTLED"
+    pl_trip._last_tick_s = t_b
+    st_hot = PlantState(
+        now_s=t_complete,
+        last_applied_power_w=0.0,
+        power_a_w=0.0,
+        power_b_w=0.0,
+        t2_latest_k=2.90,
+        t1_latest_k=48.0,
+        tf_top_latest_k=2.95,
+        tf_mid_latest_k=2.94,
+        tf_bot_latest_k=2.92,
+        t_screen_latest_k=58.0,
+        heater_temp_est_k=cfg.t_heater_max_safe_k,  # thermal TRIP ceiling!
+    )
+    act_trip = pl_trip.step(st_hot, [], ledger)
+    assert act_trip.actuator_mode == "TRIP"
+    assert act_trip.power_w == 0.0
+    assert act_trip.stopping_decision is not None
+    assert act_trip.stopping_decision.status == "incomplete"

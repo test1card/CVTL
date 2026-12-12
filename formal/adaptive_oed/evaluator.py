@@ -2218,6 +2218,7 @@ def validate_settlement_witness(
 
         raw_t0 = lifecycle_events.get("zero_confirmed_s")
         raw_tb = lifecycle_events.get("base_settled_s")
+        raw_stop = lifecycle_events.get("stop_time_s")
         if raw_t0 is not None:
             if not _is_strict_finite_number(raw_t0):
                 return False, "invalid_lifecycle_zero_confirmed_s", None
@@ -2230,9 +2231,16 @@ def validate_settlement_witness(
             canonical_zl_dur = lc_tb - lc_t0
             if canonical_zl_dur < min_zero_load_dur_s - 1e-6 or abs(zl_dur - canonical_zl_dur) > 1e-6:
                 return False, "settlement_duration_mismatch_with_lifecycle", None
+        if raw_stop is not None:
+            if not _is_strict_finite_number(raw_stop):
+                return False, "settlement_clock_gap_to_completion", None
+            if total_time_s is not None and abs(float(raw_stop) - float(total_time_s)) > 1e-6:
+                return False, "settlement_clock_gap_to_completion", None
 
-    # 3. Require complete tail evidence when explicitly mandated
+    # 3. Require complete tail evidence & two-sided completion clock seam
     if require_tail_binding:
+        if total_time_s is None or not _is_strict_finite_number(total_time_s):
+            return False, "insufficient_evidence:missing_total_time_s", None
         if applied_powers is None or len(applied_powers) == 0:
             return False, "insufficient_evidence:missing_applied_powers", None
         if branch_powers is None or len(branch_powers) == 0:
@@ -2243,6 +2251,23 @@ def validate_settlement_witness(
             return False, "insufficient_evidence:missing_lifecycle_anchors", None
         if belief is None:
             return False, "insufficient_evidence:missing_settlement_belief", None
+
+    dt_ctrl = float(config.dt_control_s)
+    clock_eps = 1e-6
+    t_run_end: float | None = float(total_time_s) if total_time_s is not None else None
+    # Must either be frozen at BASE_SETTLED (E == t_B) or nominal +1 tick RUN_COMPLETE (E == t_B + dt)
+    if (
+        t_run_end is not None
+        and lc_tb is not None
+        and (
+            t_run_end < lc_tb - clock_eps
+            or not (
+                abs(t_run_end - lc_tb) <= clock_eps
+                or abs(t_run_end - lc_tb - dt_ctrl) <= clock_eps
+            )
+        )
+    ):
+        return False, "settlement_clock_gap_to_completion", None
 
     effective_zl_dur = (
         float(lc_tb - lc_t0) if (lc_t0 is not None and lc_tb is not None) else zl_dur
@@ -2265,8 +2290,8 @@ def validate_settlement_witness(
         t_settle_end = all_t2[-1][0]
         end_clock_tol = max(power_gap_limit_s, max_t2_gap_s)
         in_win_end_tol = end_clock_tol
-    elif total_time_s is not None:
-        t_settle_end = float(total_time_s)
+    elif t_run_end is not None:
+        t_settle_end = t_run_end
         in_win_end_tol = end_clock_tol
 
     t_settle_start: float | None = None
@@ -2277,7 +2302,15 @@ def validate_settlement_witness(
         t_settle_start = max(0.0, t_settle_end - effective_zl_dur)
         in_win_start_tol = end_clock_tol
 
-    # 4. Applied-power trailing zero-load binding (strict monotonicity, cadence, clock alignment)
+    # Power traces must remain uninterrupted OFF through the full completion horizon [t_settle_start, t_power_end]
+    if t_settle_end is not None and t_run_end is not None:
+        t_power_end: float | None = max(t_settle_end, t_run_end)
+    elif t_run_end is not None:
+        t_power_end = t_run_end
+    else:
+        t_power_end = t_settle_end
+
+    # 4. Applied-power trailing zero-load binding (strict monotonicity, cadence, two-sided clock seam)
     parsed_applied: list[tuple[float, float]] | None = None
     in_win_applied: list[tuple[float, float]] | None = None
     start_idx = 0
@@ -2297,10 +2330,10 @@ def validate_settlement_witness(
             prev_t = t_f
             parsed_applied.append((t_f, p_f))
 
-        # Bound final power timestamp to the run / settlement clock (reject shifted future tails)
-        if total_time_s is not None and parsed_applied[-1][0] > float(total_time_s) + power_gap_limit_s + 1e-9:
+        # Two-sided endpoint equality against run completion clock E (closes forward/backward gaps!)
+        if t_run_end is not None and abs(parsed_applied[-1][0] - t_run_end) > clock_eps:
             return False, "zero_load_applied_power_clock_mismatch", None
-        if t_settle_end is not None and parsed_applied[-1][0] > t_settle_end + end_clock_tol + 1e-9:
+        if t_power_end is not None and parsed_applied[-1][0] > t_power_end + end_clock_tol + 1e-9:
             return False, "zero_load_applied_power_clock_mismatch", None
 
         # Check uninterrupted zero-load from lc_t0 onward if lc_t0 is recorded
@@ -2332,17 +2365,17 @@ def validate_settlement_witness(
         ):
             return False, "insufficient_zero_load_applied_power_tail", None
 
-        # Require uninterrupted zero-load coverage across the actual settlement interval [t_settle_start, t_settle_end]
-        if t_settle_start is not None and t_settle_end is not None:
+        # Require uninterrupted zero-load coverage across the ENTIRE zero-load interval [t_settle_start, t_power_end]
+        if t_settle_start is not None and t_power_end is not None:
             in_win_applied = [
                 (t, p)
                 for t, p in parsed_applied
-                if (t_settle_start - 1e-9) <= t <= (t_settle_end + 1e-9)
+                if (t_settle_start - 1e-9) <= t <= (t_power_end + 1e-9)
             ]
             if (
                 len(in_win_applied) < 2
                 or in_win_applied[0][0] > t_settle_start + in_win_start_tol + 1e-9
-                or in_win_applied[-1][0] < t_settle_end - in_win_end_tol - 1e-9
+                or in_win_applied[-1][0] < t_power_end - in_win_end_tol - 1e-9
             ):
                 return False, "zero_load_applied_power_clock_mismatch", None
             for idx, (t_f, p_f) in enumerate(in_win_applied):
@@ -2375,10 +2408,10 @@ def validate_settlement_witness(
             prev_t = t_f
             parsed_branch.append((t_f, pa_f, pb_f))
 
-        # Bound final branch-power timestamp to the run / settlement clock
-        if total_time_s is not None and parsed_branch[-1][0] > float(total_time_s) + power_gap_limit_s + 1e-9:
+        # Two-sided endpoint equality against run completion clock E
+        if t_run_end is not None and abs(parsed_branch[-1][0] - t_run_end) > clock_eps:
             return False, "zero_load_branch_power_clock_mismatch", None
-        if t_settle_end is not None and parsed_branch[-1][0] > t_settle_end + end_clock_tol + 1e-9:
+        if t_power_end is not None and parsed_branch[-1][0] > t_power_end + end_clock_tol + 1e-9:
             return False, "zero_load_branch_power_clock_mismatch", None
 
         if lc_t0 is not None:
@@ -2412,17 +2445,17 @@ def validate_settlement_witness(
         ):
             return False, "insufficient_zero_load_branch_power_tail", None
 
-        # Require uninterrupted zero-load A/B coverage across [t_settle_start, t_settle_end]
-        if t_settle_start is not None and t_settle_end is not None:
+        # Require uninterrupted zero-load A/B coverage across [t_settle_start, t_power_end]
+        if t_settle_start is not None and t_power_end is not None:
             in_win_branch = [
                 (t, pa, pb)
                 for t, pa, pb in parsed_branch
-                if (t_settle_start - 1e-9) <= t <= (t_settle_end + 1e-9)
+                if (t_settle_start - 1e-9) <= t <= (t_power_end + 1e-9)
             ]
             if (
                 len(in_win_branch) < 2
                 or in_win_branch[0][0] > t_settle_start + in_win_start_tol + 1e-9
-                or in_win_branch[-1][0] < t_settle_end - in_win_end_tol - 1e-9
+                or in_win_branch[-1][0] < t_power_end - in_win_end_tol - 1e-9
             ):
                 return False, "zero_load_branch_power_clock_mismatch", None
             for idx, (t_f, pa_f, pb_f) in enumerate(in_win_branch):
@@ -2432,14 +2465,14 @@ def validate_settlement_witness(
                     return False, "reheating_or_gap_in_zero_load_branch_powers", None
 
         if parsed_applied is not None:
-            if abs(parsed_applied[-1][0] - parsed_branch[-1][0]) > 1e-6:
+            if abs(parsed_applied[-1][0] - parsed_branch[-1][0]) > clock_eps:
                 return False, "zero_load_branch_power_clock_mismatch", None
-            # Exact 1-to-1 timestamp & power sum alignment over [t_settle_start, t_settle_end]
+            # Exact 1-to-1 timestamp & power sum alignment over [t_settle_start, t_power_end]
             if in_win_applied is not None and in_win_branch is not None:
                 if len(in_win_applied) != len(in_win_branch):
                     return False, "branch_vs_applied_power_mismatch", None
                 for (t_a, p_tot), (t_b, pa, pb) in zip(in_win_applied, in_win_branch):
-                    if abs(t_a - t_b) > 1e-6 or abs((pa + pb) - p_tot) > 1e-6:
+                    if abs(t_a - t_b) > clock_eps or abs((pa + pb) - p_tot) > 1e-6:
                         return False, "branch_vs_applied_power_mismatch", None
             else:
                 app_tail = parsed_applied[start_idx:]
@@ -2447,7 +2480,7 @@ def validate_settlement_witness(
                 if len(app_tail) != len(br_tail):
                     return False, "branch_vs_applied_power_mismatch", None
                 for (t_a, p_tot), (t_b, pa, pb) in zip(app_tail, br_tail):
-                    if abs(t_a - t_b) > 1e-6 or abs((pa + pb) - p_tot) > 1e-6:
+                    if abs(t_a - t_b) > clock_eps or abs((pa + pb) - p_tot) > 1e-6:
                         return False, "branch_vs_applied_power_mismatch", None
 
     # 6. Ledger tail binding & pure-reducer canonical reconstruction
@@ -2799,7 +2832,27 @@ def run_terminal_stationary_shelves_post_freeze(
     # Suppress unused-variable warning while retaining frozen mean snapshot for immutability check
     _ = frozen_mean_copy
 
-    # Strict Bonney hysteresis guard: validate settled initial witness BEFORE any control heating!
+    # 2. MANDATORY LIVE CONTROL-ENTRY STATE & OFF GATE (BEFORE any plant.advance, regardless of flags!)
+    entry_state = plant.state()
+    entry_clock_ok = _is_strict_finite_number(getattr(entry_state, "now_s", None))
+    entry_tripped_or_done = bool(
+        bool(getattr(entry_state, "done", False))
+        or bool(getattr(plant, "_tripped", False))
+        or bool(getattr(getattr(plant, "_plant", None), "_tripped", False))
+        or bool(getattr(getattr(plant, "_inner", None), "_tripped", False))
+        or str(getattr(entry_state, "actuator_mode", "TRACK")).upper() == "TRIP"
+    )
+    entry_off_ok = bool(
+        entry_clock_ok
+        and _is_strict_finite_number(getattr(entry_state, "last_applied_power_w", None))
+        and abs(float(entry_state.last_applied_power_w)) <= 1e-6
+        and _is_strict_finite_number(getattr(entry_state, "power_a_w", None))
+        and abs(float(entry_state.power_a_w)) <= 1e-6
+        and _is_strict_finite_number(getattr(entry_state, "power_b_w", None))
+        and abs(float(entry_state.power_b_w)) <= 1e-6
+    )
+
+    # 3. UNCONDITIONAL STRICT INITIAL-WITNESS CERTIFICATION (require_tail_binding=True ALWAYS!)
     est_noise = getattr(estimator, "noise", None)
     (
         initial_witness_valid,
@@ -2815,35 +2868,22 @@ def run_terminal_stationary_shelves_post_freeze(
         branch_powers=branch_powers,
         lifecycle_events=lifecycle_events,
         belief=frozen_descent,
-        total_time_s=float(plant.state().now_s),
-        require_tail_binding=require_initial_settlement,
-    )
-    t_min_initial_k: float | None = (
-        float(validated_initial_witness.t_min_initial_k)
-        if initial_witness_valid
-        and validated_initial_witness is not None
-        and validated_initial_witness.t_min_initial_k is not None
-        else None
-    )
-    t_min_initial_sd_k: float | None = (
-        float(validated_initial_witness.t_min_initial_sd_k)
-        if initial_witness_valid
-        and validated_initial_witness is not None
-        and validated_initial_witness.t_min_initial_sd_k is not None
-        else None
+        total_time_s=float(entry_state.now_s) if entry_clock_ok else None,
+        require_tail_binding=True,
     )
 
-    if require_initial_settlement and not initial_witness_valid:
-        blocked_reason = str(
-            initial_witness_block_reason or "unsettled_or_incomplete_initial_settlement_witness"
-        )
-        pwr_blk, tmp_blk, aba_blk = _blocked_aba_return_checks(
-            blocked_reason,
-            temp_equivalence_margin_k=temp_equivalence_margin_k,
-            environment_budget_k=environment_budget_k,
-        )
+    def _fail_closed_entry(blocked_reason: str, *, witness_reason: str | None) -> dict[str, Any]:
+        if aba_return_check:
+            pwr_blk, tmp_blk, aba_blk = _blocked_aba_return_checks(
+                blocked_reason,
+                temp_equivalence_margin_k=temp_equivalence_margin_k,
+                environment_budget_k=environment_budget_k,
+            )
+        else:
+            pwr_blk, tmp_blk, aba_blk = None, None, None
         return {
             "frozen_descent": frozen_descent,
+            "initial_settlement_certified": False,
             "t_min_initial_k": None,
             "t_min_initial_sd_k": None,
             "t_min_post_heat_k": None,
@@ -2854,6 +2894,8 @@ def run_terminal_stationary_shelves_post_freeze(
                 "tolerance_w": float(tol_w),
                 "temp_equivalence_margin_k": float(temp_equivalence_margin_k),
                 "environment_budget_k": float(environment_budget_k),
+                "initial_settlement_certified": False,
+                "initial_settlement_failure_reason": witness_reason,
                 "control_heating_allowed": False,
                 "control_heating_blocked_reason": blocked_reason,
                 "t_min_initial_k": None,
@@ -2869,6 +2911,38 @@ def run_terminal_stationary_shelves_post_freeze(
             },
             "post_shelf_refined_posterior": frozen_descent,
         }
+
+    # Live entry state/OFF failures ALWAYS fail closed regardless of require_initial_settlement or aba_return_check!
+    if entry_tripped_or_done:
+        return _fail_closed_entry(
+            "live_plant_tripped_or_done_at_control_entry",
+            witness_reason=initial_witness_block_reason or "live_plant_tripped_or_done_at_control_entry",
+        )
+    if not entry_off_ok:
+        return _fail_closed_entry(
+            "live_plant_not_confirmed_off_at_control_entry",
+            witness_reason=initial_witness_block_reason or "live_plant_not_confirmed_off_at_control_entry",
+        )
+    if require_initial_settlement and not initial_witness_valid:
+        blocked_reason = str(
+            initial_witness_block_reason or "unsettled_or_incomplete_initial_settlement_witness"
+        )
+        return _fail_closed_entry(blocked_reason, witness_reason=blocked_reason)
+
+    t_min_initial_k: float | None = (
+        float(validated_initial_witness.t_min_initial_k)
+        if initial_witness_valid
+        and validated_initial_witness is not None
+        and validated_initial_witness.t_min_initial_k is not None
+        else None
+    )
+    t_min_initial_sd_k: float | None = (
+        float(validated_initial_witness.t_min_initial_sd_k)
+        if initial_witness_valid
+        and validated_initial_witness is not None
+        and validated_initial_witness.t_min_initial_sd_k is not None
+        else None
+    )
 
     # Build shelf schedule with optional A-B-A return check (0_pre -> ... -> 0_post)
     schedule: list[tuple[str, float]] = []
@@ -3558,6 +3632,7 @@ def run_terminal_stationary_shelves_post_freeze(
 
     return {
         "frozen_descent": frozen_descent,
+        "initial_settlement_certified": bool(initial_witness_valid),
         "t_min_initial_k": t_min_initial_k,
         "t_min_initial_sd_k": t_min_initial_sd_k,
         "t_min_post_heat_k": t_min_post_heat_k,
@@ -3568,6 +3643,8 @@ def run_terminal_stationary_shelves_post_freeze(
             "tolerance_w": float(tol_w),
             "temp_equivalence_margin_k": float(temp_equivalence_margin_k),
             "environment_budget_k": float(environment_budget_k),
+            "initial_settlement_certified": bool(initial_witness_valid),
+            "initial_settlement_failure_reason": initial_witness_block_reason,
             "control_heating_allowed": bool(control_heating_allowed),
             "control_heating_blocked_reason": control_heating_blocked_reason,
             "t_min_initial_k": t_min_initial_k,
