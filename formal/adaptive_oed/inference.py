@@ -45,6 +45,7 @@ Strict anti-leakage boundary: never imports or accesses `TruthReference`.
 
 from __future__ import annotations
 
+import copy
 import math
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Mapping, Sequence
@@ -1972,6 +1973,75 @@ def _interval_overlaps_exclusion(
     return False
 
 
+@dataclass(frozen=True)
+class SealedBoundaryRecord:
+    """Immutable sample-time boundary record for each sealed enthalpy window."""
+
+    window_idx: int
+    t_raw_start_s: float
+    t_raw_end_s: float
+    t_eff_start_s: float
+    t_eff_end_s: float
+    n_t2: int
+    k_edge: int
+
+
+def _require_positive_finite(name: str, val: float) -> float:
+    if (
+        isinstance(val, bool)
+        or not isinstance(val, (int, float))
+        or not math.isfinite(float(val))
+        or float(val) <= 0.0
+    ):
+        raise ValueError(f"{name} must be finite and > 0, got {val!r}")
+    return float(val)
+
+
+def _require_non_negative_finite(name: str, val: float) -> float:
+    if (
+        isinstance(val, bool)
+        or not isinstance(val, (int, float))
+        or not math.isfinite(float(val))
+        or float(val) < 0.0
+    ):
+        raise ValueError(f"{name} must be finite and >= 0, got {val!r}")
+    return float(val)
+
+
+def compute_period_matched_k_edge(
+    sl_t: np.ndarray,
+    *,
+    edge_period_s: float = 1.0,
+) -> int:
+    """Compute period-matched edge sample count `k_edge` (fail-closed on invalid inputs).
+
+    Preserves exact legacy `min(3, n // 4)` at 1.0 / 1.67 / 2.0 Hz (zero regression on
+    existing benchmarks), while scaling smoothly to `round(edge_period_s * f_s)` at >= 4 Hz
+    (`k_edge = 4` at 4 Hz, `k_edge = 8` at 8 Hz for 1.0 s GM cycle cancellation), capped at
+    `n // 4` so start and end edge blocks never overlap and preserve >= 50% interior span.
+    """
+    ep = _require_non_negative_finite("edge_period_s", edge_period_s)
+    n = int(sl_t.size)
+    if n < 10:
+        return 1
+    k_cap = n // 4
+    k_legacy = min(3, k_cap)
+    if ep == 0.0:
+        return k_legacy
+    dts = np.diff(sl_t)
+    pos_dts = dts[np.isfinite(dts) & (dts > 1e-9)]
+    if pos_dts.size == 0:
+        return k_legacy
+    dt_med = float(np.median(pos_dts))
+    if not math.isfinite(dt_med) or dt_med <= 1e-9:
+        return k_legacy
+    ratio = ep / dt_med
+    if not math.isfinite(ratio) or ratio >= float(k_cap):
+        return k_cap
+    k_period = round(ratio)
+    return min(max(k_period, k_legacy), k_cap)
+
+
 class _CausalWindowBuilder:
     """Partitions unique causal events into strictly non-overlapping enthalpy windows."""
 
@@ -1985,6 +2055,9 @@ class _CausalWindowBuilder:
         exclude_intervals: Sequence[tuple[float, float]] = (),
         power_max_gap_s: float | None = None,
         power_max_gap_by_channel: Mapping[str, float] | None = None,
+        reorder_hold_s: float = 0.0,
+        edge_period_s: float = 1.0,
+        symmetric_tf_edge: bool = True,
     ) -> None:
         self._config = config
         self._noise = noise
@@ -2028,18 +2101,75 @@ class _CausalWindowBuilder:
             _normalize_channel(ch): float(gap_s)
             for ch, gap_s in (power_max_gap_by_channel or {}).items()
         }
+        self._reorder_hold_s: float = _require_non_negative_finite("reorder_hold_s", reorder_hold_s)
+        self._edge_period_s: float = _require_non_negative_finite("edge_period_s", edge_period_s)
+        self._symmetric_tf_edge: bool = bool(symmetric_tf_edge)
         self._state_power_times: list[float] = []
         self._state_power_vals: list[float] = []
         self._state_screen_last: float | None = None
         self._bad_events: list[tuple[str, float]] = []
         self._bad_seen: set[tuple[str, int]] = set()
         self._last_sealed_t_end: float | None = None
+        self._sealed_raw_t_end: float | None = None
+        self._segment_id: int = 0
+        self._sealed_boundaries: list[SealedBoundaryRecord] = []
+        self._late_after_seal_t2_count: int = 0
+        self._late_after_seal_aux_count: int = 0
+        self._late_after_seal_events: list[tuple[str, float, float]] = []
+        self._latest_sample_time_by_channel: dict[str, float] = {}
+        self._late_sample_order_count: int = 0
+        self._latest_clock_s: float = -math.inf
         self._cursor: int = 0
         self._window_count: int = 0
 
     @property
     def all_t2_values(self) -> list[float]:
         return self._t2_vals
+
+    @property
+    def sealed_raw_t_end(self) -> float | None:
+        return self._sealed_raw_t_end
+
+    @property
+    def sealed_boundaries(self) -> tuple[SealedBoundaryRecord, ...]:
+        return tuple(self._sealed_boundaries)
+
+    @property
+    def late_after_seal_t2_count(self) -> int:
+        return self._late_after_seal_t2_count
+
+    @property
+    def late_after_seal_aux_count(self) -> int:
+        return self._late_after_seal_aux_count
+
+    @property
+    def late_after_seal_count(self) -> int:
+        return self._late_after_seal_t2_count + self._late_after_seal_aux_count
+
+    @property
+    def late_after_seal_events(self) -> tuple[tuple[str, float, float], ...]:
+        return tuple(self._late_after_seal_events)
+
+    @property
+    def late_sample_order_count(self) -> int:
+        return self._late_sample_order_count
+
+    def advance_clock_s(self, now_s: float) -> None:
+        t = float(now_s)
+        if math.isfinite(t):
+            self._latest_clock_s = max(self._latest_clock_s, t)
+
+    def _reorder_clock_s(self) -> float:
+        t_t2 = float(self._t2_times[-1]) if self._t2_times else -math.inf
+        return max(t_t2, self._latest_clock_s)
+
+    def _reorder_hold_satisfied(self, t_target: float) -> bool:
+        if self._reorder_hold_s <= 0.0:
+            return True
+        t_clk = self._reorder_clock_s()
+        if not math.isfinite(t_clk):
+            return False
+        return t_clk >= float(t_target) + self._reorder_hold_s - 1e-12
 
     def latest_cooling_rate_k_per_s(self) -> float:
         """Estimate local cooling rate -dT2/dt [K/s] (positive during cooldown)."""
@@ -2052,6 +2182,7 @@ class _CausalWindowBuilder:
         return float(-slope)
 
     def push_state_context(self, state: PlantState) -> None:
+        self.advance_clock_s(float(state.now_s))
         if math.isfinite(state.last_applied_power_w):
             if not self._state_power_times or state.now_s > self._state_power_times[-1] + 1e-12:
                 self._state_power_times.append(float(state.now_s))
@@ -2091,6 +2222,28 @@ class _CausalWindowBuilder:
         ch = _normalize_channel(ev.channel)
         t = float(ev.sample_time_s)
         v = float(ev.value)
+        prev_sample = self._latest_sample_time_by_channel.get(ch, -math.inf)
+        if t + 1e-12 < prev_sample:
+            self._late_sample_order_count += 1
+        else:
+            self._latest_sample_time_by_channel[ch] = t
+        # Strict immutable boundary guard:
+        # - T2 and Tf_* edges extend to `_sealed_raw_t_end` (t_raw_end);
+        # - power_* / t1 / t_screen are integrated strictly over `[t_a_eff, t_b_eff]`,
+        #   so their sealed barrier is `_last_sealed_t_end` (t_eff_end), avoiding false
+        #   power gaps from staggered samples arriving in `(t_eff_end, t_raw_end]`.
+        barrier = (
+            self._sealed_raw_t_end
+            if ch in ("t2", "tf_top", "tf_mid", "tf_bot")
+            else self._last_sealed_t_end
+        )
+        if barrier is not None and t <= barrier + 1e-12:
+            if ch == "t2":
+                self._late_after_seal_t2_count += 1
+            else:
+                self._late_after_seal_aux_count += 1
+            self._late_after_seal_events.append((ch, t, float(ev.available_time_s)))
+            return
         if ch == "t2":
             idx = self._insert_chronological(self._t2_times, self._t2_vals, t, v)
             if idx < self._cursor or (
@@ -2153,6 +2306,46 @@ class _CausalWindowBuilder:
         if i0 <= 0:
             return times, vals
         return times[i0:], vals[i0:]
+
+    def _exclusion_cutoff_after(self, t_end: float) -> tuple[float, bool] | None:
+        if not self._exclude_intervals:
+            return None
+        cut_lo: float | None = None
+        cut_is_point = False
+        for lo, hi in self._exclude_intervals:
+            is_point = hi <= lo + 1e-9
+            if lo > t_end - 1e-9 and (
+                cut_lo is None or lo < cut_lo - 1e-12 or (abs(lo - cut_lo) <= 1e-12 and is_point)
+            ):
+                cut_lo = lo
+                cut_is_point = is_point
+        if cut_lo is None:
+            return None
+        return cut_lo, cut_is_point
+
+    def _slice_admissible_segment(
+        self,
+        times: list[float],
+        vals: list[float],
+        t_raw_start: float,
+        t_raw_end: float,
+    ) -> tuple[list[float], list[float]]:
+        if not self._exclude_intervals or not times:
+            return times, vals
+        ts_s, vs_s = self._slice_after_exclusion(times, vals, t_raw_start)
+        if not ts_s:
+            return ts_s, vs_s
+        cut_after = self._exclusion_cutoff_after(t_raw_end)
+        if cut_after is not None:
+            cut_lo, cut_is_point = cut_after
+            i1 = (
+                bisect_left(ts_s, cut_lo - 1e-9)
+                if cut_is_point
+                else bisect_right(ts_s, cut_lo + 1e-9)
+            )
+            if i1 < len(ts_s):
+                ts_s, vs_s = ts_s[:i1], vs_s[:i1]
+        return ts_s, vs_s
 
     def _window_power(self, t_start: float, t_end: float) -> PowerIntegralResult:
         span = max(float(t_end) - float(t_start), 0.0)
@@ -2396,23 +2589,27 @@ class _CausalWindowBuilder:
             )
 
         if self._p_tot_times:
-            p_tot_t, p_tot_v = self._slice_after_exclusion(
-                self._p_tot_times, self._p_tot_vals, t_start
+            p_tot_t, p_tot_v = self._slice_admissible_segment(
+                self._p_tot_times, self._p_tot_vals, float(t_start), float(t_end)
             )
             p_avg, dp, y_sum = chan_fn(
                 p_tot_t, p_tot_v, knots, self._channel_power_max_gap_s("power_total")
             )
         elif self._p_a_times or self._p_b_times:
-            p_a_t, p_a_v = self._slice_after_exclusion(self._p_a_times, self._p_a_vals, t_start)
-            p_b_t, p_b_v = self._slice_after_exclusion(self._p_b_times, self._p_b_vals, t_start)
+            p_a_t, p_a_v = self._slice_admissible_segment(
+                self._p_a_times, self._p_a_vals, float(t_start), float(t_end)
+            )
+            p_b_t, p_b_v = self._slice_admissible_segment(
+                self._p_b_times, self._p_b_vals, float(t_start), float(t_end)
+            )
             pa, da, ya = chan_fn(p_a_t, p_a_v, knots, self._channel_power_max_gap_s("power_a"))
             pb, db, yb = chan_fn(p_b_t, p_b_v, knots, self._channel_power_max_gap_s("power_b"))
             p_avg = pa + pb
             dp = da + db
             y_sum = ya + yb
         elif self._state_power_times:
-            st_t, st_v = self._slice_after_exclusion(
-                self._state_power_times, self._state_power_vals, t_start
+            st_t, st_v = self._slice_admissible_segment(
+                self._state_power_times, self._state_power_vals, float(t_start), float(t_end)
             )
             p_avg, dp, y_sum = chan_fn(
                 st_t, st_v, knots, self._channel_power_max_gap_s("power_total")
@@ -2427,16 +2624,25 @@ class _CausalWindowBuilder:
         p1 = p_avg + (_SDIRK2_GAMMA - 0.5) * dp
         p2 = p_avg + 0.5 * dp
 
-        # Causally bracketed Tf_top interpolation at SDIRK2 stage times (c1 = gamma, c2 = 1)
+        # Causally bracketed Tf_top interpolation at SDIRK2 stage times (c1 = gamma, c2 = 1),
+        # strictly sliced to the current admissible segment so excluded intervals cannot leak.
         t_s1 = knots[:-1] + _SDIRK2_GAMMA * dt
         t_s2 = knots[1:]
-        tf_ts, tf_vs = self._tf_series["tf_top"]
-        if len(tf_ts) < 2:
-            ref_ts, ref_vs = self._tf_series["tf_mid"]
-            if len(ref_ts) >= 2:
+        raw_top_t, raw_top_v = self._tf_series["tf_top"]
+        tf_ts, tf_vs = self._slice_admissible_segment(
+            raw_top_t, raw_top_v, float(t_start), float(t_end)
+        )
+        if not self._zone_covers_window(tf_ts, float(t_start), float(t_end)):
+            raw_mid_t, raw_mid_v = self._tf_series["tf_mid"]
+            ref_ts, ref_vs = self._slice_admissible_segment(
+                raw_mid_t, raw_mid_v, float(t_start), float(t_end)
+            )
+            if self._zone_covers_window(ref_ts, float(t_start), float(t_end)):
                 tf_ts, tf_vs = ref_ts, ref_vs
             else:
-                tf_ts, tf_vs = self._t2_times, self._t2_vals
+                tf_ts, tf_vs = self._slice_admissible_segment(
+                    self._t2_times, self._t2_vals, float(t_start), float(t_end)
+                )
         if len(tf_ts) >= 2:
             i0 = max(0, bisect_left(tf_ts, float(t_start)) - 1)
             i1 = min(len(tf_ts), bisect_right(tf_ts, float(t_end)) + 1)
@@ -2645,6 +2851,70 @@ class _CausalWindowBuilder:
 
         return earliest_t, next_cursor
 
+    def _zone_covers_window(self, ts: list[float], t_a: float, t_b: float) -> bool:
+        """Verify that a temperature zone series actually covers BOTH edges of `[t_a, t_b]`
+        and has no internal gap exceeding `max_gap_s` (rejecting stale/dropped sensors).
+        """
+        if len(ts) < 2:
+            return False
+        max_gap = float(self._noise.max_gap_s)
+        max_gap_eff = max_gap if max_gap > 0.0 else math.inf
+        # Estimate zone's native cadence from interior positive steps so healthy 2 s channels pass
+        # while stale/dropped sensors (e.g. stopped 7.8 s earlier) fail closed.
+        dts = [ts[k + 1] - ts[k] for k in range(len(ts) - 1) if ts[k + 1] - ts[k] > 1e-9]
+        dt_zone = float(np.median(dts)) if dts else float(self._config.ls218_poll_interval_s)
+        edge_tol = max(2.5 * float(self._config.ls218_poll_interval_s), 1.5 * dt_zone, 1.5)
+        if math.isfinite(max_gap_eff):
+            edge_tol = min(edge_tol, max_gap_eff)
+
+        if ts[0] > t_a + edge_tol + 1e-9 or ts[-1] < t_b - edge_tol - 1e-9:
+            return False
+        if ts[-1] < t_a - 1e-9 or ts[0] > t_b + 1e-9:
+            return False
+
+        def _nearest_dist(tq: float) -> float:
+            pos = bisect_left(ts, tq)
+            best = math.inf
+            if pos < len(ts):
+                best = min(best, abs(ts[pos] - tq))
+            if pos > 0:
+                best = min(best, abs(tq - ts[pos - 1]))
+            return best
+
+        if _nearest_dist(t_a) > edge_tol + 1e-9 or _nearest_dist(t_b) > edge_tol + 1e-9:
+            return False
+
+        if math.isfinite(max_gap_eff):
+            i0 = max(0, bisect_left(ts, t_a - 1e-9) - 1)
+            i1 = min(len(ts) - 1, bisect_right(ts, t_b + 1e-9))
+            for k in range(i0, i1):
+                if (
+                    ts[k + 1] - ts[k] > max_gap_eff + 1e-9
+                    and ts[k + 1] >= t_a - 1e-9
+                    and ts[k] <= t_b + 1e-9
+                ):
+                    return False
+        return True
+
+    def _gap_breaks_continuity(self, t_prev_end: float, t_next_start: float) -> bool:
+        """Return True if `[t_prev_end, t_next_start]` crosses an exclusion, bad event, or unknown power."""
+        if t_next_start <= t_prev_end + 1e-9:
+            return False
+        if self._exclude_intervals and _interval_overlaps_exclusion(
+            t_prev_end, t_next_start, self._exclude_intervals
+        ):
+            return True
+        if self._bad_events:
+            req = self._required_channels()
+            for ch, t_bad in self._bad_events:
+                if ch in req and (t_prev_end - 1e-9) <= t_bad <= (t_next_start + 1e-9):
+                    return True
+        if self._declared_power_channels:
+            gap_p = self._window_power(t_prev_end, t_next_start)
+            if gap_p.covered_frac < 1.0 - 1e-9 or gap_p.unknown_duration_s > 1e-9:
+                return True
+        return False
+
     def _fixture_aligned_enthalpy(
         self,
         t_a: float,
@@ -2664,7 +2934,21 @@ class _CausalWindowBuilder:
              tf_bot_mid, dt_contact_k, dt_internal_k, has_fix, has_grad,
              dh_top_rate, dh_bot_rate, var_dh_top, var_dh_bot)
         """
-        has_any_fix = any(len(ts) >= 2 for ts, _ in self._tf_series.values())
+        t_raw_start = float(sl_t[0])
+        t_raw_end = float(sl_t[-1])
+        seg_tf: dict[str, tuple[list[float], list[float]]] = {}
+        zone_covered: dict[str, bool] = {}
+        for zname in ("tf_top", "tf_mid", "tf_bot"):
+            raw_ts, raw_vs = self._tf_series[zname]
+            ts_seg, vs_seg = self._slice_admissible_segment(raw_ts, raw_vs, t_raw_start, t_raw_end)
+            seg_tf[zname] = (ts_seg, vs_seg)
+            zone_covered[zname] = self._zone_covers_window(ts_seg, t_a, t_b)
+
+        # Require actual fixture coverage without substituting T2 to claim `has_fixture_sensor=True`:
+        # either all 3 zones are covered, or `tf_mid` itself covers the window (single-Tf passport).
+        has_any_fix = any(zone_covered.values()) and (
+            zone_covered["tf_mid"] or all(zone_covered.values())
+        )
         if not has_any_fix:
             # Single-node fallback: fixture shares T2 temperature using identical k_edge endpoints!
             h_a = float(
@@ -2689,6 +2973,138 @@ class _CausalWindowBuilder:
             var_dh = _weighted_temp_noise_var(sl_t, w_h, self._noise, ripple_weight=1.0)
             return dh_fix_rate, var_dh, t2_a, t2_b, t2_mid, t2_mid, t2_mid, 0.0, 0.0, False, False, None, None, 0.0, 0.0
 
+        # Symmetric period-matched 3-zone Tf edge averaging at >= 4 Hz (k_edge > 3);
+        # preserves legacy single-boundary interpolation bit-for-bit when k_edge <= 3.
+        if self._symmetric_tf_edge and k_edge > 3:
+            zone_specs = (
+                ("tf_top", self._m_cu_top_node, 0.0, 0.20),
+                ("tf_mid", self._fixture.cu_mid_kg, 0.0, 0.35),
+                ("tf_bot", self._fixture.cu_tail_kg, 0.0, 0.60),
+            )
+            zone_mids = {}
+            zone_bounds = {}
+            zone_dh_rates = {}
+            zone_dh_vars = {}
+            dh_fix_total = 0.0
+            var_fix_total = 0.0
+            fallback_mid = float(np.mean(sl_t2))
+            edge_a_times = sl_t[:k_edge]
+            edge_b_times = sl_t[-k_edge:]
+            inv_k = 1.0 / float(k_edge)
+
+            t2_seg_t, t2_seg_v = self._slice_admissible_segment(
+                self._t2_times, self._t2_vals, t_raw_start, t_raw_end
+            )
+            if len(t2_seg_t) < 2:
+                t2_seg_t, t2_seg_v = self._t2_times, self._t2_vals
+            mid_seg_t, mid_seg_v = seg_tf["tf_mid"]
+
+            for zname, m_cu, m_ss, rip_w in zone_specs:
+                if zone_covered[zname]:
+                    ts, vs = seg_tf[zname]
+                else:
+                    ts, vs = mid_seg_t, mid_seg_v
+
+                va_vals: list[float] = []
+                ha_vals: list[float] = []
+                desync_a = 0.0
+                weight_by_t: dict[float, float] = {}
+
+                for tj in edge_a_times:
+                    vj, w_pts, dj = _interp_to_boundary(ts, vs, float(tj))
+                    va_vals.append(vj)
+                    desync_a = max(desync_a, dj)
+                    hj = m_cu * copper_enthalpy_j_per_kg(vj) + (
+                        m_ss * ss304_enthalpy_j_per_kg(vj) if m_ss > 0.0 else 0.0
+                    )
+                    ha_vals.append(hj)
+                    cj = m_cu * copper_cp_j_per_kg_k(vj) + (
+                        m_ss * ss304_cp_j_per_kg_k(vj) if m_ss > 0.0 else 0.0
+                    )
+                    scale = -(cj * inv_k) / duration
+                    for ti, wi in w_pts:
+                        weight_by_t[ti] = weight_by_t.get(ti, 0.0) + scale * wi
+
+                vb_vals: list[float] = []
+                hb_vals: list[float] = []
+                desync_b = 0.0
+                for tj in edge_b_times:
+                    vj, w_pts, dj = _interp_to_boundary(ts, vs, float(tj))
+                    vb_vals.append(vj)
+                    desync_b = max(desync_b, dj)
+                    hj = m_cu * copper_enthalpy_j_per_kg(vj) + (
+                        m_ss * ss304_enthalpy_j_per_kg(vj) if m_ss > 0.0 else 0.0
+                    )
+                    hb_vals.append(hj)
+                    cj = m_cu * copper_cp_j_per_kg_k(vj) + (
+                        m_ss * ss304_cp_j_per_kg_k(vj) if m_ss > 0.0 else 0.0
+                    )
+                    scale = (cj * inv_k) / duration
+                    for ti, wi in w_pts:
+                        weight_by_t[ti] = weight_by_t.get(ti, 0.0) + scale * wi
+
+                va = float(np.mean(va_vals))
+                vb = float(np.mean(vb_vals))
+                ha = float(np.mean(ha_vals))
+                hb = float(np.mean(hb_vals))
+                zone_bounds[zname] = (va, vb)
+                dh_zone = (hb - ha) / duration
+                zone_dh_rates[zname] = dh_zone
+                dh_fix_total += dh_zone
+
+                sorted_items = sorted(weight_by_t.items())
+                pts_t_arr = np.asarray([t_k for t_k, _ in sorted_items], dtype=np.float64)
+                pts_w_arr = np.asarray([w_k for _, w_k in sorted_items], dtype=np.float64)
+                var_z = _weighted_temp_noise_var(pts_t_arr, pts_w_arr, self._noise, ripple_weight=rip_w)
+                if desync_a > 1e-6 or desync_b > 1e-6:
+                    ca = m_cu * copper_cp_j_per_kg_k(va) + (
+                        m_ss * ss304_cp_j_per_kg_k(va) if m_ss > 0.0 else 0.0
+                    )
+                    cb = m_cu * copper_cp_j_per_kg_k(vb) + (
+                        m_ss * ss304_cp_j_per_kg_k(vb) if m_ss > 0.0 else 0.0
+                    )
+                    rate_est = abs(vb - va) / max(duration, 1e-3)
+                    c_mid = 0.5 * (ca + cb)
+                    dt_des = math.hypot(desync_a, desync_b)
+                    var_z += (c_mid * rate_est * dt_des / duration) ** 2
+                zone_dh_vars[zname] = var_z
+                var_fix_total += var_z
+                zone_mids[zname] = self._window_mean_in_interval(ts, vs, t_a, t_b, 0.5 * (va + vb))
+
+            # Weighing uncertainty on passport fixture copper mass (separate from cp_scale!)
+            m_fix_nom = max(self._config.assembly_prior.fixture_mass_cu_kg_mean, 1e-3)
+            weigh_rel = max(self._config.assembly_prior.fixture_weighing_sd_kg, 0.0) / m_fix_nom
+            var_fix_total += (weigh_rel * dh_fix_total) ** 2
+
+            t2_mid_val = self._window_mean_in_interval(
+                t2_seg_t, t2_seg_v, t_a, t_b, fallback_mid
+            )
+            tf_top_m = zone_mids["tf_top"]
+            tf_mid_m = zone_mids["tf_mid"]
+            tf_bot_m = zone_mids["tf_bot"]
+            dt_contact = tf_bot_m - t2_mid_val
+            # Strictly require native admissible coverage of BOTH top and bottom zones
+            has_grad = zone_covered["tf_top"] and zone_covered["tf_bot"]
+            dt_internal = (tf_top_m - tf_bot_m) if has_grad else 0.0
+            tf_top_start, tf_top_end = zone_bounds["tf_top"]
+            return (
+                dh_fix_total,
+                var_fix_total,
+                tf_top_start,
+                tf_top_end,
+                tf_top_m,
+                tf_mid_m,
+                tf_bot_m,
+                dt_contact,
+                dt_internal,
+                True,
+                has_grad,
+                zone_dh_rates["tf_top"] if has_grad else None,
+                zone_dh_rates["tf_bot"] if has_grad else None,
+                zone_dh_vars["tf_top"] if has_grad else 0.0,
+                zone_dh_vars["tf_bot"] if has_grad else 0.0,
+            )
+
         # Strictly measured 3-zone copper body nodes (0.120, 0.620, 0.180 kg Cu; 0 SS304)
         # Unmeasured Node 0 (0.052 kg Cu + 0.020 kg SS304) is propagated in the forward model!
         zone_specs = (
@@ -2703,15 +3119,13 @@ class _CausalWindowBuilder:
         dh_fix_total = 0.0
         var_fix_total = 0.0
         fallback_mid = float(np.mean(sl_t2))
+        mid_seg_t, mid_seg_v = seg_tf["tf_mid"]
 
         for zname, m_cu, m_ss, rip_w in zone_specs:
-            ts, vs = self._tf_series[zname]
-            if len(ts) < 2:
-                ref_ts, ref_vs = self._tf_series["tf_mid"]
-                if len(ref_ts) >= 2:
-                    ts, vs = ref_ts, ref_vs
-                else:
-                    ts, vs = self._t2_times, self._t2_vals
+            if zone_covered[zname]:
+                ts, vs = seg_tf[zname]
+            else:
+                ts, vs = mid_seg_t, mid_seg_v
             va, wa_pts, desync_a = _interp_to_boundary(ts, vs, t_a)
             vb, wb_pts, desync_b = _interp_to_boundary(ts, vs, t_b)
             zone_bounds[zname] = (va, vb)
@@ -2765,11 +3179,16 @@ class _CausalWindowBuilder:
         weigh_rel = max(self._config.assembly_prior.fixture_weighing_sd_kg, 0.0) / m_fix_nom
         var_fix_total += (weigh_rel * dh_fix_total) ** 2
 
+        t2_seg_t, t2_seg_v = self._slice_admissible_segment(
+            self._t2_times, self._t2_vals, t_raw_start, t_raw_end
+        )
+        if len(t2_seg_t) < 2:
+            t2_seg_t, t2_seg_v = self._t2_times, self._t2_vals
         t2_trap_mid = self._window_mean_in_interval(
-            self._t2_times, self._t2_vals, t_a, t_b, fallback_mid
+            t2_seg_t, t2_seg_v, t_a, t_b, fallback_mid
         )
         dt_contact = tf_bot_m - t2_trap_mid
-        has_grad = len(self._tf_series["tf_top"][0]) >= 2 and len(self._tf_series["tf_bot"][0]) >= 2
+        has_grad = zone_covered["tf_top"] and zone_covered["tf_bot"]
         dt_internal = (tf_top_m - tf_bot_m) if has_grad else 0.0
         return (
             dh_fix_total,
@@ -2785,8 +3204,8 @@ class _CausalWindowBuilder:
             has_grad,
             zone_dh_rates.get("tf_top") if has_grad else None,
             zone_dh_rates.get("tf_bot") if has_grad else None,
-            zone_dh_vars.get("tf_top", 0.0),
-            zone_dh_vars.get("tf_bot", 0.0),
+            zone_dh_vars.get("tf_top", 0.0) if has_grad else 0.0,
+            zone_dh_vars.get("tf_bot", 0.0) if has_grad else 0.0,
         )
 
     def _fixture_brackets_end(self, t_b: float) -> bool:
@@ -2838,9 +3257,19 @@ class _CausalWindowBuilder:
                     seal_end_idx = idx
                     break
             if seal_end_idx is None:
-                # Still check for a gap/bad inside the trailing buffer so cursor advances cleanly
+                # Wait for reorder_hold_s past the RIGHT edge of any trailing gap before
+                # advancing `_cursor`, so delayed bursts within reorder_hold_s heal the gap.
                 t_brk, nxt_cur = self._earliest_bad_or_gap(self._cursor, len(self._t2_times) - 1)
                 if t_brk is None:
+                    break
+                t_gap_end = (
+                    float(self._t2_times[int(nxt_cur)])
+                    if nxt_cur is not None and int(nxt_cur) < len(self._t2_times)
+                    else float(self._t2_times[-1])
+                )
+                if not flush_final and not self._reorder_hold_satisfied(
+                    max(float(t_brk), t_gap_end)
+                ):
                     break
                 pre_end = bisect_left(self._t2_times, t_brk - 1e-9) - 1
                 if (
@@ -2853,6 +3282,9 @@ class _CausalWindowBuilder:
                     self._cursor = max(int(nxt_cur or (self._cursor + 1)), self._cursor + 1)
                     continue
             else:
+                t_b_cand = float(self._t2_times[seal_end_idx])
+                if not flush_final and not self._reorder_hold_satisfied(t_b_cand):
+                    break
                 t_brk, nxt_cur = self._earliest_bad_or_gap(self._cursor, seal_end_idx)
                 if t_brk is not None:
                     pre_end = bisect_left(self._t2_times, t_brk - 1e-9) - 1
@@ -2869,6 +3301,8 @@ class _CausalWindowBuilder:
                     advance_to = seal_end_idx + 1
 
             t_b = float(self._t2_times[seal_end_idx])
+            if not flush_final and not self._reorder_hold_satisfied(t_b):
+                break
             # Wait 1 conversion cadence so 3-zone fixture channels causally bracket t_b cleanly
             if not flush_final and not self._fixture_brackets_end(t_b):
                 break
@@ -2890,8 +3324,8 @@ class _CausalWindowBuilder:
                 self._cursor = advance_to
                 continue
 
-            # Edge averaging (up to 3 samples when >= 10 samples) to damp 1.2 Hz GM ripple
-            k_edge = min(3, sl_t.size // 4) if sl_t.size >= 10 else 1
+            # Period-matched edge averaging (`min(3, n//4)` at <= 2 Hz, `round(edge_period_s * f_s)` at >= 4 Hz)
+            k_edge = compute_period_matched_k_edge(sl_t, edge_period_s=self._edge_period_s)
             if k_edge > 1:
                 t_a_eff = float(np.mean(sl_t[:k_edge]))
                 t_b_eff = float(np.mean(sl_t[-k_edge:]))
@@ -2992,8 +3426,21 @@ class _CausalWindowBuilder:
             gap_profile: tuple[CartridgeSubstep, ...] | None = None
             substep_profile: tuple[CartridgeSubstep, ...] | None = None
             p_excursion_w = abs(p_h2 - p_h1)
+            gap_broken = False
             if self._last_sealed_t_end is not None and t_a_eff > self._last_sealed_t_end + 1e-9:
-                gap_power_w = float(self._window_power(self._last_sealed_t_end, t_a_eff).power_avg_w)
+                gap_broken = self._gap_breaks_continuity(self._last_sealed_t_end, t_a_eff)
+                if gap_broken:
+                    self._segment_id += 1
+                else:
+                    gap_power_w = float(
+                        self._window_power(self._last_sealed_t_end, t_a_eff).power_avg_w
+                    )
+            elif (
+                self._window_count == 0
+                and self._exclude_intervals
+                and any(ex_lo < t_a_eff - 1e-9 for ex_lo, _ in self._exclude_intervals)
+            ):
+                self._segment_id = max(self._segment_id, 1)
             if has_fix:
                 is_cold_win = t2_min_win < 40.0 or tf_top_end_k < 40.0
                 is_warm_win = t2_min_win >= 80.0 and tf_top_end_k >= 80.0
@@ -3012,7 +3459,11 @@ class _CausalWindowBuilder:
                     substep_profile, p_excursion_w, max_slew = self._build_cartridge_profile(
                         t_a_eff, t_b_eff, h_used, tf_top_start_k, tf_top_end_k
                     )
-                if self._last_sealed_t_end is not None and t_a_eff > self._last_sealed_t_end + 1e-9:
+                if (
+                    not gap_broken
+                    and self._last_sealed_t_end is not None
+                    and t_a_eff > self._last_sealed_t_end + 1e-9
+                ):
                     gap_profile, _, _ = self._build_cartridge_profile(
                         self._last_sealed_t_end, t_a_eff, h_used, tf_top_start_k, tf_top_start_k
                     )
@@ -3256,6 +3707,21 @@ class _CausalWindowBuilder:
                 dh_bot_rate_w=dh_bot_rate,
                 substep_profile=substep_profile,
                 gap_profile=gap_profile,
+                segment_id=self._segment_id,
+            )
+            self._sealed_boundaries.append(
+                SealedBoundaryRecord(
+                    window_idx=self._window_count,
+                    t_raw_start_s=t_a,
+                    t_raw_end_s=t_b,
+                    t_eff_start_s=t_a_eff,
+                    t_eff_end_s=t_b_eff,
+                    n_t2=int(sl_t.size),
+                    k_edge=int(k_edge),
+                )
+            )
+            self._sealed_raw_t_end = (
+                t_b if self._sealed_raw_t_end is None else max(self._sealed_raw_t_end, t_b)
             )
             sealed.append(summary)
             self._last_sealed_t_end = t_b_eff
@@ -4816,46 +5282,106 @@ def batch_map_laplace(
     noise: NoiseModelConfig | None = None,
     target_window_s: float | None = None,
     now_s: float | None = None,
+    reorder_hold_s: float = 0.0,
+    edge_period_s: float = 1.0,
+    clock_ticks_s: Sequence[float] | None = None,
+    flush_final: bool = True,
 ) -> MapLaplaceResult:
     """Offline retrospective exact batch MAP + Laplace on a recorded ObservationLedger.
 
     Uses `prior` ONCE and every causal observation ONCE (never double-counts prior).
     When `now_s` is provided, strictly filters `ledger.events` and `ledger.bad_events`
     to `available_time_s <= now_s` (causality prefix).
+    When `clock_ticks_s` is provided, performs exact causal tick-by-tick replay (advancing
+    the reorder-hold clock and ingesting good/bad events causally at each tick, including
+    idle ticks) rather than event-driven final retrospective aggregation.
     """
     pr = prior if prior is not None else build_prior_from_assembly(config.assembly_prior)
     nm = noise if noise is not None else NoiseModelConfig(
         target_window_span_k=config.target_resolution_k
     )
-    builder = _CausalWindowBuilder(config, nm, t_grid_k=pr.t_grid_k)
+    builder = _CausalWindowBuilder(
+        config,
+        nm,
+        t_grid_k=pr.t_grid_k,
+        reorder_hold_s=reorder_hold_s,
+        edge_period_s=edge_period_s,
+    )
     if now_s is not None:
         if not math.isfinite(now_s):
             raise ValueError(f"now_s must be finite, got {now_s}")
         cutoff = float(now_s)
         events = tuple(ev for ev in ledger.events if ev.available_time_s <= cutoff + 1e-12)
-        bad_ev = ledger.bad_events_as_of(cutoff)
+        bad_records = tuple(
+            rec for rec in ledger.bad_event_records if rec[2] <= cutoff + 1e-12
+        )
         t_now = cutoff
         n_unique = len(events)
     else:
         events = ledger.events
-        bad_ev = ledger.bad_events
+        bad_records = ledger.bad_event_records
         t_now = float(events[-1].available_time_s) if events else 0.0
         n_unique = ledger.unique_count
 
-    if bad_ev:
-        builder.record_bad_events(bad_ev)
-
     windows: list[WindowSummary] = []
-    idx = 0
-    n_ev = len(events)
-    while idx < n_ev:
-        t_avail = events[idx].available_time_s
-        while idx < n_ev and abs(events[idx].available_time_s - t_avail) <= 1e-12:
-            builder.ingest_event(events[idx])
-            idx += 1
-        windows.extend(builder.try_seal_windows(target_duration_s=target_window_s))
-    # Flush any final bracket-waiting window at ledger end
-    windows.extend(builder.try_seal_windows(target_duration_s=target_window_s, flush_final=True))
+    if clock_ticks_s is not None:
+        ticks = sorted(
+            float(t)
+            for t in clock_ticks_s
+            if math.isfinite(float(t)) and (now_s is None or float(t) <= t_now + 1e-12)
+        )
+        if ticks:
+            t_now = max(t_now, ticks[-1]) if now_s is None else t_now
+        ev_sorted = sorted(
+            events,
+            key=lambda e: (e.available_time_s, e.sample_time_s, e.channel, e.conversion_id),
+        )
+        bad_sorted = sorted(bad_records, key=lambda rec: (rec[2], rec[1], rec[0]))
+        ev_idx = 0
+        bad_idx = 0
+        for t_tick in ticks:
+            builder.advance_clock_s(t_tick)
+            tick_bad: list[tuple[str, float]] = []
+            while bad_idx < len(bad_sorted) and bad_sorted[bad_idx][2] <= t_tick + 1e-12:
+                tick_bad.append((bad_sorted[bad_idx][0], bad_sorted[bad_idx][1]))
+                bad_idx += 1
+            if tick_bad:
+                builder.record_bad_events(tick_bad)
+            tick_ev: list[InputEvent] = []
+            while ev_idx < len(ev_sorted) and ev_sorted[ev_idx].available_time_s <= t_tick + 1e-12:
+                tick_ev.append(ev_sorted[ev_idx])
+                ev_idx += 1
+            if tick_ev:
+                tick_ev.sort(
+                    key=lambda e: (e.sample_time_s, e.available_time_s, e.channel, e.conversion_id)
+                )
+                for ev in tick_ev:
+                    builder.ingest_event(ev)
+            windows.extend(builder.try_seal_windows(target_duration_s=target_window_s))
+        if flush_final:
+            builder.advance_clock_s(t_now)
+            windows.extend(
+                builder.try_seal_windows(target_duration_s=target_window_s, flush_final=True)
+            )
+    else:
+        bad_ev = tuple((ch, t_s) for ch, t_s, _ in bad_records)
+        if bad_ev:
+            builder.record_bad_events(bad_ev)
+        idx = 0
+        n_ev = len(events)
+        while idx < n_ev:
+            t_avail = events[idx].available_time_s
+            builder.advance_clock_s(t_avail)
+            while idx < n_ev and abs(events[idx].available_time_s - t_avail) <= 1e-12:
+                builder.ingest_event(events[idx])
+                idx += 1
+            windows.extend(builder.try_seal_windows(target_duration_s=target_window_s))
+        if flush_final:
+            builder.advance_clock_s(t_now)
+            # Flush any final bracket-waiting window at ledger end
+            windows.extend(
+                builder.try_seal_windows(target_duration_s=target_window_s, flush_final=True)
+            )
 
     return solve_map_laplace(
         windows=windows,
@@ -4904,6 +5430,9 @@ class SequentialBayesianEstimator:
         exclude_intervals: Sequence[tuple[float, float]] = (),
         power_max_gap_s: float | None = None,
         power_max_gap_by_channel: Mapping[str, float] | None = None,
+        reorder_hold_s: float = 0.0,
+        edge_period_s: float = 1.0,
+        symmetric_tf_edge: bool = True,
     ) -> None:
         self._explicit_prior = prior
         self._explicit_noise = noise
@@ -4922,6 +5451,9 @@ class SequentialBayesianEstimator:
             _normalize_channel(ch): float(gap_s)
             for ch, gap_s in (power_max_gap_by_channel or {}).items()
         }
+        self._reorder_hold_s: float = _require_non_negative_finite("reorder_hold_s", reorder_hold_s)
+        self._edge_period_s: float = _require_non_negative_finite("edge_period_s", edge_period_s)
+        self._symmetric_tf_edge: bool = bool(symmetric_tf_edge)
         self.reset(self._config)
 
     def reset(self, config: PlantConfig | None = None) -> None:
@@ -4948,6 +5480,9 @@ class SequentialBayesianEstimator:
             exclude_intervals=self._exclude_intervals,
             power_max_gap_s=self._power_max_gap_s,
             power_max_gap_by_channel=self._power_max_gap_by_channel,
+            reorder_hold_s=self._reorder_hold_s,
+            edge_period_s=self._edge_period_s,
+            symmetric_tf_edge=self._symmetric_tf_edge,
         )
         self._windows: list[WindowSummary] = []
         self._whiteners: dict[str, _OuWhitenerState] = {
@@ -4962,6 +5497,8 @@ class SequentialBayesianEstimator:
         )
         self._sigma_th0_k: float = max(float(self._prior.assembly_prior.initial_heater_temp_sd_k), 0.0)
         self._cart_state: UnifiedCartridgeState = UnifiedCartridgeState()
+        self._last_segment_id: int | None = None
+        self._seg_first_power: dict[int, float] = {}
         self._latest_q01_bar_w: float | None = None
 
         # Square-root information state for delta = theta - prior.mean
@@ -5017,6 +5554,30 @@ class SequentialBayesianEstimator:
         return tuple(self._windows)
 
     @property
+    def sealed_raw_t_end(self) -> float | None:
+        return self._builder.sealed_raw_t_end
+
+    @property
+    def sealed_boundaries(self) -> tuple[SealedBoundaryRecord, ...]:
+        return self._builder.sealed_boundaries
+
+    @property
+    def late_after_seal_t2_count(self) -> int:
+        return self._builder.late_after_seal_t2_count
+
+    @property
+    def late_after_seal_aux_count(self) -> int:
+        return self._builder.late_after_seal_aux_count
+
+    @property
+    def late_after_seal_count(self) -> int:
+        return self._builder.late_after_seal_count
+
+    @property
+    def late_sample_order_count(self) -> int:
+        return self._builder.late_sample_order_count
+
+    @property
     def latest_cooling_rate_k_per_s(self) -> float:
         return self._builder.latest_cooling_rate_k_per_s()
 
@@ -5043,9 +5604,15 @@ class SequentialBayesianEstimator:
         return self._cached_snapshot
 
     def retrospective_map(self, now_s: float | None = None) -> MapLaplaceResult:
-        """Compute exact retrospective full-record MAP + Laplace (uses prior ONCE)."""
+        """Compute exact retrospective full-record MAP + Laplace (uses prior ONCE).
+
+        Operates strictly on a deep copy of `_builder` so final-window flushing NEVER mutates
+        the live online builder, cursor, sealed boundaries, or `_windows` state.
+        """
         t_now = float(now_s) if now_s is not None else self._now_s
-        extra = self._builder.try_seal_windows(
+        builder_copy = copy.deepcopy(self._builder)
+        builder_copy.advance_clock_s(t_now)
+        extra = builder_copy.try_seal_windows(
             target_duration_s=self._target_window_s, flush_final=True
         )
         all_windows = list(self._windows) + extra
@@ -5053,7 +5620,7 @@ class SequentialBayesianEstimator:
             windows=all_windows,
             prior=self._prior,
             noise=self._noise,
-            t2_samples_k=self._builder.all_t2_values,
+            t2_samples_k=builder_copy.all_t2_values,
             target_resolution_k=self._config.target_resolution_k,
             now_s=t_now,
             unique_conversions=self._unique_count,
@@ -5116,13 +5683,36 @@ class SequentialBayesianEstimator:
         n_knots = self._prior.n_knots
         tau_ou_eff = max(float(self._noise.ou_tau_s), 0.0)
         tau_fix_s2 = max(float(self._noise.corr_residual_tau_s), tau_ou_eff)
+        gh_prior = max(float(self._prior.assembly_prior.heater_contact_w_per_k_mean), 0.1)
+        prev_sid: int | None = None
+        seg_first_power: dict[int, float] = {}
         for w in self._windows:
+            sid = int(w.segment_id)
+            if sid not in seg_first_power:
+                seg_first_power[sid] = float(w.power_avg_w)
+            if prev_sid is not None and sid != prev_sid:
+                cart_state = UnifiedCartridgeState()
+                whiteners = {
+                    "tot": _OuWhitenerState(),
+                    "fix": _OuWhitenerState(),
+                    "s2": _OuWhitenerState(),
+                    "grad": _OuWhitenerState(),
+                }
+            prev_sid = sid
+            sigma_seg = (
+                self._sigma_th0_k
+                if sid == 0
+                else math.hypot(
+                    self._sigma_th0_k,
+                    max(2.0, abs(seg_first_power[sid]) / gh_prior + 2.0),
+                )
+            )
             chans = _forward_window_channels(
                 self._theta_lin,
                 w,
                 n_knots,
                 cart_state,
-                sigma_th0_k=self._sigma_th0_k,
+                sigma_th0_k=sigma_seg,
                 table=self._node0_table,
             )
             for tag, y_obs, y_pred, jac, v_ind, v_corr in chans:
@@ -5148,6 +5738,8 @@ class SequentialBayesianEstimator:
                     self._nis_history.append(z_k * z_k)
         self._whiteners = whiteners
         self._cart_state = cart_state
+        self._last_segment_id = prev_sid
+        self._seg_first_power = seg_first_power
         self._cached_snapshot = res.snapshot
         return self._cached_snapshot
 
@@ -5194,27 +5786,49 @@ class SequentialBayesianEstimator:
         if inline_bad:
             self._builder.record_bad_events(inline_bad)
 
-        if not fresh:
-            return self._cached_snapshot
-
         self._now_s = float(state.now_s)
         self._builder.push_state_context(state)
-        fresh.sort(key=lambda e: (e.sample_time_s, e.available_time_s, e.channel, e.conversion_id))
-        for ev in fresh:
-            self._builder.ingest_event(ev)
-        self._unique_count += len(fresh)
+        if fresh:
+            fresh.sort(key=lambda e: (e.sample_time_s, e.available_time_s, e.channel, e.conversion_id))
+            for ev in fresh:
+                self._builder.ingest_event(ev)
+            self._unique_count += len(fresh)
+        elif self._reorder_hold_s <= 0.0:
+            return self._cached_snapshot
 
         w_dur = target_window_s if target_window_s is not None else self._target_window_s
         new_windows = self._builder.try_seal_windows(target_duration_s=w_dur)
         if not new_windows:
-            self._cached_snapshot = self._build_snapshot()
+            if fresh:
+                self._cached_snapshot = self._build_snapshot()
             return self._cached_snapshot
 
         prior_mu = self._prior.mean
         n_knots = self._prior.n_knots
         need_relin = False
 
+        gh_prior = max(float(self._prior.assembly_prior.heater_contact_w_per_k_mean), 0.1)
         for w in new_windows:
+            sid = int(w.segment_id)
+            if sid not in self._seg_first_power:
+                self._seg_first_power[sid] = float(w.power_avg_w)
+            if self._last_segment_id is not None and sid != self._last_segment_id:
+                self._cart_state = UnifiedCartridgeState()
+                self._whiteners = {
+                    "tot": _OuWhitenerState(),
+                    "fix": _OuWhitenerState(),
+                    "s2": _OuWhitenerState(),
+                    "grad": _OuWhitenerState(),
+                }
+            self._last_segment_id = sid
+            sigma_seg = (
+                self._sigma_th0_k
+                if sid == 0
+                else math.hypot(
+                    self._sigma_th0_k,
+                    max(2.0, abs(self._seg_first_power[sid]) / gh_prior + 2.0),
+                )
+            )
             self._windows.append(w)
             q01_box: list[float] = []
             chans = _forward_window_channels(
@@ -5222,7 +5836,7 @@ class SequentialBayesianEstimator:
                 w,
                 n_knots,
                 self._cart_state,
-                sigma_th0_k=self._sigma_th0_k,
+                sigma_th0_k=sigma_seg,
                 table=self._node0_table,
                 q01_out=q01_box,
             )
@@ -5598,18 +6212,26 @@ def predict_information_gain(
         c_s2_nom = m_s2_nom * c_s2_cu + c_s2_ss
 
         # Predict realistic endpoint enthalpy noise variance for this step
+        ls_poll_s = _require_positive_finite("ls218_poll_interval_s", cfg.ls218_poll_interval_s)
+        ke_poll_s = _require_positive_finite("keithley_poll_interval_s", cfg.keithley_poll_interval_s)
         n_samp = max(
             nm.min_window_samples,
-            round(dt_step / max(cfg.ls218_poll_interval_s, 0.2)) + 1,
+            round(dt_step / max(ls_poll_s, 0.02)) + 1,
         )
         ts_syn = np.linspace(0.0, dt_step, n_samp, dtype=np.float64)
-        k_edge = min(3, n_samp // 4) if n_samp >= 10 else 1
+        k_edge = compute_period_matched_k_edge(ts_syn, edge_period_s=1.0)
+        dur_eff = (
+            float(np.mean(ts_syn[-k_edge:]) - np.mean(ts_syn[:k_edge]))
+            if k_edge > 1
+            else dt_step
+        )
+        denom_s = dur_eff if (k_edge > 3 and dur_eff > 1e-6) else dt_step
         w_unit = np.zeros(n_samp, dtype=np.float64)
-        w_unit[:k_edge] = -1.0 / (k_edge * dt_step)
-        w_unit[-k_edge:] = 1.0 / (k_edge * dt_step)
+        w_unit[:k_edge] = -1.0 / (k_edge * denom_s)
+        w_unit[-k_edge:] = 1.0 / (k_edge * denom_s)
         var_slope = _weighted_temp_noise_var(ts_syn, w_unit, nm, ripple_weight=1.0)
         sigma_p = nm.power_noise_w + nm.power_rel_noise * abs(p_step_avg)
-        var_p = (sigma_p**2) / max(1.0, dt_step / max(cfg.keithley_poll_interval_s, 0.2))
+        var_p = (sigma_p**2) / max(1.0, dt_step / max(ke_poll_s, 0.02))
 
         weight = ou_eff_factor if step_idx > 0 else 1.0
 
