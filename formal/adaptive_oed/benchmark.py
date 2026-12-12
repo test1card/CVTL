@@ -31,6 +31,7 @@ import argparse
 import csv
 import json
 import math
+import multiprocessing
 import os
 import platform
 import subprocess
@@ -39,7 +40,7 @@ from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -47,6 +48,7 @@ from .baselines import (
     B0StationaryController,
     B1FreeCooldownController,
     B2CvtlController,
+    SnodgrassDerivController,
 )
 from .contracts import (
     BeliefSnapshot,
@@ -55,9 +57,11 @@ from .contracts import (
     ControlAction,
     ControllerProtocol,
     InputEvent,
+    LifecyclePhase,
     ObservationLedger,
     PlantConfig,
     PlantState,
+    SettlementWitness,
     StoppingDecision,
 )
 from .evaluator import (
@@ -71,15 +75,26 @@ from .evaluator import (
     run_gauge_shift_counterexample,
 )
 from .inference import (
+    IDX_CP_SCALE,
+    IDX_LN_RAD,
+    N_ASSEMBLY_PARAMS,
+    SIGMA_SB,
     NoiseModelConfig,
     SequentialBayesianEstimator,
-    build_default_prior,
-    forward_window_model_and_jac,
+    UnifiedCartridgeState,
+    _forward_window_channels,
+    build_prior_from_assembly,
+    copper_cp_j_per_kg_k,
     predict_information_gain,
+    ss304_cp_j_per_kg_k,
 )
 from .planner import (
+    B3FrozenPlanner,
     Oed2Planner,
     PlannerConfig,
+    _check_block_density_and_gaps,
+    _interp_q2_and_sd,
+    _ou_block_diff_se_k,
     evaluate_stopping_rule,
 )
 from .plant import make_benchmark_scenarios
@@ -93,20 +108,36 @@ _NON_ADAPTIVE_TARGET_SD_METHODS: frozenset[str] = frozenset(
         "B0_stationary",
         "B1_free",
         "B2_cvtl",
+        "Snodgrass_deriv",
         "B0_stationary_with_m2_bayes",
         "B1_free_with_m2_bayes",
         "B2_cvtl_with_m2_bayes",
     }
 )
 
+
+def _init_worker() -> None:
+    """Pin BLAS/OpenMP thread pools to 1 inside worker processes to prevent oversubscription."""
+    for var in (
+        "OPENBLAS_NUM_THREADS",
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ):
+        os.environ[var] = "1"
+
+
 METHOD_ROLES: dict[str, str] = {
     "B0_stationary": "Native Track: classical stationary shelves + native enthalpy estimator",
     "B1_free": "Native Track: zero-heater free cooldown + native enthalpy estimator",
     "B2_cvtl": "Native Track: default CVTL VirtualBody + ColdConfirm + native estimator",
+    "Snodgrass_deriv": "Native Track: Snodgrass (2024) continuous derivative virtual-mass + native estimator",
     "B0_stationary_with_m2_bayes": "Shared-M2 Track / Ablation: stationary shelves + M2 Bayes estimator",
     "B1_free_with_m2_bayes": "Shared-M2 Track / Ablation: free cooldown + M2 Bayes estimator",
     "B2_cvtl_with_m2_bayes": "Shared-M2 Track / Ablation: default CVTL VirtualBody + M2 Bayes estimator",
+    "Snodgrass_deriv_with_m2_bayes": "Shared-M2 Track: Snodgrass (2024) continuous derivative + M2 Bayes + B3 stopping rule",
     "B2_preopt": "Shared-M2 Track: pre-optimized open-loop VirtualBody + M2 Bayes + B3 stopping rule",
+    "B3_frozen": "Shared-M2 Ablation: OED2 continuous planner with frozen prior belief (isolates online posterior adaptation)",
     "B3_oed2_fixed_window": "Ablation: OED2 planner + M2 Bayes + fixed 60 s window (no adaptive windows)",
     "B3_oed2": "Full OED2 (joint_assembly_adaptive_oed2): joint inference + adaptive window & heating",
     "fixed_assembly_prior": "Addendum Track 1: frozen assembly prior (retaining prior SD in Q2 bands) + fixed program",
@@ -119,8 +150,10 @@ METHOD_ROLES: dict[str, str] = {
 class FrozenAssemblyPriorEstimator:
     """Estimator freezing assembly parameters at prior while propagating prior uncertainty into Q2 bands.
 
-    Used strictly for Addendum Track 1 (`fixed_assembly_prior`): never collapses assembly
-    uncertainty by plugging in point nominals; computes exact marginalized Q2 covariance
+    Used strictly for Addendum Track 1 (`fixed_assembly_prior`): uses the exact same multi-node
+    observation channels (`_forward_window_channels` + `UnifiedCartridgeState`) as Track 2
+    (`joint_assembly_fixed_prog`), never collapses assembly uncertainty by plugging in point
+    nominals, and computes exact marginalized Q2 covariance:
         Sigma_{Q,frozen} = P_Q^{-1} + S_{Q,eta} Sigma_{eta,0} S_{Q,eta}^T.
     """
 
@@ -128,7 +161,7 @@ class FrozenAssemblyPriorEstimator:
         self._config = config
         self._inner = SequentialBayesianEstimator(
             config,
-            prior=build_default_prior(),
+            prior=build_prior_from_assembly(config.assembly_prior),
             noise=NoiseModelConfig(target_window_span_k=config.target_resolution_k),
         )
         self._last_n_windows: int = 0
@@ -140,7 +173,7 @@ class FrozenAssemblyPriorEstimator:
             self._config = config
         self._inner = SequentialBayesianEstimator(
             self._config,
-            prior=build_default_prior(),
+            prior=build_prior_from_assembly(self._config.assembly_prior),
             noise=NoiseModelConfig(target_window_span_k=self._config.target_resolution_k),
         )
         self._last_n_windows = 0
@@ -180,23 +213,29 @@ class FrozenAssemblyPriorEstimator:
         sigma_eta0 = prior.cov[n_q2:, n_q2:]
         prec_q0 = np.linalg.inv(sigma_q0)
         theta0 = prior.mean.copy()
+        sigma_th0 = float(self._config.assembly_prior.initial_heater_temp_sd_k)
+        cart_state = UnifiedCartridgeState()
 
         jq_rows: list[np.ndarray] = []
         jeta_rows: list[np.ndarray] = []
         y_tilde: list[float] = []
         for w in windows:
-            pred0, jac = forward_window_model_and_jac(theta0, w, prior.t_grid_k)
-            if getattr(w, "has_fixture_sensor", False) and hasattr(w, "y_s2_w") and hasattr(w, "var_s2_w2"):
-                y_val = float(w.y_s2_w)
-                var_ind = float(w.var_s2_w2)
-            else:
-                y_val = float(w.y_obs_w)
-                var_ind = float(getattr(w, "var_tot_w2", getattr(w, "var_ind_w2", 1e-4)))
-            var_corr = float(getattr(w, "var_corr_w2", 0.0))
-            sig = math.sqrt(max(var_ind + var_corr, 1e-8))
-            jq_rows.append(jac[:n_q2] / sig)
-            jeta_rows.append(jac[n_q2:] / sig)
-            y_tilde.append((y_val - pred0) / sig)
+            channels = _forward_window_channels(
+                theta0,
+                w,
+                n_q2,
+                cart_state,
+                sigma_th0_k=sigma_th0,
+            )
+            for _tag, y_obs, y_pred, jac, var_ind, var_corr in channels:
+                sig = math.sqrt(max(float(var_ind) + float(var_corr), 1e-8))
+                jq_rows.append(jac[:n_q2] / sig)
+                jeta_rows.append(jac[n_q2:] / sig)
+                y_tilde.append((float(y_obs) - float(y_pred)) / sig)
+
+        if not jq_rows:
+            self._cov_frozen = prior.cov.copy()
+            return base_snap
 
         jq = np.vstack(jq_rows)
         jeta = np.vstack(jeta_rows)
@@ -253,6 +292,734 @@ class FrozenAssemblyPriorEstimator:
         return self._cached_snap
 
 
+def _is_comparator_thermal_trip(state: PlantState, config: PlantConfig) -> bool:
+    """True when causal heater or stage/fixture temperature reaches the hard safety trip ceiling."""
+    if str(getattr(state, "actuator_mode", "TRACK")) == "TRIP":
+        return True
+    t_htr = state.heater_temp_est_k
+    if (
+        t_htr is not None
+        and math.isfinite(t_htr)
+        and float(t_htr) >= float(config.t_heater_max_safe_k) - 3.0
+    ):
+        return True
+    for t_val in (
+        state.t2_latest_k,
+        state.tf_top_latest_k,
+        state.tf_mid_latest_k,
+        state.tf_bot_latest_k,
+    ):
+        if t_val is not None and math.isfinite(t_val) and float(t_val) >= float(config.t_max_safe_k):
+            return True
+    return False
+
+
+class _TerminalZeroLoadSettleFSM:
+    """Shared terminal smooth ramp-down + zero-load settle tracker for comparator controllers.
+
+    Used by `B2PreoptController` and `SnodgrassM2Controller` when `enable_terminal_settle=True`
+    (e.g. Astra's Step-3 paired screen) so comparator controllers execute the exact same
+    `TERMINAL_RAMP_DOWN -> ZERO_LOAD_COOLDOWN_SETTLE -> BASE_SETTLED -> RUN_COMPLETE`
+    lifecycle and the exact same 60–300 s two-block 5 mK drift + correlated OU uncertainty
+    + 5 mK environmental displacement verification (fail-closed on missing/stale `T_screen`/`T1`)
+    as `Oed2Planner`.
+    """
+
+    def __init__(
+        self,
+        *,
+        planner_config: PlannerConfig | None = None,
+        off_threshold_w: float = 1e-6,
+    ) -> None:
+        self._planner_cfg = planner_config if planner_config is not None else PlannerConfig()
+        self._off_threshold_w = max(float(off_threshold_w), 1e-9)
+        self.reset()
+
+    def reset(self) -> None:
+        self.phase: LifecyclePhase = "PRE_ENGAGE"
+        self.frozen_stopping: StoppingDecision | None = None
+        self.ramp_power_w: float = 0.0
+        self.zero_confirmed_at_s: float | None = None
+        self._t2_raw_min_k: float = math.inf
+        self._zl_t2: list[tuple[float, float]] = []
+        self._zl_t1: list[tuple[float, float]] = []
+        self._zl_tscr: list[tuple[float, float]] = []
+        self._zl_tf_top: list[tuple[float, float]] = []
+        self._zl_seen_ids: set[tuple[str, int]] = set()
+        self.witness: SettlementWitness | None = None
+        self.done: bool = False
+        self.tripped: bool = False
+        self.trip_time_s: float | None = None
+        self.trip_count: int = 0
+
+    def check_and_latch_trip(self, state: PlantState, config: PlantConfig) -> bool:
+        """Check hard thermal safety trip ceiling and latch unconditionally (never unlatches)."""
+        if self.tripped or _is_comparator_thermal_trip(state, config):
+            if not self.tripped:
+                self.trip_time_s = float(state.now_s)
+            self.tripped = True
+            self.trip_count += 1
+            self.ramp_power_w = 0.0
+            return True
+        return False
+
+    def build_trip_action(
+        self,
+        *,
+        state: PlantState,
+        ledger: ObservationLedger,
+        config: PlantConfig,
+        live_belief: BeliefSnapshot,
+        prefix: str,
+    ) -> ControlAction:
+        """Emit latched `TRIP` cutoff (`0.0 W`, `actuator_mode='TRIP'`, never `target_reached`)."""
+        branch_a_off = math.isfinite(state.power_a_w) and abs(float(state.power_a_w)) <= self._off_threshold_w
+        branch_b_off = math.isfinite(state.power_b_w) and abs(float(state.power_b_w)) <= self._off_threshold_w
+        self.witness = self._build_unresolved(
+            state, ledger, branch_a_off, branch_b_off, "heater_thermal_trip_latched"
+        )
+        sds = [float(s) for s in live_belief.q2_sd_w]
+        max_sd = max(sds) if sds else math.inf
+        rms_sd = float(math.sqrt(sum(s * s for s in sds) / len(sds))) if sds else math.inf
+        cov_frac = (
+            float(sum(1 for v in live_belief.visited_mask if v) / len(live_belief.visited_mask))
+            if live_belief.visited_mask
+            else 0.0
+        )
+        trip_stop = StoppingDecision(
+            status="incomplete",
+            reason="heater_thermal_trip_latched",
+            achieved_max_sd_w=max_sd,
+            achieved_rms_sd_w=rms_sd,
+            target_sd_w=float(config.target_sd_w),
+            domain_coverage_frac=cov_frac,
+            marginal_gain_w_per_hr=0.0,
+        )
+        self.frozen_stopping = trip_stop
+        self.phase = "RUN_COMPLETE"
+        self.done = True
+        return ControlAction(
+            power_w=0.0,
+            mode="stop",
+            reason=f"{prefix}_heater_thermal_trip_latched",
+            menu_id="trip",
+            stopping_decision=trip_stop,
+            evidence_event_count=ledger.unique_count,
+            actuator_mode="TRIP",
+            lifecycle_phase="RUN_COMPLETE",
+            settlement_witness=self.witness,
+        )
+
+    def observe_events(self, new_events: list[InputEvent]) -> None:
+        """Track raw minimum `T2` throughout the run (and zero-load buffers once settled-wait starts)."""
+        for ev in new_events:
+            if ev.quality != "good" or not math.isfinite(ev.value):
+                continue
+            if ev.channel == "T2" and float(ev.value) < self._t2_raw_min_k:
+                self._t2_raw_min_k = float(ev.value)
+        if self.phase == "ZERO_LOAD_COOLDOWN_SETTLE":
+            self._ingest_zl_events(new_events)
+
+    def _clear_zl_buffers(self) -> None:
+        self._zl_t2.clear()
+        self._zl_t1.clear()
+        self._zl_tscr.clear()
+        self._zl_tf_top.clear()
+        self._zl_seen_ids.clear()
+
+    def _ingest_zl_events(self, new_events: list[InputEvent]) -> None:
+        for ev in new_events:
+            if ev.quality != "good" or not math.isfinite(ev.value) or not math.isfinite(ev.sample_time_s):
+                continue
+            key = (str(ev.channel), int(ev.conversion_id))
+            if key in self._zl_seen_ids:
+                continue
+            self._zl_seen_ids.add(key)
+            pair = (float(ev.sample_time_s), float(ev.value))
+            if ev.channel == "T2":
+                self._zl_t2.append(pair)
+            elif ev.channel == "T1":
+                self._zl_t1.append(pair)
+            elif ev.channel == "T_screen":
+                self._zl_tscr.append(pair)
+            elif ev.channel == "Tf_top":
+                self._zl_tf_top.append(pair)
+
+    def observe_active(self, power_w: float) -> LifecyclePhase:
+        if self.phase == "PRE_ENGAGE" and power_w >= 0.05:
+            self.phase = "ACTIVE_CONTINUOUS_HEATING"
+        return self.phase
+
+    def start_terminal_ramp(
+        self,
+        *,
+        state: PlantState,
+        stopping_decision: StoppingDecision,
+    ) -> None:
+        if self.frozen_stopping is None:
+            self.frozen_stopping = stopping_decision
+        self.ramp_power_w = max(0.0, float(state.last_applied_power_w))
+        branch_a_off = math.isfinite(state.power_a_w) and abs(float(state.power_a_w)) <= self._off_threshold_w
+        branch_b_off = math.isfinite(state.power_b_w) and abs(float(state.power_b_w)) <= self._off_threshold_w
+        if self.ramp_power_w <= self._off_threshold_w and branch_a_off and branch_b_off:
+            self.ramp_power_w = 0.0
+            self.phase = "ZERO_LOAD_COOLDOWN_SETTLE"
+            self.zero_confirmed_at_s = float(state.now_s)
+            self._clear_zl_buffers()
+        else:
+            self.phase = "TERMINAL_RAMP_DOWN"
+
+    @staticmethod
+    def _local_updated_capacity_j_per_k(
+        temp_k: float,
+        belief: BeliefSnapshot,
+        config: PlantConfig,
+    ) -> float:
+        """Match `Oed2Planner._local_updated_capacity_j_per_k` identically."""
+        s_cp = (
+            max(float(belief.param_post_mean[IDX_CP_SCALE]), 0.25)
+            if len(belief.param_post_mean) == N_ASSEMBLY_PARAMS
+            else max(float(config.assembly_prior.cu_cp_scale_mean), 0.25)
+        )
+        m_s2 = (
+            max(float(belief.stage2_mass_post_mean_kg), 0.02)
+            if belief.stage2_mass_post_mean_kg is not None
+            else max(float(config.assembly_prior.stage2_mass_cu_kg_mean), 0.02)
+        )
+        m_fix = max(float(config.assembly_prior.fixture_mass_cu_kg_mean), 0.05)
+        cp_cu = copper_cp_j_per_kg_k(temp_k)
+        cp_ss = ss304_cp_j_per_kg_k(temp_k)
+        return max((s_cp * m_fix + m_s2) * cp_cu + s_cp * 0.10 * cp_ss, 0.08)
+
+    @staticmethod
+    def _recompute_terminal_stopping(
+        *,
+        state: PlantState,
+        live_belief: BeliefSnapshot,
+        config: PlantConfig,
+        planner_cfg: PlannerConfig,
+        estimator: Any,
+    ) -> StoppingDecision:
+        """Recompute post-settlement terminal stopping status on live belief (never stale pre-ramp verdict)."""
+        obs_cool_rate = float(getattr(estimator, "latest_cooling_rate_k_per_s", 0.0) or 0.0)
+        stop_dec = evaluate_stopping_rule(
+            state=state,
+            belief=live_belief,
+            config=config,
+            planner_cfg=planner_cfg,
+            best_marginal_gain_w_per_hr=0.0,
+            has_improving_action=False,
+            observed_cooling_rate_k_per_s=obs_cool_rate,
+        )
+        if stop_dec.status == "continue":
+            stop_dec = evaluate_stopping_rule(
+                state=replace(state, done=True),
+                belief=live_belief,
+                config=config,
+                planner_cfg=planner_cfg,
+                best_marginal_gain_w_per_hr=0.0,
+                has_improving_action=False,
+                observed_cooling_rate_k_per_s=obs_cool_rate,
+            )
+        return stop_dec
+
+    def step_terminal(
+        self,
+        *,
+        state: PlantState,
+        new_events: list[InputEvent],
+        ledger: ObservationLedger,
+        config: PlantConfig,
+        live_belief: BeliefSnapshot,
+        estimator: Any,
+        planner_cfg: PlannerConfig | None = None,
+        prefix: str,
+    ) -> ControlAction:
+        cfg_plan = planner_cfg if planner_cfg is not None else self._planner_cfg
+        now_s = float(state.now_s)
+        # 0. Hard thermal TRIP guard unconditionally overrides every terminal phase and latches
+        if self.check_and_latch_trip(state, config):
+            return self.build_trip_action(
+                state=state,
+                ledger=ledger,
+                config=config,
+                live_belief=live_belief,
+                prefix=prefix,
+            )
+
+        branch_a_off = math.isfinite(state.power_a_w) and abs(float(state.power_a_w)) <= self._off_threshold_w
+        branch_b_off = math.isfinite(state.power_b_w) and abs(float(state.power_b_w)) <= self._off_threshold_w
+        both_off = branch_a_off and branch_b_off
+
+        # 1. Explicit BASE_SETTLED -> RUN_COMPLETE transition with recomputed post-settlement verdict
+        if self.phase == "BASE_SETTLED":
+            stop_dec = self._recompute_terminal_stopping(
+                state=state,
+                live_belief=live_belief,
+                config=config,
+                planner_cfg=cfg_plan,
+                estimator=estimator,
+            )
+            self.frozen_stopping = stop_dec
+            self.phase = "RUN_COMPLETE"
+            self.done = True
+            return ControlAction(
+                power_w=0.0,
+                mode="stop",
+                reason=(
+                    f"{prefix}_run_complete:"
+                    f"{self.witness.status if self.witness else 'settled'}:{stop_dec.status}"
+                ),
+                menu_id=f"{prefix}_run_complete",
+                stopping_decision=stop_dec,
+                evidence_event_count=ledger.unique_count,
+                actuator_mode="TRACK",
+                lifecycle_phase="RUN_COMPLETE",
+                settlement_witness=self.witness,
+            )
+
+        # 2. TERMINAL_RAMP_DOWN -> smooth ramp to confirmed A/B OFF
+        if self.phase == "TERMINAL_RAMP_DOWN":
+            max_step = max(float(config.slew_down_w_per_s) * float(config.dt_control_s), 1e-3)
+            self.ramp_power_w = max(0.0, self.ramp_power_w - 0.8 * max_step)
+            if self.ramp_power_w <= self._off_threshold_w:
+                self.ramp_power_w = 0.0
+            if self.ramp_power_w <= self._off_threshold_w and both_off:
+                self.ramp_power_w = 0.0
+                self.phase = "ZERO_LOAD_COOLDOWN_SETTLE"
+                self.zero_confirmed_at_s = now_s
+                self._clear_zl_buffers()
+                self._ingest_zl_events(new_events)
+                return ControlAction(
+                    power_w=0.0,
+                    mode="zero_load_settle",
+                    reason=f"{prefix}_zero_load_settle_entered",
+                    menu_id=f"{prefix}_zero_load_settle",
+                    stopping_decision=None,
+                    evidence_event_count=ledger.unique_count,
+                    actuator_mode="TRACK",
+                    lifecycle_phase="ZERO_LOAD_COOLDOWN_SETTLE",
+                )
+            if state.done or now_s >= float(config.max_horizon_s) - float(config.dt_control_s):
+                self.witness = self._build_unresolved(
+                    state, ledger, branch_a_off, branch_b_off, "horizon_during_ramp"
+                )
+                stop_dec = self._recompute_terminal_stopping(
+                    state=state,
+                    live_belief=live_belief,
+                    config=config,
+                    planner_cfg=cfg_plan,
+                    estimator=estimator,
+                )
+                self.frozen_stopping = stop_dec
+                self.phase = "RUN_COMPLETE"
+                self.done = True
+                return ControlAction(
+                    power_w=0.0,
+                    mode="stop",
+                    reason=f"{prefix}_unresolved_ramp:{stop_dec.status}",
+                    menu_id=f"{prefix}_terminal_unresolved",
+                    stopping_decision=stop_dec,
+                    evidence_event_count=ledger.unique_count,
+                    actuator_mode="TRACK",
+                    lifecycle_phase="RUN_COMPLETE",
+                    settlement_witness=self.witness,
+                )
+            return ControlAction(
+                power_w=self.ramp_power_w,
+                mode="terminal_ramp",
+                reason=f"{prefix}_terminal_ramp_down",
+                menu_id=f"{prefix}_terminal_ramp",
+                stopping_decision=None,
+                evidence_event_count=ledger.unique_count,
+                actuator_mode="TRACK",
+                lifecycle_phase="TERMINAL_RAMP_DOWN",
+            )
+
+        # 3. ZERO_LOAD_COOLDOWN_SETTLE -> identical 60–300 s two-block 5 mK + env displacement check
+        if self.zero_confirmed_at_s is None and both_off:
+            self.zero_confirmed_at_s = now_s
+            self._clear_zl_buffers()
+        self._ingest_zl_events(new_events)
+
+        witness = self._evaluate_zero_load_settlement(
+            state=state,
+            live_belief=live_belief,
+            config=config,
+            estimator=estimator,
+            planner_cfg=cfg_plan,
+        )
+        zero_dur = (
+            max(0.0, now_s - self.zero_confirmed_at_s)
+            if self.zero_confirmed_at_s is not None
+            else 0.0
+        )
+        hit_cap = (
+            zero_dur >= float(cfg_plan.max_settle_s)
+            or state.done
+            or now_s >= float(config.max_horizon_s) - float(config.dt_control_s)
+        )
+        if witness.settled:
+            self.witness = witness
+            self.phase = "BASE_SETTLED"
+            return ControlAction(
+                power_w=0.0,
+                mode="zero_load_settle",
+                reason=f"{prefix}_base_settled:{witness.reason}",
+                menu_id=f"{prefix}_base_settled",
+                stopping_decision=None,
+                evidence_event_count=ledger.unique_count,
+                actuator_mode="TRACK",
+                lifecycle_phase="BASE_SETTLED",
+                settlement_witness=witness,
+            )
+
+        if hit_cap:
+            cap_witness = replace(
+                witness,
+                settled=False,
+                status="unresolved_settlement",
+                reason=f"settle_cap_or_horizon_reached:{witness.reason}",
+            )
+            self.witness = cap_witness
+            stop_dec = self._recompute_terminal_stopping(
+                state=state,
+                live_belief=live_belief,
+                config=config,
+                planner_cfg=cfg_plan,
+                estimator=estimator,
+            )
+            self.frozen_stopping = stop_dec
+            self.phase = "RUN_COMPLETE"
+            self.done = True
+            return ControlAction(
+                power_w=0.0,
+                mode="stop",
+                reason=f"{prefix}_unresolved_settle:{cap_witness.reason}",
+                menu_id=f"{prefix}_unresolved_settle",
+                stopping_decision=stop_dec,
+                evidence_event_count=ledger.unique_count,
+                actuator_mode="TRACK",
+                lifecycle_phase="RUN_COMPLETE",
+                settlement_witness=cap_witness,
+            )
+
+        return ControlAction(
+            power_w=0.0,
+            mode="zero_load_settle",
+            reason=f"{prefix}_zero_load_settle:{witness.reason}",
+            menu_id=f"{prefix}_zero_load_settle",
+            stopping_decision=None,
+            evidence_event_count=ledger.unique_count,
+            actuator_mode="TRACK",
+            lifecycle_phase="ZERO_LOAD_COOLDOWN_SETTLE",
+        )
+
+    def _evaluate_zero_load_settlement(
+        self,
+        *,
+        state: PlantState,
+        live_belief: BeliefSnapshot,
+        config: PlantConfig,
+        estimator: Any,
+        planner_cfg: PlannerConfig,
+    ) -> SettlementWitness:
+        """Exact parity with `Oed2Planner._evaluate_zero_load_settlement` (60–300 s, 5 mK drift + env)."""
+        zero_load_dur = (
+            max(0.0, float(state.now_s) - self.zero_confirmed_at_s)
+            if self.zero_confirmed_at_s is not None
+            else 0.0
+        )
+        branch_a_off = math.isfinite(state.power_a_w) and abs(float(state.power_a_w)) <= self._off_threshold_w
+        branch_b_off = math.isfinite(state.power_b_w) and abs(float(state.power_b_w)) <= self._off_threshold_w
+        t_now = float(state.now_s)
+        t_raw_min = float(self._t2_raw_min_k) if math.isfinite(self._t2_raw_min_k) else None
+        t1_sorted = sorted(
+            (
+                (float(ts), float(v))
+                for ts, v in self._zl_t1
+                if ts <= t_now + 1e-9 and math.isfinite(ts) and math.isfinite(v)
+            ),
+            key=lambda p: p[0],
+        )
+        tscr_sorted = sorted(
+            (
+                (float(ts), float(v))
+                for ts, v in self._zl_tscr
+                if ts <= t_now + 1e-9 and math.isfinite(ts) and math.isfinite(v)
+            ),
+            key=lambda p: p[0],
+        )
+        t1_val = (
+            float(np.mean([v for _, v in t1_sorted[-30:]]))
+            if t1_sorted
+            else (float(state.t1_latest_k) if state.t1_latest_k is not None else None)
+        )
+        tscr_val = (
+            float(np.mean([v for _, v in tscr_sorted[-30:]]))
+            if tscr_sorted
+            else (float(state.t_screen_latest_k) if state.t_screen_latest_k is not None else None)
+        )
+
+        min_block_s = max(float(planner_cfg.settle_block_s), 60.0)
+        max_gap_s = max(2.0, 4.0 * float(config.ls218_poll_interval_s))
+        env_stale_limit_s = 60.0
+
+        def _unresolved(
+            reason: str,
+            *,
+            status: Literal["not_reached", "unresolved_settlement"] = "unresolved_settlement",
+            t_min_init_val: float | None = None,
+            t_min_sd_val: float | None = None,
+            block_drift_val: float | None = None,
+            drift_u95_val: float | None = None,
+            env_u_val: float | None = None,
+        ) -> SettlementWitness:
+            return SettlementWitness(
+                settled=False,
+                status=status,
+                t_min_initial_k=t_min_init_val,
+                t_min_initial_sd_k=t_min_sd_val,
+                t_raw_min_k=float(t_raw_min) if t_raw_min is not None else None,
+                block_drift_k=block_drift_val,
+                block_drift_upper_95_k=drift_u95_val,
+                env_displacement_upper_k=env_u_val,
+                zero_load_duration_s=zero_load_dur,
+                branch_a_off_confirmed=branch_a_off,
+                branch_b_off_confirmed=branch_b_off,
+                t1_at_settle_k=t1_val,
+                t_screen_at_settle_k=tscr_val,
+                reason=reason,
+            )
+
+        if not (branch_a_off and branch_b_off):
+            return _unresolved("branches_not_confirmed_off")
+
+        b_eff = min(0.5 * zero_load_dur, 300.0)
+        if b_eff < min_block_s - 1e-6:
+            return _unresolved(
+                f"insufficient_zero_load_duration:dur={zero_load_dur:.1f}s",
+                status="not_reached",
+            )
+
+        b1_start = t_now - 2.0 * b_eff
+        b1_end = t_now - b_eff
+        b2_start = b1_end
+        b2_end = t_now
+
+        b1_raw = [
+            (ts, v)
+            for ts, v in self._zl_t2
+            if (b1_start - 1e-9) <= ts < (b1_end - 1e-9)
+        ]
+        b2_raw = [
+            (ts, v)
+            for ts, v in self._zl_t2
+            if (b2_start - 1e-9) <= ts <= (b2_end + 1e-9)
+        ]
+        b1_ok, b1_gap, b1_s = _check_block_density_and_gaps(
+            b1_raw,
+            start_s=b1_start,
+            end_s=b1_end,
+            max_gap_s=max_gap_s,
+            min_samples=10,
+        )
+        b2_ok, b2_gap, b2_s = _check_block_density_and_gaps(
+            b2_raw,
+            start_s=b2_start,
+            end_s=b2_end,
+            max_gap_s=max_gap_s,
+            min_samples=10,
+        )
+        fresh_t2 = bool(b2_s) and ((t_now - b2_s[-1][0]) <= max_gap_s + 1e-9)
+
+        if not (b1_ok and b2_ok and fresh_t2):
+            return _unresolved(
+                f"t2_block_gap_or_sparsity_violation:"
+                f"n1={len(b1_s)}_gap1={b1_gap:.2f}s_n2={len(b2_s)}_gap2={b2_gap:.2f}s_"
+                f"max_gap={max_gap_s:.2f}s"
+            )
+
+        m1 = float(np.mean([v for _, v in b1_s]))
+        m2 = float(np.mean([v for _, v in b2_s]))
+        block_drift = abs(m2 - m1)
+        noise = getattr(estimator, "noise", None)
+        if not isinstance(noise, NoiseModelConfig):
+            noise = NoiseModelConfig(target_window_span_k=config.target_resolution_k)
+        se_diff, se_2b = _ou_block_diff_se_k(
+            block_dur_s=b_eff,
+            b1_samples=b1_s,
+            b2_samples=b2_s,
+            ou_k=noise.ou_k,
+            ou_tau_s=noise.ou_tau_s,
+            white_k=noise.white_k,
+        )
+        drift_u95 = block_drift + 1.6448536269514722 * se_diff
+        t_min_init = 0.5 * (m1 + m2)
+        t_min_sd = se_2b
+
+        # Fail-closed environmental settlement evidence: never treat missing/stale T_screen or T1 as 0 mK
+        scr_recent = sorted(
+            (
+                (float(ts), float(v))
+                for ts, v in self._zl_tscr
+                if (t_now - env_stale_limit_s - 1e-9) <= ts <= (t_now + 1e-9)
+                and math.isfinite(ts)
+                and math.isfinite(v)
+            ),
+            key=lambda p: p[0],
+        )
+        has_valid_tscr = (
+            len(scr_recent) >= 4
+            and (scr_recent[-1][0] - scr_recent[0][0]) >= 5.0
+            and (t_now - scr_recent[-1][0]) <= env_stale_limit_s + 1e-9
+        )
+
+        t1_recent = sorted(
+            (
+                (float(ts), float(v))
+                for ts, v in self._zl_t1
+                if (t_now - env_stale_limit_s - 1e-9) <= ts <= (t_now + 1e-9)
+                and math.isfinite(ts)
+                and math.isfinite(v)
+            ),
+            key=lambda p: p[0],
+        )
+        has_valid_t1 = (
+            len(t1_recent) >= 4
+            and (t1_recent[-1][0] - t1_recent[0][0]) >= 5.0
+            and (t_now - t1_recent[-1][0]) <= env_stale_limit_s + 1e-9
+        )
+
+        if not has_valid_tscr or not has_valid_t1:
+            return _unresolved(
+                "missing_environmental_settlement_evidence",
+                t_min_init_val=t_min_init,
+                t_min_sd_val=t_min_sd,
+                block_drift_val=block_drift,
+                drift_u95_val=drift_u95,
+                env_u_val=None,
+            )
+
+        eps_a = (
+            math.exp(float(np.clip(live_belief.param_post_mean[IDX_LN_RAD], -14.0, 0.0)))
+            if len(live_belief.param_post_mean) == N_ASSEMBLY_PARAMS
+            else float(config.assembly_prior.rad_eps_a_m2_mean)
+        )
+        dt_scr_s = scr_recent[-1][0] - scr_recent[0][0]
+        scr_cool_rate = max(0.0, (scr_recent[0][1] - scr_recent[-1][1]) / dt_scr_s)
+        t_scr_mean = float(np.mean([v for _, v in scr_recent]))
+        dt_scr_rem = min(25.0, scr_cool_rate * 180.0)
+        dq_rad_rem = eps_a * SIGMA_SB * 4.0 * (max(t_scr_mean, 20.0) ** 3) * dt_scr_rem
+
+        dq_t1_rem = 0.0
+        if has_valid_t1:
+            dt_t1_s = t1_recent[-1][0] - t1_recent[0][0]
+            t1_cool_rate = max(0.0, (t1_recent[0][1] - t1_recent[-1][1]) / dt_t1_s)
+            dq_t1_rem = 0.002 * min(10.0, t1_cool_rate * 120.0)
+
+        dq_tail_rem = 0.0
+        tf_recent = sorted(
+            (
+                (float(ts), float(v))
+                for ts, v in self._zl_tf_top
+                if (t_now - env_stale_limit_s - 1e-9) <= ts <= (t_now + 1e-9)
+                and math.isfinite(ts)
+                and math.isfinite(v)
+            ),
+            key=lambda p: p[0],
+        )
+        if len(tf_recent) >= 6 and (tf_recent[-1][0] - tf_recent[0][0]) >= 10.0:
+            tf_head = float(np.mean([v for _, v in tf_recent[: len(tf_recent) // 2]]))
+            tf_tail = float(np.mean([v for _, v in tf_recent[len(tf_recent) // 2 :]]))
+            dt_tf_s = max(0.5 * (tf_recent[-1][0] - tf_recent[0][0]), 5.0)
+            tf_cool_rate = max(0.0, (tf_head - tf_tail) / dt_tf_s)
+            c_fix_cold = self._local_updated_capacity_j_per_k(
+                max(t_min_init, 2.5), live_belief, config
+            )
+            dq_tail_rem = c_fix_cold * tf_cool_rate
+
+        q2_4p5, _ = _interp_q2_and_sd(4.5, live_belief)
+        s_cold = max(
+            0.5,
+            max(q2_4p5 - max(live_belief.background_mean_w, 0.0), 0.5)
+            / max(4.5 - t_min_init, 0.5),
+        )
+        env_u_k = (dq_rad_rem + dq_t1_rem + dq_tail_rem) / s_cold
+
+        if (
+            block_drift <= planner_cfg.settle_drift_tol_k
+            and drift_u95 <= planner_cfg.settle_drift_tol_k
+            and env_u_k <= planner_cfg.settle_env_tol_k
+        ):
+            return SettlementWitness(
+                settled=True,
+                status="settled",
+                t_min_initial_k=t_min_init,
+                t_min_initial_sd_k=t_min_sd,
+                t_raw_min_k=float(t_raw_min) if t_raw_min is not None else None,
+                block_drift_k=block_drift,
+                block_drift_upper_95_k=drift_u95,
+                env_displacement_upper_k=env_u_k,
+                zero_load_duration_s=zero_load_dur,
+                branch_a_off_confirmed=True,
+                branch_b_off_confirmed=True,
+                t1_at_settle_k=t1_val,
+                t_screen_at_settle_k=tscr_val,
+                reason=(
+                    f"settled_within_bounds:drift={block_drift * 1e3:.2f}mK_"
+                    f"drift_u95={drift_u95 * 1e3:.2f}mK_"
+                    f"env_u={env_u_k * 1e3:.2f}mK_dur={zero_load_dur:.0f}s"
+                ),
+            )
+
+        return _unresolved(
+            f"bounds_exceed_tolerance:drift={block_drift * 1e3:.2f}mK_"
+            f"drift_u95={drift_u95 * 1e3:.2f}mK_env_u={env_u_k * 1e3:.2f}mK",
+            t_min_init_val=t_min_init,
+            t_min_sd_val=t_min_sd,
+            block_drift_val=block_drift,
+            drift_u95_val=drift_u95,
+            env_u_val=env_u_k,
+        )
+
+    def _build_unresolved(
+        self,
+        state: PlantState,
+        ledger: ObservationLedger,
+        branch_a_off: bool,
+        branch_b_off: bool,
+        reason: str,
+    ) -> SettlementWitness:
+        raw_t2 = [
+            float(ev.value)
+            for ev in ledger.channel_series("T2")
+            if ev.quality == "good" and math.isfinite(ev.value)
+        ]
+        t_raw_min = float(min(raw_t2)) if raw_t2 else state.t2_latest_k
+        zero_dur = (
+            max(0.0, float(state.now_s) - self.zero_confirmed_at_s)
+            if self.zero_confirmed_at_s is not None
+            else 0.0
+        )
+        return SettlementWitness(
+            settled=False,
+            status="unresolved_settlement",
+            t_min_initial_k=None,
+            t_min_initial_sd_k=None,
+            t_raw_min_k=t_raw_min,
+            block_drift_k=None,
+            block_drift_upper_95_k=None,
+            env_displacement_upper_k=None,
+            zero_load_duration_s=zero_dur,
+            branch_a_off_confirmed=branch_a_off,
+            branch_b_off_confirmed=branch_b_off,
+            t1_at_settle_k=state.t1_latest_k,
+            t_screen_at_settle_k=state.t_screen_latest_k,
+            reason=reason,
+        )
+
+
 class B2PreoptController(ControllerProtocol):
     """Strong pre-optimized open-loop VirtualBody + cold shelves using B3's exact M2 estimator & stopping rule.
 
@@ -276,6 +1043,7 @@ class B2PreoptController(ControllerProtocol):
         cold_confirm_points_w: tuple[float, ...] = (1.2, 0.0),
         freeze_assembly_prior: bool = False,
         controller_name: str | None = None,
+        enable_terminal_settle: bool = False,
     ) -> None:
         self._planner_cfg = planner_config if planner_config is not None else PlannerConfig()
         self._body_mass_kg = float(body_mass_kg)
@@ -286,6 +1054,13 @@ class B2PreoptController(ControllerProtocol):
         self._cold_entry_k = float(cold_entry_k)
         self._cold_confirm_points_w = cold_confirm_points_w
         self._freeze_assembly_prior = bool(freeze_assembly_prior)
+        self._enable_terminal_settle = bool(enable_terminal_settle)
+        self._settle_fsm = _TerminalZeroLoadSettleFSM(planner_config=self._planner_cfg)
+        self.protocol_profile: str = (
+            "comparator_with_terminal_settle"
+            if self._enable_terminal_settle
+            else "legacy_or_comparator"
+        )
         if controller_name is not None:
             self.name = controller_name
 
@@ -317,7 +1092,7 @@ class B2PreoptController(ControllerProtocol):
             if self._freeze_assembly_prior
             else SequentialBayesianEstimator(
                 config,
-                prior=build_default_prior(),
+                prior=build_prior_from_assembly(config.assembly_prior),
                 noise=NoiseModelConfig(target_window_span_k=config.target_resolution_k),
             )
         )
@@ -336,6 +1111,7 @@ class B2PreoptController(ControllerProtocol):
         self._last_window_count = 0
         self._active_stopping = None
         self._stopped = False
+        self._settle_fsm.reset()
 
     def belief(self) -> BeliefSnapshot:
         return self._estimator.snapshot()
@@ -346,9 +1122,62 @@ class B2PreoptController(ControllerProtocol):
         new_events: list[InputEvent],
         ledger: ObservationLedger,
     ) -> ControlAction:
+        self._settle_fsm.observe_events(new_events)
+        if self._settle_fsm.check_and_latch_trip(state, self._config):
+            self._estimator.update(state, new_events, ledger)
+            live_belief = self._estimator.snapshot()
+            trip_action = self._settle_fsm.build_trip_action(
+                state=state,
+                ledger=ledger,
+                config=self._config,
+                live_belief=live_belief,
+                prefix="b2_preopt",
+            )
+            self._active_stopping = trip_action.stopping_decision
+            self._stopped = True
+            return trip_action
+
+        if self._enable_terminal_settle and self._settle_fsm.phase in (
+            "TERMINAL_RAMP_DOWN",
+            "ZERO_LOAD_COOLDOWN_SETTLE",
+            "BASE_SETTLED",
+        ):
+            self._estimator.update(state, new_events, ledger)
+            live_belief = self._estimator.snapshot()
+            action = self._settle_fsm.step_terminal(
+                state=state,
+                new_events=new_events,
+                ledger=ledger,
+                config=self._config,
+                live_belief=live_belief,
+                estimator=self._estimator,
+                planner_cfg=self._planner_cfg,
+                prefix="b2_preopt",
+            )
+            if self._settle_fsm.done:
+                self._active_stopping = action.stopping_decision
+                self._stopped = True
+            return action
+
         # Advance the fixed open-loop VirtualBody + ColdConfirm program & M2 estimator
         inner_action = self._inner.step(state, new_events, ledger)
         belief = self._estimator.snapshot()
+        if str(getattr(inner_action, "actuator_mode", "TRACK")) == "TRIP":
+            self._settle_fsm.tripped = True
+            if self._settle_fsm.trip_time_s is None:
+                self._settle_fsm.trip_time_s = float(state.now_s)
+            self._settle_fsm.trip_count += 1
+            trip_action = self._settle_fsm.build_trip_action(
+                state=state,
+                ledger=ledger,
+                config=self._config,
+                live_belief=belief,
+                prefix="b2_preopt",
+            )
+            self._active_stopping = trip_action.stopping_decision
+            self._stopped = True
+            return trip_action
+        active_phase = self._settle_fsm.observe_active(inner_action.power_w)
 
         if self._stopped:
             return ControlAction(
@@ -358,6 +1187,8 @@ class B2PreoptController(ControllerProtocol):
                 menu_id="b2_preopt_stop",
                 stopping_decision=self._active_stopping,
                 evidence_event_count=ledger.unique_count,
+                lifecycle_phase="RUN_COMPLETE" if self._enable_terminal_settle else active_phase,
+                settlement_witness=self._settle_fsm.witness,
             )
 
         n_windows = len(self._estimator.windows)
@@ -423,6 +1254,25 @@ class B2PreoptController(ControllerProtocol):
             self._last_window_count = n_windows
 
             if stop_dec.status != "continue":
+                if self._enable_terminal_settle:
+                    self._settle_fsm.start_terminal_ramp(
+                        state=state,
+                        stopping_decision=stop_dec,
+                    )
+                    action = self._settle_fsm.step_terminal(
+                        state=state,
+                        new_events=new_events,
+                        ledger=ledger,
+                        config=self._config,
+                        live_belief=belief,
+                        estimator=self._estimator,
+                        planner_cfg=self._planner_cfg,
+                        prefix="b2_preopt",
+                    )
+                    if self._settle_fsm.done:
+                        self._active_stopping = action.stopping_decision
+                        self._stopped = True
+                    return action
                 self._stopped = True
                 return ControlAction(
                     power_w=0.0,
@@ -442,7 +1292,243 @@ class B2PreoptController(ControllerProtocol):
             no_reversal_capped=inner_action.no_reversal_capped,
             stopping_decision=self._active_stopping,
             evidence_event_count=ledger.unique_count,
+            lifecycle_phase=active_phase,
         )
+
+
+class SnodgrassM2Controller(ControllerProtocol):
+    """Published Snodgrass (2024) continuous derivative virtual-mass + M2 Bayes + B3 stopping rule."""
+
+    name: str = "Snodgrass_deriv_with_m2_bayes"
+
+    def __init__(
+        self,
+        *,
+        planner_config: PlannerConfig | None = None,
+        enable_terminal_settle: bool = False,
+    ) -> None:
+        self._planner_cfg = planner_config if planner_config is not None else PlannerConfig()
+        self._enable_terminal_settle = bool(enable_terminal_settle)
+        self._settle_fsm = _TerminalZeroLoadSettleFSM(planner_config=self._planner_cfg)
+        self.protocol_profile: str = (
+            "comparator_with_terminal_settle"
+            if self._enable_terminal_settle
+            else "legacy_or_comparator"
+        )
+        self._config = PlantConfig()
+        self._estimator = SequentialBayesianEstimator(
+            self._config,
+            prior=build_prior_from_assembly(self._config.assembly_prior),
+            noise=NoiseModelConfig(target_window_span_k=self._config.target_resolution_k),
+        )
+        self._inner = SnodgrassDerivController(estimator=self._estimator)
+        self._last_check_s: float = -math.inf
+        self._last_window_count: int = 0
+        self._active_stopping: StoppingDecision | None = None
+        self._stopped: bool = False
+
+    def reset(self, config: PlantConfig) -> None:
+        self._config = config
+        self._estimator = SequentialBayesianEstimator(
+            config,
+            prior=build_prior_from_assembly(config.assembly_prior),
+            noise=NoiseModelConfig(target_window_span_k=config.target_resolution_k),
+        )
+        self._inner = SnodgrassDerivController(estimator=self._estimator)
+        self._inner.reset(config)
+        self._last_check_s = -math.inf
+        self._last_window_count = 0
+        self._active_stopping = None
+        self._stopped = False
+        self._settle_fsm.reset()
+
+    def belief(self) -> BeliefSnapshot:
+        return self._estimator.snapshot()
+
+    def step(
+        self,
+        state: PlantState,
+        new_events: list[InputEvent],
+        ledger: ObservationLedger,
+    ) -> ControlAction:
+        self._settle_fsm.observe_events(new_events)
+        if self._settle_fsm.check_and_latch_trip(state, self._config):
+            self._estimator.update(state, new_events, ledger)
+            live_belief = self._estimator.snapshot()
+            trip_action = self._settle_fsm.build_trip_action(
+                state=state,
+                ledger=ledger,
+                config=self._config,
+                live_belief=live_belief,
+                prefix="snodgrass_m2",
+            )
+            self._active_stopping = trip_action.stopping_decision
+            self._stopped = True
+            return trip_action
+
+        if self._enable_terminal_settle and self._settle_fsm.phase in (
+            "TERMINAL_RAMP_DOWN",
+            "ZERO_LOAD_COOLDOWN_SETTLE",
+            "BASE_SETTLED",
+        ):
+            self._estimator.update(state, new_events, ledger)
+            live_belief = self._estimator.snapshot()
+            action = self._settle_fsm.step_terminal(
+                state=state,
+                new_events=new_events,
+                ledger=ledger,
+                config=self._config,
+                live_belief=live_belief,
+                estimator=self._estimator,
+                planner_cfg=self._planner_cfg,
+                prefix="snodgrass_m2",
+            )
+            if self._settle_fsm.done:
+                self._active_stopping = action.stopping_decision
+                self._stopped = True
+            return action
+
+        inner_action = self._inner.step(state, new_events, ledger)
+        belief = self._estimator.snapshot()
+        if str(getattr(inner_action, "actuator_mode", "TRACK")) == "TRIP":
+            self._settle_fsm.tripped = True
+            if self._settle_fsm.trip_time_s is None:
+                self._settle_fsm.trip_time_s = float(state.now_s)
+            self._settle_fsm.trip_count += 1
+            trip_action = self._settle_fsm.build_trip_action(
+                state=state,
+                ledger=ledger,
+                config=self._config,
+                live_belief=belief,
+                prefix="snodgrass_m2",
+            )
+            self._active_stopping = trip_action.stopping_decision
+            self._stopped = True
+            return trip_action
+        active_phase = self._settle_fsm.observe_active(inner_action.power_w)
+
+        if self._stopped:
+            return ControlAction(
+                power_w=0.0,
+                mode="stop",
+                reason=f"snodgrass_m2_stopped:{self._active_stopping.reason if self._active_stopping else ''}",
+                menu_id="snodgrass_m2_stop",
+                stopping_decision=self._active_stopping,
+                evidence_event_count=ledger.unique_count,
+                actuator_mode=inner_action.actuator_mode,
+                lifecycle_phase="RUN_COMPLETE" if self._enable_terminal_settle else active_phase,
+                settlement_witness=self._settle_fsm.witness,
+            )
+
+        n_windows = len(self._estimator.windows)
+        need_check = (
+            self._active_stopping is None
+            or n_windows > self._last_window_count
+            or (state.now_s - self._last_check_s) >= self._planner_cfg.decision_period_s - 1e-9
+            or state.done
+            or state.now_s >= self._config.max_horizon_s - self._config.dt_control_s
+            or (
+                inner_action.stopping_decision is not None
+                and inner_action.stopping_decision.status != "continue"
+            )
+        )
+
+        if need_check:
+            rem_h = max(self._config.max_horizon_s - state.now_s, self._config.dt_control_s)
+            horizon_s = min(self._planner_cfg.plan_horizon_s, rem_h)
+            prev_dh = (
+                self._estimator.windows[-1].dh_nom_rate_w
+                if self._estimator.windows
+                else None
+            )
+            gain = predict_information_gain(
+                belief=belief,
+                candidate_power_w=inner_action.power_w,
+                horizon_s=horizon_s,
+                local_state=state,
+                config=self._config,
+                posterior_cov=self._estimator.posterior_cov,
+                prior=self._estimator.prior,
+                noise_params=self._estimator.noise,
+                prev_dh_rate_w=prev_dh,
+            )
+            marg_gain = gain.sd_reduction_rms_w / max(horizon_s / 3600.0, 1e-6)
+            has_improving = gain.sd_reduction_rms_w > 1e-7 or gain.predicted_span_k > 1e-4
+
+            stop_dec = evaluate_stopping_rule(
+                state=state,
+                belief=belief,
+                config=self._config,
+                planner_cfg=self._planner_cfg,
+                best_marginal_gain_w_per_hr=marg_gain,
+                has_improving_action=has_improving,
+            )
+            if (
+                stop_dec.status == "continue"
+                and inner_action.stopping_decision is not None
+                and inner_action.stopping_decision.status != "continue"
+            ):
+                stop_dec = evaluate_stopping_rule(
+                    state=replace(state, done=True),
+                    belief=belief,
+                    config=self._config,
+                    planner_cfg=self._planner_cfg,
+                    best_marginal_gain_w_per_hr=marg_gain,
+                    has_improving_action=False,
+                )
+
+            self._active_stopping = stop_dec
+            self._last_check_s = float(state.now_s)
+            self._last_window_count = n_windows
+
+            if stop_dec.status != "continue":
+                if self._enable_terminal_settle:
+                    self._settle_fsm.start_terminal_ramp(
+                        state=state,
+                        stopping_decision=stop_dec,
+                    )
+                    action = self._settle_fsm.step_terminal(
+                        state=state,
+                        new_events=new_events,
+                        ledger=ledger,
+                        config=self._config,
+                        live_belief=belief,
+                        estimator=self._estimator,
+                        planner_cfg=self._planner_cfg,
+                        prefix="snodgrass_m2",
+                    )
+                    if self._settle_fsm.done:
+                        self._active_stopping = action.stopping_decision
+                        self._stopped = True
+                    return action
+                self._stopped = True
+                return ControlAction(
+                    power_w=0.0,
+                    mode="stop",
+                    reason=f"snodgrass_m2_stop:{stop_dec.status}:{stop_dec.reason}",
+                    menu_id="snodgrass_m2_stop",
+                    no_reversal_capped=inner_action.no_reversal_capped,
+                    stopping_decision=stop_dec,
+                    evidence_event_count=ledger.unique_count,
+                    actuator_mode=inner_action.actuator_mode,
+                )
+
+        return ControlAction(
+            power_w=inner_action.power_w,
+            mode=inner_action.mode,
+            reason=f"snodgrass_m2:{inner_action.reason}",
+            menu_id=f"snodgrass_m2_{inner_action.mode}",
+            no_reversal_capped=inner_action.no_reversal_capped,
+            stopping_decision=self._active_stopping,
+            evidence_event_count=ledger.unique_count,
+            actuator_mode=inner_action.actuator_mode,
+            lifecycle_phase=active_phase,
+        )
+
+
+def _build_b3_frozen_planner(config: PlantConfig) -> ControllerProtocol:
+    prior = build_prior_from_assembly(config.assembly_prior)
+    return B3FrozenPlanner(prior=prior)
 
 
 class FixedWindowOed2Planner(Oed2Planner):
@@ -457,6 +1543,7 @@ class FixedWindowOed2Planner(Oed2Planner):
     def reset(self, config: PlantConfig) -> None:
         cadence = max(config.ls218_poll_interval_s, 0.05)
         min_conv = max(4, round(self._fixed_window_s / cadence) + 1)
+        self._prior_init = build_prior_from_assembly(config.assembly_prior)
         self._noise_init = NoiseModelConfig(
             min_window_s=self._fixed_window_s,
             max_window_s=self._fixed_window_s,
@@ -470,60 +1557,80 @@ class FixedWindowOed2Planner(Oed2Planner):
         super().reset(config)
 
 
-def build_controller(method: str, config: PlantConfig) -> ControllerProtocol:
+def build_controller(
+    method: str,
+    config: PlantConfig,
+    *,
+    enable_terminal_settle: bool = False,
+) -> ControllerProtocol:
     """Instantiate a fresh controller for the given benchmark method identifier."""
+    prior = build_prior_from_assembly(config.assembly_prior)
+    noise = NoiseModelConfig(target_window_span_k=config.target_resolution_k)
     if method == "B0_stationary":
         return B0StationaryController()
     if method == "B1_free":
         return B1FreeCooldownController()
     if method == "B2_cvtl":
         return B2CvtlController()
+    if method == "Snodgrass_deriv":
+        return SnodgrassDerivController()
     if method == "B0_stationary_with_m2_bayes":
-        est = SequentialBayesianEstimator(
-            config,
-            prior=build_default_prior(),
-            noise=NoiseModelConfig(target_window_span_k=config.target_resolution_k),
-        )
+        est = SequentialBayesianEstimator(config, prior=prior, noise=noise)
         ctrl = B0StationaryController(estimator=est)
         ctrl.name = "B0_stationary_with_m2_bayes"
         return ctrl
     if method == "B1_free_with_m2_bayes":
-        est = SequentialBayesianEstimator(
-            config,
-            prior=build_default_prior(),
-            noise=NoiseModelConfig(target_window_span_k=config.target_resolution_k),
-        )
+        est = SequentialBayesianEstimator(config, prior=prior, noise=noise)
         ctrl = B1FreeCooldownController(estimator=est)
         ctrl.name = "B1_free_with_m2_bayes"
         return ctrl
     if method == "B2_cvtl_with_m2_bayes":
-        est = SequentialBayesianEstimator(
-            config,
-            prior=build_default_prior(),
-            noise=NoiseModelConfig(target_window_span_k=config.target_resolution_k),
-        )
+        est = SequentialBayesianEstimator(config, prior=prior, noise=noise)
         ctrl = B2CvtlController(estimator=est)
         ctrl.name = "B2_cvtl_with_m2_bayes"
         return ctrl
+    if method == "Snodgrass_deriv_with_m2_bayes":
+        return SnodgrassM2Controller(enable_terminal_settle=enable_terminal_settle)
     if method == "B2_preopt":
-        return B2PreoptController()
+        return B2PreoptController(enable_terminal_settle=enable_terminal_settle)
     if method == "fixed_assembly_prior":
         return B2PreoptController(
             freeze_assembly_prior=True,
             controller_name="fixed_assembly_prior",
+            enable_terminal_settle=enable_terminal_settle,
         )
     if method == "joint_assembly_fixed_prog":
         return B2PreoptController(
             freeze_assembly_prior=False,
             controller_name="joint_assembly_fixed_prog",
+            enable_terminal_settle=enable_terminal_settle,
         )
+    if method == "B3_frozen":
+        return _build_b3_frozen_planner(config)
     if method == "B3_oed2_fixed_window":
         return FixedWindowOed2Planner(fixed_window_s=60.0)
     if method in ("B3_oed2", "joint_assembly_adaptive_oed2"):
-        ctrl = Oed2Planner()
+        ctrl = Oed2Planner(prior=prior)
         ctrl.name = method
         return ctrl
     raise ValueError(f"Unknown benchmark method: {method}")
+
+
+def build_paired_screen_controllers(
+    config: PlantConfig,
+    *,
+    enable_terminal_settle: bool = True,
+) -> dict[str, ControllerProtocol]:
+    """Build Astra Step-3 paired screen controllers with shared terminal zero-load settle."""
+    return {
+        m: build_controller(m, config, enable_terminal_settle=enable_terminal_settle)
+        for m in (
+            "B2_preopt",
+            "Snodgrass_deriv_with_m2_bayes",
+            "B3_frozen",
+            "B3_oed2",
+        )
+    }
 
 
 def select_scenarios_for_mode(mode: str) -> list[BenchmarkScenario]:
@@ -552,14 +1659,16 @@ def select_methods(
     """Return ordered list of benchmark methods across requested tracks, ablations, and addendum."""
     methods: list[str] = []
     if tracks in ("both", "native"):
-        methods.extend(["B0_stationary", "B1_free", "B2_cvtl"])
+        methods.extend(["B0_stationary", "B1_free", "B2_cvtl", "Snodgrass_deriv"])
     if tracks in ("both", "shared_m2") or include_ablations:
         methods.extend(
             [
                 "B0_stationary_with_m2_bayes",
                 "B1_free_with_m2_bayes",
                 "B2_cvtl_with_m2_bayes",
+                "Snodgrass_deriv_with_m2_bayes",
                 "B2_preopt",
+                "B3_frozen",
             ]
         )
     if include_addendum or include_ablations:
@@ -721,9 +1830,14 @@ def _worker_run_job(job: dict[str, Any]) -> list[dict[str, Any]]:
     target_sd_list: list[float] = job["target_sd_list"]
     record_trace: bool = bool(job.get("record_trace", False))
     include_oracle_bound: bool = bool(job.get("include_oracle_bound", False))
+    enable_terminal_settle: bool = bool(job.get("enable_terminal_settle", False))
 
     cfg0 = replace(base_config, target_sd_w=float(target_sd_list[0]))
-    ctrl = build_controller(method, cfg0)
+    ctrl = build_controller(
+        method,
+        cfg0,
+        enable_terminal_settle=enable_terminal_settle,
+    )
     if include_oracle_bound:
         outcome0, oracle_out, trace0 = run_closed_loop_with_oracle_bound(
             scenario,
@@ -812,6 +1926,48 @@ def _aggregate_group(outcomes: list[BenchmarkOutcome]) -> dict[str, Any]:
 
     times = np.asarray([o.total_time_s for o in outcomes], dtype=np.float64)
     succ_times = np.asarray([o.total_time_s for o in outcomes if o.succeeded], dtype=np.float64)
+    rmtc_vals = [
+        float(o.total_time_s) if o.succeeded else float(o.extra.get("max_horizon_s", 28_800.0))
+        for o in outcomes
+    ]
+    rmtc_settle_vals = [
+        float(o.total_time_s)
+        if (o.succeeded and o.extra.get("settlement_status") == "settled")
+        else float(o.extra.get("max_horizon_s", 28_800.0))
+        for o in outcomes
+    ]
+    t_min_init_vals = [
+        float(o.extra["t_min_initial_k"])
+        for o in outcomes
+        if o.extra.get("t_min_initial_k") is not None
+    ]
+    settled_flags = [
+        o.extra.get("settlement_status") == "settled"
+        for o in outcomes
+    ]
+    higher_base_count = sum(1 for o in outcomes if bool(o.extra.get("higher_base_censored")))
+    prot_flags = [
+        bool(o.extra["protocol_adherence"]["passed"])
+        for o in outcomes
+        if isinstance(o.extra.get("protocol_adherence"), dict)
+    ]
+    cont_flags = [
+        bool(o.extra["continuity_audit"]["strictly_continuous_positive"])
+        for o in outcomes
+        if isinstance(o.extra.get("continuity_audit"), dict)
+    ]
+    path_rmses = [
+        float(o.extra["regime_split"]["rmse_vs_path_q2_w"])
+        for o in outcomes
+        if isinstance(o.extra.get("regime_split"), dict)
+        and o.extra["regime_split"].get("rmse_vs_path_q2_w") is not None
+    ]
+    dep_rmses = [
+        float(o.extra["regime_split"]["physical_regime_departure_rms_w"])
+        for o in outcomes
+        if isinstance(o.extra.get("regime_split"), dict)
+        and o.extra["regime_split"].get("physical_regime_departure_rms_w") is not None
+    ]
     min_t2s = [float(o.extra["min_t2_k"]) for o in outcomes if o.extra.get("min_t2_k") is not None]
     rec_ranges = [
         o.extra["q2_recovered_range_k"]
@@ -851,10 +2007,19 @@ def _aggregate_group(outcomes: list[BenchmarkOutcome]) -> dict[str, Any]:
         "false_confidence_rate": float(n_fc / n),
         "median_time_s": float(np.median(times)),
         "mean_time_s": float(np.mean(times)),
+        "restricted_mean_time_s": float(np.mean(rmtc_vals)),
+        "restricted_mean_time_through_settle_s": float(np.mean(rmtc_settle_vals)),
         "p90_time_s": float(np.percentile(times, 90.0)),
         "median_time_succeeded_s": float(np.median(succ_times)) if succ_times.size > 0 else None,
+        "strictly_continuous_positive_rate": float(np.mean(cont_flags)) if cont_flags else None,
+        "protocol_adherence_rate": float(np.mean(prot_flags)) if prot_flags else None,
+        "median_t_min_initial_k": float(np.median(t_min_init_vals)) if t_min_init_vals else None,
+        "settled_rate": float(np.mean(settled_flags)),
+        "higher_base_censored_count": int(higher_base_count),
         "mean_mae_q2_w": float(np.mean([o.mae_q2_w for o in outcomes])),
         "mean_rmse_q2_w": float(np.mean([o.rmse_q2_w for o in outcomes])),
+        "mean_rmse_vs_path_q2_w": float(np.mean(path_rmses)) if path_rmses else None,
+        "mean_physical_regime_departure_rms_w": float(np.mean(dep_rmses)) if dep_rmses else None,
         "median_rmse_q2_w": float(np.median([o.rmse_q2_w for o in outcomes])),
         "max_err_q2_w": float(np.max([o.max_err_q2_w for o in outcomes])),
         "mean_bias_q2_w": float(np.mean([o.mean_bias_q2_w for o in outcomes])),
@@ -1180,6 +2345,69 @@ def _git_info() -> dict[str, Any]:
     return info
 
 
+def _aggregate_achievability_map(outcomes: list[BenchmarkOutcome]) -> dict[str, Any]:
+    """Aggregate median achievability map by temperature band across primary B3_oed2 runs."""
+    preferred = [
+        o for o in outcomes if o.method == "B3_oed2" and isinstance(o.extra.get("achievability_map"), dict)
+    ]
+    if not preferred:
+        preferred = [o for o in outcomes if isinstance(o.extra.get("achievability_map"), dict)]
+    if not preferred:
+        return {"source_method": None, "n_runs": 0, "bands": []}
+
+    band_order: list[str] = []
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    for o in preferred:
+        amap = o.extra["achievability_map"]
+        for b in amap.get("bands", []):
+            name = str(b["band"])
+            if name not in buckets:
+                band_order.append(name)
+                buckets[name] = []
+            buckets[name].append(b)
+
+    agg_bands: list[dict[str, Any]] = []
+    for name in band_order:
+        rows = buckets[name]
+        def _med(key: str, rows_in: list[dict[str, Any]] = rows) -> float | None:
+            vals = [float(r[key]) for r in rows_in if r.get(key) is not None and math.isfinite(float(r[key]))]
+            return float(np.median(vals)) if vals else None
+
+        gain_keys = ("gain_0.25pct_mw", "gain_0.50pct_mw", "gain_1.00pct_mw")
+        gain_bounds: dict[str, float | None] = {}
+        for gk in gain_keys:
+            gvals = [
+                float(r["watt_ref_gain_sd_bounds_mw"][gk])
+                for r in rows
+                if isinstance(r.get("watt_ref_gain_sd_bounds_mw"), dict)
+                and r["watt_ref_gain_sd_bounds_mw"].get(gk) is not None
+            ]
+            gain_bounds[gk] = float(np.median(gvals)) if gvals else None
+
+        agg_bands.append(
+            {
+                "band": name,
+                "t_min_k": rows[0]["t_min_k"],
+                "t_max_k": rows[0]["t_max_k"],
+                "n_knots": rows[0]["n_knots"],
+                "mean_sd_mw": _med("mean_sd_mw"),
+                "max_sd_mw": _med("max_sd_mw"),
+                "rel_sd_pct": _med("rel_sd_pct"),
+                "rmse_mw": _med("rmse_mw"),
+                "visited_knot_frac": _med("visited_knot_frac"),
+                "local_temp_resolution_k": _med("local_temp_resolution_k"),
+                "watt_ref_gain_sd_bounds_mw": gain_bounds,
+            }
+        )
+
+    return {
+        "source_method": preferred[0].method,
+        "n_runs": len(preferred),
+        "target_sd_mw": preferred[0].extra["achievability_map"].get("target_sd_mw"),
+        "bands": agg_bands,
+    }
+
+
 def build_benchmark_analytics(
     outcomes: list[BenchmarkOutcome],
     target_sd_grid: list[float],
@@ -1281,12 +2509,14 @@ def build_benchmark_analytics(
 
     # Build three-track summary tables across all target_sd levels:
     # Track A (Shared M2), Track B (Native), Track C (Joint-Assembly Addendum 4-way comparison)
-    native_set = {"B0_stationary", "B1_free", "B2_cvtl", "B3_oed2"}
+    native_set = {"B0_stationary", "B1_free", "B2_cvtl", "Snodgrass_deriv", "B3_oed2"}
     shared_m2_set = {
         "B0_stationary_with_m2_bayes",
         "B1_free_with_m2_bayes",
         "B2_cvtl_with_m2_bayes",
+        "Snodgrass_deriv_with_m2_bayes",
         "B2_preopt",
+        "B3_frozen",
         "B3_oed2_fixed_window",
         "B3_oed2",
     }
@@ -1347,6 +2577,7 @@ def build_benchmark_analytics(
         n_unique_scenarios=n_unique_scenarios,
     )
     assembly_summary = _aggregate_assembly_params(primary_outcomes)
+    achievability_summary = _aggregate_achievability_map(primary_outcomes)
     gauge_counterexample = run_gauge_shift_counterexample(
         PlantConfig(target_sd_w=primary_sd),
         shift_w=0.50,
@@ -1365,6 +2596,7 @@ def build_benchmark_analytics(
         "ablations": ablations,
         "latency": latency_rows,
         "prior_vs_posterior_assembly": assembly_summary,
+        "achievability_map": achievability_summary,
         "gauge_counterexample": gauge_counterexample,
         "negative_findings": negative_findings,
     }
@@ -1385,6 +2617,7 @@ def run_benchmark(
     workers: int = 1,
     bootstrap_samples: int = 2000,
     record_sample_trace: bool = False,
+    enable_terminal_settle: bool = False,
     cli_command: str = "",
 ) -> dict[str, Any]:
     """Execute paired M6 benchmark and write manifest, CSV/JSON outcomes, pareto, summary & reports."""
@@ -1421,6 +2654,7 @@ def run_benchmark(
                         "method": m,
                         "target_sd_list": list(sd_grid),
                         "record_trace": False,
+                        "enable_terminal_settle": bool(enable_terminal_settle),
                     }
                 )
             else:
@@ -1438,6 +2672,7 @@ def run_benchmark(
                             "target_sd_list": [float(t_sd)],
                             "record_trace": rec_tr,
                             "include_oracle_bound": bool(include_addendum and m == "B3_oed2"),
+                            "enable_terminal_settle": bool(enable_terminal_settle),
                         }
                     )
 
@@ -1447,7 +2682,11 @@ def run_benchmark(
         for job in jobs:
             raw_results.extend(_worker_run_job(job))
     else:
-        with ProcessPoolExecutor(max_workers=n_workers) as pool:
+        with ProcessPoolExecutor(
+            max_workers=n_workers,
+            mp_context=multiprocessing.get_context("spawn"),
+            initializer=_init_worker,
+        ) as pool:
             for chunk in pool.map(_worker_run_job, jobs):
                 raw_results.extend(chunk)
 
@@ -1616,6 +2855,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Record one B3_oed2 trace bundle for replay verification",
     )
+    parser.add_argument(
+        "--terminal-settle",
+        action="store_true",
+        help="Enable shared terminal smooth ramp-down + zero-load settle on B2_preopt and Snodgrass_deriv_with_m2_bayes",
+    )
     args = parser.parse_args(argv)
 
     cfg = PlantConfig(
@@ -1633,6 +2877,7 @@ def main(argv: list[str] | None = None) -> int:
         workers=args.workers,
         bootstrap_samples=args.bootstrap_samples,
         record_sample_trace=args.record_sample_trace,
+        enable_terminal_settle=args.terminal_settle,
         cli_command=cli_cmd,
     )
     print(
@@ -1651,8 +2896,10 @@ __all__ = [
     "B2PreoptController",
     "FixedWindowOed2Planner",
     "FrozenAssemblyPriorEstimator",
+    "SnodgrassM2Controller",
     "build_benchmark_analytics",
     "build_controller",
+    "build_paired_screen_controllers",
     "main",
     "run_benchmark",
     "select_methods",

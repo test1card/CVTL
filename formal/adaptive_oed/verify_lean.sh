@@ -63,7 +63,9 @@ if grep -En '\b(sorry|admit)\b|^[[:space:]]*axiom[[:space:]]' "$script_dir"/*.le
     exit 1
 fi
 
-# 2. Compile all 8 modules in dependency order with -DwarningAsError=true.
+# 2. Compile all 9 modules in dependency order with -DwarningAsError=true
+#    and verify via Lean.collectAxioms that ZERO declarations depend on sorryAx,
+#    Lean.ofReduceBool, Lean.trustCompiler (native_decide), or custom axioms.
 build=$(mktemp -d "${TMPDIR:-/tmp}/cvtl-oed2-lean.XXXXXXXX")
 trap 'rm -rf "$build"' EXIT
 
@@ -77,6 +79,69 @@ cd -- "$mathlib"
         printf "[VERIFY] Compiling %s.lean (-DwarningAsError=true)...\n" "$mod"
         lean -DwarningAsError=true -R "$src" -o "$build/$mod.olean" "$src/$mod.lean"
     done
+
+    printf "[VERIFY] Checking kernel axioms via Lean.collectAxioms across all %d modules...\n" "$#"
+    axiom_file="$build/_VerifyAxioms.lean"
+    : > "$axiom_file"
+    mod_list=""
+    for mod in "$@"; do
+        printf "import %s\n" "$mod" >> "$axiom_file"
+        if [[ -n "$mod_list" ]]; then
+            mod_list="$mod_list, \`$mod"
+        else
+            mod_list="\`$mod"
+        fi
+    done
+    cat >> "$axiom_file" <<EOF
+import Lean
+open Lean Elab Command in
+#eval show CommandElabM Unit from do
+  let env ← getEnv
+  let targetMods : List Name := [$mod_list]
+  let mut targetIdxs : Std.HashSet Nat := {}
+  for m in targetMods do
+    match env.getModuleIdx? m with
+    | some idx => targetIdxs := targetIdxs.insert idx.toNat
+    | none => throwError "verify_lean.sh: target module not loaded: {m}"
+  let allowed : Std.HashSet Name := ({} : Std.HashSet Name)
+    |>.insert \`propext
+    |>.insert \`Classical.choice
+    |>.insert \`Quot.sound
+  let forbidden : Std.HashSet Name := ({} : Std.HashSet Name)
+    |>.insert \`sorryAx
+    |>.insert \`Lean.ofReduceBool
+    |>.insert \`Lean.trustCompiler
+  let mut checkedThms : Nat := 0
+  let mut checkedDefs : Nat := 0
+  let mut usedAxioms : Std.HashSet Name := {}
+  let mut badEntries : Array String := #[]
+  for (n, info) in env.constants.map₁.toList do
+    match env.getModuleIdxFor? n with
+    | some midx =>
+      if targetIdxs.contains midx.toNat then
+        match info with
+        | .thmInfo _ | .defnInfo _ | .opaqueInfo _ =>
+          if info.isTheorem then
+            checkedThms := checkedThms + 1
+          else
+            checkedDefs := checkedDefs + 1
+          let axs ← Lean.collectAxioms n
+          for a in axs do
+            usedAxioms := usedAxioms.insert a
+            if forbidden.contains a || !allowed.contains a then
+              badEntries := badEntries.push s!"{n} uses forbidden/extra axiom {a}"
+        | .axiomInfo _ =>
+          badEntries := badEntries.push s!"{n} is a custom axiom declaration"
+        | _ => pure ()
+    | none => pure ()
+  if checkedThms == 0 then
+    throwError "verify_lean.sh: zero theorems found across target modules!"
+  if !badEntries.isEmpty then
+    let preview := String.intercalate "\n  " (badEntries.toList.take 20)
+    throwError "verify_lean.sh: forbidden/extra axioms detected ({badEntries.size}):\n  {preview}"
+  IO.println s!"[AXIOMS] Checked {checkedThms} theorems + {checkedDefs} defs across {targetMods.length} modules; unique axioms = {usedAxioms.toList}"
+EOF
+    lean -DwarningAsError=true "$axiom_file"
 ' _ "$build" "$script_dir" "${modules[@]}"
 
 # 3. Print clean verification receipt.
@@ -91,7 +156,7 @@ printf 'Toolchain  : %s\n' "$lean_ver"
 printf 'Mathlib SHA: %s (%s)\n' "$mathlib_sha" "$mathlib"
 printf 'Worktree   : %s (HEAD %s)\n' "$repo_root" "$wt_sha"
 printf 'Flags      : -DwarningAsError=true\n'
-printf 'Forbidden  : 0 sorry, 0 admit, 0 custom axioms\n'
+printf 'Forbidden  : 0 sorry, 0 admit, 0 custom axioms (Lean.collectAxioms: 0 sorryAx/ofReduceBool/trustCompiler)\n'
 printf 'Modules (%d):\n' "${#modules[@]}"
 for mod in "${modules[@]}"; do
     printf '  [PASS] %s.lean\n' "$mod"

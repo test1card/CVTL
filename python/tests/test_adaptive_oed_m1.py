@@ -827,12 +827,14 @@ def test_snodgrass_deriv_controller_smooth_continuous_heating_on_dev01() -> None
     last_mode = "free"
     dt_step = 0.5
     max_steps = int(cfg.max_horizon_s / dt_step) + 1
+    stop_time_s: float | None = None
     for _ in range(max_steps):
         evs = ledger.ingest(plant.observe(), st.now_s)
         act = ctrl.step(st, evs, ledger)
         last_mode = act.mode
         assert act.actuator_mode == "TRACK"
         if act.mode == "stop":
+            stop_time_s = st.now_s
             st = plant.advance(0.0, dt_s=dt_step, actuator_mode=act.actuator_mode)
             applied_trace.append((st.now_s, st.last_applied_power_w))
             break
@@ -843,6 +845,7 @@ def test_snodgrass_deriv_controller_smooth_continuous_heating_on_dev01() -> None
             break
 
     assert last_mode == "stop"
+    assert stop_time_s is not None
     assert ctrl.phase == "done"
     assert max_t_heater_true < cfg.t_heater_max_safe_k
     bel = ctrl.belief()
@@ -850,7 +853,10 @@ def test_snodgrass_deriv_controller_smooth_continuous_heating_on_dev01() -> None
     assert all(math.isfinite(x) and x > 0.0 for x in bel.q2_sd_w)
     assert plant.truth_for_evaluator().energy_ledger_max_residual_w <= 1e-6
 
-    audit = audit_continuous_heating(applied_trace)
+    audit = audit_continuous_heating(
+        applied_trace,
+        lifecycle_events=[(stop_time_s, "STOP")],
+    )
     assert audit["engaged"] is True
     assert audit["zero_drop_count"] == 0
     assert audit["abrupt_step_count"] == 0
@@ -862,10 +868,15 @@ def test_snodgrass_deriv_controller_smooth_continuous_heating_on_dev01() -> None
 
 def test_audit_continuous_heating_detects_drops_and_abrupt_steps() -> None:
     """audit_continuous_heating accurately flags zero drops, abrupt steps, and unengaged runs."""
-    # 1. Clean smooth positive trace with final shutdown inside stop_tail_s
+    # 1. Clean smooth positive trace with explicit STOP lifecycle boundary
     smooth = [(float(i), 0.0 if i < 5 else (0.1 + 0.2 * min(i - 5, 20))) for i in range(60)]
-    smooth.append((61.0, 0.0))  # inside 5 s stop tail
-    res_ok = audit_continuous_heating(smooth, engage_threshold_w=0.05, stop_tail_s=5.0, max_step_w=1.5)
+    smooth.append((61.0, 0.0))  # post-STOP shutdown
+    res_ok = audit_continuous_heating(
+        smooth,
+        engage_threshold_w=0.05,
+        max_step_w=1.5,
+        lifecycle_events=[(60.0, "STOP")],
+    )
     assert res_ok["engaged"] is True
     assert res_ok["engage_time_s"] == 5.0
     assert res_ok["zero_drop_count"] == 0
@@ -939,3 +950,116 @@ def test_baseline_controllers_emit_trip_at_heater_thermal_ceiling() -> None:
         act_hot = ctrl.step(hot_state, [], ledger)
         assert act_hot.actuator_mode == "TRIP", f"{ctrl.name} failed to emit TRIP at thermal ceiling"
         assert act_hot.power_w == 0.0, f"{ctrl.name} emitted non-zero power on TRIP"
+
+
+def test_audit_continuous_heating_requires_complete_branch_power_evidence() -> None:
+    """require_branch_powers=True enforces complete positive A/B coverage across active descent."""
+    # Active descent spans t = 5..39 s (35 samples), followed by STOP at t = 40 s
+    trace = [(float(i), 0.0 if i < 5 else 3.0) for i in range(40)] + [(40.0, 0.0), (41.0, 0.0)]
+    lc = [(5.0, "ACTIVE_CONTINUOUS_HEATING"), (40.0, "STOP")]
+    full_branches = [
+        (float(i), 0.0 if i < 5 else 2.0, 0.0 if i < 5 else 1.0) for i in range(40)
+    ] + [(40.0, 0.0, 0.0), (41.0, 0.0, 0.0)]
+
+    # 1. Complete positive A/B branch evidence passes strictly
+    res_full = audit_continuous_heating(
+        trace,
+        lifecycle_events=lc,
+        branch_powers=full_branches,
+        require_branch_powers=True,
+    )
+    assert res_full["verdict"] == "nominal_continuous"
+    assert res_full["evidence_status"] == "sufficient"
+    assert res_full["strictly_continuous_positive"] is True
+    assert res_full["branch_evidence_complete"] is True
+    assert res_full["active_branch_sample_count"] == 35
+    assert res_full["branch_zero_count"] == 0
+
+    # 2. Missing branch_powers=None fails closed when required
+    res_none = audit_continuous_heating(
+        trace,
+        lifecycle_events=lc,
+        branch_powers=None,
+        require_branch_powers=True,
+    )
+    assert res_none["verdict"] == "insufficient_evidence"
+    assert res_none["evidence_status"] == "insufficient_evidence"
+    assert res_none["strictly_continuous_positive"] is False
+    assert res_none["branch_evidence_complete"] is False
+    assert res_none["active_branch_sample_count"] == 0
+
+    # 3. Empty branch_powers=[] fails closed when required
+    res_empty = audit_continuous_heating(
+        trace,
+        lifecycle_events=lc,
+        branch_powers=[],
+        require_branch_powers=True,
+    )
+    assert res_empty["verdict"] == "insufficient_evidence"
+    assert res_empty["evidence_status"] == "insufficient_evidence"
+    assert res_empty["strictly_continuous_positive"] is False
+    assert res_empty["branch_evidence_complete"] is False
+    assert res_empty["active_branch_sample_count"] == 0
+
+    # 4. Single-sample branch_powers=[(t_engage, 2.0, 1.0)] fails closed when required
+    res_single = audit_continuous_heating(
+        trace,
+        lifecycle_events=lc,
+        branch_powers=[(5.0, 2.0, 1.0)],
+        require_branch_powers=True,
+    )
+    assert res_single["verdict"] == "insufficient_evidence"
+    assert res_single["evidence_status"] == "insufficient_evidence"
+    assert res_single["strictly_continuous_positive"] is False
+    assert res_single["branch_evidence_complete"] is False
+    assert res_single["active_branch_sample_count"] == 1
+
+    # 5. Truncated/partial branch_powers missing the second half of the active interval fails closed
+    res_partial = audit_continuous_heating(
+        trace,
+        lifecycle_events=lc,
+        branch_powers=full_branches[:22],
+        require_branch_powers=True,
+    )
+    assert res_partial["verdict"] == "insufficient_evidence"
+    assert res_partial["evidence_status"] == "insufficient_evidence"
+    assert res_partial["strictly_continuous_positive"] is False
+    assert res_partial["branch_evidence_complete"] is False
+    assert res_partial["active_branch_sample_count"] == 17
+
+    # 6. Endpoint-padded duplicates missing interior active timestamps fail closed
+    padded_endpoints = [(5.0, 2.0, 1.0)] * 20 + [(39.0, 2.0, 1.0)] * 20
+    res_padded = audit_continuous_heating(
+        trace,
+        lifecycle_events=lc,
+        branch_powers=padded_endpoints,
+        require_branch_powers=True,
+    )
+    assert res_padded["verdict"] == "insufficient_evidence"
+    assert res_padded["strictly_continuous_positive"] is False
+    assert res_padded["branch_evidence_complete"] is False
+
+    # 7. One-branch-OFF (t, 2.0, 0.0) during active descent is caught as premature_zero_violation
+    one_off = list(full_branches)
+    one_off[20] = (20.0, 2.0, 0.0)
+    res_one_off = audit_continuous_heating(
+        trace,
+        lifecycle_events=lc,
+        branch_powers=one_off,
+        require_branch_powers=True,
+    )
+    assert res_one_off["verdict"] == "premature_zero_violation"
+    assert res_one_off["branch_zero_count"] == 1
+    assert res_one_off["strictly_continuous_positive"] is False
+
+    # 8. Legacy require_branch_powers=False preserves total-power behavior with truthful metadata
+    res_legacy = audit_continuous_heating(
+        trace,
+        lifecycle_events=lc,
+        branch_powers=None,
+        require_branch_powers=False,
+    )
+    assert res_legacy["verdict"] == "nominal_continuous"
+    assert res_legacy["strictly_continuous_positive"] is True
+    assert res_legacy["branch_evidence_complete"] is False
+    assert res_legacy["active_branch_sample_count"] == 0

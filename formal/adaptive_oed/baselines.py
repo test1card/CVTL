@@ -20,7 +20,8 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from typing import Any, Protocol
+from collections.abc import Sequence
+from typing import Any, Literal, Protocol
 
 import numpy as np
 
@@ -493,44 +494,179 @@ def _with_actuator_mode(
     )
 
 
+ContinuityVerdict = Literal[
+    "nominal_continuous",
+    "premature_zero_violation",
+    "abrupt_step_violation",
+    "emergency_trip",
+    "insufficient_evidence",
+    "not_engaged",
+]
+
+
 def audit_continuous_heating(
-    applied_powers: list[tuple[float, float]],
+    applied_powers: Sequence[tuple[float, float]],
     *,
     engage_threshold_w: float = 0.05,
-    stop_tail_s: float = 5.0,
     max_step_w: float = 1.5,
+    lifecycle_events: Sequence[tuple[float, str]] | None = None,
+    branch_powers: Sequence[tuple[float, float, float]] | None = None,
+    stop_tail_s: float | None = None,
+    require_branch_powers: bool = False,
 ) -> dict[str, Any]:
-    """Audit a closed-loop `(time_s, power_w)` trace for smooth strictly-positive heating after engagement.
+    """Audit a closed-loop `(time_s, power_w)` trace for smooth strictly-positive heating.
 
-    Identifies the active descent interval `[t_engage, t_end_active]` from the first sample
-    reaching `engage_threshold_w` until `stop_tail_s` before the final sample, and counts
-    deliberate drops below `1e-3 W` as well as abrupt single-tick steps exceeding `max_step_w`.
+    Hardened Stage 2C contract (`review-05/audit_probe.py`):
+    - Any non-finite timestamp or power sample (`NaN`/`inf`) in `applied_powers`,
+      `branch_powers`, or `lifecycle_events` immediately returns
+      `evidence_status = "insufficient_evidence"`, `verdict = "insufficient_evidence"`,
+      and `strictly_continuous_positive = False`.
+    - No blind `stop_tail_s = 5.0` truncation: when `lifecycle_events` does not declare
+      `TERMINAL_RAMP_DOWN` / `STOP` / `TRIP` (and caller does not explicitly opt in via
+      `stop_tail_s > 0`), the active interval extends all the way to the VERY LAST sample.
+    - When `branch_powers` (`(t, p_a, p_b)`) is supplied, BOTH `p_a > 0` and `p_b > 0`
+      must hold throughout `ACTIVE_CONTINUOUS_HEATING`.
+    - When `require_branch_powers=True`, complete active-interval A/B branch evidence
+      (`branch_evidence_complete == True`) is mandatory; missing, empty, single-sample,
+      or truncated branch telemetry fails closed with `verdict = "insufficient_evidence"`.
     """
-    pts = [(float(t), float(p)) for t, p in applied_powers if math.isfinite(t) and math.isfinite(p)]
-    thresh = max(0.0, float(engage_threshold_w))
-    i_eng: int | None = None
-    for idx, (_t, p) in enumerate(pts):
-        if p >= thresh - 1e-9:
-            i_eng = idx
-            break
+    nonfinite_power_count = 0
+    pts: list[tuple[float, float]] = []
+    for t_raw, p_raw in applied_powers:
+        t_f = float(t_raw)
+        p_f = float(p_raw)
+        if not (math.isfinite(t_f) and math.isfinite(p_f)):
+            nonfinite_power_count += 1
+        else:
+            pts.append((t_f, p_f))
 
-    if i_eng is None:
+    branch_pts: list[tuple[float, float, float]] | None = None
+    if branch_powers is not None:
+        branch_pts = []
+        for t_raw, pa_raw, pb_raw in branch_powers:
+            t_f = float(t_raw)
+            pa_f = float(pa_raw)
+            pb_f = float(pb_raw)
+            if not (math.isfinite(t_f) and math.isfinite(pa_f) and math.isfinite(pb_f)):
+                nonfinite_power_count += 1
+            else:
+                branch_pts.append((t_f, pa_f, pb_f))
+
+    lc_events: list[tuple[float, str]] = []
+    if lifecycle_events is not None:
+        for t_raw, label in lifecycle_events:
+            t_f = float(t_raw)
+            if not math.isfinite(t_f):
+                nonfinite_power_count += 1
+            else:
+                lc_events.append((t_f, str(label).strip().upper()))
+
+    if nonfinite_power_count > 0 or not pts:
         return {
             "engaged": False,
             "engage_time_s": None,
+            "active_end_time_s": None,
             "active_duration_s": 0.0,
             "min_active_power_w": 0.0,
             "max_active_power_w": 0.0,
             "zero_drop_count": 0,
             "abrupt_step_count": 0,
+            "branch_zero_count": 0,
+            "branch_evidence_complete": False,
+            "active_branch_sample_count": 0,
+            "nonfinite_power_count": nonfinite_power_count,
             "max_abs_slew_w_per_s": 0.0,
+            "evidence_status": "insufficient_evidence",
+            "verdict": "insufficient_evidence",
+            "strictly_continuous_positive": False,
+        }
+
+    # Parse explicit lifecycle boundaries
+    engage_labels = {"ENGAGE", "ACTIVE_CONTINUOUS_HEATING"}
+    end_labels = {
+        "TERMINAL_RAMP_DOWN",
+        "ZERO_LOAD_COOLDOWN_SETTLE",
+        "BASE_SETTLED",
+        "RUN_COMPLETE",
+        "STOP",
+    }
+    trip_labels = {"TRIP", "EMERGENCY_TRIP"}
+
+    t_lc_engage: float | None = None
+    t_lc_end: float | None = None
+    t_lc_trip: float | None = None
+    for t_ev, lbl in sorted(lc_events, key=lambda x: x[0]):
+        if lbl in engage_labels and t_lc_engage is None:
+            t_lc_engage = t_ev
+        if lbl in trip_labels and t_lc_trip is None:
+            t_lc_trip = t_ev
+        if (
+            lbl in end_labels
+            and t_lc_end is None
+            and (t_lc_engage is None or t_ev >= t_lc_engage - 1e-12)
+        ):
+            t_lc_end = t_ev
+
+    had_trip = t_lc_trip is not None and (t_lc_end is None or t_lc_trip <= t_lc_end + 1e-12)
+    thresh = max(0.0, float(engage_threshold_w))
+
+    i_eng: int | None = None
+    if t_lc_engage is not None:
+        for idx, (t_s, p_w) in enumerate(pts):
+            if t_s >= t_lc_engage - 1e-12 and p_w >= thresh - 1e-9:
+                i_eng = idx
+                break
+        if i_eng is None:
+            for idx, (t_s, _p_w) in enumerate(pts):
+                if t_s >= t_lc_engage - 1e-12:
+                    i_eng = idx
+                    break
+    else:
+        for idx, (_t_s, p_w) in enumerate(pts):
+            if p_w >= thresh - 1e-9:
+                i_eng = idx
+                break
+
+    if i_eng is None:
+        verdict_ne: ContinuityVerdict = "emergency_trip" if had_trip else "not_engaged"
+        return {
+            "engaged": False,
+            "engage_time_s": None,
+            "active_end_time_s": t_lc_trip if had_trip else None,
+            "active_duration_s": 0.0,
+            "min_active_power_w": 0.0,
+            "max_active_power_w": 0.0,
+            "zero_drop_count": 0,
+            "abrupt_step_count": 0,
+            "branch_zero_count": 0,
+            "branch_evidence_complete": False,
+            "active_branch_sample_count": 0,
+            "nonfinite_power_count": 0,
+            "max_abs_slew_w_per_s": 0.0,
+            "evidence_status": "sufficient",
+            "verdict": verdict_ne,
             "strictly_continuous_positive": False,
         }
 
     t_engage = pts[i_eng][0]
     t_final = pts[-1][0]
-    t_end_active = max(t_engage, t_final - max(0.0, float(stop_tail_s)))
-    active = [pt for pt in pts[i_eng:] if pt[0] <= t_end_active + 1e-12]
+
+    # Active interval ends ONLY at explicit lifecycle boundary (or explicit caller stop_tail_s)
+    if had_trip and t_lc_trip is not None:
+        active = [pt for pt in pts[i_eng:] if pt[0] < t_lc_trip - 1e-12]
+        t_end_bound = t_lc_trip
+    elif t_lc_end is not None:
+        active = [pt for pt in pts[i_eng:] if pt[0] < t_lc_end - 1e-12]
+        t_end_bound = t_lc_end
+    elif stop_tail_s is not None and float(stop_tail_s) > 0.0:
+        t_cut = max(t_engage, t_final - float(stop_tail_s))
+        active = [pt for pt in pts[i_eng:] if pt[0] <= t_cut + 1e-12]
+        t_end_bound = t_cut
+    else:
+        # Zero blind tail truncation: check every single sample to the end!
+        active = pts[i_eng:]
+        t_end_bound = t_final
+
     if not active:
         active = [pts[i_eng]]
 
@@ -552,16 +688,87 @@ def audit_continuous_heating(
         if dt > 1e-12:
             max_abs_slew = max(max_abs_slew, dp / dt)
 
+    t_hi_active = active[-1][0]
+    active_branches: list[tuple[float, float, float]] = []
+    branch_zero_count = 0
+    branch_evidence_complete = False
+    if branch_pts is not None:
+        active_branches = sorted(
+            (
+                pt
+                for pt in branch_pts
+                if (t_engage - 1e-12) <= pt[0] <= (t_hi_active + 1e-12)
+            ),
+            key=lambda x: x[0],
+        )
+        for _t_b, pa_b, pb_b in active_branches:
+            if pa_b <= 1e-9 or pb_b <= 1e-9:
+                branch_zero_count += 1
+
+        if (
+            len(active_branches) >= len(active)
+            and len(active_branches) > 0
+            and abs(active_branches[0][0] - t_engage) <= 1e-6
+            and abs(active_branches[-1][0] - t_hi_active) <= 1e-6
+        ):
+            active_dts = sorted(
+                active[k][0] - active[k - 1][0]
+                for k in range(1, len(active))
+                if active[k][0] - active[k - 1][0] > 1e-12
+            )
+            if active_dts:
+                mid_i = len(active_dts) // 2
+                active_median_dt = (
+                    active_dts[mid_i]
+                    if len(active_dts) % 2 == 1
+                    else 0.5 * (active_dts[mid_i - 1] + active_dts[mid_i])
+                )
+                match_tol = max(1e-6, 0.45 * active_median_dt)
+            else:
+                match_tol = 1e-6
+
+            branch_ts = [pt[0] for pt in active_branches]
+            n_b = len(branch_ts)
+            j_b = 0
+            all_matched = True
+            for t_a, _p_a in active:
+                while j_b + 1 < n_b and abs(branch_ts[j_b + 1] - t_a) <= abs(branch_ts[j_b] - t_a):
+                    j_b += 1
+                if abs(branch_ts[j_b] - t_a) > match_tol:
+                    all_matched = False
+                    break
+            branch_evidence_complete = all_matched
+
+    evidence_status = "sufficient"
+    if had_trip:
+        verdict: ContinuityVerdict = "emergency_trip"
+    elif zero_drop_count > 0 or branch_zero_count > 0:
+        verdict = "premature_zero_violation"
+    elif require_branch_powers and not branch_evidence_complete:
+        evidence_status = "insufficient_evidence"
+        verdict = "insufficient_evidence"
+    elif abrupt_step_count > 0:
+        verdict = "abrupt_step_violation"
+    else:
+        verdict = "nominal_continuous"
+
     return {
         "engaged": True,
         "engage_time_s": t_engage,
+        "active_end_time_s": float(min(active[-1][0], t_end_bound)),
         "active_duration_s": max(0.0, active[-1][0] - t_engage),
         "min_active_power_w": min(active_powers),
         "max_active_power_w": max(active_powers),
         "zero_drop_count": zero_drop_count,
         "abrupt_step_count": abrupt_step_count,
+        "branch_zero_count": branch_zero_count,
+        "branch_evidence_complete": bool(branch_evidence_complete),
+        "active_branch_sample_count": len(active_branches),
+        "nonfinite_power_count": 0,
         "max_abs_slew_w_per_s": max_abs_slew,
-        "strictly_continuous_positive": (zero_drop_count == 0 and abrupt_step_count == 0),
+        "evidence_status": evidence_status,
+        "verdict": verdict,
+        "strictly_continuous_positive": (verdict == "nominal_continuous"),
     }
 
 
