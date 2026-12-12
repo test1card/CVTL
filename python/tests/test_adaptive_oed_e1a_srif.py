@@ -806,13 +806,52 @@ def test_e1a_nref_marginal_propagates_nonlinear_lognormal_radiation() -> None:
     assert abs(mom_r0.sd - 0.02) < 1e-12
     assert abs(mom_r0.skewness) < 1e-12
 
-    # Degenerate cond_sd == 0 (pure lognormal radiation, zero X variance) stays exact
+    # Degenerate cond_sd == 0 (pure lognormal radiation, zero X variance) is exact to machine precision
     mom_x0 = _bivariate_lognormal_nref_moments(
         np.array([1.0]), np.array([2.0]), np.array([0.0]),
         np.array([mu_z_val]), np.array([var_z_val]), np.array([0.0]), rad_coeff,
     )
+    from scipy.integrate import quad
     from scipy.special import ndtri
     assert abs(mom_x0.mean - (2.0 - expected_rad_mw * 1e-3)) < 1e-12
-    assert abs(mom_x0.q05 - (2.0 - rad_coeff * math.exp(mu_z_val + sd_z_val * float(ndtri(0.95))))) < 2e-4
-    assert abs(mom_x0.q50 - (2.0 - rad_coeff * math.exp(mu_z_val))) < 1e-6
-    assert abs(mom_x0.q95 - (2.0 - rad_coeff * math.exp(mu_z_val + sd_z_val * float(ndtri(0.05))))) < 1e-4
+    assert abs(mom_x0.q05 - (2.0 - rad_coeff * math.exp(mu_z_val + sd_z_val * float(ndtri(0.95))))) < 1e-10
+    assert abs(mom_x0.q50 - (2.0 - rad_coeff * math.exp(mu_z_val))) < 1e-10
+    assert abs(mom_x0.q95 - (2.0 - rad_coeff * math.exp(mu_z_val + sd_z_val * float(ndtri(0.05))))) < 1e-10
+
+    # @codex narrow-variance counterexample: sd_x = 0.001 W -> q05 == 1.88313275 W within < 1e-6 W
+    mom_narrow = _bivariate_lognormal_nref_moments(
+        np.array([1.0]), np.array([2.0]), np.array([0.001**2]),
+        np.array([mu_z_val]), np.array([var_z_val]), np.array([0.0]), rad_coeff,
+    )
+    assert abs(mom_narrow.q05 - 1.88313275) < 1e-6
+
+    # Narrow-variance & extreme-correlation matrix against independent scipy.integrate.quad oracle (< 1e-5 W)
+    for sd_x_c in (1e-5, 1e-3, 1e-2):
+        vx_c = sd_x_c**2
+        for rho_c in (-0.95, 0.0, 0.95):
+            cxz_c = rho_c * sd_x_c * sd_z_val
+            mom_c = _bivariate_lognormal_nref_moments(
+                np.array([1.0]), np.array([2.0]), np.array([vx_c]),
+                np.array([mu_z_val]), np.array([var_z_val]), np.array([cxz_c]), rad_coeff,
+            )
+            gamma_c = cxz_c / vx_c
+            s_zx_c = math.sqrt(max(var_z_val - cxz_c * gamma_c, 0.0))
+
+            def _oracle_cdf(y: float, _sx=sd_x_c, _g=gamma_c, _szx=s_zx_c) -> float:
+                def _integ(u: float) -> float:
+                    xv = 2.0 + _sx * u
+                    mu_zx = mu_z_val + (_g * _sx) * u
+                    phi = math.exp(-0.5 * u * u) / math.sqrt(2.0 * math.pi)
+                    pv = 1.0 if xv <= y else float(ndtr((mu_zx - math.log((xv - y) / rad_coeff)) / _szx))
+                    return phi * pv
+
+                u_cut = (y - 2.0) / _sx
+                pts = [u_cut] if -10.0 < u_cut < 10.0 else None
+                val, _ = quad(_integ, -10.0, 10.0, points=pts, epsabs=1e-11, epsrel=1e-11, limit=200)
+                return float(val)
+
+            for p_tgt, q_got in ((0.05, mom_c.q05), (0.50, mom_c.q50), (0.95, mom_c.q95)):
+                q_or = float(brentq(lambda y, pt=p_tgt: _oracle_cdf(y) - pt, 0.0, 3.0, xtol=1e-11))
+                assert abs(q_got - q_or) < 1e-5, (
+                    f"sd_x={sd_x_c}, rho={rho_c}, p={p_tgt}: got={q_got}, oracle={q_or}"
+                )

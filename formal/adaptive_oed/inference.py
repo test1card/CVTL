@@ -4407,17 +4407,85 @@ def _gaussian_mixture_scalar_moments(
     )
 
 
-def _make_std_normal_grid(n_pts: int, half_span: float = 6.5) -> tuple[np.ndarray, np.ndarray, float]:
+def _make_std_normal_grid(n_pts: int, half_span: float = 8.0) -> tuple[np.ndarray, np.ndarray]:
     u = np.linspace(-half_span, half_span, n_pts, dtype=np.float64)
     w = np.exp(-0.5 * u * u)
     w = w / float(np.sum(w))
-    du = float(u[1] - u[0]) if n_pts > 1 else 0.0
-    return u, w, du
+    return u, w
 
 
-_NORM_U65, _NORM_W65, _NORM_DU65 = _make_std_normal_grid(65, 6.5)
-_NORM_U201, _NORM_W201, _NORM_DU201 = _make_std_normal_grid(201, 6.5)
-_NORM_U401, _NORM_W401, _NORM_DU401 = _make_std_normal_grid(401, 7.0)
+_NORM_GRIDS: tuple[tuple[np.ndarray, np.ndarray], ...] = tuple(
+    _make_std_normal_grid(n_pts, 8.0) for n_pts in (65, 129, 257, 513, 1025)
+)
+
+
+def _exact_1d_concave_lognormal_cdf(
+    y: float,
+    a: float,
+    b: float,
+    r: float,
+    mz: float,
+    sz: float,
+) -> float:
+    """Exact CDF `P(a + b * U - r * exp(mz + sz * U) <= y)` for `U ~ N(0, 1)` (`|rho| = 1`)."""
+    c = r * math.exp(min(mz, 50.0))
+
+    def _f(u: float) -> float:
+        return a + b * u - r * math.exp(min(mz + sz * u, 50.0))
+
+    if b * c * sz <= 0.0:
+        # Strictly monotone in U
+        lo, hi = -20.0, 20.0
+        while (_f(lo) - y) * (_f(hi) - y) > 0.0 and hi < 1e4:
+            lo *= 2.0
+            hi *= 2.0
+        if (_f(lo) - y) * (_f(hi) - y) > 0.0:
+            return 1.0 if _f(0.0) <= y else 0.0
+        u0 = float(brentq(lambda u: _f(u) - y, lo, hi, xtol=1e-12, rtol=1e-12))
+        return float(ndtr(-u0)) if c > 0.0 else float(ndtr(u0))
+
+    u_star = math.log(b / (c * sz)) / sz
+    y_ext = _f(u_star)
+    if c > 0.0:
+        if y >= y_ext:
+            return 1.0
+        lo = u_star - 1.0
+        while _f(lo) > y and lo > -1e4:
+            lo = u_star - 2.0 * (u_star - lo)
+        hi = u_star + 1.0
+        while _f(hi) > y and hi < 1e4:
+            hi = u_star + 2.0 * (hi - u_star)
+        u_lo = (
+            float(brentq(lambda u: _f(u) - y, lo, u_star, xtol=1e-12, rtol=1e-12))
+            if _f(lo) <= y
+            else -math.inf
+        )
+        u_hi = (
+            float(brentq(lambda u: _f(u) - y, u_star, hi, xtol=1e-12, rtol=1e-12))
+            if _f(hi) <= y
+            else math.inf
+        )
+        return float(ndtr(u_lo) + ndtr(-u_hi))
+
+    if y <= y_ext:
+        return 0.0
+    lo = u_star - 1.0
+    while _f(lo) < y and lo > -1e4:
+        lo = u_star - 2.0 * (u_star - lo)
+    hi = u_star + 1.0
+    while _f(hi) < y and hi < 1e4:
+        hi = u_star + 2.0 * (hi - u_star)
+    u_lo = (
+        float(brentq(lambda u: _f(u) - y, lo, u_star, xtol=1e-12, rtol=1e-12))
+        if _f(lo) >= y
+        else -math.inf
+    )
+    u_hi = (
+        float(brentq(lambda u: _f(u) - y, u_star, hi, xtol=1e-12, rtol=1e-12))
+        if _f(hi) >= y
+        else math.inf
+    )
+    return float(ndtr(u_hi) - ndtr(u_lo))
 
 
 def _bivariate_lognormal_nref_moments(
@@ -4434,8 +4502,9 @@ def _bivariate_lognormal_nref_moments(
     For each mixture component `m` with weight `w_m`, `(X, Z) | f_m` is bivariate Gaussian with
     `X = Q2_k - B0` and `Z = ln_rad`. Mean, variance, and third central moment are computed in
     exact closed form (Stein's lemma + law of total variance, using `expm1` for zero cancellation);
-    quantiles `[q05, q50, q95]` are solved from the exact 2D marginalized Gaussian-mixture CDF over
-    `Z = mu_z + sd_z * U`, collapsing to 1D when `rad_coeff == 0` or `sd_z <= 1e-9`.
+    quantiles `[q05, q50, q95]` use dual conditioning (`X | Z` for wide conditional `X` variance,
+    `Z | X` for narrow conditional `X` variance, exact 1D formulas for `sd_x = 0` and `|rho| = 1`)
+    with adaptive grid refinement until the CDF at `(q05, q50, q95)` converges to `<= 1e-7`.
     """
     w = np.asarray(weights, dtype=np.float64)
     mx = np.asarray(mu_x, dtype=np.float64)
@@ -4459,16 +4528,27 @@ def _bivariate_lognormal_nref_moments(
     # Guard against numerical overflow if an extreme unconstrained variance is passed
     vz_safe = np.minimum(vz, 25.0)
     sz = np.sqrt(vz_safe)
+    sx = np.sqrt(vx)
 
     if abs(r) <= 1e-18 or float(np.max(sz)) <= 1e-9:
         q_rad = r * np.exp(np.minimum(mz, 50.0))
         return _gaussian_mixture_scalar_moments(w, mx - q_rad, np.maximum(vx, 1e-18))
 
-    # Conditional decomposition: X | Z = mx + beta * (Z - mz) + eps, eps ~ N(0, v_cond) indep of Z
+    # Clamp cov_xz to Cauchy-Schwarz envelope for numerical safety
+    max_cov = sx * sz
+    cxz_safe = np.clip(cxz, -max_cov, max_cov)
+
+    # Conditional decomposition X | Z and dual Z | X
     valid_z = vz_safe > 1e-18
-    beta = np.where(valid_z, cxz / np.where(valid_z, vz_safe, 1.0), 0.0)
-    v_cond = np.maximum(vx - cxz * beta, 0.0)
+    beta = np.where(valid_z, cxz_safe / np.where(valid_z, vz_safe, 1.0), 0.0)
+    v_xz = np.maximum(vx - cxz_safe * beta, 0.0)
+    s_xz = np.sqrt(v_xz)
     b = beta * sz
+
+    valid_x = vx > 1e-18
+    gamma = np.where(valid_x, cxz_safe / np.where(valid_x, vx, 1.0), 0.0)
+    v_zx = np.maximum(vz_safe - cxz_safe * gamma, 0.0)
+    s_zx = np.sqrt(v_zx)
 
     # Exact closed-form moments via Stein's lemma (using expm1 to avoid cancellation as sz -> 0)
     ce1 = r * np.exp(np.minimum(mz + 0.5 * vz_safe, 50.0))
@@ -4476,7 +4556,7 @@ def _bivariate_lognormal_nref_moments(
     exp_s2 = np.exp(vz_safe)
     mu_m = mx - ce1
     var_y = (b * b) - 2.0 * b * ce1 * sz + (ce1 * ce1) * em1
-    var_m = np.maximum(var_y + v_cond, 0.0)
+    var_m = np.maximum(var_y + v_xz, 0.0)
     m3_m = (
         -3.0 * (b * b) * ce1 * vz_safe
         + 6.0 * b * (ce1 * ce1) * sz * em1
@@ -4490,70 +4570,168 @@ def _bivariate_lognormal_nref_moments(
     m3_bar = float(np.dot(w, dm * dm * dm + 3.0 * dm * var_m + m3_m))
     skew = m3_bar / (sd_bar**3) if sd_bar > 1e-12 else 0.0
 
-    # Adaptive 2D CDF quadrature over U ~ N(0, 1)
-    cond_sd = np.sqrt(v_cond)
-    max_cond_sd = float(np.max(cond_sd))
-    min_cond_sd = float(np.min(cond_sd))
-    # Characteristic radiative step across 1 grid spacing at +1.645 sigma
-    typ_rad_slope = float(np.max(np.abs(r) * sz * np.exp(np.minimum(mz + 1.645 * sz, 50.0))))
+    # Partition components into exact analytical vs Path B (cond on X) vs Path A (cond on Z)
+    rad_scale = np.abs(ce1) * np.maximum(sz, 1e-6)
+    is_zero_z = sz <= 1e-9
+    is_zero_z_pt = is_zero_z & (sx <= 1e-12)
+    is_zero_z_gauss = is_zero_z & (sx > 1e-12)
+    is_zero_x = (~is_zero_z) & (sx <= 1e-12)
+    is_collinear = (~is_zero_z) & (~is_zero_x) & (s_xz <= 1e-7 * sx) & (s_zx <= 1e-7 * sz)
+    is_cond_x = (
+        (~is_zero_z)
+        & (~is_zero_x)
+        & (~is_collinear)
+        & (s_zx > 1e-7 * sz)
+        & (s_xz < 0.5 * rad_scale)
+    )
+    is_cond_z = (~is_zero_z) & (~is_zero_x) & (~is_collinear) & (~is_cond_x)
 
-    if max_cond_sd <= 1e-12:
-        # Degenerate zero conditional-X variance: piecewise-linear CDF over fine 401-pt U grid
-        u_g, w_u = _NORM_U401, _NORM_W401
-        z_g = mz[:, None] + sz[:, None] * u_g[None, :]
-        m_g = (mx[:, None] + b[:, None] * u_g[None, :] - r * np.exp(np.minimum(z_g, 50.0))).ravel()
-        w_g = (w[:, None] * w_u[None, :]).ravel()
-        order = np.argsort(m_g)
-        ms = m_g[order]
-        ws = w_g[order]
-        ws = ws / float(np.sum(ws))
-        cum = np.cumsum(ws) - 0.5 * ws
-        qs = [float(np.interp(p, cum, ms)) for p in (0.05, 0.50, 0.95)]
-    else:
-        if min_cond_sd >= 0.25 * typ_rad_slope * _NORM_DU65:
-            u_g, w_u = _NORM_U65, _NORM_W65
+    idx_zz_pt = np.flatnonzero(is_zero_z_pt)
+    idx_zz_g = np.flatnonzero(is_zero_z_gauss)
+    idx_zx = np.flatnonzero(is_zero_x)
+    idx_col = np.flatnonzero(is_collinear)
+    idx_cx = np.flatnonzero(is_cond_x)
+    idx_cz = np.flatnonzero(is_cond_z)
+    r_pos = r > 0.0
+    r_abs = abs(r)
+
+    def _cdf_exact_part(y: float) -> float:
+        acc = 0.0
+        if idx_zz_pt.size > 0:
+            q_pt = mx[idx_zz_pt] - r * np.exp(np.minimum(mz[idx_zz_pt], 50.0))
+            acc += float(np.dot(w[idx_zz_pt], (y >= q_pt).astype(np.float64)))
+        if idx_zz_g.size > 0:
+            q_g = mx[idx_zz_g] - r * np.exp(np.minimum(mz[idx_zz_g], 50.0))
+            acc += float(np.dot(w[idx_zz_g], ndtr((y - q_g) / sx[idx_zz_g])))
+        if idx_zx.size > 0:
+            mx_0 = mx[idx_zx]
+            mz_0 = mz[idx_zx]
+            sz_0 = sz[idx_zx]
+            if r_pos:
+                pos = mx_0 > y
+                out = np.ones(idx_zx.size, dtype=np.float64)
+                if np.any(pos):
+                    out[pos] = ndtr((mz_0[pos] - np.log((mx_0[pos] - y) / r_abs)) / sz_0[pos])
+            else:
+                pos = mx_0 < y
+                out = np.zeros(idx_zx.size, dtype=np.float64)
+                if np.any(pos):
+                    out[pos] = ndtr((np.log((y - mx_0[pos]) / r_abs) - mz_0[pos]) / sz_0[pos])
+            acc += float(np.dot(w[idx_zx], out))
+        for m_i in idx_col.tolist():
+            sgn = 1.0 if float(cxz_safe[m_i]) >= 0.0 else -1.0
+            acc += float(w[m_i]) * _exact_1d_concave_lognormal_cdf(
+                y,
+                float(mx[m_i]),
+                sgn * float(sx[m_i]),
+                r,
+                float(mz[m_i]),
+                float(sz[m_i]),
+            )
+        return acc
+
+    has_grid_comps = idx_cx.size > 0 or idx_cz.size > 0
+
+    def _make_cdf_fn(g_idx: int):
+        u_g, w_u = _NORM_GRIDS[g_idx]
+        if idx_cx.size > 0:
+            w_cx = (w[idx_cx, None] * w_u[None, :]).ravel()
+            x_cx = (mx[idx_cx, None] + sx[idx_cx, None] * u_g[None, :]).ravel()
+            mu_zx_cx = (mz[idx_cx, None] + (gamma[idx_cx] * sx[idx_cx])[:, None] * u_g[None, :]).ravel()
+            s_zx_cx = np.broadcast_to(s_zx[idx_cx, None], (idx_cx.size, u_g.size)).ravel()
+            keep_x = w_cx > 1e-15
+            if np.any(keep_x):
+                w_cx = w_cx[keep_x]
+                x_cx = x_cx[keep_x]
+                mu_zx_cx = mu_zx_cx[keep_x]
+                s_zx_cx = s_zx_cx[keep_x]
         else:
-            u_g, w_u = _NORM_U201, _NORM_W201
-        z_g = mz[:, None] + sz[:, None] * u_g[None, :]
-        m_g = (mx[:, None] + b[:, None] * u_g[None, :] - r * np.exp(np.minimum(z_g, 50.0))).ravel()
-        s_g = np.broadcast_to(np.maximum(cond_sd, 1e-9)[:, None], z_g.shape).ravel()
-        w_g = (w[:, None] * w_u[None, :]).ravel()
-        w_mask = w_g > 1e-15
-        if np.any(w_mask):
-            w_g = w_g[w_mask]
-            w_g = w_g / float(np.sum(w_g))
-            m_g = m_g[w_mask]
-            s_g = s_g[w_mask]
+            w_cx = x_cx = mu_zx_cx = s_zx_cx = np.empty(0, dtype=np.float64)
 
-        def _cdf(x: float) -> float:
-            return float(np.dot(w_g, ndtr((x - m_g) / s_g)))
+        if idx_cz.size > 0:
+            w_cz = (w[idx_cz, None] * w_u[None, :]).ravel()
+            z_cz = mz[idx_cz, None] + sz[idx_cz, None] * u_g[None, :]
+            m_cz = (
+                mx[idx_cz, None]
+                + b[idx_cz, None] * u_g[None, :]
+                - r * np.exp(np.minimum(z_cz, 50.0))
+            ).ravel()
+            s_cz = np.broadcast_to(
+                np.maximum(s_xz[idx_cz], 1e-12)[:, None], z_cz.shape
+            ).ravel()
+            keep_z = w_cz > 1e-15
+            if np.any(keep_z):
+                w_cz = w_cz[keep_z]
+                m_cz = m_cz[keep_z]
+                s_cz = s_cz[keep_z]
+        else:
+            w_cz = m_cz = s_cz = np.empty(0, dtype=np.float64)
 
-        qs = []
-        lo_base = float(np.min(m_g - 7.5 * s_g))
-        hi_base = float(np.max(m_g + 7.5 * s_g))
-        for p in (0.05, 0.50, 0.95):
-            lo = lo_base
-            hi = hi_base
+        def _cdf(y: float) -> float:
+            acc = _cdf_exact_part(y)
+            if w_cx.size > 0:
+                if r_pos:
+                    pos = x_cx > y
+                    out = np.ones(w_cx.size, dtype=np.float64)
+                    if np.any(pos):
+                        out[pos] = ndtr((mu_zx_cx[pos] - np.log((x_cx[pos] - y) / r_abs)) / s_zx_cx[pos])
+                else:
+                    pos = x_cx < y
+                    out = np.zeros(w_cx.size, dtype=np.float64)
+                    if np.any(pos):
+                        out[pos] = ndtr((np.log((y - x_cx[pos]) / r_abs) - mu_zx_cx[pos]) / s_zx_cx[pos])
+                acc += float(np.dot(w_cx, out))
+            if w_cz.size > 0:
+                acc += float(np.dot(w_cz, ndtr((y - m_cz) / s_cz)))
+            return acc
+
+        return _cdf
+
+    probs = (0.05, 0.50, 0.95)
+    lo_init = mu_bar - 8.0 * sd_bar
+    hi_init = mu_bar + 8.0 * sd_bar
+    qs: list[float] = [mu_bar, mu_bar, mu_bar]
+
+    for g_idx in range(len(_NORM_GRIDS)):
+        cdf_cur = _make_cdf_fn(g_idx) if has_grid_comps else _cdf_exact_part
+        solved: list[float] = []
+        for p in probs:
+            lo = lo_init
+            hi = hi_init
             span = max(hi - lo, sd_bar, 1e-6)
-            for _ in range(12):
-                if _cdf(lo) <= p:
+            for _ in range(16):
+                if cdf_cur(lo) <= p:
                     break
                 lo -= span
                 span *= 2.0
             span = max(hi - lo, sd_bar, 1e-6)
-            for _ in range(12):
-                if _cdf(hi) >= p:
+            for _ in range(16):
+                if cdf_cur(hi) >= p:
                     break
                 hi += span
                 span *= 2.0
-            if _cdf(lo) >= p:
-                qs.append(lo)
-            elif _cdf(hi) <= p:
-                qs.append(hi)
+            if cdf_cur(lo) >= p:
+                solved.append(lo)
+            elif cdf_cur(hi) <= p:
+                solved.append(hi)
             else:
-                qs.append(
-                    float(brentq(lambda x, p_tgt=p: _cdf(x) - p_tgt, lo, hi, xtol=1e-11, rtol=1e-11))
+                solved.append(
+                    float(
+                        brentq(
+                            lambda x, p_tgt=p, _cdf=cdf_cur: _cdf(x) - p_tgt,
+                            lo,
+                            hi,
+                            xtol=1e-11,
+                            rtol=1e-11,
+                        )
+                    )
                 )
+        qs = solved
+        if not has_grid_comps or g_idx == len(_NORM_GRIDS) - 1:
+            break
+        cdf_next = _make_cdf_fn(g_idx + 1)
+        if max(abs(cdf_next(q_val) - p) for q_val, p in zip(qs, probs)) <= 1e-7:
+            break
 
     return ScalarMixtureMoments(
         mean=mu_bar,
