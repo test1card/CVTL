@@ -721,7 +721,7 @@ def test_e1b_800s_4000tick_replay_trace_file_roundtrip_and_tamper_fail_closed(
     assert loaded["basis_kind"] == DEFAULT_BASIS_KIND
     assert loaded["noise_config"] is not None
 
-    # Exact bit-for-bit replay across ALL 4,000 ticks (including tick 1009, t=201.8 s!)
+    # Exact bit-for-bit replay across all 4,000 ticks.
     rep_file = replay_trace_file(bundle_path)
     assert rep_file.passed is True, f"replay_trace_file diverged: {rep_file.mismatches[:3]}"
     assert rep_file.total_ticks == 4000
@@ -763,8 +763,8 @@ def test_e1b_800s_4000tick_replay_trace_file_roundtrip_and_tamper_fail_closed(
     with pytest.raises(ValueError, match="prior_digest_mismatch"):
         replay_trace_file(p_strip13_pd)
 
-    #    (b) even if attacker also strips prior_digest/uses_default_prior, replaying the
-    #        4,000-tick 17-knot trace catches the exact tick-1009 divergence!
+    #    (b) with prior_digest/uses_default_prior stripped, decision replay still
+    #        detects the wrong grid via a different measurement window duration.
     stripped_13 = json.loads(bundle_path.read_text(encoding="utf-8"))
     stripped_13["t_grid_k"] = list(DEFAULT_T_GRID_K)
     stripped_13.pop("prior_digest", None)
@@ -774,8 +774,11 @@ def test_e1b_800s_4000tick_replay_trace_file_roundtrip_and_tamper_fail_closed(
     p_strip13.write_text(json.dumps(stripped_13), encoding="utf-8")
     rep_wrong = replay_trace_file(p_strip13)
     assert rep_wrong.passed is False
-    assert len(rep_wrong.mismatches) >= 1
-    assert rep_wrong.mismatches[0]["tick_index"] <= 1050
+    assert rep_wrong.mismatches
+    first_mismatch = rep_wrong.mismatches[0]
+    duration = first_mismatch["diffs"]["window_duration_s"]
+    assert duration["recorded"] == trace[first_mismatch["tick_index"]]["action"]["window_duration_s"]
+    assert duration["recorded"] != duration["replayed"]
 
     # 5. Backward compatibility: legacy 13-knot bundle without t_grid_k/basis_kind/trace_metadata passes
     cfg_short = PlantConfig(dt_control_s=0.2, max_horizon_s=20.0)
