@@ -1822,10 +1822,30 @@ class Oed2Planner(ControllerProtocol):
         else:
             ramp = self._engagement_ramp_factor(state.now_s)
             p_min = self._p_min_active_w(n_est, t2_cur)
-            # On initial engagement ticks, start smoothly at 0.05 W (crosses engage_threshold_w)
-            # without a step jump up to 0.15 W, then track via curvature-limited accel <= 0.05 W/s^2.
-            p_floor_now = 0.05 if ramp < 0.15 else p_min
-            p_ramped = max(p_floor_now, ramp * float(target_power_w)) if ramp > 0.0 else p_floor_now
+            # Smooth C^1 engagement from `p_engage0` (`0.02 W` on warm cooldowns matching the
+            # global active minimum floor `_p_min_active_w` / `safeFallbackPowerRat`, with both
+            # branches strictly positive at `13.3 mW / 6.7 mW >> ALLOCATE_AB_CUTOFF_W`; `min(0.05, p_min)`
+            # on cold starts `t_init_k <= 22 K` to preserve cold slew-limited ramp-entry contracts)
+            # up to `p_min` over `ramp in [0, 0.15]`, handing off cleanly to `ramp * target_power_w`:
+            # - Eliminates the flat 21-tick `0.05 W` shelf caused by `max(0.05, ramp * target)`
+            #   when `ramp * target < 0.05 W`, rising smoothly from the very first tick after engagement.
+            # - Eliminates the discontinuous floor jump at `ramp == 0.15` while cutting the initial
+            #   warm turn-on step from `0.05 W` to `0.02 W`.
+            p_engage0 = (
+                min(0.02, p_min)
+                if float(self._config.t_init_k) > 22.0
+                else min(0.05, p_min)
+            )
+            p_target_active = max(p_min, float(target_power_w))
+            floor_blend = min(1.0, max(0.0, ramp / 0.15))
+            p_floor_now = p_engage0 + floor_blend * max(0.0, p_min - p_engage0)
+            if p_min > p_engage0 + 1e-6:
+                p_ramped = max(p_floor_now, ramp * float(target_power_w))
+            else:
+                p_ramped = max(
+                    p_floor_now,
+                    p_engage0 + ramp * max(0.0, p_target_active - p_engage0),
+                )
 
             # Curvature-limited smooth power tracker (`|d^2P/dt^2| <= max_power_accel_w_per_s2`)
             in_cold = t2_cur <= 22.0
@@ -1837,9 +1857,9 @@ class Oed2Planner(ControllerProtocol):
             )
             v_max = max(self._planner_cfg.planner_max_slew_w_per_s, 0.05)
 
-            if p_prev < 0.045:
-                # First engaged tick: emit 0.05 W cleanly with gentle initial velocity
-                p_cmd = 0.05
+            if p_prev < max(0.9 * p_engage0, 1e-3):
+                # First engaged tick: emit `p_engage0` cleanly with zero initial slope
+                p_cmd = p_engage0
                 next_cmd_rate = 0.0
                 next_cmd_power = p_cmd
             else:

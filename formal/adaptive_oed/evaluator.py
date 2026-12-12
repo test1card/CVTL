@@ -2373,6 +2373,7 @@ def _invoke_audit_continuous_heating(
     branch_powers: list[tuple[float, float, float]] | None = None,
     lifecycle_events: dict[str, Any] | Sequence[tuple[float, str]] | None = None,
     require_branch_powers: bool = False,
+    enforce_no_flat_plateau: bool = False,
 ) -> dict[str, Any]:
     """Call `audit_continuous_heating` cleanly across concurrent `baselines.py` signatures."""
     sig = inspect.signature(audit_continuous_heating)
@@ -2381,6 +2382,8 @@ def _invoke_audit_continuous_heating(
         kwargs["branch_powers"] = branch_powers
     if "require_branch_powers" in sig.parameters:
         kwargs["require_branch_powers"] = bool(require_branch_powers)
+    if "enforce_no_flat_plateau" in sig.parameters:
+        kwargs["enforce_no_flat_plateau"] = bool(enforce_no_flat_plateau)
     if "lifecycle_events" in sig.parameters and lifecycle_events is not None:
         lc_tuples = _lifecycle_events_to_tuples(lifecycle_events)
         if lc_tuples:
@@ -4927,6 +4930,7 @@ def evaluate_belief_against_truth(
     tol_w: float = 1e-4,
     sd_rel_tol: float = 1e-3,
     grid_tol_k: float = 1e-9,
+    enforce_no_flat_plateau: bool = False,
 ) -> BenchmarkOutcome:
     """Compute standardized `BenchmarkOutcome` with ONE identical external certification rule.
 
@@ -5254,6 +5258,7 @@ def evaluate_belief_against_truth(
             branch_powers=branch_powers,
             lifecycle_events=lifecycle_events,
             require_branch_powers=continuous_required,
+            enforce_no_flat_plateau=bool(enforce_no_flat_plateau and continuous_required),
         )
         if applied_powers is not None
         else None
@@ -5871,8 +5876,19 @@ def evaluate_release_against_truth(
     planner_config: Any | None = None,
     noise_config: NoiseModelConfig | None = None,
     settlement_belief: BeliefSnapshot | None = None,
+    enforce_no_flat_plateau: bool | None = None,
 ) -> BenchmarkOutcome:
     """Release-grade certification entry point: verifies strict replay provenance BEFORE evaluating truth."""
+    effective_profile = resolve_controller_protocol_profile(
+        None,
+        method,
+        required_protocol_profile=required_protocol_profile,
+    )
+    eff_enforce_flat = (
+        bool(effective_profile in CONTINUOUS_PROTOCOL_PROFILES)
+        if enforce_no_flat_plateau is None
+        else bool(enforce_no_flat_plateau)
+    )
     replay_check = verify_release_by_replay(
         ledger=ledger,
         applied_powers=applied_powers,
@@ -5936,6 +5952,7 @@ def evaluate_release_against_truth(
         tol_w=tol_w,
         sd_rel_tol=sd_rel_tol,
         grid_tol_k=grid_tol_k,
+        enforce_no_flat_plateau=eff_enforce_flat,
     )
     outcome.extra["provenance_replay"] = replay_check
     return outcome
@@ -6186,6 +6203,7 @@ def _execute_closed_loop_core(
         planner_config=ctrl_planner_cfg,
         noise_config=est_noise if isinstance(est_noise, NoiseModelConfig) else None,
         settlement_belief=settlement_belief,
+        enforce_no_flat_plateau=bool(effective_profile in CONTINUOUS_PROTOCOL_PROFILES),
     )
     return outcome, trace, ledger, truth, latencies_ms, wall_time_s
 

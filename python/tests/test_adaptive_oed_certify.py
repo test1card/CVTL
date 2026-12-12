@@ -38,7 +38,6 @@ from formal.adaptive_oed.certify_trace import (
     MenuOptionCert,
     RationalEvent,
     StepCertificate,
-    ThermalStepLedger,
     TraceCertificateCollector,
     WindowCertificate,
     assemble_chunked_certificates,
@@ -403,19 +402,13 @@ def test_real_oed2_planner_traced_decision_and_interval_menu_pass_lean() -> None
         assert menu_cert.tie_break_rule == "deterministic_first_argmin_on_nominal_cost"
 
         t2_ref = state.t2_latest_k if state.t2_latest_k is not None else cfg.t_init_k
-        thermal = ThermalStepLedger(
-            c_real_j_per_k=max(
-                action.window_decision.local_c_j_per_k
-                if action.window_decision is not None
-                else 0.0,
-                100.0,
-            ),
-            c_virt_j_per_k=max(planner_cfg.virtual_body_c_min_j_per_k, 12.0),
-            d_h_real_j=e_after[0] - e_before[0],
-            e_in_j=e_after[1] - e_before[1],
-            e_out_j=e_after[2] - e_before[2],
-            energy_tol_j=1e-6 * cfg.dt_control_s,
+        c_real_val = max(
+            action.window_decision.local_c_j_per_k
+            if action.window_decision is not None
+            else 0.0,
+            100.0,
         )
+        c_virt_val = max(planner_cfg.virtual_body_c_min_j_per_k, 12.0)
         win_cert = (
             build_window_certificate(
                 action.window_decision,
@@ -440,7 +433,11 @@ def test_real_oed2_planner_traced_decision_and_interval_menu_pass_lean() -> None
             min_required_samples=10,
             dt_s=cfg.dt_control_s,
             decision_kind="REPLAN",
-            thermal=thermal,
+            energy_before=e_before,
+            energy_after=e_after,
+            plant=plant,
+            c_real_j_per_k=c_real_val,
+            c_virt_j_per_k=c_virt_val,
             min_coverage=planner_cfg.target_coverage_frac,
             gain_threshold=planner_cfg.min_gain_w_per_hr,
             allow_diminishing_stop=False,
@@ -1264,9 +1261,14 @@ def _make_valid_nominal_6phase_release_chain(*, core_bounds: bool = False) -> li
             lbl,
         ) = spec
         base = step1_base if idx == len(specs) - 1 else step0_base
+        step_dt_q = now_q - prev_now
+        e_in_step = max(base.e_in, p_w_q * step_dt_q)
+        e_out_step = e_in_step - base.d_h_real
         certs.append(
             replace(
                 base,
+                e_in=e_in_step,
+                e_out=e_out_step,
                 now=now_q,
                 interval_start=prev_now,
                 events=evs,
@@ -3641,14 +3643,11 @@ def test_seam_s1_s3_s4_settlement_witness_negative_t2_and_midrun_trip_python_and
         prior_unique_count=0,
         min_required_samples=1,
         decision_kind="HOLD",
-        thermal=ThermalStepLedger(
-            c_real_j_per_k=120.0,
-            c_virt_j_per_k=120.0,
-            d_h_real_j=e1[0] - e0[0],
-            e_in_j=e1[1] - e0[1],
-            e_out_j=e1[2] - e0[2],
-            energy_tol_j=1e-4,
-        ),
+        energy_before=e0,
+        energy_after=e1,
+        plant=plant_trip,
+        c_real_j_per_k=120.0,
+        c_virt_j_per_k=120.0,
     )
     assert check_step_certificate(cert0).passed is True
 
@@ -3678,14 +3677,11 @@ def test_seam_s1_s3_s4_settlement_witness_negative_t2_and_midrun_trip_python_and
         prior_unique_count=n_good_0,
         min_required_samples=1,
         decision_kind="HOLD",
-        thermal=ThermalStepLedger(
-            c_real_j_per_k=120.0,
-            c_virt_j_per_k=120.0,
-            d_h_real_j=e2[0] - e1[0],
-            e_in_j=e2[1] - e1[1],
-            e_out_j=e2[2] - e1[2],
-            energy_tol_j=1e-4,
-        ),
+        energy_before=e1,
+        energy_after=e2,
+        plant=plant_trip,
+        c_real_j_per_k=120.0,
+        c_virt_j_per_k=120.0,
     )
     assert check_step_certificate(cert1).passed is True
 
@@ -3712,6 +3708,8 @@ def test_seam_s1_s3_s4_settlement_witness_negative_t2_and_midrun_trip_python_and
         stopping_decision=trip_stop,
     )
     n_good_1 = n_good_0 + sum(1 for e in cert1.events if e.is_good)
+    plant_trip.advance(0.0, dt_s=cfg.dt_control_s, actuator_mode="TRIP")
+    e3 = snapshot_plant_energy(plant_trip)
     trip_cert = build_step_certificate(
         state=st2,
         applied_state=None,
@@ -3733,6 +3731,11 @@ def test_seam_s1_s3_s4_settlement_witness_negative_t2_and_midrun_trip_python_and
             "power_b_w": st2.power_b_w,
             "applied_interval_s": [st2.now_s, st2.now_s + cfg.dt_control_s],
         },
+        energy_before=e2,
+        energy_after=e3,
+        plant=plant_trip,
+        c_real_j_per_k=120.0,
+        c_virt_j_per_k=120.0,
         horizon_exhausted=None,
     )
     assert trip_cert.actuator_mode == "TRIP"

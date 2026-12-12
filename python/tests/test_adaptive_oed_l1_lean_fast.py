@@ -159,14 +159,16 @@ def _make_settled_6phase_multi_chunk_trace() -> list[StepCertificate]:
         window_cert: WindowCertificate | None = None,
         menu_cert: MenuCertificate | None = None,
     ) -> StepCertificate:
+        e_in_step = p_w * (t1 - t0)
+        e_out_step = e_in_step + (Fraction(5, 1) if p_w > 0 else Fraction(0, 1))
         return StepCertificate(
             step_index=idx,
             label=f"l1_step_{idx}",
             c_real=Fraction(50, 1),
             c_virt=Fraction(100, 1),
-            d_h_real=Fraction(0, 1),
-            e_in=Fraction(0, 1),
-            e_out=Fraction(0, 1),
+            d_h_real=e_in_step - e_out_step,
+            e_in=e_in_step,
+            e_out=e_out_step,
             energy_tol=Fraction(1, 1000),
             now=t1,
             interval_start=t0,

@@ -350,6 +350,10 @@ class PriorPredictivePlant(CoupledCryoPlant):
         q_val = float(np.dot(phi, self._q2_knots_arr))
         return max(0.0, q_val)
 
+    def effective_power_gain(self) -> float:
+        """Auditor-only effective thermal power gain (`dE_absorbed / dE_AB`) including prior draw."""
+        return super().effective_power_gain() * float(self._draw.power_gain)
+
     def _integrate_substep(self, dt_sub: float, p_applied_w: float, sc: BenchmarkScenario) -> None:
         # Scale absorbed physical power at Node 0 by `power_gain` while leaving Keithley
         # P_a / P_b telemetry at indicated `p_applied_w`; keeps the plant enthalpy ledger exact.
