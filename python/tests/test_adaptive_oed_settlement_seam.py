@@ -442,6 +442,17 @@ def test_p1_1_invalid_settlement_belief_structure_fails_closed(seed_41003_seam_r
         replace(b_s, background_sd_w=-0.1),
         replace(b_s, stage2_mass_post_mean_kg=True),  # type: ignore[arg-type]
         replace(b_s, stage2_mass_post_mean_kg=0.0),
+        replace(b_s, relin_count=True),  # type: ignore[arg-type]
+        replace(b_s, relin_count=-1),
+        replace(b_s, relin_count=math.nan),  # type: ignore[arg-type]
+        replace(b_s, param_post_sd=(math.nan,) + tuple(b_s.param_post_sd[1:])),
+        replace(b_s, param_post_sd=(-1.0,) + tuple(b_s.param_post_sd[1:])),
+        replace(b_s, stage2_mass_post_sd_kg=math.nan),
+        replace(b_s, stage2_mass_post_sd_kg=True),  # type: ignore[arg-type]
+        replace(b_s, q2_sensitivity_by_param={"k": math.nan}),
+        replace(b_s, q2_sensitivity_by_param={"k": True}),  # type: ignore[dict-item]
+        replace(b_s, q2_conditional_sd_gain_by_group_mw=None),  # type: ignore[arg-type]
+        replace(b_s, q2_conditional_sd_gain_by_group_mw={"g": math.nan}),
         replace(
             b_s,
             param_post_mean=tuple(
@@ -569,6 +580,14 @@ def test_p1_2_forged_settlement_belief_values_rejected_against_frozen_descent(
             unique_conversions=b_c.unique_conversions,
             q2_mean_w=(float(b_c.q2_mean_w[0]) + 1e-4,) + tuple(b_c.q2_mean_w[1:]),
         ),
+        # < conversions with forged relin_count=0 (when last_map_relin_s <= t_B) widening tolerances
+        replace(
+            b_s,
+            relin_count=0,
+            q2_mean_w=(float(b_s.q2_mean_w[0]) + 0.1735,) + tuple(b_s.q2_mean_w[1:]),
+        ),
+        # < conversions with huge 14,114-conversion lag (`unique_conversions=0`)
+        replace(b_s, unique_conversions=0),
     ]
 
     for forged_b in forged_cases:

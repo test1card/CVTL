@@ -2065,6 +2065,8 @@ def _validate_settlement_belief_structure(belief: Any) -> bool:
         return False
     if type(belief.unique_conversions) is not int or belief.unique_conversions < 0:
         return False
+    if type(belief.relin_count) is not int or belief.relin_count < 0:
+        return False
     if not _is_valid_numeric_seq(belief.t_grid_k, min_len=2):
         return False
     t_grid = [float(v) for v in belief.t_grid_k]
@@ -2080,7 +2082,25 @@ def _validate_settlement_belief_structure(belief: Any) -> bool:
         return False
     if not _is_valid_numeric_seq(belief.param_post_mean, min_len=0):
         return False
-    return len(belief.param_post_mean) in (0, N_ASSEMBLY_PARAMS)
+    if len(belief.param_post_mean) not in (0, N_ASSEMBLY_PARAMS):
+        return False
+    if not _is_valid_numeric_seq(belief.param_post_sd, min_len=0):
+        return False
+    if len(belief.param_post_sd) not in (0, len(belief.param_post_mean)) or any(
+        float(v) < 0.0 for v in belief.param_post_sd
+    ):
+        return False
+    if belief.stage2_mass_post_sd_kg is not None and not (
+        _is_strict_finite_number(belief.stage2_mass_post_sd_kg)
+        and float(belief.stage2_mass_post_sd_kg) >= 0.0
+    ):
+        return False
+    for diag_map in (belief.q2_sensitivity_by_param, belief.q2_conditional_sd_gain_by_group_mw):
+        if not isinstance(diag_map, dict) or not all(
+            isinstance(k, str) and _is_strict_finite_number(v) for k, v in diag_map.items()
+        ):
+            return False
+    return True
 
 
 def _recompute_env_displacement_upper_k(
@@ -2128,6 +2148,8 @@ def _recompute_env_displacement_upper_k(
 def _validate_settlement_belief_params_against_frozen(
     settlement_belief: BeliefSnapshot,
     frozen_descent: BeliefSnapshot,
+    *,
+    max_conversion_lag: int = 32,
 ) -> tuple[bool, bool]:
     """Check external `settlement_belief` numeric consistency against live `frozen_descent`.
 
@@ -2141,6 +2163,8 @@ def _validate_settlement_belief_params_against_frozen(
         return False, False
 
     if settlement_belief.unique_conversions == frozen_descent.unique_conversions:
+        if settlement_belief.relin_count != frozen_descent.relin_count:
+            return False, True
         if not (
             math.isclose(
                 float(settlement_belief.background_mean_w),
@@ -2175,11 +2199,23 @@ def _validate_settlement_belief_params_against_frozen(
         return True, True
 
     # Genuine 1-tick seam (`unique_conversions < frozen_descent.unique_conversions`)
+    conv_lag = frozen_descent.unique_conversions - settlement_belief.unique_conversions
+    if conv_lag <= 0 or conv_lag > max(int(max_conversion_lag), 0):
+        return False, False
     sb_relin = settlement_belief.relin_count
     fd_relin = frozen_descent.relin_count
-    if type(sb_relin) is not int or sb_relin < 0 or type(fd_relin) is not int or sb_relin > fd_relin:
+    if type(sb_relin) is not int or sb_relin < 0 or type(fd_relin) is not int:
         return False, False
-    same_relin = sb_relin == fd_relin
+    if sb_relin == fd_relin:
+        same_relin = True
+    elif (
+        (fd_relin - sb_relin) == 1
+        and _is_strict_finite_number(frozen_descent.last_map_relin_s)
+        and float(frozen_descent.last_map_relin_s) > float(settlement_belief.now_s) + 1e-9
+    ):
+        same_relin = False
+    else:
+        return False, False
     sigma_mult = 0.5 if same_relin else 2.0
     abs_floor_q2 = 0.05 if same_relin else 0.25
     abs_floor_bg = 0.02 if same_relin else 0.10
@@ -3056,8 +3092,18 @@ def run_terminal_stationary_shelves_post_freeze(
             ):
                 precheck_block_reason = "settlement_belief_clock_mismatch"
         if precheck_block_reason is None:
+            seam_new_convs = sum(
+                1
+                for ev in ledger.events
+                if _is_strict_finite_number(ev.available_time_s)
+                and float(settlement_belief.now_s) - 1e-9
+                < float(ev.available_time_s)
+                <= float(frozen_descent.now_s) + 1e-9
+            )
             params_ok, same_relin_seam = _validate_settlement_belief_params_against_frozen(
-                settlement_belief, frozen_descent
+                settlement_belief,
+                frozen_descent,
+                max_conversion_lag=min(32, max(seam_new_convs, 0)),
             )
             if not params_ok:
                 precheck_block_reason = "settlement_belief_inconsistent_with_frozen_descent"
