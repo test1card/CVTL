@@ -37,6 +37,7 @@ from formal.adaptive_oed.inference import (
     NoiseModelConfig,
     SequentialBayesianEstimator,
     UnifiedCartridgeState,
+    WindowSummary,
     _CausalWindowBuilder,
     _forward_window_channels,
     batch_map_laplace,
@@ -714,3 +715,130 @@ def test_a8a_multirate_dt02_delayed_packets_and_1p67hz_parity() -> None:
     r_leg = est_leg.retrospective_map()
     assert float(np.max(np.abs(r_a8a.theta_map - r_leg.theta_map))) == 0.0
     assert float(np.max(np.abs(r_a8a.cov - r_leg.cov))) == 0.0
+
+
+def test_a8a_codex_p2_1_aux_gap_right_edge_reorder_hold() -> None:
+    """@codex review P2-1 regression:
+    When an auxiliary Tf gap ends later than t_b_cand (e.g. T2 at 8 Hz up to 4 s,
+    Tf up to 2 s + point at 4 s, l_target=3 s, reorder_hold_s=1.25 s), calling
+    try_seal_windows at now_s=4.25 s MUST NOT advance `_cursor` past the gap before
+    `4.0 + 1.25 = 5.25 s`, so a delayed Tf@3.125 s arriving at avail=4.375 s heals
+    the gap and seals the [0, 3] s window intact.
+    """
+    cfg = PlantConfig(ls218_poll_interval_s=0.125, keithley_poll_interval_s=0.125)
+    nm = NoiseModelConfig(min_window_s=2.5, max_gap_s=1.5)
+
+    def _make_builder_at_4p25() -> tuple[_CausalWindowBuilder, int]:
+        b = _CausalWindowBuilder(cfg, nm, reorder_hold_s=1.25)
+        cid = 1
+        for i in range(33):  # 0.0 .. 4.0 s at 8 Hz
+            ts = round(i * 0.125, 6)
+            t2_v = 40.0 - 0.05 * ts
+            b.ingest_event(_ev("T2", cid, ts, ts + 0.01, t2_v))
+            cid += 1
+            b.ingest_event(_ev("P_a", cid, ts, ts + 0.01, 1.0, unit="W"))
+            cid += 1
+            b.ingest_event(_ev("P_b", cid, ts, ts + 0.01, 1.0, unit="W"))
+            cid += 1
+            if ts <= 2.0 + 1e-9 or abs(ts - 4.0) <= 1e-9:
+                for ch, off in (("Tf_top", 0.6), ("Tf_mid", 0.4), ("Tf_bot", 0.2)):
+                    b.ingest_event(_ev(ch, cid, ts, ts + 0.01, t2_v + off))
+                    cid += 1
+        b.advance_clock_s(4.25)
+        return b, cid
+
+    # 1. Delayed Tf@3.125 s arrives at avail=4.375 s (within reorder_hold_s=1.25 s) -> heals gap!
+    b_heal, cid = _make_builder_at_4p25()
+    wins_early = b_heal.try_seal_windows(target_duration_s=3.0)
+    assert wins_early == []
+    assert b_heal._cursor == 0  # MUST NOT jump to t=4.0 s at now_s=4.25 s!
+
+    t2_3125 = 40.0 - 0.05 * 3.125
+    for ch, off in (("Tf_top", 0.6), ("Tf_mid", 0.4), ("Tf_bot", 0.2)):
+        b_heal.ingest_event(_ev(ch, cid, 3.125, 4.375, t2_3125 + off))
+        cid += 1
+    b_heal.advance_clock_s(4.375)
+    wins_healed = b_heal.try_seal_windows(target_duration_s=3.0)
+    assert len(wins_healed) == 1
+    assert wins_healed[0].t_start_s < 1.0
+    assert wins_healed[0].t_end_s <= 3.0 + 1e-9
+    assert wins_healed[0].has_fixture_sensor is True
+
+    # 2. If no delayed Tf arrives past 4.0 + 1.25 = 5.25 s, cursor cleanly advances past the gap
+    b_drop, _ = _make_builder_at_4p25()
+    assert b_drop.try_seal_windows(target_duration_s=3.0) == []
+    assert b_drop._cursor == 0
+    b_drop.advance_clock_s(5.25)
+    wins_after = b_drop.try_seal_windows(target_duration_s=3.0)
+    assert wins_after == []
+    assert b_drop._cursor > 0
+
+
+def test_a8a_codex_p2_2_window_power_bilateral_exclusion_clipping() -> None:
+    """@codex review P2-2 regression:
+    `_window_power` MUST use bilateral `_slice_admissible_segment` matching
+    `_build_cartridge_profile`. On a pre-exclusion window `[0.4375, 9.3125]` before
+    `exclude_intervals=[(10.0, 12.0)]` with 1.0 W at 0..9 s and 5.0 W at 11 s,
+    `power_avg_w`, half-window averages, and the Node-0 SDIRK2 substep profile MUST
+    all equal 1.000000 W with 0.0 W discrepancy (no 1.0110035 W leakage across 10 s).
+    """
+    gamma = 1.0 - 1.0 / math.sqrt(2.0)
+    cfg = PlantConfig(ls218_poll_interval_s=0.125, keithley_poll_interval_s=1.0)
+    nm = NoiseModelConfig(min_window_s=2.0, max_gap_s=15.0)
+
+    def _run_power_mode(split_ab: bool) -> list[WindowSummary]:
+        b = _CausalWindowBuilder(cfg, nm, exclude_intervals=[(10.0, 12.0)])
+        cid = 1
+        # Ingest 0..9.75 s at 8 Hz for T2/Tf, 1.0 W at integer seconds 0..9 s,
+        # and a 5.0 W spike inside the excluded interval at t=11.0 s (+ post-exclusion point at 13 s).
+        for i in range(79):  # 0.0 .. 9.75 s -> k_edge=8 -> t_a_eff=0.4375, t_b_eff=9.3125
+            ts = round(i * 0.125, 6)
+            t2_v = 40.0 - 0.05 * ts
+            b.ingest_event(_ev("T2", cid, ts, ts + 0.01, t2_v))
+            cid += 1
+            for ch, off in (("Tf_top", 0.6), ("Tf_mid", 0.4), ("Tf_bot", 0.2)):
+                b.ingest_event(_ev(ch, cid, ts, ts + 0.01, t2_v + off))
+                cid += 1
+        for tp in range(10):  # 0..9 s at 1.0 W
+            if split_ab:
+                b.ingest_event(_ev("P_a", cid, float(tp), float(tp) + 0.01, 0.6, unit="W"))
+                cid += 1
+                b.ingest_event(_ev("P_b", cid, float(tp), float(tp) + 0.01, 0.4, unit="W"))
+                cid += 1
+            else:
+                b.ingest_event(_ev("P_total", cid, float(tp), float(tp) + 0.01, 1.0, unit="W"))
+                cid += 1
+        # Perturbation at 11.0 s inside excluded (10.0, 12.0) and post-exclusion at 13.0 s
+        if split_ab:
+            b.ingest_event(_ev("P_a", cid, 11.0, 11.01, 3.0, unit="W"))
+            cid += 1
+            b.ingest_event(_ev("P_b", cid, 11.0, 11.01, 2.0, unit="W"))
+            cid += 1
+            b.ingest_event(_ev("P_a", cid, 13.0, 13.01, 0.6, unit="W"))
+            cid += 1
+            b.ingest_event(_ev("P_b", cid, 13.0, 13.01, 0.4, unit="W"))
+            cid += 1
+        else:
+            b.ingest_event(_ev("P_total", cid, 11.0, 11.01, 5.0, unit="W"))
+            cid += 1
+            b.ingest_event(_ev("P_total", cid, 13.0, 13.01, 1.0, unit="W"))
+            cid += 1
+        return b.try_seal_windows(target_duration_s=9.75, flush_final=True)
+
+    for split_ab in (False, True):
+        wins = _run_power_mode(split_ab)
+        assert len(wins) == 1
+        w = wins[0]
+        assert abs(w.t_start_s - 0.4375) < 1e-9
+        assert abs(w.t_end_s - 9.3125) < 1e-9
+        assert abs(w.power_avg_w - 1.0) <= 1e-12
+        assert abs(w.power_first_half_w - 1.0) <= 1e-12
+        assert abs(w.power_second_half_w - 1.0) <= 1e-12
+        assert w.substep_profile is not None and len(w.substep_profile) > 0
+        tot_dt = sum(step[0] for step in w.substep_profile)
+        prof_avg = (
+            sum(step[0] * ((1.0 - gamma) * step[1] + gamma * step[2]) for step in w.substep_profile)
+            / tot_dt
+        )
+        assert abs(prof_avg - 1.0) <= 1e-12
+        assert abs(prof_avg - w.power_avg_w) <= 1e-12

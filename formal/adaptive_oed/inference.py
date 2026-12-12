@@ -2362,8 +2362,8 @@ class _CausalWindowBuilder:
         has_a = bool(self._p_a_times) or ("power_a" in self._declared_power_channels)
         has_b = bool(self._p_b_times) or ("power_b" in self._declared_power_channels)
         if has_tot:
-            p_tot_t, p_tot_v = self._slice_after_exclusion(
-                self._p_tot_times, self._p_tot_vals, t_start
+            p_tot_t, p_tot_v = self._slice_admissible_segment(
+                self._p_tot_times, self._p_tot_vals, float(t_start), float(t_end)
             )
             if p_tot_t:
                 return integrator(
@@ -2377,7 +2377,9 @@ class _CausalWindowBuilder:
                 )
             return PowerIntegralResult(0.0, self._noise.power_noise_w**2, 0.0, span, 0)
         if has_a or has_b:
-            p_a_t, p_a_v = self._slice_after_exclusion(self._p_a_times, self._p_a_vals, t_start)
+            p_a_t, p_a_v = self._slice_admissible_segment(
+                self._p_a_times, self._p_a_vals, float(t_start), float(t_end)
+            )
             if p_a_t:
                 res_a = integrator(
                     p_a_t,
@@ -2393,7 +2395,9 @@ class _CausalWindowBuilder:
             else:
                 res_a = PowerIntegralResult(0.0, 0.0, 1.0, 0.0, 0)
 
-            p_b_t, p_b_v = self._slice_after_exclusion(self._p_b_times, self._p_b_vals, t_start)
+            p_b_t, p_b_v = self._slice_admissible_segment(
+                self._p_b_times, self._p_b_vals, float(t_start), float(t_end)
+            )
             if p_b_t:
                 res_b = integrator(
                     p_b_t,
@@ -2417,8 +2421,8 @@ class _CausalWindowBuilder:
                 n_segments=res_a.n_segments + res_b.n_segments,
             )
         if self._state_power_times:
-            st_t, st_v = self._slice_after_exclusion(
-                self._state_power_times, self._state_power_vals, t_start
+            st_t, st_v = self._slice_admissible_segment(
+                self._state_power_times, self._state_power_vals, float(t_start), float(t_end)
             )
             if st_t:
                 return integrator(
@@ -2732,35 +2736,39 @@ class _CausalWindowBuilder:
 
     def _earliest_bad_or_gap(
         self, start_idx: int, end_idx: int
-    ) -> tuple[float | None, int | None]:
-        """Return `(t_break_start, next_valid_cursor)` if [start_idx..end_idx] spans a bad/gap."""
+    ) -> tuple[float | None, int | None, float | None]:
+        """Return `(t_break_start, next_valid_cursor, t_break_hold_edge)` if [start_idx..end_idx] spans a bad/gap."""
         max_gap = float(self._noise.max_gap_s)
         t_a = self._t2_times[start_idx]
         t_b = self._t2_times[end_idx]
         earliest_t: float | None = None
         next_cursor: int | None = None
+        break_hold_t: float | None = None
+
+        def _consider(t_cut: float, nxt: int, t_hold: float) -> None:
+            nonlocal earliest_t, next_cursor, break_hold_t
+            if earliest_t is None or t_cut < earliest_t - 1e-12:
+                earliest_t = t_cut
+                next_cursor = nxt
+                break_hold_t = t_hold
+            elif abs(t_cut - earliest_t) <= 1e-12 and (
+                break_hold_t is None or t_hold > break_hold_t
+            ):
+                break_hold_t = t_hold
 
         # 1. Inter-sample T2 gaps > max_gap_s
         if max_gap > 0.0:
             for k in range(start_idx, end_idx):
                 if self._t2_times[k + 1] - self._t2_times[k] > max_gap + 1e-9:
-                    t_cut = self._t2_times[k]
-                    if earliest_t is None or t_cut < earliest_t:
-                        earliest_t = t_cut
-                        next_cursor = k + 1
+                    _consider(self._t2_times[k], k + 1, float(self._t2_times[k + 1]))
                     break
 
         # 2. Bad records on required channels inside [t_a, t_b]
         if self._bad_events:
             req = self._required_channels()
             for ch, t_bad in self._bad_events:
-                if (
-                    ch in req
-                    and (t_a - 1e-9) <= t_bad <= (t_b + 1e-9)
-                    and (earliest_t is None or t_bad < earliest_t)
-                ):
-                    earliest_t = t_bad
-                    next_cursor = bisect_right(self._t2_times, t_bad + 1e-9)
+                if ch in req and (t_a - 1e-9) <= t_bad <= (t_b + 1e-9):
+                    _consider(t_bad, bisect_right(self._t2_times, t_bad + 1e-9), float(t_bad))
 
         # 3. Active fixture channel gaps > max_gap_s overlapping [t_a, t_b]
         if max_gap > 0.0:
@@ -2772,9 +2780,7 @@ class _CausalWindowBuilder:
                 for k in range(i0, i1):
                     if ts[k + 1] - ts[k] > max_gap + 1e-9 and ts[k + 1] >= t_a - 1e-9 and ts[k] <= t_b + 1e-9:
                         t_cut = max(t_a, ts[k])
-                        if earliest_t is None or t_cut < earliest_t:
-                            earliest_t = t_cut
-                            next_cursor = bisect_left(self._t2_times, ts[k + 1] - 1e-9)
+                        _consider(t_cut, bisect_left(self._t2_times, ts[k + 1] - 1e-9), float(ts[k + 1]))
                         break
 
         # 4. Explicit excluded intervals MUST break sealing even when narrower than max_gap_s
@@ -2788,9 +2794,8 @@ class _CausalWindowBuilder:
                 )
                 if nxt <= start_idx:
                     nxt = start_idx + 1
-                if earliest_t is None or t_cut < earliest_t:
-                    earliest_t = t_cut
-                    next_cursor = nxt
+                # Exclusions are immutable (delayed packets cannot heal them), so hold only to t_cut.
+                _consider(t_cut, nxt, float(t_cut))
 
         # 5. Missing/late leading coverage or power gaps on declared electrical branches
         if self._declared_power_channels:
@@ -2798,28 +2803,28 @@ class _CausalWindowBuilder:
             if p_res.covered_frac < 1.0 - 1e-9 or p_res.unknown_duration_s > 1e-9:
                 req_series: list[tuple[str, list[float]]] = []
                 if "power_total" in self._declared_power_channels:
-                    ts_tot, _ = self._slice_after_exclusion(
-                        self._p_tot_times, self._p_tot_vals, t_a
+                    ts_tot, _ = self._slice_admissible_segment(
+                        self._p_tot_times, self._p_tot_vals, float(t_a), float(t_b)
                     )
                     req_series.append(("power_total", ts_tot))
                 else:
                     if "power_a" in self._declared_power_channels:
-                        ts_a, _ = self._slice_after_exclusion(self._p_a_times, self._p_a_vals, t_a)
+                        ts_a, _ = self._slice_admissible_segment(
+                            self._p_a_times, self._p_a_vals, float(t_a), float(t_b)
+                        )
                         req_series.append(("power_a", ts_a))
                     if "power_b" in self._declared_power_channels:
-                        ts_b, _ = self._slice_after_exclusion(self._p_b_times, self._p_b_vals, t_a)
+                        ts_b, _ = self._slice_admissible_segment(
+                            self._p_b_times, self._p_b_vals, float(t_a), float(t_b)
+                        )
                         req_series.append(("power_b", ts_b))
                 if any(not ts for _p_ch, ts in req_series):
-                    if earliest_t is None or t_a < earliest_t:
-                        earliest_t = t_a
-                        next_cursor = end_idx + 1
+                    _consider(t_a, end_idx + 1, float(t_b))
                 else:
                     latest_first = max(float(ts[0]) for _p_ch, ts in req_series)
                     if latest_first > t_a + 1e-9:
                         nxt = max(bisect_left(self._t2_times, latest_first - 1e-9), start_idx + 1)
-                        if earliest_t is None or t_a < earliest_t:
-                            earliest_t = t_a
-                            next_cursor = nxt
+                        _consider(t_a, nxt, float(latest_first))
                     else:
                         found_break = False
                         for p_ch, ts in req_series:
@@ -2834,22 +2839,17 @@ class _CausalWindowBuilder:
                                 ):
                                     t_cut = max(t_a, ts[k])
                                     nxt = bisect_left(self._t2_times, ts[k + 1] - 1e-9)
-                                    if earliest_t is None or t_cut < earliest_t:
-                                        earliest_t = t_cut
-                                        next_cursor = nxt
+                                    _consider(t_cut, nxt, float(ts[k + 1]))
                                     found_break = True
                                     break
                             if not found_break and ts[-1] + gap_p < t_b - 1e-9:
                                 t_cut = max(t_a, ts[-1] + gap_p)
-                                if earliest_t is None or t_cut < earliest_t:
-                                    earliest_t = t_cut
-                                    next_cursor = end_idx + 1
+                                _consider(t_cut, end_idx + 1, float(t_b))
                                 found_break = True
-                        if not found_break and (earliest_t is None or t_a < earliest_t):
-                            earliest_t = t_a
-                            next_cursor = end_idx + 1
+                        if not found_break:
+                            _consider(t_a, end_idx + 1, float(t_b))
 
-        return earliest_t, next_cursor
+        return earliest_t, next_cursor, break_hold_t
 
     def _zone_covers_window(self, ts: list[float], t_a: float, t_b: float) -> bool:
         """Verify that a temperature zone series actually covers BOTH edges of `[t_a, t_b]`
@@ -3259,13 +3259,19 @@ class _CausalWindowBuilder:
             if seal_end_idx is None:
                 # Wait for reorder_hold_s past the RIGHT edge of any trailing gap before
                 # advancing `_cursor`, so delayed bursts within reorder_hold_s heal the gap.
-                t_brk, nxt_cur = self._earliest_bad_or_gap(self._cursor, len(self._t2_times) - 1)
+                t_brk, nxt_cur, t_brk_hold = self._earliest_bad_or_gap(
+                    self._cursor, len(self._t2_times) - 1
+                )
                 if t_brk is None:
                     break
                 t_gap_end = (
-                    float(self._t2_times[int(nxt_cur)])
-                    if nxt_cur is not None and int(nxt_cur) < len(self._t2_times)
-                    else float(self._t2_times[-1])
+                    float(t_brk_hold)
+                    if t_brk_hold is not None
+                    else (
+                        float(self._t2_times[int(nxt_cur)])
+                        if nxt_cur is not None and int(nxt_cur) < len(self._t2_times)
+                        else float(self._t2_times[-1])
+                    )
                 )
                 if not flush_final and not self._reorder_hold_satisfied(
                     max(float(t_brk), t_gap_end)
@@ -3285,8 +3291,17 @@ class _CausalWindowBuilder:
                 t_b_cand = float(self._t2_times[seal_end_idx])
                 if not flush_final and not self._reorder_hold_satisfied(t_b_cand):
                     break
-                t_brk, nxt_cur = self._earliest_bad_or_gap(self._cursor, seal_end_idx)
+                t_brk, nxt_cur, t_brk_hold = self._earliest_bad_or_gap(self._cursor, seal_end_idx)
                 if t_brk is not None:
+                    # Wait for reorder_hold_s past the RIGHT edge of any auxiliary/primary gap
+                    # (e.g. a Tf gap ending later than t_b_cand) before sealing short or skipping.
+                    t_gap_end = max(
+                        t_b_cand,
+                        float(t_brk),
+                        float(t_brk_hold) if t_brk_hold is not None else float(t_brk),
+                    )
+                    if not flush_final and not self._reorder_hold_satisfied(t_gap_end):
+                        break
                     pre_end = bisect_left(self._t2_times, t_brk - 1e-9) - 1
                     if (
                         pre_end >= self._cursor + min_n - 1
