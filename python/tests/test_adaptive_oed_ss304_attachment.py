@@ -50,6 +50,7 @@ from formal.adaptive_oed.physics import (
 from formal.adaptive_oed.planner import Oed2Planner, PlannerConfig
 from formal.adaptive_oed.plant import CoupledCryoPlant, make_benchmark_scenarios
 from formal.adaptive_oed.replay import (
+    _resolve_ss304_attachment,
     _translate_passport_inventory,
     run_journal_shadow_replay_objects,
 )
@@ -507,3 +508,122 @@ def test_ss304_dev01_bom_physical_split_recovery_and_zero_body_bit_invariance() 
     assert abs(g_htr_bug - 0.85) > 0.30, f"Expected severe G_htr bias in Node-0 bug control, got {g_htr_bug:.4f}"
     assert float(sol_bug.snapshot.nis_chi2) > nis_fixed + 0.80
     assert float(sol_bug.nis_fix) > 3.0 * float(sol_fixed.nis_fix)
+
+
+def test_ss304_audit_p1_p2_validation_provisional_c1_and_channel_map_precedence(
+    tmp_path: Path,
+) -> None:
+    """Audit P1-1, P1-2, P2-1, P2-2 regressions: strict mass validation, provisional C1 SS304, precedence, np.number."""
+    # P1-1: C1FixtureMasses & scaled_to_cu_mass reject negative, NaN, Inf, bool, np.bool_
+    for bad in (-0.5, float("nan"), float("inf"), True, False, np.bool_(True)):
+        with pytest.raises(ValueError):
+            C1FixtureMasses(ss304_mid_kg=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            C1FixtureMasses(cu_mid_kg=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            C1FixtureMasses.scaled_to_cu_mass(bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            C1FixtureMasses.scaled_to_cu_mass(0.972, ss304_kg=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            C1FixtureMasses.scaled_to_cu_mass(0.972, ss304_mid_kg=bad)  # type: ignore[arg-type]
+
+    # P2-2: NoiseModelConfig accepts numpy numeric scalars (np.float32/np.int64) while rejecting np.bool_
+    nm_np = NoiseModelConfig(
+        ss304_fixture_kg=np.float32(0.020),  # type: ignore[arg-type]
+        ss304_tf_mid_kg=np.float32(0.0856),  # type: ignore[arg-type]
+        ss304_tf_bot_kg=np.int64(0),  # type: ignore[arg-type]
+    )
+    assert nm_np.ss304_tf_mid_kg == pytest.approx(0.0856, abs=1e-6)
+    with pytest.raises(ValueError):
+        NoiseModelConfig(ss304_tf_mid_kg=np.bool_(True))  # type: ignore[arg-type]
+
+    # P2-1: Explicit channel_map target takes precedence over raw channel name
+    assert _resolve_ss304_attachment("T_heater", "Tf_top") == "Tf_top"
+    assert _resolve_ss304_attachment("T_heater", None) == "Node0"
+    assert _resolve_ss304_attachment("Tf_mid", "T_heater") == "Node0"
+    assert _resolve_ss304_attachment("Tf_mid", "T_screen") is None
+
+    # P1-2: Real C1-style passport with unsupported ceramic `heaters_body` + confirmed 0.0856 kg
+    # `ss_fasteners` on Tf_mid under provisional_prior_masses=True MUST preserve 0.0856 kg on Tf_mid
+    # (and 0.0 kg on Node 0) instead of discarding confirmed fasteners back to default 0.020 kg Node 0!
+    t_dense, _, ss_cp = _nist_cp_tables()
+    ss_and_ceramic = [
+        {
+            "id": "ss_fasteners",
+            "mass_kg": 0.0856,
+            "temperature_channel": "Tf_mid",
+            "model": {"kind": "cp_table", "T_K": t_dense, "cp_J_kg_K": ss_cp},
+            "source": "c1_template",
+        },
+        {
+            "id": "heaters_body",
+            "mass_kg": 0.015,
+            "temperature_channel": "Tf_hot",
+            "model": {
+                "kind": "cp_table",
+                "T_K": t_dense,
+                "cp_J_kg_K": [700.0 for _ in t_dense],
+            },
+            "source": "c1_ceramic_unsupported",
+        },
+    ]
+    j_c1, p_c1 = _build_non_isothermal_4node_journal_and_passport(ss_parts=ss_and_ceramic)
+    s_c1 = run_journal_shadow_replay_objects(
+        j_c1,
+        p_c1,
+        tmp_path / "provisional_c1_ceramic_with_confirmed_ss304",
+        provisional_prior_masses=True,
+        target_window_s=10.0,
+    )
+    assert s_c1["provisional_stamp"] == "PROVISIONAL_UNSUPPORTED_MATERIAL_MODEL"
+    assert s_c1["effective_ss304_node0_kg"] == 0.0
+    assert s_c1["effective_ss304_mass_by_zone"]["Tf_mid"] == pytest.approx(0.0856, abs=1e-12)
+    assert s_c1["ss304_node0_kg"] == 0.0
+    assert s_c1["ss304_mass_by_zone"]["Tf_mid"] == pytest.approx(0.0856, abs=1e-12)
+    assert s_c1["contact_flow_comparison"]["status"] == "unresolved"
+    # Verify actual computed window enthalpy rates in window_audit.csv match the confirmed
+    # Tf_mid=0.0856 kg / Node0=0.0 kg replay identically (proving confirmed SS304 was NOT dropped
+    # back to default 0.020 kg Node 0!).
+    j_ref, p_ref = _build_non_isothermal_4node_journal_and_passport(ss_parts=[ss_and_ceramic[0]])
+    run_journal_shadow_replay_objects(
+        j_ref,
+        p_ref,
+        tmp_path / "confirmed_c1_ss304_ref",
+        provisional_prior_masses=False,
+        target_window_s=10.0,
+    )
+    import csv
+
+    def _read_oed2_meas(out_dir: Path) -> list[float]:
+        with (out_dir / "window_residuals.csv").open("r", encoding="utf-8") as fh:
+            return [float(row["oed2_qc_minus_b_obj_w"]) for row in csv.DictReader(fh)]
+
+    meas_prov = _read_oed2_meas(tmp_path / "provisional_c1_ceramic_with_confirmed_ss304")
+    meas_ref = _read_oed2_meas(tmp_path / "confirmed_c1_ss304_ref")
+    assert len(meas_prov) == len(meas_ref) >= 2
+    assert float(np.max(np.abs(np.asarray(meas_prov) - np.asarray(meas_ref)))) < 1e-12
+
+    # Contrast: when SS304 is unconfirmed (only null/unmapped SS304), fallback to default 0.020 kg Node 0
+    # is transparently reported in effective_ss304_node0_kg!
+    j_unm, p_unm = _build_non_isothermal_4node_journal_and_passport(
+        ss_parts=[
+            {
+                "id": "ss_screen",
+                "mass_kg": 0.050,
+                "temperature_channel": "T_screen",
+                "model": {"kind": "cp_table", "T_K": t_dense, "cp_J_kg_K": ss_cp},
+                "source": "pytest",
+            }
+        ]
+    )
+    s_unm = run_journal_shadow_replay_objects(
+        j_unm,
+        p_unm,
+        tmp_path / "provisional_unmapped_ss304_fallback",
+        provisional_prior_masses=True,
+        target_window_s=10.0,
+    )
+    assert s_unm["provisional_stamp"] == "PROVISIONAL_UNMAPPED_SS304_CHANNEL"
+    assert s_unm["ss304_node0_kg"] == 0.0
+    assert s_unm["effective_ss304_node0_kg"] == pytest.approx(0.020, abs=1e-12)
+    assert s_unm["effective_ss304_mass_by_zone"] == {"Tf_top": 0.0, "Tf_mid": 0.0, "Tf_bot": 0.0}

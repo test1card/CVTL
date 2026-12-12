@@ -17,7 +17,7 @@ from __future__ import annotations
 import math
 from bisect import bisect_right
 from dataclasses import dataclass
-from typing import Literal, overload
+from typing import Any, Literal, overload
 
 import numpy as np
 
@@ -675,6 +675,17 @@ class VirtualBody:
         return q_avg
 
 
+def _validate_nonnegative_mass_kg(name: str, val: Any) -> float:
+    if (
+        isinstance(val, (bool, np.bool_))
+        or not isinstance(val, (int, float, np.number))
+        or not math.isfinite(float(val))
+        or float(val) < 0.0
+    ):
+        raise ValueError(f"{name} must be a non-negative finite number, got {val!r}")
+    return float(val)
+
+
 @dataclass(frozen=True)
 class C1FixtureMasses:
     """3-zone C1 fixture mass inventory for enthalpy balance."""
@@ -685,6 +696,16 @@ class C1FixtureMasses:
     ss304_fasteners_kg: float = 0.020
     ss304_mid_kg: float = 0.0
 
+    def __post_init__(self) -> None:
+        for fname in (
+            "cu_hot_kg",
+            "cu_mid_kg",
+            "cu_tail_kg",
+            "ss304_fasteners_kg",
+            "ss304_mid_kg",
+        ):
+            _validate_nonnegative_mass_kg(fname, getattr(self, fname))
+
     @classmethod
     def scaled_to_cu_mass(
         cls,
@@ -693,15 +714,18 @@ class C1FixtureMasses:
         *,
         ss304_mid_kg: float = 0.0,
     ) -> C1FixtureMasses:
+        cu_val = _validate_nonnegative_mass_kg("total_cu_kg", total_cu_kg)
+        ss_node0_val = _validate_nonnegative_mass_kg("ss304_kg", ss304_kg)
+        ss_mid_val = _validate_nonnegative_mass_kg("ss304_mid_kg", ss304_mid_kg)
         nom = cls()
         nom_cu = nom.cu_hot_kg + nom.cu_mid_kg + nom.cu_tail_kg
-        scale = max(float(total_cu_kg), 1e-6) / nom_cu
+        scale = max(cu_val, 1e-6) / nom_cu
         return cls(
             cu_hot_kg=nom.cu_hot_kg * scale,
             cu_mid_kg=nom.cu_mid_kg * scale,
             cu_tail_kg=nom.cu_tail_kg * scale,
-            ss304_fasteners_kg=max(0.0, float(ss304_kg)),
-            ss304_mid_kg=max(0.0, float(ss304_mid_kg)),
+            ss304_fasteners_kg=ss_node0_val,
+            ss304_mid_kg=ss_mid_val,
         )
 
     def enthalpy_j(self, tf_hot_k: float | None, tf_mid_k: float, tf_tail_k: float | None) -> float:

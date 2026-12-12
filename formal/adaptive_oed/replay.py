@@ -862,18 +862,13 @@ def _classify_passport_part_model(part: dict[str, Any]) -> tuple[str, str]:
 def _resolve_ss304_attachment(temp_ch: str, mapped_ch: str | None) -> str | None:
     """Resolve an SS304 passport part's temperature channel onto Node0 or (Tf_top, Tf_mid, Tf_bot).
 
+    Explicit `mapped_ch` from `channel_map` takes precedence over raw `temp_ch`.
     Returns `"Node0"`, `"Tf_top"`, `"Tf_mid"`, `"Tf_bot"`, or `None` if unmapped.
     """
-    cand_raw = temp_ch.strip().lower()
     cand_mapped = (mapped_ch or "").strip().lower()
-    if cand_raw in ("t_heater", "heater", "t_htr", "node0") or cand_mapped in (
-        "t_heater",
-        "heater",
-        "t_htr",
-        "node0",
-    ):
-        return "Node0"
     if cand_mapped:
+        if cand_mapped in ("t_heater", "heater", "t_htr", "node0"):
+            return "Node0"
         if cand_mapped in ("tf_top", "tf_hot"):
             return "Tf_top"
         if cand_mapped in ("tf_mid", "tf"):
@@ -881,6 +876,9 @@ def _resolve_ss304_attachment(temp_ch: str, mapped_ch: str | None) -> str | None
         if cand_mapped in ("tf_bot", "tf_tail"):
             return "Tf_bot"
         return None
+    cand_raw = temp_ch.strip().lower()
+    if cand_raw in ("t_heater", "heater", "t_htr", "node0"):
+        return "Node0"
     if cand_raw in ("tf_top", "tf_hot"):
         return "Tf_top"
     if cand_raw in ("tf_mid", "tf"):
@@ -2398,12 +2396,15 @@ def run_journal_shadow_replay_objects(
         if req_temp_max_gaps
         else float(default_noise_cfg.max_gap_s)
     )
-    if provisional_stamp is None:
-        ss304_node0_cfg_kg = float(inventory_translation["ss304_node0_kg"])
-        ss304_zone_cfg = {
-            z: float(inventory_translation["ss304_mass_by_zone"].get(z, 0.0))
-            for z in ("Tf_top", "Tf_mid", "Tf_bot")
-        }
+    inv_ss_node0_kg = float(inventory_translation["ss304_node0_kg"])
+    inv_ss_zones = {
+        z: float(inventory_translation["ss304_mass_by_zone"].get(z, 0.0))
+        for z in ("Tf_top", "Tf_mid", "Tf_bot")
+    }
+    has_confirmed_mapped_ss304 = (inv_ss_node0_kg > 0.0) or (sum(inv_ss_zones.values()) > 0.0)
+    if provisional_stamp is None or has_confirmed_mapped_ss304:
+        ss304_node0_cfg_kg = inv_ss_node0_kg
+        ss304_zone_cfg = inv_ss_zones
     else:
         ss304_node0_cfg_kg = float(default_noise_cfg.ss304_fixture_kg)
         ss304_zone_cfg = {"Tf_top": 0.0, "Tf_mid": 0.0, "Tf_bot": 0.0}
@@ -2789,6 +2790,8 @@ def run_journal_shadow_replay_objects(
         "fixture_mass_ss304_kg": float(inventory_translation["fixture_mass_ss304_kg"]),
         "ss304_node0_kg": float(inventory_translation["ss304_node0_kg"]),
         "ss304_mass_by_zone": dict(inventory_translation["ss304_mass_by_zone"]),
+        "effective_ss304_node0_kg": float(ss304_node0_cfg_kg),
+        "effective_ss304_mass_by_zone": dict(ss304_zone_cfg),
         "effective_max_gap_s": float(effective_temp_max_gap_s),
         "channel_max_gap_s": channel_max_gap_s,
         "inventory_translation": inventory_translation,

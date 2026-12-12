@@ -1304,8 +1304,8 @@ class NoiseModelConfig:
         ):
             val = getattr(self, fname)
             if (
-                isinstance(val, bool)
-                or not isinstance(val, (int, float))
+                isinstance(val, (bool, np.bool_))
+                or not isinstance(val, (int, float, np.number))
                 or not math.isfinite(float(val))
                 or float(val) < 0.0
             ):
