@@ -292,6 +292,28 @@ class FrozenAssemblyPriorEstimator:
         return self._cached_snap
 
 
+def _is_comparator_thermal_trip(state: PlantState, config: PlantConfig) -> bool:
+    """True when causal heater or stage/fixture temperature reaches the hard safety trip ceiling."""
+    if str(getattr(state, "actuator_mode", "TRACK")) == "TRIP":
+        return True
+    t_htr = state.heater_temp_est_k
+    if (
+        t_htr is not None
+        and math.isfinite(t_htr)
+        and float(t_htr) >= float(config.t_heater_max_safe_k) - 3.0
+    ):
+        return True
+    for t_val in (
+        state.t2_latest_k,
+        state.tf_top_latest_k,
+        state.tf_mid_latest_k,
+        state.tf_bot_latest_k,
+    ):
+        if t_val is not None and math.isfinite(t_val) and float(t_val) >= float(config.t_max_safe_k):
+            return True
+    return False
+
+
 class _TerminalZeroLoadSettleFSM:
     """Shared terminal smooth ramp-down + zero-load settle tracker for comparator controllers.
 
@@ -326,6 +348,67 @@ class _TerminalZeroLoadSettleFSM:
         self._zl_seen_ids: set[tuple[str, int]] = set()
         self.witness: SettlementWitness | None = None
         self.done: bool = False
+        self.tripped: bool = False
+        self.trip_time_s: float | None = None
+        self.trip_count: int = 0
+
+    def check_and_latch_trip(self, state: PlantState, config: PlantConfig) -> bool:
+        """Check hard thermal safety trip ceiling and latch unconditionally (never unlatches)."""
+        if self.tripped or _is_comparator_thermal_trip(state, config):
+            if not self.tripped:
+                self.trip_time_s = float(state.now_s)
+            self.tripped = True
+            self.trip_count += 1
+            self.ramp_power_w = 0.0
+            return True
+        return False
+
+    def build_trip_action(
+        self,
+        *,
+        state: PlantState,
+        ledger: ObservationLedger,
+        config: PlantConfig,
+        live_belief: BeliefSnapshot,
+        prefix: str,
+    ) -> ControlAction:
+        """Emit latched `TRIP` cutoff (`0.0 W`, `actuator_mode='TRIP'`, never `target_reached`)."""
+        branch_a_off = math.isfinite(state.power_a_w) and abs(float(state.power_a_w)) <= self._off_threshold_w
+        branch_b_off = math.isfinite(state.power_b_w) and abs(float(state.power_b_w)) <= self._off_threshold_w
+        self.witness = self._build_unresolved(
+            state, ledger, branch_a_off, branch_b_off, "heater_thermal_trip_latched"
+        )
+        sds = [float(s) for s in live_belief.q2_sd_w]
+        max_sd = max(sds) if sds else math.inf
+        rms_sd = float(math.sqrt(sum(s * s for s in sds) / len(sds))) if sds else math.inf
+        cov_frac = (
+            float(sum(1 for v in live_belief.visited_mask if v) / len(live_belief.visited_mask))
+            if live_belief.visited_mask
+            else 0.0
+        )
+        trip_stop = StoppingDecision(
+            status="incomplete",
+            reason="heater_thermal_trip_latched",
+            achieved_max_sd_w=max_sd,
+            achieved_rms_sd_w=rms_sd,
+            target_sd_w=float(config.target_sd_w),
+            domain_coverage_frac=cov_frac,
+            marginal_gain_w_per_hr=0.0,
+        )
+        self.frozen_stopping = trip_stop
+        self.phase = "RUN_COMPLETE"
+        self.done = True
+        return ControlAction(
+            power_w=0.0,
+            mode="stop",
+            reason=f"{prefix}_heater_thermal_trip_latched",
+            menu_id="trip",
+            stopping_decision=trip_stop,
+            evidence_event_count=ledger.unique_count,
+            actuator_mode="TRIP",
+            lifecycle_phase="RUN_COMPLETE",
+            settlement_witness=self.witness,
+        )
 
     def observe_events(self, new_events: list[InputEvent]) -> None:
         """Track raw minimum `T2` throughout the run (and zero-load buffers once settled-wait starts)."""
@@ -454,6 +537,16 @@ class _TerminalZeroLoadSettleFSM:
     ) -> ControlAction:
         cfg_plan = planner_cfg if planner_cfg is not None else self._planner_cfg
         now_s = float(state.now_s)
+        # 0. Hard thermal TRIP guard unconditionally overrides every terminal phase and latches
+        if self.check_and_latch_trip(state, config):
+            return self.build_trip_action(
+                state=state,
+                ledger=ledger,
+                config=config,
+                live_belief=live_belief,
+                prefix=prefix,
+            )
+
         branch_a_off = math.isfinite(state.power_a_w) and abs(float(state.power_a_w)) <= self._off_threshold_w
         branch_b_off = math.isfinite(state.power_b_w) and abs(float(state.power_b_w)) <= self._off_threshold_w
         both_off = branch_a_off and branch_b_off
@@ -1015,6 +1108,20 @@ class B2PreoptController(ControllerProtocol):
         ledger: ObservationLedger,
     ) -> ControlAction:
         self._settle_fsm.observe_events(new_events)
+        if self._settle_fsm.check_and_latch_trip(state, self._config):
+            self._estimator.update(state, new_events, ledger)
+            live_belief = self._estimator.snapshot()
+            trip_action = self._settle_fsm.build_trip_action(
+                state=state,
+                ledger=ledger,
+                config=self._config,
+                live_belief=live_belief,
+                prefix="b2_preopt",
+            )
+            self._active_stopping = trip_action.stopping_decision
+            self._stopped = True
+            return trip_action
+
         if self._enable_terminal_settle and self._settle_fsm.phase in (
             "TERMINAL_RAMP_DOWN",
             "ZERO_LOAD_COOLDOWN_SETTLE",
@@ -1040,6 +1147,21 @@ class B2PreoptController(ControllerProtocol):
         # Advance the fixed open-loop VirtualBody + ColdConfirm program & M2 estimator
         inner_action = self._inner.step(state, new_events, ledger)
         belief = self._estimator.snapshot()
+        if str(getattr(inner_action, "actuator_mode", "TRACK")) == "TRIP":
+            self._settle_fsm.tripped = True
+            if self._settle_fsm.trip_time_s is None:
+                self._settle_fsm.trip_time_s = float(state.now_s)
+            self._settle_fsm.trip_count += 1
+            trip_action = self._settle_fsm.build_trip_action(
+                state=state,
+                ledger=ledger,
+                config=self._config,
+                live_belief=belief,
+                prefix="b2_preopt",
+            )
+            self._active_stopping = trip_action.stopping_decision
+            self._stopped = True
+            return trip_action
         active_phase = self._settle_fsm.observe_active(inner_action.power_w)
 
         if self._stopped:
@@ -1215,6 +1337,20 @@ class SnodgrassM2Controller(ControllerProtocol):
         ledger: ObservationLedger,
     ) -> ControlAction:
         self._settle_fsm.observe_events(new_events)
+        if self._settle_fsm.check_and_latch_trip(state, self._config):
+            self._estimator.update(state, new_events, ledger)
+            live_belief = self._estimator.snapshot()
+            trip_action = self._settle_fsm.build_trip_action(
+                state=state,
+                ledger=ledger,
+                config=self._config,
+                live_belief=live_belief,
+                prefix="snodgrass_m2",
+            )
+            self._active_stopping = trip_action.stopping_decision
+            self._stopped = True
+            return trip_action
+
         if self._enable_terminal_settle and self._settle_fsm.phase in (
             "TERMINAL_RAMP_DOWN",
             "ZERO_LOAD_COOLDOWN_SETTLE",
@@ -1239,6 +1375,21 @@ class SnodgrassM2Controller(ControllerProtocol):
 
         inner_action = self._inner.step(state, new_events, ledger)
         belief = self._estimator.snapshot()
+        if str(getattr(inner_action, "actuator_mode", "TRACK")) == "TRIP":
+            self._settle_fsm.tripped = True
+            if self._settle_fsm.trip_time_s is None:
+                self._settle_fsm.trip_time_s = float(state.now_s)
+            self._settle_fsm.trip_count += 1
+            trip_action = self._settle_fsm.build_trip_action(
+                state=state,
+                ledger=ledger,
+                config=self._config,
+                live_belief=belief,
+                prefix="snodgrass_m2",
+            )
+            self._active_stopping = trip_action.stopping_decision
+            self._stopped = True
+            return trip_action
         active_phase = self._settle_fsm.observe_active(inner_action.power_w)
 
         if self._stopped:

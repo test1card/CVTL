@@ -56,9 +56,14 @@ from .contracts import (
 )
 from .inference import (
     ASSEMBLY_PARAM_GROUPS,
+    IDX_B0,
+    IDX_LN_POWER_GAIN,
+    IDX_LN_RAD,
+    N_ASSEMBLY_PARAMS,
     NUISANCE_NAMES,
     NoiseModelConfig,
     SequentialBayesianEstimator,
+    _weighted_temp_noise_var,
     batch_map_laplace,
     build_default_prior,
     build_prior_from_assembly,
@@ -1658,19 +1663,347 @@ def _frozen_descent_supports_temp(
     return bool(belief.visited_mask[lo]) and bool(belief.visited_mask[hi])
 
 
+_UNSET_FROZEN_COV: Any = object()
+
+
+def _signed_three_zone_rad_drive(
+    t_screen_k: float,
+    t2_k: float,
+    *,
+    tf_top_k: float | None = None,
+    tf_mid_k: float | None = None,
+    tf_bot_k: float | None = None,
+) -> float:
+    """Signed 3-zone radiative drive matching `inference.py:2798` (NO positive clamp!)."""
+    ts4 = max(float(t_screen_k), 2.0) ** 4
+    if (
+        tf_top_k is not None
+        and tf_mid_k is not None
+        and tf_bot_k is not None
+        and math.isfinite(tf_top_k)
+        and math.isfinite(tf_mid_k)
+        and math.isfinite(tf_bot_k)
+    ):
+        r_top = SIGMA_SB * (ts4 - max(float(tf_top_k), 2.0) ** 4)
+        r_mid = SIGMA_SB * (ts4 - max(float(tf_mid_k), 2.0) ** 4)
+        r_bot = SIGMA_SB * (ts4 - max(float(tf_bot_k), 2.0) ** 4)
+        return float(0.25 * r_top + 0.50 * r_mid + 0.25 * r_bot)
+    return float(SIGMA_SB * (ts4 - max(float(t2_k), 2.0) ** 4))
+
+
+def _resolve_frozen_param_indices(belief: BeliefSnapshot) -> tuple[int, int, int | None]:
+    """Resolve `(b0_idx, rad_idx, power_gain_idx)` inside the assembly parameter block."""
+    names = tuple(getattr(belief, "param_names", ()) or ())
+    n_p = len(tuple(getattr(belief, "param_post_mean", ()) or ()))
+    if names:
+        b0_idx = names.index("background_b0_w") if "background_b0_w" in names else IDX_B0
+        rad_idx = names.index("ln_rad_eps_a") if "ln_rad_eps_a" in names else IDX_LN_RAD
+        pg_idx: int | None = (
+            names.index("ln_power_gain")
+            if "ln_power_gain" in names
+            else (IDX_LN_POWER_GAIN if n_p > IDX_LN_POWER_GAIN else None)
+        )
+        return b0_idx, rad_idx, pg_idx
+    return (
+        IDX_B0,
+        IDX_LN_RAD,
+        IDX_LN_POWER_GAIN if n_p > IDX_LN_POWER_GAIN else None,
+    )
+
+
+def _validate_frozen_joint_cov(
+    belief: BeliefSnapshot,
+    frozen_cov: np.ndarray | None,
+    *,
+    strict_snapshot_consistency: bool = True,
+) -> np.ndarray | None:
+    """Validate frozen joint covariance (dimensions, finiteness, symmetry, PSD, snapshot consistency)."""
+    if frozen_cov is None:
+        return None
+    cov = np.asarray(frozen_cov, dtype=np.float64)
+    if cov.ndim != 2 or cov.shape[0] != cov.shape[1]:
+        raise ValueError(f"frozen_cov_not_square:shape={cov.shape}")
+    n = len(belief.t_grid_k)
+    n_asm = len(belief.param_post_mean) if belief.param_post_mean else N_ASSEMBLY_PARAMS
+    expected_dim = n + n_asm
+    if cov.shape[0] != expected_dim:
+        raise ValueError(
+            f"frozen_cov_dimension_mismatch:got={cov.shape[0]},expected={expected_dim}"
+        )
+    if not np.all(np.isfinite(cov)):
+        raise ValueError("frozen_cov_nonfinite")
+    scale = max(1.0, float(np.max(np.abs(cov))))
+    if float(np.max(np.abs(cov - cov.T))) > 1e-8 * scale:
+        raise ValueError("frozen_cov_not_symmetric")
+    cov_sym = 0.5 * (cov + cov.T)
+    min_eig = float(np.min(np.linalg.eigvalsh(cov_sym)))
+    diag_scale = max(1.0, float(np.max(np.diag(cov_sym))))
+    if min_eig < -1e-9 * diag_scale:
+        raise ValueError(f"frozen_cov_not_psd:min_eig={min_eig:.3e}")
+
+    if strict_snapshot_consistency:
+        diag_sd = np.sqrt(np.maximum(np.diag(cov_sym), 0.0))
+        snap_q2_sd = np.asarray(belief.q2_sd_w, dtype=np.float64)
+        vis = tuple(bool(v) for v in belief.visited_mask)
+        for i in range(n):
+            tol = max(1e-4, 0.02 * max(float(diag_sd[i]), float(snap_q2_sd[i])))
+            if i < len(vis) and vis[i]:
+                if abs(float(diag_sd[i]) - float(snap_q2_sd[i])) > tol:
+                    raise ValueError(
+                        f"frozen_cov_inconsistent_with_snapshot:q2_knot_{i}:"
+                        f"cov_sd={diag_sd[i]:.6f},snap_sd={snap_q2_sd[i]:.6f}"
+                    )
+            elif float(diag_sd[i]) > float(snap_q2_sd[i]) + tol:
+                raise ValueError(
+                    f"frozen_cov_inconsistent_with_snapshot:unvisited_q2_knot_{i}:"
+                    f"cov_sd={diag_sd[i]:.6f},snap_sd={snap_q2_sd[i]:.6f}"
+                )
+        b0_idx, _, _ = _resolve_frozen_param_indices(belief)
+        if n + b0_idx < expected_dim:
+            b0_sd_cov = float(diag_sd[n + b0_idx])
+            b0_sd_snap = float(belief.background_sd_w)
+            tol_b0 = max(1e-4, 0.02 * max(b0_sd_cov, b0_sd_snap))
+            if abs(b0_sd_cov - b0_sd_snap) > tol_b0:
+                raise ValueError(
+                    f"frozen_cov_inconsistent_with_snapshot:background_b0_w:"
+                    f"cov_sd={b0_sd_cov:.6f},snap_sd={b0_sd_snap:.6f}"
+                )
+        if belief.param_post_sd and len(belief.param_post_sd) == n_asm:
+            for j in range(n_asm):
+                pj_cov = float(diag_sd[n + j])
+                pj_snap = float(belief.param_post_sd[j])
+                tol_p = max(1e-4, 0.02 * max(pj_cov, pj_snap))
+                if abs(pj_cov - pj_snap) > tol_p:
+                    raise ValueError(
+                        f"frozen_cov_inconsistent_with_snapshot:param_{j}:"
+                        f"cov_sd={pj_cov:.6f},snap_sd={pj_snap:.6f}"
+                    )
+    return cov_sym
+
+
 def _interp_frozen_q2_and_sd(
     belief: BeliefSnapshot,
     temp_k: float,
+    *,
+    frozen_cov: np.ndarray | None = None,
 ) -> tuple[float, float]:
-    grid = np.asarray(belief.t_grid_k, dtype=np.float64)
-    log_g = np.log(np.maximum(grid, 1e-6))
+    """Evaluate natural log-T cubic spline `Q2(T)` and exact spline SD (full cov or diagonal)."""
     t = float(temp_k)
-    lt = math.log(min(max(t, float(grid[0])), float(grid[-1])))
-    q2_m = float(
-        q2_basis_weights(t, belief.t_grid_k) @ np.asarray(belief.q2_mean_w, dtype=np.float64)
-    )
-    q2_s = float(np.interp(lt, log_g, np.asarray(belief.q2_sd_w, dtype=np.float64)))
+    phi = np.asarray(q2_basis_weights(t, belief.t_grid_k), dtype=np.float64)
+    q2_mean = np.asarray(belief.q2_mean_w, dtype=np.float64)
+    q2_sd = np.asarray(belief.q2_sd_w, dtype=np.float64)
+    n = int(q2_mean.size)
+    q2_m = float(phi @ q2_mean)
+    if (
+        frozen_cov is not None
+        and frozen_cov.ndim == 2
+        and frozen_cov.shape[0] >= n
+        and frozen_cov.shape[1] >= n
+    ):
+        cov_q2 = np.asarray(frozen_cov[:n, :n], dtype=np.float64)
+        var_q2 = float(phi @ cov_q2 @ phi)
+    else:
+        var_q2 = float(np.sum((phi * q2_sd) ** 2))
+    q2_s = float(math.sqrt(max(var_q2, 0.0)))
     return q2_m, q2_s
+
+
+def _frozen_rad_eps_a_and_log_sd(
+    belief: BeliefSnapshot,
+    config: PlantConfig,
+) -> tuple[float, float, int]:
+    """Extract frozen `(eps_a_m2, ln_rad_sd, assembly_idx)` from `BeliefSnapshot` or prior."""
+    _, rad_idx, _ = _resolve_frozen_param_indices(belief)
+    p_mean = tuple(getattr(belief, "param_post_mean", ()) or ())
+    p_sd = tuple(getattr(belief, "param_post_sd", ()) or ())
+    if len(p_mean) > rad_idx and len(p_sd) > rad_idx:
+        ln_rad = float(np.clip(float(p_mean[rad_idx]), -14.0, 0.0))
+        return float(math.exp(ln_rad)), max(float(p_sd[rad_idx]), 0.0), rad_idx
+    return (
+        max(float(config.assembly_prior.rad_eps_a_m2_mean), 0.0),
+        max(float(config.assembly_prior.rad_eps_a_log_sd), 0.0),
+        IDX_LN_RAD,
+    )
+
+
+def _frozen_power_gain_and_log_sd(
+    belief: BeliefSnapshot,
+    config: PlantConfig,
+) -> tuple[float, float, int | None]:
+    """Extract frozen `(g_p, ln_pg_sd, assembly_idx)` from `BeliefSnapshot` or prior."""
+    _, _, pg_idx = _resolve_frozen_param_indices(belief)
+    p_mean = tuple(getattr(belief, "param_post_mean", ()) or ())
+    p_sd = tuple(getattr(belief, "param_post_sd", ()) or ())
+    if pg_idx is not None and len(p_mean) > pg_idx and len(p_sd) > pg_idx:
+        ln_pg = float(np.clip(float(p_mean[pg_idx]), -0.10, 0.10))
+        return float(math.exp(ln_pg)), max(float(p_sd[pg_idx]), 0.0), pg_idx
+    return (
+        max(float(config.assembly_prior.power_gain_mean), 0.5),
+        max(float(config.assembly_prior.power_gain_sd), 0.0),
+        None,
+    )
+
+
+def _predict_frozen_net_cooling_and_sd(
+    belief: BeliefSnapshot,
+    temp_k: float,
+    t_screen_k: float | None,
+    config: PlantConfig,
+    *,
+    frozen_cov: np.ndarray | None = None,
+    tf_top_k: float | None = None,
+    tf_mid_k: float | None = None,
+    tf_bot_k: float | None = None,
+) -> tuple[float, float, float]:
+    """Predict frozen descent net cooling `N = Q2(T) - B0 - Q_rad(T_scr, T)` and propagated SD.
+
+    Uses signed 3-zone radiative drive matching `inference.py:2798` (NO positive clamp) and
+    exact first-order linearized Gaussian propagation through `frozen_cov` (`g^T Sigma g`),
+    preserving exact rank-one `(Q2 + c, B0 + c)` gauge invariance everywhere including between
+    knots. Note: first-order log-radiation linearization `d(-Q_rad)/d(ln_rad) = -Q_rad`.
+    """
+    t = float(temp_k)
+    phi = np.asarray(q2_basis_weights(t, belief.t_grid_k), dtype=np.float64)
+    q2_mean = np.asarray(belief.q2_mean_w, dtype=np.float64)
+    q2_sd = np.asarray(belief.q2_sd_w, dtype=np.float64)
+    n = int(q2_mean.size)
+    q2_pred = float(phi @ q2_mean)
+
+    eps_a, ln_rad_sd, rad_idx = _frozen_rad_eps_a_and_log_sd(belief, config)
+    if t_screen_k is not None and math.isfinite(float(t_screen_k)):
+        rad_drive = _signed_three_zone_rad_drive(
+            float(t_screen_k),
+            t,
+            tf_top_k=tf_top_k,
+            tf_mid_k=tf_mid_k,
+            tf_bot_k=tf_bot_k,
+        )
+        q_rad_w = float(eps_a * rad_drive)
+    else:
+        q_rad_w = 0.0
+
+    b0_mean = float(belief.background_mean_w)
+    b0_sd = max(float(belief.background_sd_w), 0.0)
+    n_pred_w = float(q2_pred - b0_mean - q_rad_w)
+
+    b0_idx, _, _ = _resolve_frozen_param_indices(belief)
+    min_full_dim = n + max(b0_idx, rad_idx) + 1
+
+    if (
+        frozen_cov is not None
+        and frozen_cov.ndim == 2
+        and frozen_cov.shape[0] >= min_full_dim
+        and frozen_cov.shape[1] >= min_full_dim
+    ):
+        grad = np.zeros(min_full_dim, dtype=np.float64)
+        grad[:n] = phi
+        grad[n + b0_idx] = -1.0
+        grad[n + rad_idx] = -q_rad_w
+        var_n = float(grad @ frozen_cov[:min_full_dim, :min_full_dim] @ grad)
+    elif (
+        frozen_cov is not None
+        and frozen_cov.ndim == 2
+        and frozen_cov.shape[0] >= n
+        and frozen_cov.shape[1] >= n
+    ):
+        var_q2 = float(phi @ frozen_cov[:n, :n] @ phi)
+        var_n = var_q2 + b0_sd**2 + (q_rad_w * ln_rad_sd) ** 2
+    else:
+        var_q2 = float(np.sum((phi * q2_sd) ** 2))
+        var_n = var_q2 + b0_sd**2 + (q_rad_w * ln_rad_sd) ** 2
+
+    return n_pred_w, float(math.sqrt(max(var_n, 0.0))), q_rad_w
+
+
+def _predict_frozen_contrast_and_sd(
+    belief: BeliefSnapshot,
+    temp_k: float,
+    t_screen_k: float,
+    p_mean_w: float,
+    dh_dt_w: float,
+    config: PlantConfig,
+    *,
+    frozen_cov: np.ndarray,
+    tf_top_k: float | None = None,
+    tf_mid_k: float | None = None,
+    tf_bot_k: float | None = None,
+) -> tuple[float, float, float, float, float]:
+    """Compute joint-covariance contrast `D = N_pred - g_P * P_bar + dH/dt` and its SD.
+
+    Propagates `[Q2 (phi), B0 (-1), ln_rad_eps_a (-Q_rad), ln_power_gain (-g_P * P_bar)]`
+    simultaneously through `frozen_cov` (`g_D^T Sigma g_D`) using first-order linearization
+    for `ln_rad_eps_a` and `ln_power_gain`. Preserves exact rank-one `(Q2 + c, B0 + c)`
+    gauge invariance everywhere including between spline knots.
+    Returns `(n_pred_w, n_pred_sd_w, q_rad_w, contrast_d_w, contrast_pred_sd_w)`.
+    """
+    t = float(temp_k)
+    phi = np.asarray(q2_basis_weights(t, belief.t_grid_k), dtype=np.float64)
+    q2_mean = np.asarray(belief.q2_mean_w, dtype=np.float64)
+    n = int(q2_mean.size)
+    q2_pred = float(phi @ q2_mean)
+
+    b0_idx, rad_idx, pg_idx = _resolve_frozen_param_indices(belief)
+    eps_a, _, _ = _frozen_rad_eps_a_and_log_sd(belief, config)
+    g_p, _, _ = _frozen_power_gain_and_log_sd(belief, config)
+
+    rad_drive = _signed_three_zone_rad_drive(
+        float(t_screen_k),
+        t,
+        tf_top_k=tf_top_k,
+        tf_mid_k=tf_mid_k,
+        tf_bot_k=tf_bot_k,
+    )
+    q_rad_w = float(eps_a * rad_drive)
+    n_pred_w = float(q2_pred - float(belief.background_mean_w) - q_rad_w)
+    contrast_d_w = float(n_pred_w - g_p * float(p_mean_w) + float(dh_dt_w))
+
+    dim = int(frozen_cov.shape[0])
+    g_n = np.zeros(dim, dtype=np.float64)
+    g_n[:n] = phi
+    g_n[n + b0_idx] = -1.0
+    g_n[n + rad_idx] = -q_rad_w
+    var_n = float(g_n @ frozen_cov @ g_n)
+
+    g_d = g_n.copy()
+    if pg_idx is not None and (n + pg_idx) < dim:
+        g_d[n + pg_idx] = -g_p * float(p_mean_w)
+    var_d = float(g_d @ frozen_cov @ g_d)
+
+    return (
+        n_pred_w,
+        float(math.sqrt(max(var_n, 0.0))),
+        q_rad_w,
+        contrast_d_w,
+        float(math.sqrt(max(var_d, 0.0))),
+    )
+
+
+def _check_fresh_dwell_window(
+    samples: Sequence[tuple[float, float, float, float]],
+    *,
+    now_s: float,
+    dwell_req_s: float,
+    max_gap_s: float,
+    min_samples: int = 6,
+) -> tuple[bool, list[tuple[float, float, float, float]]]:
+    """Validate full dwell window `[now_s - dwell_req_s, now_s]` for freshness & gap-freedom."""
+    if not samples:
+        return False, []
+    win_start = float(now_s) - float(dwell_req_s)
+    win = [r for r in samples if r[0] >= win_start - 1e-9]
+    if len(win) < min_samples:
+        return False, win
+    # Trailing staleness check (rejects stale last sample even if earlier samples were flat!)
+    if (float(now_s) - win[-1][0]) > max_gap_s + 1e-9:
+        return False, win
+    # Leading boundary coverage check (must cover the full dwell duration)
+    if (win[0][0] - win_start) > max_gap_s + 1e-9:
+        return False, win
+    # Interior gap check (no missing telemetry gaps > max_gap_s inside settle window)
+    for k in range(len(win) - 1):
+        if (win[k + 1][0] - win[k][0]) > max_gap_s + 1e-9:
+            return False, win
+    return True, win
 
 
 def run_terminal_stationary_shelves_post_freeze(
@@ -1686,42 +2019,83 @@ def run_terminal_stationary_shelves_post_freeze(
     slope_limit_k_per_min: float = 0.04,
     tol_w: float = 0.05,
     settlement_witness: SettlementWitness | None = None,
+    frozen_cov: np.ndarray | None = _UNSET_FROZEN_COV,
+    temp_equivalence_margin_k: float = 0.020,
+    environment_budget_k: float = 0.005,
+    env_k1_max_w_per_k: float = 0.020,
+    env_s_cold_min_w_per_k: float = 1.0,
+    env_eps_a_max_m2: float | None = None,
+    temp_drift_budget_k: float = 0.0,
 ) -> dict[str, Any]:
     """Execute post-freeze terminal stationary control shelves WITHOUT contaminating the descent estimate.
 
-    Strictly separates three outputs AND preserves initial vs post-heat base minima separately:
-      1. `frozen_descent`: pre-shelf `BeliefSnapshot` frozen BEFORE any shelf step executes.
-      2. `t_min_initial_k` (frozen before ANY post-descent heating) vs `t_min_post_heat_k`
-         (measured strictly AFTER shelf heating to detect persistent GM hysteresis).
-      3. `terminal_stationary_controls`: settled shelf measurements, matched-temperature contrasts
-         `D = N_descent - N_stationary` with 3-way decision (`equivalent` | `excluded` | `unresolved`
-         against `tol_w`), plus optional A-B-A return check (`0_pre -> P -> 0_post`).
+    Strictly separates products (Astra Consultation #3 & #9):
+      1. `frozen_descent`: pre-shelf `BeliefSnapshot` + frozen posterior mean & covariance captured
+         strictly BEFORE any shelf motion executes (zero contamination).
+      2. Strictly separated minima:
+         - `t_min_initial_k`: ONLY from a valid settled `settlement_witness` (else `None`).
+         - `t_min_post_heat_observed_k`: raw minimum of good `T2` strictly AFTER the last
+           positive-power heating shelf ends (else `None`).
+         - `t_min_post_heat_k` / `t_min_post_heat_settled_k`: settled fresh `0_post` temperature
+           after intervening heating (else `None`).
+         - `delta_t_min_hysteresis_k`: `t_min_post_heat_k - t_min_initial_k` ONLY when BOTH
+           settled minima exist (else `None`).
+      3. `terminal_stationary_controls`:
+         - `shelves`: matched-temperature contrasts using full joint frozen covariance
+           (`Q2` spline + `B0` + signed 3-zone `ln_rad_eps_a` + shared `ln_power_gain`).
+         - `power_return_check`: confirmed A/B OFF at endpoints + intervening heating + power balance.
+         - `temp_return_check`: correlated unique-timestamp paired `T2` difference + co-temporal
+           `T1`/`T_screen` environmental comparability bound + 3-way verdict (`equivalent` |
+           `shift_detected` | `unresolved`).
+         - `aba_return_check`: inherits `temp_return_check` verdict ONLY when `both_settled`,
+           `power_return_ok`, and `env_comparable` all hold (otherwise `unresolved`).
       4. `post_shelf_refined_posterior`: post-shelf `BeliefSnapshot` after assimilating shelf data.
     """
-    # 1. STRICT FREEZE BEFORE ANY SHELF MOTION (both belief AND initial base minimum!)
+    # 1. STRICT FREEZE BEFORE ANY SHELF MOTION (snapshot, posterior_mean, posterior_cov, initial witness)
     frozen_descent = estimator.snapshot()
-    pre_obs_t2 = [
-        float(ev.value)
-        for ev in ledger.channel_series("T2")
-        if ev.quality == "good" and math.isfinite(ev.value)
-    ]
-    if settlement_witness is not None and settlement_witness.t_min_initial_k is not None:
+    raw_est_mean = getattr(estimator, "posterior_mean", None)
+    frozen_mean_copy = (
+        np.asarray(raw_est_mean, dtype=np.float64).copy()
+        if isinstance(raw_est_mean, np.ndarray)
+        else None
+    )
+    if frozen_cov is _UNSET_FROZEN_COV:
+        est_cov = getattr(estimator, "posterior_cov", None)
+        raw_cov = (
+            np.asarray(est_cov, dtype=np.float64).copy()
+            if isinstance(est_cov, np.ndarray)
+            else None
+        )
+    elif frozen_cov is None:
+        raw_cov = None
+    else:
+        raw_cov = np.asarray(frozen_cov, dtype=np.float64).copy()
+
+    cov_frozen = _validate_frozen_joint_cov(
+        frozen_descent,
+        raw_cov,
+        strict_snapshot_consistency=True,
+    )
+    # Suppress unused-variable warning while retaining frozen mean snapshot for immutability check
+    _ = frozen_mean_copy
+
+    # Strict minima separation: t_min_initial_k requires a valid settled initial witness (NEVER raw min!)
+    if (
+        settlement_witness is not None
+        and bool(settlement_witness.settled)
+        and settlement_witness.t_min_initial_k is not None
+        and math.isfinite(float(settlement_witness.t_min_initial_k))
+    ):
         t_min_initial_k: float | None = float(settlement_witness.t_min_initial_k)
         t_min_initial_sd_k: float | None = (
             float(settlement_witness.t_min_initial_sd_k)
             if settlement_witness.t_min_initial_sd_k is not None
+            and math.isfinite(float(settlement_witness.t_min_initial_sd_k))
             else None
         )
-    elif pre_obs_t2:
-        t_min_initial_k = float(min(pre_obs_t2))
-        t_min_initial_sd_k = None
-    elif plant.state().t2_latest_k is not None:
-        t_min_initial_k = float(plant.state().t2_latest_k)
-        t_min_initial_sd_k = None
     else:
         t_min_initial_k = None
         t_min_initial_sd_k = None
-    pre_shelf_now_s = float(plant.state().now_s)
 
     # Build shelf schedule with optional A-B-A return check (0_pre -> ... -> 0_post)
     schedule: list[tuple[str, float]] = []
@@ -1740,13 +2114,30 @@ def run_terminal_stationary_shelves_post_freeze(
     dt_s = float(config.dt_control_s)
     dwell_req = max(float(shelf_dwell_s), 5.0)
     max_s = max(float(max_shelf_s), dwell_req)
+    max_t2_gap_s = max(2.0, 4.0 * float(config.ls218_poll_interval_s))
+    env_fresh_limit_s = max(10.0, 4.0 * float(config.ls218_poll_interval_s))
+    min_dwell_samples = max(4, min(6, int(dwell_req / max(float(config.ls218_poll_interval_s), 0.2) * 0.5)))
 
     shelf_records: list[dict[str, Any]] = []
+    shelf_meta: list[dict[str, Any]] = []
+    intervening_heating_occurred = False
+    last_heat_end_s: float | None = None
+
     for label, p_cmd in schedule:
         t_enter = float(plant.state().now_s)
-        t2_ring: list[tuple[float, float, float, float]] = []  # (t_s, t2, h_tot_j, p_app)
+        t2_ring: list[tuple[float, float, float, float]] = []  # (sample_t, t2, h_tot_j, p_app)
+        t1_ring: list[tuple[float, float]] = []
+        tscr_ring: list[tuple[float, float]] = []
+        tf_top_ring: list[tuple[float, float]] = []
+        tf_mid_ring: list[tuple[float, float]] = []
+        tf_bot_ring: list[tuple[float, float]] = []
+        seen_conv_ids: set[tuple[str, int]] = set()
+
+        power_arrived = False
         stable_accum = 0.0
         settled = False
+        last_good_t2_s: float | None = None
+        max_p_applied_on_shelf = 0.0
         st = plant.state()
 
         while (st.now_s - t_enter) < max_s - 1e-9:
@@ -1755,47 +2146,160 @@ def run_terminal_stationary_shelves_post_freeze(
             new_ev = ledger.ingest(raw_ev, st.now_s)
             estimator.update(st, new_ev, ledger)
 
-            t2_ev = [
-                ev
-                for ev in new_ev
-                if ev.channel == "T2" and ev.quality == "good" and math.isfinite(ev.value)
-            ]
-            if t2_ev:
-                t2_val = float(t2_ev[-1].value)
-                tf_val = float(st.tf_mid_latest_k) if st.tf_mid_latest_k is not None else t2_val
-                h_tot = (
-                    m_fix * specific_enthalpy_j_kg("copper_ofhc", tf_val)
-                    + m_s2 * specific_enthalpy_j_kg("copper_ofhc", t2_val)
-                    + 0.10 * specific_enthalpy_j_kg("ss304", t2_val)
-                )
-                t2_ring.append((float(t2_ev[-1].sample_time_s), t2_val, h_tot, float(st.last_applied_power_w)))
+            p_app_now = float(st.last_applied_power_w)
+            if math.isfinite(p_app_now) and p_app_now > max_p_applied_on_shelf:
+                max_p_applied_on_shelf = p_app_now
 
-            # Check OLS trailing stability slope over last 30 s
-            if len(t2_ring) >= 8 and (t2_ring[-1][0] - t2_ring[0][0]) >= 25.0:
-                t_cut = t2_ring[-1][0] - 30.0
-                win = [r for r in t2_ring if r[0] >= t_cut]
-                if len(win) >= 6 and (win[-1][0] - win[0][0]) >= 15.0:
-                    ts = np.asarray([r[0] - win[0][0] for r in win], dtype=np.float64)
-                    ys = np.asarray([r[1] for r in win], dtype=np.float64)
-                    t_bar = float(np.mean(ts))
-                    y_bar = float(np.mean(ys))
-                    denom = float(np.sum((ts - t_bar) ** 2))
-                    slope_k_min = (
-                        60.0 * float(np.sum((ts - t_bar) * (ys - y_bar))) / denom
-                        if denom > 1e-12
-                        else math.inf
+            # Confirm power arrival before accumulating dwell
+            if not power_arrived:
+                if abs(p_cmd) <= 1e-6:
+                    a_off = math.isfinite(st.power_a_w) and abs(float(st.power_a_w)) <= 1e-6
+                    b_off = math.isfinite(st.power_b_w) and abs(float(st.power_b_w)) <= 1e-6
+                    if a_off and b_off and abs(p_app_now) <= 1e-6:
+                        power_arrived = True
+                elif abs(p_app_now - p_cmd) <= max(1e-3, 0.02 * abs(p_cmd)):
+                    power_arrived = True
+
+            # Record unique good auxiliary channel events after power arrival
+            if power_arrived:
+                for ev in new_ev:
+                    if ev.quality != "good" or not math.isfinite(ev.value) or not math.isfinite(ev.sample_time_s):
+                        continue
+                    key = (str(ev.channel), int(ev.conversion_id))
+                    if key in seen_conv_ids:
+                        continue
+                    if ev.channel == "T1":
+                        seen_conv_ids.add(key)
+                        t1_ring.append((float(ev.sample_time_s), float(ev.value)))
+                    elif ev.channel == "T_screen":
+                        seen_conv_ids.add(key)
+                        tscr_ring.append((float(ev.sample_time_s), float(ev.value)))
+                    elif ev.channel == "Tf_top":
+                        seen_conv_ids.add(key)
+                        tf_top_ring.append((float(ev.sample_time_s), float(ev.value)))
+                    elif ev.channel == "Tf_mid":
+                        seen_conv_ids.add(key)
+                        tf_mid_ring.append((float(ev.sample_time_s), float(ev.value)))
+                    elif ev.channel == "Tf_bot":
+                        seen_conv_ids.add(key)
+                        tf_bot_ring.append((float(ev.sample_time_s), float(ev.value)))
+
+            # Check bad T2 events -> reset stability accumulator
+            if any(ev.channel == "T2" and (ev.quality != "good" or not math.isfinite(ev.value)) for ev in new_ev):
+                stable_accum = 0.0
+
+            # Extract NEW unique good finite T2 conversions
+            new_t2_evs = sorted(
+                (
+                    ev
+                    for ev in new_ev
+                    if ev.channel == "T2"
+                    and ev.quality == "good"
+                    and math.isfinite(ev.value)
+                    and math.isfinite(ev.sample_time_s)
+                    and ("T2", int(ev.conversion_id)) not in seen_conv_ids
+                ),
+                key=lambda e: float(e.sample_time_s),
+            )
+
+            if new_t2_evs:
+                for ev in new_t2_evs:
+                    seen_conv_ids.add(("T2", int(ev.conversion_id)))
+                    t_samp = float(ev.sample_time_s)
+                    t2_val = float(ev.value)
+                    if not power_arrived:
+                        last_good_t2_s = t_samp
+                        continue
+
+                    tf_val = float(st.tf_mid_latest_k) if st.tf_mid_latest_k is not None else t2_val
+                    h_tot = (
+                        m_fix * specific_enthalpy_j_kg("copper_ofhc", tf_val)
+                        + m_s2 * specific_enthalpy_j_kg("copper_ofhc", t2_val)
+                        + 0.10 * specific_enthalpy_j_kg("ss304", t2_val)
                     )
-                    if abs(slope_k_min) <= slope_limit_k_per_min:
-                        stable_accum += dt_s
-                    else:
-                        stable_accum = 0.0
-                    if stable_accum >= dwell_req:
-                        settled = True
-                        break
+                    t2_ring.append((t_samp, t2_val, h_tot, p_app_now))
 
-        # Stationary balance over final dwell window
-        tail_cut = (t2_ring[-1][0] - min(dwell_req, 45.0)) if t2_ring else t_enter
-        tail = [r for r in t2_ring if r[0] >= tail_cut] if t2_ring else []
+                    if last_good_t2_s is None:
+                        dt_samp = 0.0
+                    else:
+                        dt_samp = t_samp - last_good_t2_s
+                    last_good_t2_s = t_samp
+
+                    if dt_samp > max_t2_gap_s + 1e-9 or dt_samp < -1e-9:
+                        stable_accum = 0.0
+                        continue
+
+                    # Advance stable_accum ONLY on fresh unique T2 conversions using elapsed sample time!
+                    ols_span_req = max(25.0, min(dwell_req, 30.0))
+                    if len(t2_ring) >= 8 and (t2_ring[-1][0] - t2_ring[0][0]) >= ols_span_req:
+                        t_cut = t2_ring[-1][0] - max(30.0, dwell_req)
+                        win = [r for r in t2_ring if r[0] >= t_cut - 1e-9]
+                        if len(win) >= 6 and (win[-1][0] - win[0][0]) >= 15.0:
+                            ts = np.asarray([r[0] - win[0][0] for r in win], dtype=np.float64)
+                            ys = np.asarray([r[1] for r in win], dtype=np.float64)
+                            t_bar = float(np.mean(ts))
+                            y_bar = float(np.mean(ys))
+                            denom = float(np.sum((ts - t_bar) ** 2))
+                            slope_k_min = (
+                                60.0 * float(np.sum((ts - t_bar) * (ys - y_bar))) / denom
+                                if denom > 1e-12
+                                else math.inf
+                            )
+                            if abs(slope_k_min) <= slope_limit_k_per_min:
+                                stable_accum += dt_samp
+                            else:
+                                stable_accum = 0.0
+            else:
+                # No fresh T2 sample on this tick -> NEVER advance stable_accum; reset on staleness!
+                if last_good_t2_s is not None and (float(st.now_s) - last_good_t2_s) > max_t2_gap_s + 1e-9:
+                    stable_accum = 0.0
+
+            if power_arrived and stable_accum >= dwell_req:
+                fresh_ok, _ = _check_fresh_dwell_window(
+                    t2_ring,
+                    now_s=float(st.now_s),
+                    dwell_req_s=dwell_req,
+                    max_gap_s=max_t2_gap_s,
+                    min_samples=min_dwell_samples,
+                )
+                if fresh_ok:
+                    settled = True
+                    break
+
+        if p_cmd > 1e-6 and max_p_applied_on_shelf > 1e-6:
+            intervening_heating_occurred = True
+            last_heat_end_s = float(st.now_s)
+
+        # Final freshness + gap re-verification over the FULL dwell window (NO min(dwell_req, 45.0)!)
+        now_end_s = float(st.now_s)
+        fresh_final, full_tail = _check_fresh_dwell_window(
+            t2_ring,
+            now_s=now_end_s,
+            dwell_req_s=dwell_req,
+            max_gap_s=max_t2_gap_s,
+            min_samples=min_dwell_samples,
+        )
+        settled = bool(settled and fresh_final and power_arrived)
+        tail_cut = now_end_s - dwell_req if settled else (
+            (t2_ring[-1][0] - dwell_req) if t2_ring else t_enter
+        )
+        tail = full_tail if settled else [r for r in t2_ring if r[0] >= tail_cut - 1e-9]
+
+        # Extract co-temporal auxiliary readings over the exact dwell window
+        t1_win = [(ts, v) for ts, v in t1_ring if ts >= tail_cut - 1e-9]
+        tscr_win = [(ts, v) for ts, v in tscr_ring if ts >= tail_cut - 1e-9]
+        tf_top_win = [v for ts, v in tf_top_ring if ts >= tail_cut - 1e-9]
+        tf_mid_win = [v for ts, v in tf_mid_ring if ts >= tail_cut - 1e-9]
+        tf_bot_win = [v for ts, v in tf_bot_ring if ts >= tail_cut - 1e-9]
+
+        t1_fresh = bool(t1_win) and (now_end_s - t1_win[-1][0]) <= env_fresh_limit_s + 1e-9
+        tscr_fresh = bool(tscr_win) and (now_end_s - tscr_win[-1][0]) <= env_fresh_limit_s + 1e-9
+        t_screen_settled: float | None = float(np.mean([v for _, v in tscr_win])) if tscr_fresh else None
+        t1_settled: float | None = float(np.mean([v for _, v in t1_win])) if t1_fresh else None
+        tf_top_settled: float | None = float(np.mean(tf_top_win)) if tf_top_win else None
+        tf_mid_settled: float | None = float(np.mean(tf_mid_win)) if tf_mid_win else None
+        tf_bot_settled: float | None = float(np.mean(tf_bot_win)) if tf_bot_win else None
+
         if len(tail) >= 2 and (tail[-1][0] - tail[0][0]) > 1.0:
             dur = tail[-1][0] - tail[0][0]
             dh_dt = (tail[-1][2] - tail[0][2]) / dur
@@ -1803,16 +2307,47 @@ def run_terminal_stationary_shelves_post_freeze(
             n_stat_w = float(p_mean - dh_dt)
             t2_settled = float(np.mean([r[1] for r in tail]))
             t2_sd = float(np.std([r[1] for r in tail], ddof=1)) if len(tail) > 2 else 0.01
-            # Conservative uncertainty combining enthalpy slope drift + power + thermometer noise
-            n_stat_sd_w = float(math.hypot(0.015, abs(dh_dt) * 0.25 + 0.005 * p_mean))
+            # Independent shelf readout + storage-slope uncertainty (does not double-count Watt gain)
+            n_stat_sd_w = float(math.hypot(0.015, abs(dh_dt) * 0.25 + 0.002 * p_mean))
         else:
-            t2_settled = float(st.t2_latest_k) if st.t2_latest_k is not None else float("nan")
+            dur = 0.0
+            dh_dt = 0.0
+            p_mean = float(st.last_applied_power_w)
+            t2_settled = float(t2_ring[-1][1]) if t2_ring else float("nan")
             t2_sd = float("nan")
-            n_stat_w = float(st.last_applied_power_w)
+            n_stat_w = float(p_mean)
             n_stat_sd_w = 0.10
 
-        # Matched-temperature contrast D = N_descent - N_stationary
-        # Never clamp an out-of-grid or unvisited shelf (e.g. 2.9 K base < 4.5 K knot) onto grid[0]!
+        both_branches_off = (
+            math.isfinite(st.power_a_w)
+            and abs(float(st.power_a_w)) <= 1e-6
+            and math.isfinite(st.power_b_w)
+            and abs(float(st.power_b_w)) <= 1e-6
+            and abs(p_mean) <= 1e-4
+        )
+        t2_sample_age_s: float | None = (
+            float(now_end_s - last_good_t2_s) if last_good_t2_s is not None else None
+        )
+
+        # Matched-temperature contrast D = N_pred - g_P * P_bar + dH/dt
+        # Uses signed 3-zone radiation and frozen joint covariance (NEVER clamps out-of-support T2!)
+        eps_a_diag, _, _ = _frozen_rad_eps_a_and_log_sd(frozen_descent, config)
+        q_rad_pred_w: float | None = (
+            float(
+                eps_a_diag
+                * _signed_three_zone_rad_drive(
+                    t_screen_settled,
+                    t2_settled,
+                    tf_top_k=tf_top_settled,
+                    tf_mid_k=tf_mid_settled,
+                    tf_bot_k=tf_bot_settled,
+                )
+            )
+            if t_screen_settled is not None
+            and math.isfinite(t_screen_settled)
+            and math.isfinite(t2_settled)
+            else None
+        )
         in_support = _frozen_descent_supports_temp(frozen_descent, t2_settled)
         n_desc_w: float | None
         n_desc_sd_w: float | None
@@ -1831,12 +2366,44 @@ def run_terminal_stationary_shelves_post_freeze(
             contrast_z = None
             verdict = "unresolved"
             unresolved_reason = "shelf_temp_outside_descent_support"
+        elif t_screen_settled is None or not math.isfinite(t_screen_settled):
+            n_desc_w = None
+            n_desc_sd_w = None
+            contrast_d = None
+            sigma_d = None
+            u95_d = None
+            contrast_z = None
+            verdict = "unresolved"
+            unresolved_reason = "missing_screen_temperature"
+        elif cov_frozen is None:
+            # Diagnostic point estimate only when joint covariance is unavailable
+            q2_m_diag, _ = _interp_frozen_q2_and_sd(frozen_descent, t2_settled, frozen_cov=None)
+            g_p_diag, _, _ = _frozen_power_gain_and_log_sd(frozen_descent, config)
+            n_desc_w = float(q2_m_diag - float(frozen_descent.background_mean_w) - float(q_rad_pred_w or 0.0))
+            n_desc_sd_w = None
+            contrast_d = float(n_desc_w - g_p_diag * p_mean + dh_dt)
+            sigma_d = None
+            u95_d = None
+            contrast_z = None
+            verdict = "unresolved"
+            unresolved_reason = "missing_joint_covariance"
         else:
-            q2_desc, q2_desc_sd = _interp_frozen_q2_and_sd(frozen_descent, t2_settled)
-            n_desc_w = float(q2_desc - float(frozen_descent.background_mean_w))
-            n_desc_sd_w = float(math.hypot(q2_desc_sd, float(frozen_descent.background_sd_w)))
-            contrast_d = float(n_desc_w - n_stat_w)
-            sigma_d = float(math.hypot(n_desc_sd_w, n_stat_sd_w))
+            n_desc_w, n_desc_sd_w, q_rad_used, contrast_d, contrast_pred_sd = (
+                _predict_frozen_contrast_and_sd(
+                    frozen_descent,
+                    t2_settled,
+                    t_screen_settled,
+                    p_mean,
+                    dh_dt,
+                    config,
+                    frozen_cov=cov_frozen,
+                    tf_top_k=tf_top_settled,
+                    tf_mid_k=tf_mid_settled,
+                    tf_bot_k=tf_bot_settled,
+                )
+            )
+            q_rad_pred_w = q_rad_used
+            sigma_d = float(math.hypot(contrast_pred_sd, n_stat_sd_w))
             u95_d = 1.96 * sigma_d
             contrast_z = float(contrast_d / sigma_d) if sigma_d > 1e-12 else None
 
@@ -1857,10 +2424,14 @@ def run_terminal_stationary_shelves_post_freeze(
             {
                 "label": label,
                 "commanded_power_w": float(p_cmd),
-                "duration_s": float(st.now_s - t_enter),
+                "duration_s": float(now_end_s - t_enter),
                 "settled": bool(settled),
+                "t2_sample_age_s": _json_float(t2_sample_age_s),
                 "t2_settled_k": _json_float(t2_settled),
                 "t2_sd_k": _json_float(t2_sd),
+                "t1_settled_k": _json_float(t1_settled),
+                "t_screen_settled_k": _json_float(t_screen_settled),
+                "q_rad_pred_w": _json_float(q_rad_pred_w),
                 "n_stationary_w": n_stat_w,
                 "n_stationary_sd_w": n_stat_sd_w,
                 "n_descent_frozen_w": n_desc_w,
@@ -1877,61 +2448,307 @@ def run_terminal_stationary_shelves_post_freeze(
                 "verdict": verdict,
             }
         )
+        shelf_meta.append(
+            {
+                "label": label,
+                "commanded_power_w": float(p_cmd),
+                "end_s": now_end_s,
+                "both_branches_off": bool(both_branches_off),
+                "t2_window_pts": [(r[0], r[1]) for r in tail],
+                "t1_window_pts": t1_win if t1_fresh else [],
+                "tscr_window_pts": tscr_win if tscr_fresh else [],
+            }
+        )
 
+    # 2. Separate `power_return_check`, `temp_return_check`, and `aba_return_check` (Consultation #9 §1)
+    power_return_check: dict[str, Any] | None = None
+    temp_return_check: dict[str, Any] | None = None
     aba_summary: dict[str, Any] | None = None
+
     if aba_return_check and len(shelf_records) >= 2:
         pre = shelf_records[0]
         post = shelf_records[-1]
-        both_settled = bool(pre["settled"]) and bool(post["settled"])
+        pre_m = shelf_meta[0]
+        post_m = shelf_meta[-1]
+
+        pre_settled = bool(pre["settled"])
+        post_settled = bool(post["settled"])
+        both_settled = pre_settled and post_settled
+        pre_off = bool(pre_m["both_branches_off"])
+        post_off = bool(post_m["both_branches_off"])
         delta_n = float(post["n_stationary_w"] - pre["n_stationary_w"])
-        ret_ok: bool | None = (abs(delta_n) <= tol_w) if both_settled else None
+        power_valid = both_settled and pre_off and post_off and intervening_heating_occurred
+        power_ok = bool(power_valid and abs(delta_n) <= tol_w)
+        power_status = (
+            "unresolved"
+            if not power_valid
+            else ("consistent" if abs(delta_n) <= tol_w else "inconsistent")
+        )
+        power_return_check = {
+            "pre_label": pre["label"],
+            "post_label": post["label"],
+            "pre_settled": pre_settled,
+            "post_settled": post_settled,
+            "both_settled": both_settled,
+            "pre_off_confirmed": pre_off,
+            "post_off_confirmed": post_off,
+            "intervening_heating_occurred": bool(intervening_heating_occurred),
+            "delta_n_stationary_w": delta_n,
+            "power_return_ok": power_ok,
+            "status": power_status,
+        }
+
+        noise_cfg = getattr(estimator, "noise", None)
+        if not isinstance(noise_cfg, NoiseModelConfig):
+            noise_cfg = NoiseModelConfig(target_window_span_k=config.target_resolution_k)
+
+        pre_t2_pts: list[tuple[float, float]] = list(pre_m["t2_window_pts"])
+        post_t2_pts: list[tuple[float, float]] = list(post_m["t2_window_pts"])
+        delta_t2_k: float | None = (
+            float(post["t2_settled_k"] - pre["t2_settled_k"])
+            if pre["t2_settled_k"] is not None and post["t2_settled_k"] is not None
+            else None
+        )
+        sigma_delta_t2_k: float | None
+        if len(pre_t2_pts) >= 2 and len(post_t2_pts) >= 2:
+            t_all = np.asarray(
+                [p[0] for p in pre_t2_pts] + [p[0] for p in post_t2_pts],
+                dtype=np.float64,
+            )
+            w_all = np.concatenate(
+                [
+                    np.full(len(pre_t2_pts), -1.0 / float(len(pre_t2_pts)), dtype=np.float64),
+                    np.full(len(post_t2_pts), 1.0 / float(len(post_t2_pts)), dtype=np.float64),
+                ]
+            )
+            sigma_delta_t2_k = float(
+                math.sqrt(_weighted_temp_noise_var(t_all, w_all, noise_cfg, ripple_weight=1.0))
+            )
+        else:
+            sigma_delta_t2_k = None
+
+        # Co-temporal environmental comparability bound (T1 + T_screen)
+        pre_t1_pts: list[tuple[float, float]] = list(pre_m["t1_window_pts"])
+        post_t1_pts: list[tuple[float, float]] = list(post_m["t1_window_pts"])
+        pre_tscr_pts: list[tuple[float, float]] = list(pre_m["tscr_window_pts"])
+        post_tscr_pts: list[tuple[float, float]] = list(post_m["tscr_window_pts"])
+
+        delta_t1_k: float | None = (
+            float(np.mean([v for _, v in post_t1_pts]) - np.mean([v for _, v in pre_t1_pts]))
+            if pre_t1_pts and post_t1_pts
+            else None
+        )
+        delta_t_screen_k: float | None = (
+            float(np.mean([v for _, v in post_tscr_pts]) - np.mean([v for _, v in pre_tscr_pts]))
+            if pre_tscr_pts and post_tscr_pts
+            else None
+        )
+
+        b_env_k: float | None
+        if (
+            len(pre_t1_pts) >= 2
+            and len(post_t1_pts) >= 2
+            and len(pre_tscr_pts) >= 2
+            and len(post_tscr_pts) >= 2
+        ):
+            t1_pre_v = np.asarray([v for _, v in pre_t1_pts], dtype=np.float64)
+            t1_post_v = np.asarray([v for _, v in post_t1_pts], dtype=np.float64)
+            t1_all_t = np.asarray(
+                [t for t, _ in pre_t1_pts] + [t for t, _ in post_t1_pts], dtype=np.float64
+            )
+            w_t1 = np.concatenate(
+                [
+                    np.full(t1_pre_v.size, -1.0 / float(t1_pre_v.size)),
+                    np.full(t1_post_v.size, 1.0 / float(t1_post_v.size)),
+                ]
+            )
+            se_t1_emp = float(
+                math.sqrt(
+                    float(np.var(t1_pre_v, ddof=1)) / float(t1_pre_v.size)
+                    + float(np.var(t1_post_v, ddof=1)) / float(t1_post_v.size)
+                )
+            )
+            se_t1_corr = float(
+                math.sqrt(_weighted_temp_noise_var(t1_all_t, w_t1, noise_cfg, ripple_weight=0.0))
+            )
+            se_dt1 = max(se_t1_emp, se_t1_corr)
+            u_dt1 = abs(float(np.mean(t1_post_v) - np.mean(t1_pre_v))) + 1.96 * se_dt1
+
+            ts_pre_v = np.asarray([v for _, v in pre_tscr_pts], dtype=np.float64)
+            ts_post_v = np.asarray([v for _, v in post_tscr_pts], dtype=np.float64)
+            ts_all_t = np.asarray(
+                [t for t, _ in pre_tscr_pts] + [t for t, _ in post_tscr_pts], dtype=np.float64
+            )
+            w_ts = np.concatenate(
+                [
+                    np.full(ts_pre_v.size, -1.0 / float(ts_pre_v.size)),
+                    np.full(ts_post_v.size, 1.0 / float(ts_post_v.size)),
+                ]
+            )
+            se_ts_emp = float(
+                math.sqrt(
+                    float(np.var(ts_pre_v, ddof=1)) / float(ts_pre_v.size)
+                    + float(np.var(ts_post_v, ddof=1)) / float(ts_post_v.size)
+                )
+            )
+            se_ts_corr = float(
+                math.sqrt(_weighted_temp_noise_var(ts_all_t, w_ts, noise_cfg, ripple_weight=0.0))
+            )
+            se_dts = max(se_ts_emp, se_ts_corr)
+            tscr_pre_m = float(np.mean(ts_pre_v))
+            tscr_post_m = float(np.mean(ts_post_v))
+            ts4_pre = np.maximum(ts_pre_v, 2.0) ** 4
+            ts4_post = np.maximum(ts_post_v, 2.0) ** 4
+            se_dtscr4_emp = float(
+                math.sqrt(
+                    float(np.var(ts4_pre, ddof=1)) / float(ts4_pre.size)
+                    + float(np.var(ts4_post, ddof=1)) / float(ts4_post.size)
+                )
+            )
+            se_dtscr4 = max(
+                se_dtscr4_emp,
+                4.0 * (max(tscr_pre_m, tscr_post_m, 2.0) ** 3) * se_dts,
+            )
+            u_dtscr4 = abs(tscr_post_m**4 - tscr_pre_m**4) + 1.96 * se_dtscr4
+
+            eps_a_max = (
+                float(env_eps_a_max_m2)
+                if env_eps_a_max_m2 is not None
+                else 2.0 * float(config.assembly_prior.rad_eps_a_m2_mean)
+            )
+            b_env_k = float(
+                (float(env_k1_max_w_per_k) * u_dt1 + eps_a_max * SIGMA_SB * u_dtscr4)
+                / max(float(env_s_cold_min_w_per_k), 1e-6)
+            )
+        else:
+            b_env_k = None
+
+        env_comparable = bool(
+            b_env_k is not None
+            and math.isfinite(b_env_k)
+            and b_env_k <= float(environment_budget_k)
+        )
+        u_total_k: float | None = (
+            float(
+                1.96 * sigma_delta_t2_k
+                + (b_env_k if b_env_k is not None else 0.0)
+                + float(temp_drift_budget_k)
+            )
+            if sigma_delta_t2_k is not None
+            else None
+        )
+        raw_shift_detected = bool(
+            both_settled
+            and delta_t2_k is not None
+            and sigma_delta_t2_k is not None
+            and (abs(delta_t2_k) - 1.96 * sigma_delta_t2_k) > float(temp_equivalence_margin_k)
+        )
+
+        if not both_settled or delta_t2_k is None or sigma_delta_t2_k is None:
+            temp_status = "unresolved"
+            temp_reason = "endpoint_not_settled_or_missing_t2"
+        elif not env_comparable:
+            temp_status = "unresolved"
+            temp_reason = (
+                "missing_environmental_evidence"
+                if b_env_k is None
+                else "environment_not_comparable"
+            )
+        elif u_total_k is not None and (abs(delta_t2_k) + u_total_k) <= float(
+            temp_equivalence_margin_k
+        ):
+            temp_status = "equivalent"
+            temp_reason = "within_temperature_equivalence_margin"
+        elif u_total_k is not None and (abs(delta_t2_k) - u_total_k) > float(
+            temp_equivalence_margin_k
+        ):
+            temp_status = "shift_detected"
+            temp_reason = "temperature_shift_exceeds_margin"
+        else:
+            temp_status = "unresolved"
+            temp_reason = "temperature_ci_straddles_margin"
+
+        temp_return_check = {
+            "pre_label": pre["label"],
+            "post_label": post["label"],
+            "pre_settled": pre_settled,
+            "post_settled": post_settled,
+            "both_settled": both_settled,
+            "delta_t2_k": _json_float(delta_t2_k),
+            "sigma_delta_t2_k": _json_float(sigma_delta_t2_k),
+            "temp_equivalence_margin_k": float(temp_equivalence_margin_k),
+            "delta_t1_k": _json_float(delta_t1_k),
+            "delta_t_screen_k": _json_float(delta_t_screen_k),
+            "b_env_k": _json_float(b_env_k),
+            "environment_budget_k": float(environment_budget_k),
+            "env_comparable": env_comparable,
+            "u_total_k": _json_float(u_total_k),
+            "raw_shift_detected": raw_shift_detected,
+            "status": temp_status,
+            "reason": temp_reason,
+        }
+
+        if both_settled and power_ok and env_comparable:
+            aba_status = temp_status
+            ret_consistent: bool | None = (
+                True
+                if temp_status == "equivalent"
+                else (False if temp_status == "shift_detected" else None)
+            )
+        else:
+            aba_status = "unresolved"
+            ret_consistent = None
+
         aba_summary = {
             "pre_label": pre["label"],
             "post_label": post["label"],
-            "pre_settled": bool(pre["settled"]),
-            "post_settled": bool(post["settled"]),
+            "pre_settled": pre_settled,
+            "post_settled": post_settled,
             "both_settled": both_settled,
-            "delta_t2_k": (
-                float(post["t2_settled_k"] - pre["t2_settled_k"])
-                if pre["t2_settled_k"] is not None and post["t2_settled_k"] is not None
-                else None
-            ),
+            "delta_t2_k": _json_float(delta_t2_k),
             "delta_n_stationary_w": delta_n,
-            "return_consistent": ret_ok,
-            "status": (
-                "unresolved"
-                if ret_ok is None
-                else ("consistent" if ret_ok else "inconsistent")
-            ),
+            "env_comparable": env_comparable,
+            "b_env_k": _json_float(b_env_k),
+            "temp_status": temp_status,
+            "power_status": power_status,
+            "raw_shift_detected": raw_shift_detected,
+            "return_consistent": ret_consistent,
+            "status": aba_status,
         }
 
-    # Strictly separate post-heat minimum from frozen `t_min_initial_k` (never overwrite initial!)
-    t_min_post_heat_k: float | None = None
-    if (
-        aba_return_check
-        and shelf_records
-        and shelf_records[-1]["label"] == "0_post"
-        and bool(shelf_records[-1]["settled"])
-        and shelf_records[-1]["t2_settled_k"] is not None
-    ):
-        t_min_post_heat_k = float(shelf_records[-1]["t2_settled_k"])
-    if t_min_post_heat_k is None:
+    # 3. STRICTLY SEPARATED POST-HEAT MINIMA (NEVER mix 0_pre / active heat / unsettled data!)
+    t_min_post_heat_observed_k: float | None = None
+    if last_heat_end_s is not None:
         post_obs_t2 = [
             float(ev.value)
             for ev in ledger.channel_series("T2")
             if ev.quality == "good"
             and math.isfinite(ev.value)
-            and float(ev.sample_time_s) > pre_shelf_now_s + 1e-9
+            and float(ev.sample_time_s) > last_heat_end_s + 1e-9
         ]
         if post_obs_t2:
-            t_min_post_heat_k = float(min(post_obs_t2))
+            t_min_post_heat_observed_k = float(min(post_obs_t2))
+
+    t_min_post_heat_k: float | None = None
+    if intervening_heating_occurred and last_heat_end_s is not None:
+        for rec, meta in zip(reversed(shelf_records), reversed(shelf_meta)):
+            if (
+                meta["commanded_power_w"] <= 1e-6
+                and meta["end_s"] > last_heat_end_s + 1e-9
+                and bool(rec["settled"])
+                and rec["t2_settled_k"] is not None
+                and math.isfinite(float(rec["t2_settled_k"]))
+            ):
+                t_min_post_heat_k = float(rec["t2_settled_k"])
+                break
+
     delta_t_min_hysteresis_k = (
         float(t_min_post_heat_k - t_min_initial_k)
         if t_min_post_heat_k is not None and t_min_initial_k is not None
         else None
     )
 
-    # 3. POST-SHELF REFINED POSTERIOR (strictly separate from frozen_descent)
+    # 4. POST-SHELF REFINED POSTERIOR (strictly separate from frozen_descent)
     post_shelf_refined = estimator.snapshot()
 
     return {
@@ -1939,14 +2756,22 @@ def run_terminal_stationary_shelves_post_freeze(
         "t_min_initial_k": t_min_initial_k,
         "t_min_initial_sd_k": t_min_initial_sd_k,
         "t_min_post_heat_k": t_min_post_heat_k,
+        "t_min_post_heat_settled_k": t_min_post_heat_k,
+        "t_min_post_heat_observed_k": t_min_post_heat_observed_k,
         "delta_t_min_hysteresis_k": delta_t_min_hysteresis_k,
         "terminal_stationary_controls": {
             "tolerance_w": float(tol_w),
+            "temp_equivalence_margin_k": float(temp_equivalence_margin_k),
+            "environment_budget_k": float(environment_budget_k),
             "t_min_initial_k": t_min_initial_k,
             "t_min_initial_sd_k": t_min_initial_sd_k,
             "t_min_post_heat_k": t_min_post_heat_k,
+            "t_min_post_heat_settled_k": t_min_post_heat_k,
+            "t_min_post_heat_observed_k": t_min_post_heat_observed_k,
             "delta_t_min_hysteresis_k": delta_t_min_hysteresis_k,
             "shelves": shelf_records,
+            "power_return_check": power_return_check,
+            "temp_return_check": temp_return_check,
             "aba_return_check": aba_summary,
         },
         "post_shelf_refined_posterior": post_shelf_refined,

@@ -46,6 +46,8 @@ from formal.adaptive_oed.contracts import (
 )
 from formal.adaptive_oed.evaluator import (
     Z_90,
+    _interp_frozen_q2_and_sd,
+    _predict_frozen_net_cooling_and_sd,
     compute_achievability_map,
     compute_continuous_domain_coverage,
     compute_schur_conditional_sd_gain_mw,
@@ -62,7 +64,13 @@ from formal.adaptive_oed.evaluator import (
     verify_closed_loop_decisions_by_replay,
     verify_release_by_replay,
 )
-from formal.adaptive_oed.inference import SequentialBayesianEstimator, q2_basis_weights
+from formal.adaptive_oed.inference import (
+    IDX_B0,
+    IDX_LN_RAD,
+    N_ASSEMBLY_PARAMS,
+    SequentialBayesianEstimator,
+    q2_basis_weights,
+)
 from formal.adaptive_oed.physics import DEFAULT_T_GRID_K, true_q2_curve_w
 from formal.adaptive_oed.planner import B3FrozenPlanner, Oed2Planner, PlannerConfig
 from formal.adaptive_oed.plant import CoupledCryoPlant, make_benchmark_scenarios
@@ -1694,11 +1702,13 @@ def test_higher_base_censoring_and_t_min_initial_vs_post_heat_separation() -> No
     )
     assert products["t_min_initial_k"] == pytest.approx(3.098)
     assert products["terminal_stationary_controls"]["t_min_initial_k"] == pytest.approx(3.098)
-    assert products["t_min_post_heat_k"] is not None
-    assert products["t_min_post_heat_k"] != pytest.approx(3.098)
-    assert products["delta_t_min_hysteresis_k"] == pytest.approx(
-        products["t_min_post_heat_k"] - 3.098
-    )
+    # Short max_shelf_s=8.0 s leaves 0_post unsettled -> settled t_min_post_heat_k & delta stay None,
+    # while raw post-heat observation diagnostic is strictly recorded separately!
+    assert products["t_min_post_heat_observed_k"] is not None
+    assert products["t_min_post_heat_observed_k"] != pytest.approx(3.098)
+    assert products["t_min_post_heat_k"] is None
+    assert products["t_min_post_heat_settled_k"] is None
+    assert products["delta_t_min_hysteresis_k"] is None
 
 
 def test_shared_terminal_zero_load_settle_and_lifecycle_adherence() -> None:
@@ -3065,11 +3075,24 @@ def test_terminal_stationary_shelves_out_of_support_2p9k_is_unresolved_not_exclu
         assert sh_zero["contrast_z"] is None
         assert sh_zero["n_stationary_w"] is not None
 
-    # A-B-A return check on the two settled 0 W endpoints remains fully intact!
+    # Separate power_return_check, temp_return_check, and aba_return_check:
+    # t_init_k=3.2 initializes T1=3.2 K so T1 warms by ~5 K between endpoints -> env_comparable=False
+    # -> power return is consistent while temp_return_check and aba_return_check remain unresolved!
+    pwr_chk = res["terminal_stationary_controls"]["power_return_check"]
+    tmp_chk = res["terminal_stationary_controls"]["temp_return_check"]
     aba = res["terminal_stationary_controls"]["aba_return_check"]
+    assert pwr_chk is not None
+    assert pwr_chk["both_settled"] is True
+    assert pwr_chk["power_return_ok"] is True
+    assert pwr_chk["status"] == "consistent"
+    assert tmp_chk is not None
+    assert tmp_chk["env_comparable"] is False
+    assert tmp_chk["status"] == "unresolved"
     assert aba is not None
     assert aba["both_settled"] is True
-    assert aba["return_consistent"] is True
+    assert aba["env_comparable"] is False
+    assert aba["status"] == "unresolved"
+    assert aba["return_consistent"] is None
 
     # In-support heated shelf (>= 4.5 K) still computes matched-temperature contrast cleanly
     assert sh_warm["t2_settled_k"] is not None and sh_warm["t2_settled_k"] >= 4.5
@@ -3078,3 +3101,214 @@ def test_terminal_stationary_shelves_out_of_support_2p9k_is_unresolved_not_exclu
     assert sh_warm["descent_n_sd_w"] is not None
     assert sh_warm["contrast_d_w"] is not None
     assert sh_warm["contrast_z"] is not None
+
+
+# ---------------------------------------------------------------------------
+# Codex Review (9471644) Regression Tests:
+# P1: Comparator terminal FSM thermal TRIP guard + latching
+# P2: Full spline weights + covariance propagation in stationary contrast
+# P2: Radiative background (T_screen=165 K, eps_a=0.004 m^2) in stationary contrast
+# ---------------------------------------------------------------------------
+
+
+def test_comparator_terminal_fsm_enforces_and_latches_thermal_trip() -> None:
+    """P1: B2PreoptController & SnodgrassM2Controller trip and latch on heater overheat during terminal ramp."""
+    cfg = PlantConfig()  # default t_heater_max_safe_k = 305.0 -> trip ceiling 302.0 K
+    pre_stop = StoppingDecision(
+        status="target_reached",
+        reason="pre_ramp_done",
+        achieved_max_sd_w=0.10,
+        achieved_rms_sd_w=0.08,
+        target_sd_w=cfg.target_sd_w,
+        domain_coverage_frac=1.0,
+        marginal_gain_w_per_hr=0.0,
+    )
+
+    for ctrl in (
+        B2PreoptController(enable_terminal_settle=True),
+        SnodgrassM2Controller(enable_terminal_settle=True),
+    ):
+        ctrl.reset(cfg)
+        ledger = ObservationLedger()
+        st_enter = PlantState(
+            now_s=500.0,
+            t2_latest_k=10.0,
+            tf_top_latest_k=12.0,
+            tf_mid_latest_k=11.0,
+            tf_bot_latest_k=10.5,
+            heater_temp_est_k=280.0,
+            t1_latest_k=50.0,
+            t_screen_latest_k=100.0,
+            last_applied_power_w=5.0,
+            power_a_w=2.5,
+            power_b_w=2.5,
+        )
+        ctrl._settle_fsm.start_terminal_ramp(state=st_enter, stopping_decision=pre_stop)
+        assert ctrl._settle_fsm.phase == "TERMINAL_RAMP_DOWN"
+
+        # Overheat tick during active terminal ramp (305.0 K > 302.0 K trip ceiling)
+        st_hot = replace(st_enter, now_s=500.2, heater_temp_est_k=305.0)
+        act_trip = ctrl.step(st_hot, [], ledger)
+        assert act_trip.actuator_mode == "TRIP"
+        assert act_trip.power_w == 0.0
+        assert act_trip.mode == "stop"
+        assert act_trip.menu_id == "trip"
+        assert act_trip.stopping_decision is not None
+        assert act_trip.stopping_decision.status == "incomplete"
+        assert ctrl._settle_fsm.tripped is True
+        assert ctrl._settle_fsm.trip_count == 1
+        assert ctrl._settle_fsm.trip_time_s == pytest.approx(500.2)
+
+        # Subsequent normal-temperature tick MUST stay latched in TRIP (never positive TRACK!)
+        st_cool = replace(
+            st_enter,
+            now_s=500.4,
+            heater_temp_est_k=200.0,
+            last_applied_power_w=0.0,
+            power_a_w=0.0,
+            power_b_w=0.0,
+        )
+        act_after = ctrl.step(st_cool, [], ledger)
+        assert act_after.actuator_mode == "TRIP"
+        assert act_after.power_w == 0.0
+        assert act_after.mode == "stop"
+        assert ctrl._settle_fsm.trip_count == 2
+
+
+def test_stationary_contrast_propagates_full_spline_weights_and_covariance() -> None:
+    """P2: Spline contrast SD propagates full spline weights (diagonal & correlated `frozen_cov`)."""
+    t_grid = (4.5, 9.0, 18.0)
+    t_mid = math.sqrt(4.5 * 9.0)
+    phi = np.asarray(q2_basis_weights(t_mid, t_grid), dtype=np.float64)
+    assert np.allclose(phi, np.array([0.40625, 0.6875, -0.09375]), atol=1e-6)
+
+    q2_sd = (0.01, 0.01, 1.0)
+    q2_mean = (2.0, 8.0, 20.0)
+    belief = BeliefSnapshot(
+        now_s=1000.0,
+        t_grid_k=t_grid,
+        q2_mean_w=q2_mean,
+        q2_sd_w=q2_sd,
+        qc_latest_mean_w=2.0,
+        qc_latest_sd_w=0.05,
+        net_latest_mean_w=1.9,
+        net_latest_sd_w=0.05,
+        background_mean_w=0.07,
+        background_sd_w=0.0,
+        nis_chi2=1.0,
+        miscalibration_flag=False,
+        covariance_inflated=False,
+        last_map_relin_s=990.0,
+        relin_count=2,
+        unique_conversions=100,
+        visited_mask=(True, True, True),
+        param_names=("background_b0_w", "ln_rad_eps_a"),
+        param_post_mean=(0.07, math.log(4.0e-3)),
+        param_post_sd=(0.0, 0.0),
+    )
+
+    # 1. Diagonal spline SD (no frozen_cov): MUST include third-knot weight (-0.09375 * 1.0 -> ~0.0941 W!)
+    expected_diag_sd = float(math.sqrt(float(np.sum((phi * np.asarray(q2_sd)) ** 2))))
+    assert expected_diag_sd == pytest.approx(0.094089, abs=1e-4)
+    q2_m, q2_s_diag = _interp_frozen_q2_and_sd(belief, t_mid, frozen_cov=None)
+    assert q2_m == pytest.approx(float(phi @ np.asarray(q2_mean)), rel=1e-12)
+    assert q2_s_diag == pytest.approx(expected_diag_sd, rel=1e-12)
+    assert q2_s_diag > 0.09  # much larger than naive 2-knot linear interpolation (0.01 W)!
+
+    # 2. Full correlated covariance `frozen_cov` covering Q2 + B0 + ln_rad_eps_a
+    cfg = PlantConfig()
+    dim = len(t_grid) + N_ASSEMBLY_PARAMS
+    rng = np.random.default_rng(2026)
+    a_mat = rng.normal(0.0, 0.05, size=(dim, dim))
+    full_cov = a_mat @ a_mat.T + np.diag([1e-4] * dim)
+
+    t_scr = 165.0
+    n_pred, n_sd, q_rad = _predict_frozen_net_cooling_and_sd(
+        belief, t_mid, t_scr, cfg, frozen_cov=full_cov
+    )
+    grad = np.zeros(len(t_grid) + max(IDX_B0, IDX_LN_RAD) + 1, dtype=np.float64)
+    grad[: len(t_grid)] = phi
+    grad[len(t_grid) + IDX_B0] = -1.0
+    grad[len(t_grid) + IDX_LN_RAD] = -q_rad
+    expected_full_sd = float(math.sqrt(float(grad @ full_cov[: grad.size, : grad.size] @ grad)))
+    assert n_pred == pytest.approx(q2_m - 0.07 - q_rad, rel=1e-12)
+    assert n_sd == pytest.approx(expected_full_sd, rel=1e-12)
+
+
+def test_stationary_contrast_includes_radiative_background_at_165k_screen() -> None:
+    """P2: At T_screen = 165 K (q_rad ≈ 0.168 W), static matched shelf yields `equivalent`, not `excluded`."""
+    sc0 = make_benchmark_scenarios()[0]
+    sc = replace(
+        sc0,
+        scenario_id="static_165k_rad_shelf",
+        background_b0_w=0.070,
+        screen_init_k=165.0,
+        screen_final_k=165.0,
+        white_noise_k=0.0,
+        ou_noise_k=0.0,
+        gm_ripple_amp_k=0.0,
+    )
+    cfg = PlantConfig(t_init_k=165.0, dt_control_s=0.2, max_horizon_s=2000.0)
+    plant = CoupledCryoPlant()
+    plant.reset(sc, cfg)
+    # Initialize cold stage near 5.0 K with equilibrium 165 K radiation screen
+    plant._temps = [5.0] * 5
+    plant._enthalpies = [plant._node_enthalpy_j(i, 5.0) for i in range(5)]
+    plant._t1_k = 48.0
+    plant._t_screen_k = 165.0
+
+    ledger = ObservationLedger()
+    est = SequentialBayesianEstimator(cfg)
+    st = plant.state()
+    for _ in range(10):
+        st = plant.advance(2.5, dt_s=cfg.dt_control_s, actuator_mode="TRACK")
+        new_evs = ledger.ingest(plant.observe(), st.now_s)
+        est.update(st, new_evs, ledger)
+
+    # Exact frozen descent reconstruction with eps_a = 4.0e-3 m^2 and tight posterior SDs
+    q2_true_knots = tuple(float(true_q2_curve_w(t, sc)) for t in DEFAULT_T_GRID_K)
+    base_snap = est.snapshot()
+    p_mean = list(base_snap.param_post_mean)
+    p_sd = list(base_snap.param_post_sd)
+    p_mean[IDX_B0] = 0.070
+    p_sd[IDX_B0] = 0.002
+    p_mean[IDX_LN_RAD] = math.log(4.0e-3)
+    p_sd[IDX_LN_RAD] = 0.01
+    est._cached_snapshot = replace(
+        base_snap,
+        q2_mean_w=q2_true_knots,
+        q2_sd_w=(0.005,) * len(DEFAULT_T_GRID_K),
+        background_mean_w=0.070,
+        background_sd_w=0.002,
+        visited_mask=(True,) * len(DEFAULT_T_GRID_K),
+        param_post_mean=tuple(p_mean),
+        param_post_sd=tuple(p_sd),
+    )
+    # Pass exact tight diagonal frozen_cov matching the frozen snapshot
+    dim = len(DEFAULT_T_GRID_K) + N_ASSEMBLY_PARAMS
+    diag_vars = [0.005**2] * len(DEFAULT_T_GRID_K) + [s**2 for s in p_sd]
+    tight_cov = np.diag(diag_vars[:dim])
+
+    res = run_terminal_stationary_shelves_post_freeze(
+        plant=plant,
+        ledger=ledger,
+        estimator=est,
+        config=cfg,
+        shelf_powers_w=(2.5,),
+        aba_return_check=False,
+        shelf_dwell_s=20.0,
+        max_shelf_s=180.0,
+        slope_limit_k_per_min=0.04,
+        tol_w=0.05,
+        frozen_cov=tight_cov,
+    )
+    shelves = res["terminal_stationary_controls"]["shelves"]
+    assert len(shelves) == 1
+    sh = shelves[0]
+    assert sh["settled"] is True
+    assert sh["in_descent_support"] is True
+    assert sh["t_screen_settled_k"] == pytest.approx(165.0, abs=0.5)
+    assert sh["q_rad_pred_w"] == pytest.approx(0.1681, abs=0.005)
+    assert sh["contrast_d_w"] is not None
+    assert abs(float(sh["contrast_d_w"])) < 0.01
+    assert sh["verdict"] == "equivalent"
