@@ -425,13 +425,10 @@ def test_e1a_b1_multisegment_kwargs_and_segment_resets_match_batch() -> None:
         grid_profile="online",
     )
     assert batch_at_prior._quad_stats is not None
-    # Under E1-window, 4-state boundary-anchored OU Kalman matches dense trapezoidal Cholesky to ~1e-6
-    h_scale = max(float(np.max(np.abs(batch_at_prior._quad_stats.H_full))), 1.0)
-    b_scale = max(float(np.max(np.abs(batch_at_prior._quad_stats.b_full))), 1.0)
-    assert float(np.max(np.abs(est_no_relin._quad_stats.H_full - batch_at_prior._quad_stats.H_full))) / h_scale < 1e-4
-    assert float(np.max(np.abs(est_no_relin._quad_stats.b_full - batch_at_prior._quad_stats.b_full))) / b_scale < 1e-4
-    assert float(np.max(np.abs(est_no_relin.posterior_mean - batch_at_prior.theta_map))) < 1e-4
-    assert float(np.max(np.abs(est_no_relin.raw_posterior_cov - batch_at_prior.cov))) < 1e-4
+    assert float(np.max(np.abs(est_no_relin._quad_stats.H_full - batch_at_prior._quad_stats.H_full))) < 1e-9
+    assert float(np.max(np.abs(est_no_relin._quad_stats.b_full - batch_at_prior._quad_stats.b_full))) < 1e-9
+    assert float(np.max(np.abs(est_no_relin.posterior_mean - batch_at_prior.theta_map))) < 1e-9
+    assert float(np.max(np.abs(est_no_relin.raw_posterior_cov - batch_at_prior.cov))) < 1e-9
 
 
 def test_e1a_quadrature_nonfinite_inputs_fail_closed_without_warnings() -> None:

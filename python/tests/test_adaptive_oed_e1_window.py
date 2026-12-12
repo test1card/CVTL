@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import math
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -47,6 +48,8 @@ from formal.adaptive_oed.contracts import (
     PlantState,
 )
 from formal.adaptive_oed.inference import (
+    DEFAULT_Q2_PRIOR_MEAN_W,
+    DEFAULT_T_GRID_K,
     IDX_B0,
     IDX_CP_SCALE,
     IDX_CU_RRR,
@@ -62,7 +65,10 @@ from formal.adaptive_oed.inference import (
     batch_map_laplace,
     build_prior_from_assembly,
     exact_trapezoidal_weights,
+    q2_basis_deriv_weights,
+    q2_basis_weights,
     solve_map_laplace,
+    window_mean_q2_slope,
 )
 from formal.adaptive_oed.plant import CoupledCryoPlant, make_benchmark_scenarios
 
@@ -170,7 +176,8 @@ def test_e1_window_trapezoidal_weights_and_contact_cancellation() -> None:
         n_outer_var_iters=2,
         compute_mixture_summary=True,
     )
-    assert res_spd.min_eig_sigma_fs > 0.0
+    assert res_spd.min_eig_sigma_fs is not None and res_spd.min_eig_sigma_fs > 0.0
+    assert res_spd.min_chol_diag_sq_sigma_fs >= res_spd.min_eig_sigma_fs - 1e-12
     assert np.all(np.isfinite(res_spd.theta_map))
     assert float(np.min(np.linalg.eigvalsh(res_spd.cov))) > 0.0
 
@@ -349,11 +356,12 @@ def test_e1_window_exact_4state_boundary_ou_kalman_matches_batch_cholesky() -> N
         z_kf.extend(z_w.tolist())
         gnl_kf.extend(g_w.tolist())
 
-    # Asynchronous Tf_bot has <=1-sample boundary bracketing overlap -> <5e-6 relative L2
+    # Separate per-channel OU anchors (T2, Tf_bot) achieve exact machine-precision parity (<1e-12)!
     z_kf_arr = np.asarray(z_kf, dtype=np.float64)
     gnl_kf_arr = np.asarray(gnl_kf, dtype=np.float64)
-    assert float(np.linalg.norm(z_kf_arr - z_dense) / np.linalg.norm(z_dense)) < 5e-6
-    assert float(np.linalg.norm(gnl_kf_arr - gnl_dense) / np.linalg.norm(gnl_dense)) < 5e-6
+    assert kf.had_support_overlap is False
+    assert float(np.linalg.norm(z_kf_arr - z_dense) / np.linalg.norm(z_dense)) < 1e-12
+    assert float(np.linalg.norm(gnl_kf_arr - gnl_dense) / np.linalg.norm(gnl_dense)) < 1e-12
     assert float(np.min(np.linalg.eigvalsh(kf.P))) > 0.0
 
     # Strictly non-overlapping window timestamps (with distinct b_s != a_s) match Cholesky <= 1e-12
@@ -696,7 +704,8 @@ def test_e1_window_clean_dev_scenarios_zero_false_alarms(scenario_id: str) -> No
     )
     assert res.nis_chi2 < 2.2
     assert res.miscalibration_flag is False
-    assert res.min_eig_sigma_fs > 0.0
+    assert res.min_eig_sigma_fs is not None and res.min_eig_sigma_fs > 0.0
+    assert res.min_chol_diag_sq_sigma_fs >= res.min_eig_sigma_fs - 1e-12
     assert res.monotone_descent is True
 
 
@@ -780,13 +789,7 @@ def test_e1_window_q2_eiv_term_exact_and_channel_order_invariant() -> None:
 
     # 1. Exact total-balance physical identity:
     #    s_cp * (+a_f) + kappa_s2 * (-a_s) == 0  (exact Tf_bot cancellation)
-    #    s_cp * (+a_f) + kappa_s2 * (-b_s) == -Q_2'(T_2)
-    from formal.adaptive_oed.inference import (
-        IDX_CP_SCALE,
-        IDX_STAGE2_MASS,
-        q2_basis_weights,
-    )
-
+    #    s_cp * (+a_f) + kappa_s2 * (-b_s) == -window_mean_q2_slope(cold_win)
     theta = prior.mean.copy()
     a_f, a_s, b_s = est._dyn_contact_scales(theta, cold_win)
     n_k = prior.n_knots
@@ -800,14 +803,7 @@ def test_e1_window_q2_eiv_term_exact_and_channel_order_invariant() -> None:
         m_s2 * cold_win.c_s2_cu_per_kg_j_per_k + s_cp * cold_win.c_s2_ss_nom_j_per_k
     ) / c_s2_nom
     t_grid = prior.t_grid_k
-    tk = float(cold_win.t2_mid_k)
-    t_lo = max(float(t_grid[0]), tk - 0.02)
-    t_hi = min(float(t_grid[-1]), tk + 0.02)
-
-    dq2_dt = (
-        float(np.dot(q2_basis_weights(t_hi, t_grid), theta[:n_k]))
-        - float(np.dot(q2_basis_weights(t_lo, t_grid), theta[:n_k]))
-    ) / (t_hi - t_lo)
+    dq2_dt = window_mean_q2_slope(cold_win, theta[:n_k], t_grid)
     assert dq2_dt > 0.2, f"Expected positive Q_2'(T_2) on cold window, got {dq2_dt}"
     assert b_s > a_s
     assert abs(s_cp * a_f - kappa_s2 * a_s) < 1e-12
@@ -842,7 +838,8 @@ def test_e1_window_q2_eiv_term_exact_and_channel_order_invariant() -> None:
         assert np.allclose(res_fs.cov, res_sf.cov, rtol=1e-11, atol=1e-11)
         assert float(np.max(np.abs(res_fs.theta_map[:13] - res_sf.theta_map[:13]))) < 1e-12
         assert abs(res_fs.nis_chi2 - res_sf.nis_chi2) < 1e-11
-        assert res_fs.min_eig_sigma_fs > 0.0
+        assert res_fs.min_eig_sigma_fs is not None and res_fs.min_eig_sigma_fs > 0.0
+        assert res_fs.min_chol_diag_sq_sigma_fs >= res_fs.min_eig_sigma_fs - 1e-12
         assert float(np.min(np.linalg.eigvalsh(res_fs.cov))) > 0.0
 
     # 3. EIV term is active (changes s2 NIS/variance vs use_q2_eiv=False at 0 mW)
@@ -868,3 +865,546 @@ def test_e1_window_q2_eiv_term_exact_and_channel_order_invariant() -> None:
     )
     assert res_eiv_on.nis_s2_marginal != res_eiv_off.nis_s2_marginal
     assert float(np.max(np.abs(res_eiv_on.theta_map - res_eiv_off.theta_map))) > 1e-4
+
+
+def test_e1_window_async_cold_ou_whitener_machine_precision() -> None:
+    """Astra #35 P1.2: Separate T2/Tf_bot OU anchors hit <1e-12 on real async cold windows."""
+    wins, _, _, _, cfg, nm = _collect_cooldown(
+        n_ticks=1400,
+        t_init_k=24.0,
+        power_fn=lambda tick, t2: 2.0 if t2 > 8.0 else 0.4,
+        stop_below_k=None,
+    )
+    assert len(wins) >= 10
+    # Verify real asynchronous right-bracketing exists (T2 or Tf_bot sample strictly past t_end_s)
+    async_count = 0
+    for w in wins:
+        for tw in (w.contact_t2_tw, w.contact_tfb_tw):
+            if tw is not None:
+                ts_w, ws_w = tw
+                nz = np.abs(ws_w) > 1e-15
+                if np.any(nz) and float(np.max(ts_w[nz])) > w.t_end_s + 1e-6:
+                    async_count += 1
+                    break
+    assert async_count >= 1, "Expected real asynchronous T2/Tf_bot right-bracket samples past t_end_s"
+
+    prior = build_prior_from_assembly(cfg.assembly_prior)
+    seg_arr = np.zeros(len(wins), dtype=np.int64)
+    aux = _build_exact_window_noise_aux(wins, prior, nm, seg_arr)
+
+    rng = np.random.default_rng(35)
+    m = len(wins)
+    a_f_all = rng.uniform(0.5, 2.0, size=m)
+    a_s_all = rng.uniform(0.5, 2.0, size=m)
+    b_s_all = a_s_all + rng.uniform(0.3, 1.5, size=m)
+    v_corr = nm.corr_residual_w**2
+
+    rows_meta: list[tuple[str, int]] = []
+    for k, w in enumerate(wins):
+        if w.has_fixture_sensor:
+            rows_meta.append(("fix", k))
+            if w.in_q2_domain:
+                rows_meta.append(("s2", k))
+    n_tot = len(rows_meta)
+    S_dense = np.zeros((n_tot, n_tot), dtype=np.float64)
+    for a_i, (ta, ka) in enumerate(rows_meta):
+        for b_i, (tb, kb) in enumerate(rows_meta):
+            sa_fb = a_f_all[ka] if ta == "fix" else -a_s_all[ka]
+            sb_fb = a_f_all[kb] if tb == "fix" else -a_s_all[kb]
+            sa_t2 = a_f_all[ka] if ta == "fix" else -b_s_all[ka]
+            sb_t2 = a_f_all[kb] if tb == "fix" else -b_s_all[kb]
+            val = (
+                sa_fb * sb_fb * aux.cov_tfb_ou_k2[ka, kb]
+                + sa_t2 * sb_t2 * aux.cov_t2_ou_k2[ka, kb]
+            )
+            if ka == kb:
+                val += (
+                    sa_fb * sb_fb * (aux.var_tfb_ind_k2[ka] + aux.var_qc_quad_unit_k2[ka])
+                    + sa_t2 * sb_t2 * aux.var_t2_ind_k2[ka]
+                )
+                if ta == tb:
+                    val += aux.var_fix_base_w2[ka] if ta == "fix" else aux.var_s2_base_w2[ka]
+            if ta == tb:
+                rho_c = math.exp(-abs(wins[ka].t_mid_s - wins[kb].t_mid_s) / nm.corr_residual_tau_s)
+                val += (0.25 if ta == "fix" else 1.0) * v_corr * rho_c
+            S_dense[a_i, b_i] = val
+    S_dense = 0.5 * (S_dense + S_dense.T)
+    S_dense[np.diag_indices(n_tot)] += 1e-10
+    L_dense = np.linalg.cholesky(S_dense)
+    W_dense = solve_triangular(L_dense, np.eye(n_tot, dtype=np.float64), lower=True)
+
+    kf = _Joint2x2OuWhitenerState()
+    W_rows: list[np.ndarray] = []
+    row_offset = 0
+    for k, w in enumerate(wins):
+        if not w.has_fixture_sensor:
+            continue
+        v_ci, _, vt2i, vfbi, _, _, v_fb, v_sb, qcu, tw2, twb = _resolve_single_window_contact_aux(
+            w, prior, nm
+        )
+        m_k = 2 if w.in_q2_domain else 1
+        J_id = np.zeros((m_k, n_tot), dtype=np.float64)
+        for j in range(m_k):
+            J_id[j, row_offset + j] = 1.0
+        row_offset += m_k
+        _, G_w, _, _, _ = kf.step(
+            t_end_s=w.t_end_s,
+            t_mid_s=w.t_mid_s,
+            r_vec=np.zeros(m_k, dtype=np.float64),
+            J_mat=J_id,
+            g_nl_vec=np.zeros(m_k, dtype=np.float64),
+            a_f=float(a_f_all[k]),
+            a_s=(float(a_s_all[k]) if m_k == 2 else None),
+            b_s=(float(b_s_all[k]) if m_k == 2 else None),
+            v_f_base=v_fb,
+            v_s_base=(v_sb if m_k == 2 else None),
+            v_c_ind=v_ci,
+            v_t2_ind=vt2i,
+            v_tfb_ind=vfbi,
+            v_qc_quad=qcu,
+            t2_tw=tw2,
+            fb_tw=twb,
+            sigma_ou_k=nm.ou_k,
+            v_corr=v_corr,
+            tau_ou=nm.ou_tau_s,
+            tau_corr=nm.corr_residual_tau_s,
+        )
+        W_rows.append(G_w)
+    W_kf = np.vstack(W_rows)
+    rel_err = float(np.linalg.norm(W_kf - W_dense) / np.linalg.norm(W_dense))
+    assert kf.had_support_overlap is False
+    assert rel_err < 1e-12, f"Expected <1e-12 whitening matrix parity, got {rel_err:.3e}"
+
+    # Also verify staggered Tf_bot (+0.2 s past t_end_s) alongside T2 hits <1e-12 vs dense Cholesky
+    wins_staggered = [
+        replace(
+            w,
+            contact_tfb_tw=(w.contact_tfb_tw[0] + 0.2, w.contact_tfb_tw[1]),
+        )
+        if w.contact_tfb_tw is not None
+        else w
+        for w in wins
+    ]
+    aux_st = _build_exact_window_noise_aux(wins_staggered, prior, nm, seg_arr)
+    S_st = np.zeros((n_tot, n_tot), dtype=np.float64)
+    for a_i, (ta, ka) in enumerate(rows_meta):
+        for b_i, (tb, kb) in enumerate(rows_meta):
+            sa_fb = a_f_all[ka] if ta == "fix" else -a_s_all[ka]
+            sb_fb = a_f_all[kb] if tb == "fix" else -a_s_all[kb]
+            sa_t2 = a_f_all[ka] if ta == "fix" else -b_s_all[ka]
+            sb_t2 = a_f_all[kb] if tb == "fix" else -b_s_all[kb]
+            val = (
+                sa_fb * sb_fb * aux_st.cov_tfb_ou_k2[ka, kb]
+                + sa_t2 * sb_t2 * aux_st.cov_t2_ou_k2[ka, kb]
+            )
+            if ka == kb:
+                val += (
+                    sa_fb * sb_fb * (aux_st.var_tfb_ind_k2[ka] + aux_st.var_qc_quad_unit_k2[ka])
+                    + sa_t2 * sb_t2 * aux_st.var_t2_ind_k2[ka]
+                )
+                if ta == tb:
+                    val += aux_st.var_fix_base_w2[ka] if ta == "fix" else aux_st.var_s2_base_w2[ka]
+            if ta == tb:
+                rho_c = math.exp(-abs(wins_staggered[ka].t_mid_s - wins_staggered[kb].t_mid_s) / nm.corr_residual_tau_s)
+                val += (0.25 if ta == "fix" else 1.0) * v_corr * rho_c
+            S_st[a_i, b_i] = val
+    S_st = 0.5 * (S_st + S_st.T)
+    S_st[np.diag_indices(n_tot)] += 1e-10
+    W_st_dense = solve_triangular(np.linalg.cholesky(S_st), np.eye(n_tot, dtype=np.float64), lower=True)
+    kf_st = _Joint2x2OuWhitenerState()
+    W_st_rows: list[np.ndarray] = []
+    row_off = 0
+    for k, w in enumerate(wins_staggered):
+        if not w.has_fixture_sensor:
+            continue
+        v_ci, _, vt2i, vfbi, _, _, v_fb, v_sb, qcu, tw2, twb = _resolve_single_window_contact_aux(
+            w, prior, nm
+        )
+        m_k = 2 if w.in_q2_domain else 1
+        J_id = np.zeros((m_k, n_tot), dtype=np.float64)
+        for j in range(m_k):
+            J_id[j, row_off + j] = 1.0
+        row_off += m_k
+        _, G_w, _, _, _ = kf_st.step(
+            t_end_s=w.t_end_s,
+            t_mid_s=w.t_mid_s,
+            r_vec=np.zeros(m_k, dtype=np.float64),
+            J_mat=J_id,
+            g_nl_vec=np.zeros(m_k, dtype=np.float64),
+            a_f=float(a_f_all[k]),
+            a_s=(float(a_s_all[k]) if m_k == 2 else None),
+            b_s=(float(b_s_all[k]) if m_k == 2 else None),
+            v_f_base=v_fb,
+            v_s_base=(v_sb if m_k == 2 else None),
+            v_c_ind=v_ci,
+            v_t2_ind=vt2i,
+            v_tfb_ind=vfbi,
+            v_qc_quad=qcu,
+            t2_tw=tw2,
+            fb_tw=twb,
+            sigma_ou_k=nm.ou_k,
+            v_corr=v_corr,
+            tau_ou=nm.ou_tau_s,
+            tau_corr=nm.corr_residual_tau_s,
+        )
+        W_st_rows.append(G_w)
+    W_st_kf = np.vstack(W_st_rows)
+    rel_err_st = float(np.linalg.norm(W_st_kf - W_st_dense) / np.linalg.norm(W_st_dense))
+    assert kf_st.had_support_overlap is False
+    assert rel_err_st < 1e-12, f"Staggered Tf_bot whitening parity error {rel_err_st:.3e}"
+
+    # Verify genuine support overlap is explicitly flagged via `had_support_overlap`
+    kf_ov = _Joint2x2OuWhitenerState()
+    t_ov1 = np.array([1.0, 2.0, 5.0])
+    t_ov2 = np.array([4.0, 6.0, 8.0])  # overlaps t_ov1[-1]=5.0
+    w_ov = np.array([0.25, 0.5, 0.25])
+    for idx, (ts_i, te_i, tm_i) in enumerate(((t_ov1, 5.0, 3.0), (t_ov2, 8.0, 6.0))):
+        kf_ov.step(
+            t_end_s=te_i,
+            t_mid_s=tm_i,
+            r_vec=np.zeros(2),
+            J_mat=np.zeros((2, 2)),
+            g_nl_vec=np.zeros(2),
+            a_f=1.0,
+            a_s=1.0,
+            v_f_base=1e-3,
+            v_s_base=1e-3,
+            v_c_ind=1e-4,
+            v_qc_quad=0.0,
+            t2_tw=(ts_i, w_ov),
+            fb_tw=(ts_i, w_ov),
+            sigma_ou_k=nm.ou_k,
+            v_corr=v_corr,
+            tau_ou=nm.ou_tau_s,
+            tau_corr=nm.corr_residual_tau_s,
+        )
+        assert kf_ov.had_support_overlap is (idx == 1)
+
+
+def test_e1_window_joint_3channel_pred_nis_and_immutable_history_across_relin() -> None:
+    """Astra #35 P1.3: Full 3-channel (fix, s2, grad) S_pred cross-terms + immutable predictive NIS."""
+    wins, _, _, _, cfg, nm = _collect_cooldown(
+        n_ticks=900,
+        t_init_k=55.0,
+        power_fn=lambda tick, t2: 2.5 if t2 > 15.0 else 0.8,
+    )
+    three_chan = [w for w in wins if w.has_fixture_sensor and w.in_q2_domain and w.has_internal_grad]
+    assert len(three_chan) >= 6
+    prior = build_prior_from_assembly(cfg.assembly_prior)
+    est = SequentialBayesianEstimator(cfg, prior=prior, noise=nm, relin_every_windows=999)
+
+    # Apply first 3 windows so estimator has a non-trivial posterior covariance P_prev
+    for w in three_chan[:3]:
+        est._apply_window_online(w)
+
+    # Probe exact 3x3 joint predictive NIS on window #3 (including G_fs P G_grad^T!)
+    w_probe = three_chan[3]
+    cov_prev = est._cov_lin.copy()
+    delta_cur = (est._theta_lin_post - est._theta_lin).copy()
+    n_before = len(est._pred_nis_history)
+
+    # Capture whitened 3-channel rows directly via a dry-run copy of the estimator state
+    import copy
+
+    est_shadow = copy.deepcopy(est)
+    est._apply_window_online(w_probe)
+    added_nis = est._pred_nis_history[n_before:]
+    assert len(added_nis) == 3
+
+    # Reconstruct exact G_win and z_rel from shadow step and compare 3x3 vs block-diag (2x2 + 1x1)
+    q01_box: list[float] = []
+    gnl_box: list[float] = []
+    from formal.adaptive_oed.inference import _forward_window_channels
+
+    chans = _forward_window_channels(
+        est_shadow._theta_lin,
+        w_probe,
+        prior.n_knots,
+        est_shadow._cart_state,
+        sigma_th0_k=est_shadow._sigma_th0_k,
+        table=est_shadow._node0_table,
+        q01_out=q01_box,
+        is_restart_seg=False,
+        clear_gap=False,
+        gnl_out=gnl_box,
+    )
+    cmap = {c[0]: (c, g) for c, g in zip(chans, gnl_box)}
+    (_, yo_f, yp_f, jf, vf_eff, _), gf_raw = cmap["fix"]
+    (_, yo_s, yp_s, js, _, _), gs_raw = cmap["s2"]
+    (_, yo_g, yp_g, jg, vg_eff, vg_cor), _ = cmap["grad"]
+    v_ci, v_co, vt2i, vfbi, _, _, v_fb, v_sb, qcu, tw2, twb = _resolve_single_window_contact_aux(
+        w_probe, prior, nm
+    )
+    a_f, a_s, b_s = est_shadow._dyn_contact_scales(est_shadow._theta_lin, w_probe)
+    v_f_base = v_fb + max(float(vf_eff) - float(w_probe.var_fix_w2), 0.0)
+    z_fs, G_fs, _, _, _ = est_shadow._joint_whitener.step(
+        t_end_s=w_probe.t_end_s,
+        t_mid_s=w_probe.t_mid_s,
+        r_vec=np.array([yo_f - yp_f, yo_s - yp_s]),
+        J_mat=np.vstack([jf, js]),
+        g_nl_vec=np.array([gf_raw, gs_raw]),
+        a_f=a_f,
+        a_s=a_s,
+        b_s=b_s,
+        v_f_base=v_f_base,
+        v_s_base=v_sb,
+        v_c_ind=v_ci,
+        v_t2_ind=vt2i,
+        v_tfb_ind=vfbi,
+        v_qc_quad=qcu,
+        t2_tw=tw2,
+        fb_tw=twb,
+        sigma_ou_k=(nm.ou_k if v_co > 0.0 else 0.0),
+        v_corr=nm.corr_residual_w**2,
+        tau_ou=nm.ou_tau_s,
+        tau_corr=nm.corr_residual_tau_s,
+    )
+    z_g, g_g, _ = est_shadow._whiteners["grad"].step(
+        w_probe.t_mid_s, yo_g - yp_g, jg, vg_eff, vg_cor, nm.ou_tau_s
+    )
+    G_3 = np.vstack([G_fs, g_g[None, :]])
+    z_3 = np.array([float(z_fs[0]), float(z_fs[1]), float(z_g)])
+    innov_3 = z_3 - G_3 @ delta_cur
+    S_3 = np.eye(3) + G_3 @ (cov_prev @ G_3.T)
+    z_pred_3 = solve_triangular(np.linalg.cholesky(0.5 * (S_3 + S_3.T)), innov_3, lower=True)
+    assert np.allclose(added_nis, [float(v * v) for v in z_pred_3], rtol=1e-12, atol=1e-12)
+    # Confirm cross-term G_fs P G_grad^T is genuinely nonzero and changes grad predictive NIS
+    cross_vec = G_fs @ (cov_prev @ g_g)
+    assert float(np.linalg.norm(cross_vec)) > 1e-4
+    grad_indep_nis = float((innov_3[2] ** 2) / (1.0 + float(g_g @ (cov_prev @ g_g))))
+    assert abs(added_nis[2] - grad_indep_nis) > 1e-6
+
+    # Inject a strong OOD spike so predictive NIS triggers, then verify immutability across relinearize()
+    w_spike = replace(three_chan[4], y_fix_w=three_chan[4].y_fix_w + 1.5, y_s2_w=three_chan[4].y_s2_w - 1.5)
+    est._apply_window_online(w_spike)
+    assert est.miscalibration_ever_triggered is True
+    assert est.max_rolling_predictive_nis > 2.2
+    assert est.max_rolling_predictive_nis_window_idx == int(w_spike.window_idx)
+
+    pred_hist_before = list(est._pred_nis_history)
+    pred_nis_before = est.online_predictive_nis_chi2
+    max_roll_before = est.max_rolling_predictive_nis
+    max_idx_before = est.max_rolling_predictive_nis_window_idx
+
+    est.relinearize(now_s=w_spike.t_end_s)
+    assert est._pred_nis_history == pred_hist_before
+    assert est._nis_history == pred_hist_before
+    assert est.online_predictive_nis_chi2 == pred_nis_before
+    assert est.miscalibration_ever_triggered is True
+    assert est.max_rolling_predictive_nis == max_roll_before
+    assert est.max_rolling_predictive_nis_window_idx == max_idx_before
+    assert len(est._postfit_nis_history) > 0
+    assert est.postfit_nis_chi2 != pred_nis_before
+
+
+def test_e1_window_warm_q2_deriv_w0_and_trapezoidal_slope() -> None:
+    """Astra #35 §2: Warm Q_2'(T_2) preserves W0 above 280 K (0.045251 W/K @ 290 K) & trapezoidal mean."""
+    grid = DEFAULT_T_GRID_K
+    q2_prior = np.asarray(DEFAULT_Q2_PRIOR_MEAN_W, dtype=np.float64)
+
+    # 1. Analytical derivative matches Astra #35 value at 290 K and centered FD everywhere smooth
+    slope_290 = float(np.dot(q2_basis_deriv_weights(290.0, grid), q2_prior))
+    assert abs(slope_290 - 0.04525130) < 1e-5
+    for tk in (4.55, 10.0, 25.0, 70.0, 180.0, 279.9, 285.0, 290.0, 305.0):
+        eps = 1e-4
+        fd_w = (q2_basis_weights(tk + eps, grid) - q2_basis_weights(tk - eps, grid)) / (2.0 * eps)
+        an_w = q2_basis_deriv_weights(tk, grid)
+        assert float(np.max(np.abs(an_w - fd_w))) < 1e-7, f"Deriv mismatch at T={tk} K"
+        assert abs(float(np.sum(an_w))) < 1e-12
+
+    # Zero outside flat-clamped boundaries (< 4.5 K and >= T_cap ~ 315.88 K)
+    assert float(np.max(np.abs(q2_basis_deriv_weights(4.0, grid)))) == 0.0
+    assert float(np.max(np.abs(q2_basis_deriv_weights(318.0, grid)))) == 0.0
+
+    # 2. Real warm cooldown windows (>280 K) get non-zero W0 slope identically in online & batch
+    wins_warm, _, _, _, cfg, nm = _collect_cooldown(
+        n_ticks=400,
+        t_init_k=296.0,
+        power_fn=lambda tick, t2: 0.0,
+        stop_below_k=None,
+    )
+    warm_above_280 = [w for w in wins_warm if w.in_q2_domain and w.t2_mid_k > 280.0 and w.has_fixture_sensor]
+    assert len(warm_above_280) >= 1
+    w_hi = warm_above_280[0]
+    assert w_hi.contact_t2_temps is not None
+    slope_win = window_mean_q2_slope(w_hi, q2_prior, grid)
+    assert 0.040 < slope_win < 0.055
+
+    prior = build_prior_from_assembly(cfg.assembly_prior)
+    est = SequentialBayesianEstimator(cfg, prior=prior, noise=nm, relin_every_windows=999)
+    _a_f, a_s, b_s = est._dyn_contact_scales(prior.mean, w_hi)
+    assert b_s > a_s  # non-zero warm Q_2' active above 280 K!
+
+    # Verify batch and online at prior match to <1e-11 on warm windows > 280 K
+    for w in warm_above_280[:3]:
+        est._apply_window_online(w)
+    batch_warm = solve_map_laplace(
+        windows=warm_above_280[:3],
+        prior=prior,
+        noise=nm,
+        t2_samples_k=[w.t2_mid_k for w in warm_above_280[:3]],
+        target_resolution_k=cfg.target_resolution_k,
+        now_s=warm_above_280[2].t_end_s,
+        unique_conversions=50,
+        theta_init=prior.mean.copy(),
+        max_iters=0,
+        grid_profile="online",
+    )
+    assert float(np.max(np.abs(est.posterior_mean - batch_warm.theta_map))) < 1e-11
+
+
+def test_e1_window_honest_spd_diagnostics_and_schur_pivot_fail_closed() -> None:
+    """Astra #35 §2: Separate min_chol_diag_sq vs exact min_eig (None when skipped) + fail-closed Schur."""
+    wins, t2_vals, _, _, cfg, nm = _collect_cooldown(n_ticks=600, t_init_k=55.0)
+    assert len(wins) >= 5
+    prior = build_prior_from_assembly(cfg.assembly_prior)
+
+    # Small system (nf + ns <= 200): exact min_eig is computed and <= min_chol_diag_sq
+    res_small = solve_map_laplace(
+        windows=wins[:5],
+        prior=prior,
+        noise=nm,
+        t2_samples_k=t2_vals,
+        target_resolution_k=cfg.target_resolution_k,
+        now_s=wins[4].t_end_s,
+        unique_conversions=len(t2_vals),
+        max_iters=0,
+        compute_mixture_summary=False,
+    )
+    assert res_small.min_chol_diag_sq_sigma_fs > 0.0
+    assert res_small.min_eig_sigma_fs is not None and res_small.min_eig_sigma_fs > 0.0
+    assert res_small.min_eig_sigma_fs <= res_small.min_chol_diag_sq_sigma_fs + 1e-12
+
+    # Large system (nf + ns > 200) with compute_mixture_summary=False: min_eig_sigma_fs MUST be None!
+    w0 = next(w for w in wins if w.has_fixture_sensor and w.in_q2_domain)
+    big_wins = [
+        replace(
+            w0,
+            window_idx=i,
+            t_start_s=float(10 * i),
+            t_end_s=float(10 * i + 8),
+            t_mid_s=float(10 * i + 4),
+            segment_id=i,
+            contact_t2_tw=(np.array([10.0 * i + 1.0, 10.0 * i + 7.0]), np.array([0.5, 0.5])),
+            contact_tfb_tw=(np.array([10.0 * i + 1.0, 10.0 * i + 7.0]), np.array([0.5, 0.5])),
+            contact_t2_temps=np.array([w0.t2_mid_k, w0.t2_mid_k]),
+        )
+        for i in range(105)
+    ]
+    res_big = solve_map_laplace(
+        windows=big_wins,
+        prior=prior,
+        noise=nm,
+        t2_samples_k=[w0.t2_mid_k],
+        target_resolution_k=cfg.target_resolution_k,
+        now_s=big_wins[-1].t_end_s,
+        unique_conversions=105,
+        max_iters=0,
+        compute_mixture_summary=False,
+    )
+    assert res_big.min_chol_diag_sq_sigma_fs > 0.0
+    assert res_big.min_eig_sigma_fs is None
+
+    # Fail-closed Schur pivot check in _Joint2x2OuWhitenerState._chol_and_solve_12
+    z2 = np.zeros(2, dtype=np.float64)
+    J2 = np.zeros((2, 2), dtype=np.float64)
+    G42 = np.zeros((4, 2), dtype=np.float64)
+
+    # Significantly negative Schur pivot (-1e-8 < -1e-12) MUST raise LinAlgError
+    S_neg_schur = np.array([[1.0, 1.0], [1.0, 1.0 - 1e-8]], dtype=np.float64)
+    with pytest.raises(np.linalg.LinAlgError, match="Schur"):
+        _Joint2x2OuWhitenerState._chol_and_solve_12(S_neg_schur, z2, J2, z2, G42)
+
+    # Non-positive leading pivot or NaN MUST raise LinAlgError
+    with pytest.raises(np.linalg.LinAlgError):
+        _Joint2x2OuWhitenerState._chol_and_solve_12(
+            np.array([[-1e-6]], dtype=np.float64), np.zeros(1), np.zeros((1, 2)), np.zeros(1), np.zeros((4, 1))
+        )
+    with pytest.raises(np.linalg.LinAlgError):
+        _Joint2x2OuWhitenerState._chol_and_solve_12(
+            np.array([[1.0, float("nan")], [float("nan"), 1.0]], dtype=np.float64), z2, J2, z2, G42
+        )
+
+    # Tiny floating-point roundoff (-1e-13 >= -1e-12) is tolerated cleanly
+    S_tiny = np.array([[1.0, 1.0], [1.0, 1.0 - 1e-13]], dtype=np.float64)
+    L_ok, _, _, _, _ = _Joint2x2OuWhitenerState._chol_and_solve_12(S_tiny, z2, J2, z2, G42)
+    assert float(L_ok[1, 1]) > 0.0
+
+
+def test_e1_window_exclude_intervals_noise_weights_and_real_update_cold_prefixes() -> None:
+    """Astra #35 Fix 5 & P1.1: exclude_intervals isolates noise weights + real update() cold prefixes <15 mW."""
+    # Part A: exclude_intervals strictly prevents excluded samples from entering contact trapezoidal weights
+    _, _, steps, _, cfg, nm = _collect_cooldown(n_ticks=650, t_init_k=55.0)
+    prior = build_prior_from_assembly(cfg.assembly_prior)
+    ex_lo, ex_hi = 35.0, 45.0
+    builder = _CausalWindowBuilder(
+        cfg,
+        nm,
+        t_grid_k=prior.t_grid_k,
+        exclude_intervals=((ex_lo, ex_hi),),
+    )
+    ex_wins: list[WindowSummary] = []
+    for st, evs in steps:
+        builder.push_state_context(st)
+        for ev in evs:
+            if ev.quality == "good" and math.isfinite(ev.value):
+                builder.ingest_event(ev)
+        ex_wins.extend(builder.try_seal_windows())
+    ex_wins.extend(builder.try_seal_windows(flush_final=True))
+    pre_ex = [w for w in ex_wins if w.t_end_s <= ex_lo + 1e-9]
+    post_ex = [w for w in ex_wins if w.t_start_s >= ex_hi - 1e-9]
+    assert len(pre_ex) >= 1 and len(post_ex) >= 1
+    for w in pre_ex:
+        assert w.contact_t2_tw is not None and w.contact_tfb_tw is not None
+        assert float(np.max(w.contact_t2_tw[0])) <= ex_lo + 1e-9
+        assert float(np.max(w.contact_tfb_tw[0])) <= ex_lo + 1e-9
+    for w in post_ex:
+        assert w.contact_t2_tw is not None and w.contact_tfb_tw is not None
+        assert float(np.min(w.contact_t2_tw[0])) >= ex_hi - 1e-9
+        assert float(np.min(w.contact_tfb_tw[0])) >= ex_hi - 1e-9
+
+    # Part B (P1.1): Real stock `est.update()` over braked cold descent (ZERO manual relin-policy duplication!)
+    _, _, cold_steps, cold_ledger, cold_cfg, cold_nm = _collect_cooldown(
+        n_ticks=2200,
+        t_init_k=45.0,
+        power_fn=lambda tick, t2: (
+            14.0 if t2 > 22.0 else (9.5 if t2 > 14.0 else (5.5 if t2 > 9.0 else (2.8 if t2 > 6.0 else 1.4)))
+        ),
+        stop_below_k=4.4,
+    )
+    cold_prior = build_prior_from_assembly(cold_cfg.assembly_prior)
+    est = SequentialBayesianEstimator(cold_cfg, prior=cold_prior, noise=cold_nm, relin_every_windows=24)
+
+    max_prefix_q2_err_mw = 0.0
+    max_tick_ms = 0.0
+    checked_cold_prefixes = 0
+    prev_n_win = 0
+    for st, evs in cold_steps:
+        t0 = time.perf_counter()
+        est.update(st, evs, cold_ledger)
+        dt_ms = (time.perf_counter() - t0) * 1e3
+        max_tick_ms = max(max_tick_ms, dt_ms)
+        if len(est.windows) > prev_n_win:
+            prev_n_win = len(est.windows)
+            w_last = est.windows[-1]
+            # Check EVERY cold prefix (<= 20 K), including intermediate windows between relins!
+            if w_last.t2_end_k <= 20.0 and w_last.in_q2_domain:
+                batch_p = solve_map_laplace(
+                    windows=est.windows,
+                    prior=cold_prior,
+                    noise=cold_nm,
+                    t2_samples_k=est._builder.all_t2_values,
+                    target_resolution_k=cold_cfg.target_resolution_k,
+                    now_s=est._now_s,
+                    unique_conversions=est._unique_count,
+                    grid_profile="online",
+                )
+                err_mw = float(
+                    np.max(np.abs(est.posterior_mean[: cold_prior.n_knots] - batch_p.theta_map[: cold_prior.n_knots]))
+                ) * 1e3
+                max_prefix_q2_err_mw = max(max_prefix_q2_err_mw, err_mw)
+                checked_cold_prefixes += 1
+
+    assert checked_cold_prefixes >= 5
+    assert max_prefix_q2_err_mw < 15.0, f"Cold prefix max ΔQ2 = {max_prefix_q2_err_mw:.3f} mW >= 15 mW"
+    assert max_tick_ms < 500.0, f"Unexpectedly slow tick latency {max_tick_ms:.1f} ms"

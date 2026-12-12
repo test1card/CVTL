@@ -192,6 +192,14 @@ def _cached_log_grid(
     return grid, log_grid, cs_basis
 
 
+@lru_cache(maxsize=32)
+def _cached_log_grid_deriv(
+    t_grid_tuple: tuple[float, ...],
+) -> tuple[np.ndarray, np.ndarray, CubicSpline, CubicSpline]:
+    grid, log_grid, cs_basis = _cached_log_grid(t_grid_tuple)
+    return grid, log_grid, cs_basis, cs_basis.derivative(1)
+
+
 def q2_basis_weights(temp_k: float, t_grid_k: Sequence[float]) -> np.ndarray:
     """C^2 natural cubic spline basis phi(T) in log(T) with linear extrapolation above T_max."""
     grid, log_grid, cs_basis = _cached_log_grid(tuple(float(x) for x in t_grid_k))
@@ -212,6 +220,70 @@ def q2_basis_weights(temp_k: float, t_grid_k: Sequence[float]) -> np.ndarray:
         phi[-2] = -frac
         return phi
     return np.asarray(cs_basis(math.log(t)), dtype=np.float64)
+
+
+def q2_basis_deriv_weights(temp_k: float, t_grid_k: Sequence[float]) -> np.ndarray:
+    """Exact analytical d(phi)/dT [1/K] of `q2_basis_weights`, preserving W0 continuation above T_max."""
+    grid, log_grid, _, cs_deriv = _cached_log_grid_deriv(tuple(float(x) for x in t_grid_k))
+    n = grid.size
+    dphi = np.zeros(n, dtype=np.float64)
+    if n < 2:
+        return dphi
+    t = float(temp_k)
+    if t < grid[0]:
+        return dphi
+    if t > grid[-1]:
+        span = max(float(log_grid[-1] - log_grid[-2]), 1e-9)
+        t_cap = min(320.0, math.exp(float(log_grid[-1]) + 0.5 * span))
+        if t < t_cap:
+            slope = 1.0 / (t * span)
+            dphi[-1] = slope
+            dphi[-2] = -slope
+        return dphi
+    return np.asarray(cs_deriv(math.log(t)), dtype=np.float64) / t
+
+
+def window_mean_q2_slope(
+    w: WindowSummary,
+    q2_knots: np.ndarray,
+    t_grid_k: Sequence[float],
+) -> float:
+    """Exact trapezoidal window-averaged Q_2'(T_2) [W/K] for coherent T_2 shift EIV.
+
+    Preserves W0 linear-in-log(T) continuation above `t_grid_k[-1]` and uses the window's
+    actual trapezoidal contact weights `(contact_t2_tw, contact_t2_temps)` when available,
+    falling back cleanly to analytical `q2_basis_deriv_weights(w.t2_mid_k)` on legacy summaries.
+    """
+    q2_v = np.asarray(q2_knots, dtype=np.float64)
+    grid, log_grid, _, cs_deriv = _cached_log_grid_deriv(tuple(float(x) for x in t_grid_k))
+    n = grid.size
+    if n < 2:
+        return 0.0
+    if (
+        w.contact_t2_temps is not None
+        and w.contact_t2_tw is not None
+        and w.contact_t2_temps.size > 0
+        and w.contact_t2_temps.size == w.contact_t2_tw[1].size
+    ):
+        t_arr = np.asarray(w.contact_t2_temps, dtype=np.float64)
+        w_arr = np.asarray(w.contact_t2_tw[1], dtype=np.float64)
+        dphi_pts = np.zeros((t_arr.size, n), dtype=np.float64)
+        inside = (t_arr >= grid[0]) & (t_arr <= grid[-1])
+        if np.any(inside):
+            t_in = t_arr[inside]
+            dphi_pts[inside, :] = np.asarray(cs_deriv(np.log(t_in)), dtype=np.float64) / t_in[:, None]
+        above = t_arr > grid[-1]
+        if np.any(above):
+            span = max(float(log_grid[-1] - log_grid[-2]), 1e-9)
+            t_cap = min(320.0, math.exp(float(log_grid[-1]) + 0.5 * span))
+            in_w0 = above & (t_arr < t_cap)
+            if np.any(in_w0):
+                slopes = 1.0 / (t_arr[in_w0] * span)
+                dphi_pts[in_w0, -1] = slopes
+                dphi_pts[in_w0, -2] = -slopes
+        dphi_bar = w_arr @ dphi_pts
+        return float(np.dot(dphi_bar, q2_v))
+    return float(np.dot(q2_basis_deriv_weights(float(w.t2_mid_k), t_grid_k), q2_v))
 
 
 def _trapezoidal_basis_weights(
@@ -1486,6 +1558,7 @@ class WindowSummary:
     var_s2_base_w2: float | None = None
     contact_t2_tw: tuple[np.ndarray, np.ndarray] | None = None
     contact_tfb_tw: tuple[np.ndarray, np.ndarray] | None = None
+    contact_t2_temps: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -1602,7 +1675,8 @@ class MapLaplaceResult:
     nis_grad: float = 0.0
     nis_r_channels: tuple[str, ...] = ()
     outer_var_passes: int = 1
-    min_eig_sigma_fs: float = 0.0
+    min_eig_sigma_fs: float | None = None
+    min_chol_diag_sq_sigma_fs: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -2168,19 +2242,23 @@ def _build_exact_window_noise_aux(
                 continue
             t2_tk, t2_wk = t2_tw[k]
             fb_tk, fb_wk = fb_tw[k]
+            m2 = np.abs(t2_wk) > 1e-15
+            mb = np.abs(fb_wk) > 1e-15
+            t2_tk, t2_wk = t2_tk[m2], t2_wk[m2]
+            fb_tk, fb_wk = fb_tk[mb], fb_wk[mb]
             if t2_tk.size == 0 or fb_tk.size == 0:
                 continue
             has_tw[k] = True
-            t2_lo[k] = float(t2_tk[0])
-            t2_hi[k] = float(t2_tk[-1])
+            t2_lo[k] = float(np.min(t2_tk))
+            t2_hi[k] = float(np.max(t2_tk))
             c2_l[k] = float(np.dot(t2_wk, np.exp(-(t2_tk - t2_lo[k]) * inv_tau)))
             c2_r[k] = float(np.dot(t2_wk, np.exp(-(t2_hi[k] - t2_tk) * inv_tau)))
-            fb_lo[k] = float(fb_tk[0])
-            fb_hi[k] = float(fb_tk[-1])
+            fb_lo[k] = float(np.min(fb_tk))
+            fb_hi[k] = float(np.max(fb_tk))
             cb_l[k] = float(np.dot(fb_wk, np.exp(-(fb_tk - fb_lo[k]) * inv_tau)))
             cb_r[k] = float(np.dot(fb_wk, np.exp(-(fb_hi[k] - fb_tk) * inv_tau)))
 
-        max_gap = 10.0 * tau_ou
+        max_gap = 40.0 * tau_ou
         for k in range(m):
             if not has_tw[k]:
                 continue
@@ -4011,14 +4089,29 @@ class _CausalWindowBuilder:
             var_ind_bot, var_ou_bot = _weighted_temp_noise_components(
                 sl_t, w_mean, self._noise, ripple_weight=0.60
             )
-            t2_all_arr = np.asarray(self._t2_times, dtype=np.float64)
-            tfb_all_arr = np.asarray(self._tf_series["tf_bot"][0], dtype=np.float64)
+            t2_seg_t, t2_seg_v = self._slice_admissible_segment(
+                self._t2_times, self._t2_vals, t_a, t_b
+            )
+            if len(t2_seg_t) < 2:
+                t2_seg_t, t2_seg_v = sl_t.tolist(), sl_v.tolist()
+            t2_all_arr = np.asarray(t2_seg_t, dtype=np.float64)
+            t2_val_arr = np.asarray(t2_seg_v, dtype=np.float64)
+            fb_seg_t, _ = self._slice_admissible_segment(
+                self._tf_series["tf_bot"][0], self._tf_series["tf_bot"][1], t_a, t_b
+            )
+            if not self._zone_covers_window(fb_seg_t, t_a_eff, t_b_eff):
+                fb_seg_t, _ = self._slice_admissible_segment(
+                    self._tf_series["tf_mid"][0], self._tf_series["tf_mid"][1], t_a, t_b
+                )
+            tfb_all_arr = np.asarray(fb_seg_t, dtype=np.float64)
             if has_fix and t2_all_arr.size >= 2 and tfb_all_arr.size >= 2:
                 t2_trap_t, t2_trap_w = exact_trapezoidal_weights(t2_all_arr, t_a_eff, t_b_eff)
                 fb_trap_t, fb_trap_w = exact_trapezoidal_weights(tfb_all_arr, t_a_eff, t_b_eff)
+                t2_trap_temps = np.interp(t2_trap_t, t2_all_arr, t2_val_arr)
             else:
                 t2_trap_t, t2_trap_w = exact_trapezoidal_weights(sl_t, t_a_eff, t_b_eff)
                 fb_trap_t, fb_trap_w = t2_trap_t, t2_trap_w
+                t2_trap_temps = np.interp(t2_trap_t, sl_t, sl_v)
             vi_c_t2, vo_c_t2 = _weighted_temp_noise_components(
                 t2_trap_t, t2_trap_w, self._noise, ripple_weight=1.00
             )
@@ -4195,6 +4288,7 @@ class _CausalWindowBuilder:
                 var_s2_base_w2=var_s2_base_w2,
                 contact_t2_tw=(t2_trap_t, t2_trap_w),
                 contact_tfb_tw=(fb_trap_t, fb_trap_w),
+                contact_t2_temps=t2_trap_temps,
             )
             self._sealed_boundaries.append(
                 SealedBoundaryRecord(
@@ -4592,8 +4686,10 @@ class _Joint2x2OuWhitenerState:
         self.x_r: np.ndarray = np.zeros(4, dtype=np.float64)
         self.x_J: np.ndarray | None = None
         self.x_g: np.ndarray = np.zeros(4, dtype=np.float64)
-        self.last_t_end_s: float = 0.0
+        self.last_t_anchor_t2: float = 0.0
+        self.last_t_anchor_tfb: float = 0.0
         self.last_t_mid_s: float = 0.0
+        self.had_support_overlap: bool = False
 
     @staticmethod
     def _unit_ou_var(ts: np.ndarray, ws: np.ndarray, tau_ou: float) -> float:
@@ -4610,9 +4706,18 @@ class _Joint2x2OuWhitenerState:
         g_vec: np.ndarray,
         G_xy: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Exact closed-form Cholesky and triangular solves for 1x1 or 2x2 SPD matrix S."""
+        """Exact closed-form Cholesky and triangular solves for 1x1 or 2x2 SPD matrix S.
+
+        Fails closed with `np.linalg.LinAlgError` on non-finite or non-SPD pivots
+        (`s00 <= 0` or `schur < -1e-12`); only tiny roundoff in `[-1e-12, 0]` is clamped.
+        """
         if S.shape[0] == 1:
-            l00 = math.sqrt(float(S[0, 0]))
+            s00 = float(S[0, 0])
+            if not math.isfinite(s00) or s00 <= 0.0:
+                raise np.linalg.LinAlgError(
+                    f"Non-SPD 1x1 innovation covariance in _Joint2x2OuWhitenerState: s00={s00!r}"
+                )
+            l00 = math.sqrt(s00)
             inv00 = 1.0 / l00
             L = np.array([[l00]], dtype=np.float64)
             z_w = r_vec * inv00
@@ -4623,10 +4728,19 @@ class _Joint2x2OuWhitenerState:
         s00 = float(S[0, 0])
         s10 = float(S[1, 0])
         s11 = float(S[1, 1])
+        if not math.isfinite(s00) or s00 <= 0.0:
+            raise np.linalg.LinAlgError(
+                f"Non-SPD 2x2 innovation covariance leading pivot: s00={s00!r}"
+            )
         l00 = math.sqrt(s00)
         inv00 = 1.0 / l00
         l10 = s10 * inv00
-        l11 = math.sqrt(max(s11 - l10 * l10, 1e-18))
+        schur = s11 - l10 * l10
+        if not math.isfinite(schur) or schur < -1e-12:
+            raise np.linalg.LinAlgError(
+                f"Non-SPD 2x2 innovation covariance negative Schur pivot: schur={schur!r}"
+            )
+        l11 = math.sqrt(max(schur, 1e-18))
         inv11 = 1.0 / l11
         L = np.array([[l00, 0.0], [l10, l11]], dtype=np.float64)
         # Forward solve L y = b
@@ -4685,9 +4799,25 @@ class _Joint2x2OuWhitenerState:
         has_s2 = a_s is not None and v_s_base is not None
         m_obs = 2 if has_s2 else 1
 
-        t2_t, t2_w = t2_tw
-        fb_t, fb_w = fb_tw
+        t2_t_raw, t2_w_raw = t2_tw
+        fb_t_raw, fb_w_raw = fb_tw
+        m2_nz = np.abs(t2_w_raw) > 1e-15
+        mb_nz = np.abs(fb_w_raw) > 1e-15
+        t2_t = t2_t_raw[m2_nz]
+        t2_w = t2_w_raw[m2_nz]
+        fb_t = fb_t_raw[mb_nz]
+        fb_w = fb_w_raw[mb_nz]
         t_ref_k = float(t_end_s)
+        t_anc_2 = float(np.max(t2_t)) if t2_t.size > 0 else t_ref_k
+        t_anc_b = float(np.max(fb_t)) if fb_t.size > 0 else t_ref_k
+        if self.initialized:
+            if t2_t.size > 0 and float(np.min(t2_t)) < self.last_t_anchor_t2 - 1e-12:
+                self.had_support_overlap = True
+            if fb_t.size > 0 and float(np.min(fb_t)) < self.last_t_anchor_tfb - 1e-12:
+                self.had_support_overlap = True
+            t_anc_2 = max(t_anc_2, self.last_t_anchor_t2)
+            t_anc_b = max(t_anc_b, self.last_t_anchor_tfb)
+
         ou_sig = max(float(sigma_ou_k), 0.0)
         ou2 = ou_sig * ou_sig
         sq_corr = math.sqrt(max(float(v_corr), 0.0))
@@ -4723,8 +4853,8 @@ class _Joint2x2OuWhitenerState:
             inv_tau = 1.0 / tau_ou
             v_ou2 = self._unit_ou_var(t2_t, t2_w, tau_ou)
             v_oub = self._unit_ou_var(fb_t, fb_w, tau_ou)
-            c_2 = float(np.dot(t2_w, np.exp(-np.maximum(t_ref_k - t2_t, 0.0) * inv_tau))) if t2_t.size else 0.0
-            c_b = float(np.dot(fb_w, np.exp(-np.maximum(t_ref_k - fb_t, 0.0) * inv_tau))) if fb_t.size else 0.0
+            c_2 = float(np.dot(t2_w, np.exp(-np.abs(t_anc_2 - t2_t) * inv_tau))) if t2_t.size else 0.0
+            c_b = float(np.dot(fb_w, np.exp(-np.abs(t_anc_b - fb_t) * inv_tau))) if fb_t.size else 0.0
         else:
             inv_tau = 0.0
             v_ou2 = 0.0
@@ -4759,26 +4889,29 @@ class _Joint2x2OuWhitenerState:
             self.x_g = K @ g_nl_vec
             P_upd = np.eye(4, dtype=np.float64) - G_xy @ K.T
             self.P = 0.5 * (P_upd + P_upd.T)
-            self.last_t_end_s = t_ref_k
+            self.last_t_anchor_t2 = t_anc_2
+            self.last_t_anchor_tfb = t_anc_b
             self.last_t_mid_s = float(t_mid_s)
             self.initialized = True
             return z_w, G_w, g_w, S, L
 
-        dt_end = max(t_ref_k - self.last_t_end_s, 0.0)
+        dt_t2 = max(t_anc_2 - self.last_t_anchor_t2, 0.0)
+        dt_tfb = max(t_anc_b - self.last_t_anchor_tfb, 0.0)
         dt_mid = max(float(t_mid_s) - self.last_t_mid_s, 1e-6)
-        phi_ou = math.exp(-dt_end * inv_tau) if has_ou else 0.0
+        phi_t2 = math.exp(-dt_t2 * inv_tau) if has_ou else 0.0
+        phi_tfb = math.exp(-dt_tfb * inv_tau) if has_ou else 0.0
         phi_c = math.exp(-dt_mid / tau_corr) if tau_corr > 1e-9 else 0.0
-        phi_vec = np.array([phi_ou, phi_ou, phi_c, phi_c], dtype=np.float64)
+        phi_vec = np.array([phi_t2, phi_tfb, phi_c, phi_c], dtype=np.float64)
         q_vec = np.maximum(1.0 - phi_vec * phi_vec, 0.0)
 
         if has_ou:
             h_2 = (
-                float(np.dot(t2_w, np.exp(-np.maximum(t2_t - self.last_t_end_s, 0.0) * inv_tau)))
+                float(np.dot(t2_w, np.exp(-np.abs(t2_t - self.last_t_anchor_t2) * inv_tau)))
                 if t2_t.size
                 else 0.0
             )
             h_b = (
-                float(np.dot(fb_w, np.exp(-np.maximum(fb_t - self.last_t_end_s, 0.0) * inv_tau)))
+                float(np.dot(fb_w, np.exp(-np.abs(fb_t - self.last_t_anchor_tfb) * inv_tau)))
                 if fb_t.size
                 else 0.0
             )
@@ -4812,8 +4945,8 @@ class _Joint2x2OuWhitenerState:
 
         M_uv = np.zeros((4, m_obs), dtype=np.float64)
         if has_ou:
-            M_uv[0, :] = ou_sig * (c_2 - phi_ou * h_2) * load_t2
-            M_uv[1, :] = ou_sig * (c_b - phi_ou * h_b) * load_tfb
+            M_uv[0, :] = ou_sig * (c_2 - phi_t2 * h_2) * load_t2
+            M_uv[1, :] = ou_sig * (c_b - phi_tfb * h_b) * load_tfb
         M_uv[2, 0] = 0.5 * sq_corr * q_c
         if has_s2:
             M_uv[3, 1] = sq_corr * q_c
@@ -4839,7 +4972,8 @@ class _Joint2x2OuWhitenerState:
             + K @ R_cond @ K.T
         )
         self.P = 0.5 * (P_upd + P_upd.T)
-        self.last_t_end_s = t_ref_k
+        self.last_t_anchor_t2 = t_anc_2
+        self.last_t_anchor_tfb = t_anc_b
         self.last_t_mid_s = float(t_mid_s)
         return z_w, G_w, g_w, S, L
 
@@ -6297,7 +6431,8 @@ def solve_map_laplace(
             nis_grad=0.0,
             nis_r_channels=(),
             outer_var_passes=0,
-            min_eig_sigma_fs=0.0,
+            min_eig_sigma_fs=None,
+            min_chol_diag_sq_sigma_fs=0.0,
         )
 
     # Pre-stack window arrays ONCE before optimization for fast vectorized evaluation
@@ -6527,7 +6662,8 @@ def solve_map_laplace(
                 "L_ss": np.zeros((0, 0), dtype=np.float64),
                 "diag_ff": np.zeros(0, dtype=np.float64),
                 "diag_ss": np.zeros(0, dtype=np.float64),
-                "min_eig": 0.0,
+                "min_eig": None,
+                "min_chol_diag_sq": 0.0,
                 "sig_joint": np.zeros((0, 0), dtype=np.float64),
                 "order": channel_order,
             }
@@ -6566,18 +6702,10 @@ def solve_map_laplace(
         if use_q2_eiv and ns > 0:
             t_grid = prior.t_grid_k
             q2_v = theta_var[:n_knots]
-            dq2_dt_s = np.zeros(ns, dtype=np.float64)
-            t_lo_g = float(t_grid[0])
-            t_hi_g = float(t_grid[-1])
-            for ps_i, wi in enumerate(idx_s2.tolist()):
-                tk = float(windows[wi].t2_mid_k)
-                t_lo = max(t_lo_g, tk - 0.02)
-                t_hi = min(t_hi_g, tk + 0.02)
-                if t_hi > t_lo + 1e-6:
-                    dq2_dt_s[ps_i] = (
-                        float(np.dot(q2_basis_weights(t_hi, t_grid), q2_v))
-                        - float(np.dot(q2_basis_weights(t_lo, t_grid), q2_v))
-                    ) / (t_hi - t_lo)
+            dq2_dt_s = np.array(
+                [window_mean_q2_slope(windows[wi], q2_v, t_grid) for wi in idx_s2.tolist()],
+                dtype=np.float64,
+            )
             b_s = (g_c_v[idx_s2] + dq2_dt_s) / ks2_v[idx_s2]
             c_t2_mat = np.diag(aux.var_t2_ind_k2) + np.where(same_seg_mat, aux.cov_t2_ou_k2, 0.0)
             c_fb_mat = np.diag(aux.var_tfb_ind_k2) + np.where(same_seg_mat, aux.cov_tfb_ou_k2, 0.0)
@@ -6628,11 +6756,8 @@ def solve_map_laplace(
             raise ValueError(f"Unsupported channel_order: {channel_order!r}")
         sig_joint = 0.5 * (sig_joint + sig_joint.T)
         L_joint = np.linalg.cholesky(sig_joint)
-        min_e = (
-            float(np.linalg.eigvalsh(sig_joint)[0])
-            if compute_exact_min_eig
-            else float(np.min(np.diag(L_joint)) ** 2)
-        )
+        min_chol_diag_sq = float(np.min(np.diag(L_joint)) ** 2)
+        min_e = float(np.linalg.eigvalsh(sig_joint)[0]) if compute_exact_min_eig else None
         return {
             "L_joint": L_joint,
             "L_ff": L_ff,
@@ -6640,6 +6765,7 @@ def solve_map_laplace(
             "diag_ff": np.diag(sig_ff).copy(),
             "diag_ss": np.diag(sig_ss).copy(),
             "min_eig": min_e,
+            "min_chol_diag_sq": min_chol_diag_sq,
             "sig_joint": sig_joint,
             "order": channel_order,
         }
@@ -7142,7 +7268,8 @@ def solve_map_laplace(
         nis_grad=nis_grad_val,
         nis_r_channels=ev_cur["nis_r_channels"],
         outer_var_passes=outer_used,
-        min_eig_sigma_fs=float(cov_pack["min_eig"]),
+        min_eig_sigma_fs=(None if cov_pack["min_eig"] is None else float(cov_pack["min_eig"])),
+        min_chol_diag_sq_sigma_fs=float(cov_pack["min_chol_diag_sq"]),
     )
 
 
@@ -7409,12 +7536,18 @@ class SequentialBayesianEstimator:
         self._latest_mixture_summary = None
         self._latest_map_result: MapLaplaceResult | None = None
 
-        # Strictly separated predictive online NIS vs post-fit batch NIS histories
+        # Strictly separated immutable predictive online NIS vs post-fit batch NIS histories
         self._pred_nis_history: list[float] = []
+        self._pred_raw_resids: list[float] = []
+        self._pred_var_totals: list[float] = []
         self._postfit_nis_history: list[float] = []
-        self._nis_history: list[float] = []
-        self._raw_resids: list[float] = []
-        self._var_totals: list[float] = []
+        # Legacy aliases kept strictly bound to immutable predictive history (never overwritten by post-fit)
+        self._nis_history: list[float] = self._pred_nis_history
+        self._raw_resids: list[float] = self._pred_raw_resids
+        self._var_totals: list[float] = self._pred_var_totals
+        self._miscalibration_ever_triggered: bool = False
+        self._max_rolling_predictive_nis: float = 0.0
+        self._max_rolling_predictive_nis_window_idx: int | None = None
         self._nis_chi2: float = 0.0
         self._miscalibration_flag: bool = False
         self._covariance_inflated: bool = False
@@ -7438,7 +7571,7 @@ class SequentialBayesianEstimator:
 
     @property
     def online_predictive_nis_chi2(self) -> float:
-        """Mean online predictive NIS (full joint I + G P G^T), separated from post-fit residuals."""
+        """Mean online predictive NIS (full joint I + G P G^T), immutable across relinearize."""
         if not self._pred_nis_history:
             return 0.0
         return float(np.mean(self._pred_nis_history))
@@ -7449,6 +7582,21 @@ class SequentialBayesianEstimator:
         if not self._postfit_nis_history:
             return 0.0
         return float(np.mean(self._postfit_nis_history))
+
+    @property
+    def miscalibration_ever_triggered(self) -> bool:
+        """Latched indicator: True if predictive or MAP miscalibration alarm ever fired during run."""
+        return bool(self._miscalibration_ever_triggered)
+
+    @property
+    def max_rolling_predictive_nis(self) -> float:
+        """Peak rolling (<=16-component) predictive NIS observed across all sealed windows."""
+        return float(self._max_rolling_predictive_nis)
+
+    @property
+    def max_rolling_predictive_nis_window_idx(self) -> int | None:
+        """Window index where `max_rolling_predictive_nis` was observed (None if no windows)."""
+        return self._max_rolling_predictive_nis_window_idx
 
     def _dyn_contact_scales(
         self, theta_ref: np.ndarray, w: WindowSummary
@@ -7468,18 +7616,11 @@ class SequentialBayesianEstimator:
         )
         c_s2_true = m_s2 * float(w.c_s2_cu_per_kg_j_per_k) + s_cp * float(w.c_s2_ss_nom_j_per_k)
         kappa_s2 = max(c_s2_true / c_s2_nom, 0.1)
-        dq2_dt = 0.0
-        if self._use_q2_eiv and w.in_q2_domain:
-            t_grid = self._prior.t_grid_k
-            tk = float(w.t2_mid_k)
-            t_lo = max(float(t_grid[0]), tk - 0.02)
-            t_hi = min(float(t_grid[-1]), tk + 0.02)
-            if t_hi > t_lo + 1e-6:
-                q2_v = theta_ref[:n_k]
-                dq2_dt = (
-                    float(np.dot(q2_basis_weights(t_hi, t_grid), q2_v))
-                    - float(np.dot(q2_basis_weights(t_lo, t_grid), q2_v))
-                ) / (t_hi - t_lo)
+        dq2_dt = (
+            window_mean_q2_slope(w, theta_ref[:n_k], self._prior.t_grid_k)
+            if (self._use_q2_eiv and w.in_q2_domain)
+            else 0.0
+        )
         return float(g_c / s_cp), float(g_c / kappa_s2), float((g_c + dq2_dt) / kappa_s2)
 
     def _min_valid_now_s(self, *, extra_windows: Sequence[WindowSummary] = ()) -> float:
@@ -7767,6 +7908,8 @@ class SequentialBayesianEstimator:
         self._visited_mask = res.visited_mask
         self._nis_chi2 = res.nis_chi2
         self._miscalibration_flag = res.miscalibration_flag
+        if res.miscalibration_flag:
+            self._miscalibration_ever_triggered = True
         self._covariance_inflated = res.covariance_inflated
         self._inflation_factor = res.inflation_factor
         self._discrepancy_sd_w = res.discrepancy_sd_w
@@ -7786,10 +7929,8 @@ class SequentialBayesianEstimator:
             "grad": _OuWhitenerState(),
         }
         cart_state = UnifiedCartridgeState()
+        # Only reset post-fit diagnostics; predictive NIS history remains strictly immutable!
         self._postfit_nis_history.clear()
-        self._nis_history.clear()
-        self._raw_resids.clear()
-        self._var_totals.clear()
         n_knots = self._prior.n_knots
         tau_ou_eff = max(float(self._noise.ou_tau_s), 0.0)
         tau_corr = max(float(self._noise.corr_residual_tau_s), 0.0)
@@ -7840,13 +7981,10 @@ class SequentialBayesianEstimator:
                     whiteners["tot"] = _OuWhitenerState()
                 last_chan_seg["tot"] = cur_seg
                 r_raw = y_obs - y_pred
-                z_k, _, s_k = whiteners["tot"].step(
+                z_k, _, _ = whiteners["tot"].step(
                     w.t_mid_s, r_raw, jac, v_ind, var_corr_val, tau_corr
                 )
                 self._postfit_nis_history.append(z_k * z_k)
-                self._nis_history.append(z_k * z_k)
-                self._raw_resids.append(r_raw)
-                self._var_totals.append(s_k)
 
             if "fix" in chan_map:
                 (_, yo_f, yp_f, jac_f, vf_eff, _), gnl_f = chan_map["fix"]
@@ -7872,7 +8010,7 @@ class SequentialBayesianEstimator:
                     r_vec = np.array([yo_f - yp_f, yo_s - yp_s], dtype=np.float64)
                     J_mat = np.vstack([jac_f, jac_s])
                     g_vec = np.array([gnl_f, gnl_s], dtype=np.float64)
-                    z_fs, _, _, S_fs, _ = joint_whitener.step(
+                    z_fs, _, _, _, _ = joint_whitener.step(
                         t_end_s=w.t_end_s,
                         t_mid_s=w.t_mid_s,
                         r_vec=r_vec,
@@ -7895,16 +8033,12 @@ class SequentialBayesianEstimator:
                         tau_corr=tau_corr,
                     )
                     for j_idx in range(2):
-                        sq_z = float(z_fs[j_idx] ** 2)
-                        self._postfit_nis_history.append(sq_z)
-                        self._nis_history.append(sq_z)
-                        self._raw_resids.append(float(r_vec[j_idx]))
-                        self._var_totals.append(float(S_fs[j_idx, j_idx]))
+                        self._postfit_nis_history.append(float(z_fs[j_idx] ** 2))
                 else:
                     r_vec = np.array([yo_f - yp_f], dtype=np.float64)
                     J_mat = jac_f[None, :]
                     g_vec = np.array([gnl_f], dtype=np.float64)
-                    z_fs, _, _, S_fs, _ = joint_whitener.step(
+                    z_fs, _, _, _, _ = joint_whitener.step(
                         t_end_s=w.t_end_s,
                         t_mid_s=w.t_mid_s,
                         r_vec=r_vec,
@@ -7925,11 +8059,7 @@ class SequentialBayesianEstimator:
                         tau_ou=tau_ou_eff,
                         tau_corr=tau_corr,
                     )
-                    sq_z = float(z_fs[0] ** 2)
-                    self._postfit_nis_history.append(sq_z)
-                    self._nis_history.append(sq_z)
-                    self._raw_resids.append(float(r_vec[0]))
-                    self._var_totals.append(float(S_fs[0, 0]))
+                    self._postfit_nis_history.append(float(z_fs[0] ** 2))
 
             if "grad" in chan_map:
                 (_, yo_g, yp_g, jac_g, vg_eff, vg_cor), gnl_g = chan_map["grad"]
@@ -7949,7 +8079,6 @@ class SequentialBayesianEstimator:
                     tau_ou_eff,
                 )
                 self._postfit_nis_history.append(z_k * z_k)
-                self._nis_history.append(z_k * z_k)
 
         self._joint_whitener = joint_whitener
         self._whiteners = whiteners
@@ -8016,6 +8145,8 @@ class SequentialBayesianEstimator:
         z_srif_rows: list[float] = []
         z_rel_rows: list[float] = []
         gnl_rows: list[float] = []
+        watts_raw_pred: list[float] = []
+        watts_var_totals: list[float] = []
 
         if "tot" in chan_map:
             (_, y_obs, pred_lin, jac, v_ind, _), _ = chan_map["tot"]
@@ -8026,13 +8157,8 @@ class SequentialBayesianEstimator:
             z_k, g_k, s_k = self._whiteners["tot"].step(
                 w.t_mid_s, r_lin, jac, v_ind, var_corr_val, tau_corr
             )
-            innov_pred = z_k - float(np.dot(g_k, delta_cur))
-            pred_var_norm = 1.0 + float(g_k @ (cov_prev @ g_k))
-            nis_k = (innov_pred * innov_pred) / max(pred_var_norm, 1e-12)
-            self._pred_nis_history.append(nis_k)
-            self._nis_history.append(nis_k)
-            self._raw_resids.append(r_lin - float(np.dot(jac, delta_cur)))
-            self._var_totals.append(s_k)
+            watts_raw_pred.append(float(r_lin - np.dot(jac, delta_cur)))
+            watts_var_totals.append(float(s_k))
             g_rows.append(g_k)
             z_rel_rows.append(z_k)
             z_srif_rows.append(z_k + float(np.dot(g_k, self._theta_lin - prior_mu)))
@@ -8110,20 +8236,11 @@ class SequentialBayesianEstimator:
                     tau_corr=tau_corr,
                 )
 
-            # Exact joint predictive NIS using full S_pred = I + G_fs P G_fs^T (including off-diagonals!)
             m_fs = z_fs.size
-            innov_v = z_fs - G_fs @ delta_cur
-            S_pred = np.eye(m_fs, dtype=np.float64) + G_fs @ (cov_prev @ G_fs.T)
-            S_pred = 0.5 * (S_pred + S_pred.T)
-            L_pred = np.linalg.cholesky(S_pred)
-            z_pred = solve_triangular(L_pred, innov_v, lower=True)
             for j_idx in range(m_fs):
                 gj = G_fs[j_idx]
-                nis_j = float(z_pred[j_idx] ** 2)
-                self._pred_nis_history.append(nis_j)
-                self._nis_history.append(nis_j)
-                self._raw_resids.append(float(r_vec[j_idx] - np.dot(J_mat[j_idx], delta_cur)))
-                self._var_totals.append(float(S_fs[j_idx, j_idx]))
+                watts_raw_pred.append(float(r_vec[j_idx] - np.dot(J_mat[j_idx], delta_cur)))
+                watts_var_totals.append(float(S_fs[j_idx, j_idx]))
                 g_rows.append(gj)
                 z_rel_rows.append(float(z_fs[j_idx]))
                 z_srif_rows.append(
@@ -8148,11 +8265,6 @@ class SequentialBayesianEstimator:
                 vg_cor,
                 tau_ou_eff,
             )
-            innov_pred = z_k - float(np.dot(g_k, delta_cur))
-            pred_var_norm = 1.0 + float(g_k @ (cov_prev @ g_k))
-            nis_k = (innov_pred * innov_pred) / max(pred_var_norm, 1e-12)
-            self._pred_nis_history.append(nis_k)
-            self._nis_history.append(nis_k)
             g_rows.append(g_k)
             z_rel_rows.append(z_k)
             z_srif_rows.append(z_k + float(np.dot(g_k, self._theta_lin - prior_mu)))
@@ -8162,6 +8274,37 @@ class SequentialBayesianEstimator:
         z_srif = np.asarray(z_srif_rows, dtype=np.float64)
         z_rel = np.asarray(z_rel_rows, dtype=np.float64)
         gnl_vec = np.asarray(gnl_rows, dtype=np.float64)
+
+        # Full-window joint predictive NIS across ALL active channels (incl. G_fs P G_grad^T!)
+        m_win_ch = z_rel.size
+        innov_pred_all = z_rel - G_win @ delta_cur
+        S_pred_all = np.eye(m_win_ch, dtype=np.float64) + G_win @ (cov_prev @ G_win.T)
+        S_pred_all = 0.5 * (S_pred_all + S_pred_all.T)
+        L_pred_all = np.linalg.cholesky(S_pred_all)
+        z_pred_all = solve_triangular(L_pred_all, innov_pred_all, lower=True)
+        for v_p in z_pred_all:
+            self._pred_nis_history.append(float(v_p * v_p))
+        self._pred_raw_resids.extend(watts_raw_pred)
+        self._pred_var_totals.extend(watts_var_totals)
+
+        recent_n_p = min(len(self._pred_nis_history), 16)
+        if recent_n_p > 0:
+            rolling_nis_p = float(np.mean(self._pred_nis_history[-recent_n_p:]))
+            if rolling_nis_p > self._max_rolling_predictive_nis:
+                self._max_rolling_predictive_nis = rolling_nis_p
+                self._max_rolling_predictive_nis_window_idx = int(w.window_idx)
+            nis_all_p = np.sqrt(np.asarray(self._pred_nis_history, dtype=np.float64))
+            raw_arr_p = np.asarray(self._pred_raw_resids, dtype=np.float64)
+            var_arr_p = np.asarray(self._pred_var_totals, dtype=np.float64)
+            _, miscal_p, _, _, _ = _evaluate_miscalibration(
+                nis_all_p,
+                raw_arr_p,
+                var_arr_p,
+                len(self._pred_nis_history),
+                rolling_nis_p,
+            )
+            if miscal_p:
+                self._miscalibration_ever_triggered = True
 
         # 1. Pure linearized SRIF update (zero double-linearization!)
         self._R_lin, self._rhs_lin = _srif_qr_update_batch(self._R_lin, self._rhs_lin, G_win, z_srif)
@@ -8285,12 +8428,23 @@ class SequentialBayesianEstimator:
                         (self._theta_lin_post[n_knots:] - self._theta_lin[n_knots:]) / post_nl_sd
                     )
                 )
+                q2_lin_step_w = float(
+                    np.max(np.abs(self._theta_lin_post[:n_knots] - self._theta_lin[:n_knots]))
+                )
                 if (
                     float(w.t2_end_k) <= 55.0
                     and (
                         self._windows_since_relin >= min(self._relin_every, 8)
                         or nonlin_drift >= 0.25
                         or dln_t2 >= 0.35
+                    )
+                ) or (
+                    float(w.t2_end_k) <= 20.0
+                    and (
+                        self._windows_since_relin >= min(self._relin_every, 2)
+                        or dln_t2 >= 0.12
+                        or post_nl_drift >= 0.45
+                        or q2_lin_step_w >= 0.25
                     )
                 ) or (self._windows_since_relin >= 4 and post_nl_drift >= 1.50):
                     need_relin = True
@@ -8302,11 +8456,12 @@ class SequentialBayesianEstimator:
             self._config.target_resolution_k,
         )
 
-        recent_n = min(len(self._nis_history), 16)
-        rolling_nis = float(np.mean(self._nis_history[-recent_n:])) if recent_n > 0 else 0.0
-        nis_all = np.sqrt(np.asarray(self._nis_history, dtype=np.float64))
-        raw_arr = np.asarray(self._raw_resids, dtype=np.float64)
-        var_arr = np.asarray(self._var_totals, dtype=np.float64)
+        # Online alarm strictly uses the immutable predictive NIS history (never post-fit residuals!)
+        recent_n = min(len(self._pred_nis_history), 16)
+        rolling_nis = float(np.mean(self._pred_nis_history[-recent_n:])) if recent_n > 0 else 0.0
+        nis_all = np.sqrt(np.asarray(self._pred_nis_history, dtype=np.float64))
+        raw_arr = np.asarray(self._pred_raw_resids, dtype=np.float64)
+        var_arr = np.asarray(self._pred_var_totals, dtype=np.float64)
         (
             self._nis_chi2,
             self._miscalibration_flag,
@@ -8317,9 +8472,11 @@ class SequentialBayesianEstimator:
             nis_all,
             raw_arr,
             var_arr,
-            len(self._nis_history),
+            len(self._pred_nis_history),
             rolling_nis,
         )
+        if self._miscalibration_flag:
+            self._miscalibration_ever_triggered = True
 
         if need_relin or (self._miscalibration_flag and self._windows_since_relin >= 12):
             return self.relinearize(now_s=self._now_s)
@@ -9118,9 +9275,11 @@ __all__ = [
     "predict_information_gain",
     "propagate_cartridge_trajectory",
     "propagate_cartridge_window",
+    "q2_basis_deriv_weights",
     "q2_basis_weights",
     "q2_prior_curve_w",
     "solve_map_laplace",
     "ss304_cp_j_per_kg_k",
     "ss304_enthalpy_j_per_kg",
+    "window_mean_q2_slope",
 ]
