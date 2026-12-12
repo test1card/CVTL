@@ -12,7 +12,14 @@ Autonomously bring **OED2** to a scientifically sound, working, reproducible dem
   - Researcher specifies priors on copper fixture properties, assembly inventory, and thermal contacts.
   - After cooldown begins, **virtual thermal load (CVTL)** engages based on the observed temperature drop (subject to hard warm-heater protections).
   - Thereafter, **smoothly and continuously regulate heating power $P_h(t) > 0$ and measurement window duration $L^*(x_t, \Sigma_t, \varepsilon)$** based on predicted uncertainty of the final $Q_2(T_2)$ curve and temperature resolution at the current descent rate. Slow down *ahead of time* where information/resolution would otherwise be lost; accelerate smoothly when the uncertainty budget permits.
-  - **After load engagement, maintain continuous heating during the nominal descent.** Exclude deliberate drops to `0 W`, rectangular steps, pulses, mid-descent shelves, and fixed measurement grids during the descent. Where a regime is physically unreachable, report the achievability boundary explicitly. Safety protections have unconditional priority.
+  - **After load engagement, maintain continuous heating during the ACTIVE measurement descent (`ACTIVE_CONTINUOUS_HEATING`).** Exclude deliberate drops to `0 W`, rectangular steps, pulses, mid-descent shelves, and fixed measurement grids during active descent.
+  - **Terminal Zero-Load Phase & Base-Temperature Settlement (Owner Clarification):**
+    - The continuous positive-heating constraint applies to the **active measurement descent**. Final heater power MUST smoothly reach **confirmed `0.0 W` on BOTH branches** so the cryocooler reaches its true physically achievable minimum temperature under the existing assembly and parasitic heat loads.
+    - The algorithm must autonomously choose the optimal onset of **nominal terminal ramp-down (`TERMINAL_RAMP_DOWN`)** and smoothly taper both branches to `0.0 W` while preserving maximum cold-region informativeness.
+    - After confirmed zero power, continue recording temperatures and natural cooldown (**`ZERO_LOAD_COOLDOWN_SETTLE`**) until the settled **initial minimum temperature `T_min_initial`** (with uncertainty) is established.
+    - Explicitly distinguish in both code and Lean 4: (1) premature zero-power drop during active measurement, (2) nominal terminal ramp-down to zero load, (3) emergency safety `TRIP`, (4) settled initial minimum temperature `T_min_initial`, and (5) completion of scientific estimation / curve release. Reaching `target_sd`, `diminishing_returns`, or passing the last spline knot is **NOT** sufficient reason to terminate the physical cooldown pass!
+    - **Bonney hysteresis discipline:** Freeze `T_min_initial` (and the descent estimate) **BEFORE** any subsequent control heating/shelves, and store it strictly separately from any post-heating minimum temperature (`T_min_post_heat`).
+  - Where a regime is physically unreachable, report the achievability boundary explicitly. Safety protections have unconditional priority.
   - Jointly refine $Q_2(T_2)$ and identifiable assembly parameters as data arrive; **determine whether natural smooth variations of actually delivered power $P_h(t)$ suffice to establish the absolute Watt scale of $Q_2$** (including Watt-reference gain uncertainty!). Preserve justified posterior knowledge for a subsequent pass accounting for assembly/mount changes and history.
 - **Main scientific question (for ongoing debate with GPT-6.3 Astra):**
   - Establish what CVTL actually measures at different cooldown rates: effects of free $T_1(t)$, regenerator thermal history, thermal relaxation, and possible persistent GM hysteresis (Bonney 2003).
@@ -23,7 +30,14 @@ Autonomously bring **OED2** to a scientifically sound, working, reproducible dem
   - Research-only Python + Lean 4 (`formal/adaptive_oed/`, `python/tests/test_adaptive_oed*.py`, local research docs).
   - **NEVER** modify protected Rust crates (`cvtl-safety`, `cvtl-instruments`, `cvtl-envelope`, `cvtl-store`, `cvtl-control`), `config/simulator.yaml`, or connect to physical hardware / assign hardware permissions.
   - Separate Lean proofs, synthetic `test_only` results, and physical bench evidence. Negative results and proven limits are first-class scientific deliverables.
-  - **GitHub PR & `@codex review` discipline (owner mandate):** Never merge into `main`. Every milestone landing into `OED2` must be pushed to a feature branch targeting `OED2` via a GitHub PR, pass CI, and receive a positive `@codex review` on the PR before merging into `OED2` (and leave the final `OED2` PR open without merging into `main`).
+  - **GitHub PR & `@codex review` discipline (owner mandate, updated 2026-12-12):**
+    - **Autonomous lifecycle INSIDE `OED2`:** permitted without extra confirmation to create/sync feature branches, open PRs, resolve review findings, and **merge into `OED2`** (including PR #25 and subsequent PRs) STRICTLY after green CI + `@codex review` of the latest revision + resolving all substantial findings.
+    - **`main` is STRICTLY EXCLUDED from autonomous development:** ONLY the owner decides integration of `OED2 -> main`!
+    - Keep `formal/STATUS.md` continuously updated with date, checked revision SHA, CI status, verified ranges, open gaps, and relative links; move substantial Astra/Neon findings from scratch into the repository (relative links, no secrets/private paths/temp blobs).
+  - **End-to-end Lean 4 verification & 3-verdict separation (`OED2_GOAL_v2.md` §6, `review-06`):**
+    - Maintain `formal/adaptive_oed/VERIFICATION.md` mapping every substantial claim -> formula/assumptions -> code location -> Lean theorem -> input provenance -> regression test -> revision -> open gaps (incl. binary64-to-rational rounding bounds).
+    - Separate three explicit verdicts: (1) **Experiment Execution**, (2) **Descent Completion** (chronological cooling direction rejecting `review-06` warming counterexample `[4..300 K]`, terminal A/B OFF confirmation, base settlement, rejecting positive-power `5 W` stop & `TRIP`), (3) **Curve Validity** (journal/passport/prior -> balance -> update -> window/action -> recovered `Q2` coverage & interior gaps separate from visited `T2`, blind truth post-freeze).
+    - First joint milestone: ONE complete reproducible closed-loop `B3` run from launch through real positive-power adaptive decisions to terminal zero-load settlement exported through `certify_trace.py` and verified by Lean 4 `decide +kernel` with ZERO hand-coded candidates!
 
 ---
 
@@ -102,6 +116,7 @@ Autonomously bring **OED2** to a scientifically sound, working, reproducible dem
    - Store **three separate products**: (1) frozen descent, (2) terminal stationary controls (prioritizing `0_pre -> warming -> 0_post` A-B-A return check with 3-way equivalence/exclusion/unresolved decision), (3) refined posterior.
    - C1 priority: independent weighing of Cu/SS304/cartridge/cover (`UDE-4B`: weighing cut O4 transfer error `5.81 K -> 0.0304 K`!), `8 Hz` `LS218S #1` (`Ch1+Ch5`, avoiding `167.6 mW` `0.5 Hz` aliasing of `1 Hz` GM ripple), `Tf_check` quarantine, `T_htr` if available. Blind C2 (`2.0 kg` monolith) strictly frozen; keep `ADR 0015` detector + preregistered transient-region metric + separate E1/C2 absolute-accuracy rules.
 
-### Scratch Artifacts (Non-Repo, Read-Only Audit Trail)
-- Astra Audits #1–#3: `/home/vladimir/.bb/thread-storage/thr_jfj3clamy6/astra_scratch/{audit_results.md,consult_01_full.txt,consult_02_full.txt,consult_03_full.txt,discussion02/results.md,discussion03/findings.md}`
-- Neon Research Notes: `/home/vladimir/.bb/thread-storage/thr_jfj3clamy6/research_notes/{real_bench_and_300k_3k_analysis.md,journal_v1_shadow_audit.md,unified_cartridge_prototype.py,lit_baselines_findings.md}`
+### In-Repository Audit & Verification Trail (Relative Links)
+- End-to-end verification mapping & residual trust boundary: [VERIFICATION.md](VERIFICATION.md)
+- Chronological research & Astra/Neon consultation log: [RESEARCH_LOG.md](RESEARCH_LOG.md)
+- Live formal status dashboard: [../STATUS.md](../STATUS.md)

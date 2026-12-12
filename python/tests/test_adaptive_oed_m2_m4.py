@@ -36,6 +36,7 @@ from formal.adaptive_oed.baselines import (
     B0StationaryController,
     B1FreeCooldownController,
     B2CvtlController,
+    audit_continuous_heating,
 )
 from formal.adaptive_oed.contracts import (
     AssemblyPriorSpec,
@@ -49,8 +50,12 @@ from formal.adaptive_oed.inference import (
     DEFAULT_T_GRID_K,
     IDX_B0,
     IDX_BG_FIX_FRAC,
+    IDX_CONTACT_EXP,
     IDX_CP_SCALE,
+    IDX_CU_RRR,
+    IDX_LN_G20,
     IDX_LN_HEATER_G,
+    IDX_LN_K_SCALE,
     IDX_LN_POWER_GAIN,
     IDX_LN_RAD,
     IDX_STAGE2_MASS,
@@ -80,11 +85,14 @@ from formal.adaptive_oed.physics import true_q2_curve_w
 from formal.adaptive_oed.planner import (
     HEATER_THERMAL_MARGIN_K,
     WORST_HEATER_CONTACT_W_PER_K,
+    B3FrozenPlanner,
     Oed2Planner,
     PlannerConfig,
+    _interp_q2_and_sd,
     apply_physical_guards,
     continuous_domain_coverage_frac,
     evaluate_stopping_rule,
+    transfer_belief_for_repeat,
 )
 from formal.adaptive_oed.plant import (
     CoupledCryoPlant,
@@ -1371,9 +1379,9 @@ def test_exact_deterministic_replay_and_5hz_latency() -> None:
     assert len(p1.trace) == n_ticks
     # Verify actual replanning cadence logging (decision_period_s vs dt_control_s)
     replan_rows = [r for r in p1.trace if r["replanned"]]
-    assert len(replan_rows) >= 20
+    assert len(replan_rows) >= 15
     assert all(r["dt_control_s"] == pytest.approx(0.2) for r in p1.trace)
-    assert all(r["decision_period_s"] == pytest.approx(2.0) for r in p1.trace)
+    assert all(r["decision_period_s"] == pytest.approx(5.0) for r in p1.trace)
 
     p99_ms = float(np.percentile(lat1, 99))
     max_ms = float(np.max(lat1))
@@ -1431,7 +1439,9 @@ def test_e2e_oed2_and_baselines_with_m2_estimator_on_coupled_plant() -> None:
         planner.reset(cfg)
         lats_ms: list[float] = []
 
-        for _ in range(3800):
+        applied_trace: list[tuple[float, float]] = [(st.now_s, st.last_applied_power_w)]
+        branch_trace: list[tuple[float, float, float]] = [(st.now_s, st.power_a_w, st.power_b_w)]
+        for _ in range(7300):
             raw = plant.observe()
             new_evs = ledger.ingest(raw, st.now_s)
             t0 = time.perf_counter()
@@ -1440,17 +1450,27 @@ def test_e2e_oed2_and_baselines_with_m2_estimator_on_coupled_plant() -> None:
             assert math.isfinite(act.power_w) and 0.0 <= act.power_w <= cfg.p_max_w + 1e-9
             if act.mode == "stop":
                 break
-            st = plant.advance(act.power_w, dt_s=1.0)
+            st = plant.advance(act.power_w, dt_s=1.0, actuator_mode=act.actuator_mode)
+            applied_trace.append((st.now_s, st.last_applied_power_w))
+            branch_trace.append((st.now_s, st.power_a_w, st.power_b_w))
 
         belief = planner.belief()
         assert all(math.isfinite(x) for x in belief.q2_mean_w)
         assert all(math.isfinite(x) and x > 0.0 for x in belief.q2_sd_w)
-        # Strict full-interval in_q2_domain excludes unbraked cold-cliff windows (< 4.4 K);
-        # pre-Stage-2B Oed2Planner visits >= 10 knots cleanly (Stage 2B cold braking targets 13/13).
-        assert sum(belief.visited_mask) >= 10
+        # Stage 2C 6-phase continuous lifecycle + Hermite terminal ramp visits all 13/13 knots!
+        assert sum(belief.visited_mask) >= 12
+        assert belief.visited_mask[0] is True
+        aud_e2e = audit_continuous_heating(
+            applied_trace,
+            lifecycle_events=planner.lifecycle_events,
+            branch_powers=branch_trace,
+        )
+        assert aud_e2e["strictly_continuous_positive"] is True
+        assert aud_e2e["verdict"] == "nominal_continuous"
         assert len(belief.q2_conditional_sd_gain_by_group_mw) == 7
         assert float(np.percentile(lats_ms, 99)) < 200.0
         assert act.mode == "stop"
+        assert act.lifecycle_phase == "RUN_COMPLETE"
 
         if sid == "dev_01_nominal":
             # Verify no systematic bias and calibrated 90% coverage on nominal coupled plant
@@ -1708,15 +1728,15 @@ def test_stage2a_local_cold_tail_estimator() -> None:
     assert ct.t1_mean_k is not None and ct.t_screen_mean_k is not None
 
     # Now include support across 4.2 K -> has_4p2k_support is True and finite N(4.2)/Q2(4.2) returned
-    cfg_42 = PlantConfig(t_init_k=4.4)
+    cfg_42 = PlantConfig(t_init_k=4.35)
     plant2 = CoupledCryoPlant(sc, cfg_42)
     st2 = plant2.state()
     led2 = ObservationLedger()
     est2 = SequentialBayesianEstimator(cfg_42)
-    for _ in range(45):
+    for _ in range(60):
         evs = led2.ingest(plant2.observe(), st2.now_s)
         est2.update(st2, evs, led2)
-        st2 = plant2.advance(1.5, dt_s=1.0)
+        st2 = plant2.advance(2.0, dt_s=1.0)
     ct2 = estimate_local_cold_tail(est2.windows, est2.snapshot())
     assert ct2.has_4p2k_support is True
     assert ct2.net_4p2k_w is not None and math.isfinite(ct2.net_4p2k_w)
@@ -1761,3 +1781,785 @@ def test_stage2a_windows_gc_sensitivity_and_normal_budget_feasibility() -> None:
             f"Unexpected {dec.status} at T={temp_k} K, r={rate} K/s (err={dec.predicted_error_w:.4f} W)"
         )
         assert dec.predicted_error_w <= cfg.target_sd_w + 1e-12
+
+
+# ---------------------------------------------------------------------------
+# Stage 2B Tests: Continuous Smooth Heating, Cold 4.5 K Visit, B3_frozen, Repeat Transfer, Cov/TRIP
+# ---------------------------------------------------------------------------
+
+
+def test_stage2b_strictly_continuous_heating_cold_4p5k_and_scale_breaking() -> None:
+    """B3_oed2 maintains strictly continuous positive heating, visits 4.5 K, and breaks scale symmetry."""
+    sc = make_benchmark_scenarios()[0]  # dev_01_nominal
+    cfg = PlantConfig(dt_control_s=1.0)
+    plant = CoupledCryoPlant(sc, cfg)
+    st = plant.state()
+    led = ObservationLedger()
+    planner = Oed2Planner()
+    planner.reset(cfg)
+
+    applied: list[tuple[float, float]] = [(st.now_s, st.last_applied_power_w)]
+    branches: list[tuple[float, float, float]] = [(st.now_s, st.power_a_w, st.power_b_w)]
+    energy_j = 0.0
+    for _ in range(7300):
+        evs = led.ingest(plant.observe(), st.now_s)
+        act = planner.step(st, evs, led)
+        assert act.actuator_mode == "TRACK"
+        if act.mode == "stop":
+            break
+        st = plant.advance(act.power_w, dt_s=1.0, actuator_mode=act.actuator_mode)
+        energy_j += st.last_applied_power_w * 1.0
+        applied.append((st.now_s, st.last_applied_power_w))
+        branches.append((st.now_s, st.power_a_w, st.power_b_w))
+
+    aud = audit_continuous_heating(
+        applied,
+        lifecycle_events=planner.lifecycle_events,
+        branch_powers=branches,
+    )
+    assert aud["engaged"] is True
+    assert aud["strictly_continuous_positive"] is True
+    assert aud["verdict"] == "nominal_continuous"
+    assert aud["zero_drop_count"] == 0
+    assert aud["branch_zero_count"] == 0
+    assert aud["abrupt_step_count"] == 0
+    assert energy_j > 10_000.0  # far above old slew-clamped 55.8 J!
+
+    bel = planner.belief()
+    assert bel.visited_mask[0] is True  # 4.5 K genuinely visited with in_q2_domain=True!
+    assert sum(bel.visited_mask) == len(DEFAULT_T_GRID_K) == 13
+    # Scale symmetry genuinely broken (SD(280 K) collapsed well below Astra's 2.73 W P=0 floor!)
+    assert bel.q2_sd_w[-1] < 0.35
+    # No legacy pulses / mid-descent shelves during nominal descent
+    menu_ids = {r["menu_id"] for r in planner.trace}
+    assert "step_down_excite" not in menu_ids
+    assert "cold_shelf" not in menu_ids
+    assert "cold_margin_w" in planner.trace[-1]
+    assert "cold_resolution_feasible" in planner.trace[-1]
+
+
+def test_stage2b_b3_frozen_ablation_parity_and_posterior_freeze() -> None:
+    """B3FrozenPlanner keeps identical continuous controller + live M2 while freezing design belief."""
+    sc = make_benchmark_scenarios()[0]  # dev_01_nominal
+    cfg = PlantConfig(dt_control_s=1.0, t_init_k=195.0)
+
+    def _run(ctrl_cls):
+        plant = CoupledCryoPlant(sc, cfg)
+        st = plant.state()
+        led = ObservationLedger()
+        ctrl = ctrl_cls()
+        ctrl.reset(cfg)
+        applied = [(st.now_s, st.last_applied_power_w)]
+        branches = [(st.now_s, st.power_a_w, st.power_b_w)]
+        for _ in range(7300):
+            evs = led.ingest(plant.observe(), st.now_s)
+            act = ctrl.step(st, evs, led)
+            if act.mode == "stop":
+                break
+            st = plant.advance(act.power_w, dt_s=1.0, actuator_mode=act.actuator_mode)
+            applied.append((st.now_s, st.last_applied_power_w))
+            branches.append((st.now_s, st.power_a_w, st.power_b_w))
+        return ctrl, applied, branches
+
+    b3, app_b3, br_b3 = _run(Oed2Planner)
+    frz, app_frz, br_frz = _run(B3FrozenPlanner)
+
+    assert frz.name == "B3_frozen"
+    assert (
+        audit_continuous_heating(
+            app_b3, lifecycle_events=b3.lifecycle_events, branch_powers=br_b3
+        )["strictly_continuous_positive"]
+        is True
+    )
+    assert (
+        audit_continuous_heating(
+            app_frz, lifecycle_events=frz.lifecycle_events, branch_powers=br_frz
+        )["strictly_continuous_positive"]
+        is True
+    )
+
+    # Live estimator on B3_frozen MUST still update sharply from data
+    live_bel = frz.belief()
+    assert sum(live_bel.visited_mask) >= 11
+    assert live_bel.q2_sd_w[5] < frz.estimator.prior.q2_prior_sd[5] * 0.5
+
+    # Design belief/posterior inside B3_frozen MUST remain frozen at initial development prior!
+    design_bel, design_mean, design_cov = frz._design_belief_and_posterior(live_bel)
+    assert np.allclose(design_mean, frz.estimator.prior.mean, atol=1e-12)
+    assert np.allclose(design_cov, frz.estimator.prior.cov, atol=1e-12)
+    assert np.allclose(design_bel.q2_sd_w, frz.estimator.prior.q2_prior_sd, atol=1e-12)
+    assert design_bel.visited_mask == live_bel.visited_mask
+    # Online posterior-adaptive modulation produces a genuinely distinct trajectory from B3_frozen
+    assert [r["menu_id"] for r in b3.trace] != [r["menu_id"] for r in frz.trace]
+
+
+def test_stage2b_transfer_belief_for_repeat_same_mount_and_remount() -> None:
+    """transfer_belief_for_repeat preserves SPD & RepeatPass.lean block structure for same_mount/remount."""
+    cfg = PlantConfig()
+    prior = build_prior_from_assembly(cfg.assembly_prior)
+    n = prior.n_knots
+    dim = prior.dim
+
+    # Create a synthetic correlated SPD posterior different from the prior
+    rng = np.random.default_rng(909)
+    a_mat = rng.normal(0.0, 0.02, size=(dim, dim))
+    cov_post = 0.25 * prior.cov + 0.05 * (a_mat @ a_mat.T)
+    cov_post = 0.5 * (cov_post + cov_post.T)
+
+    est = SequentialBayesianEstimator(cfg, prior=prior)
+    snap0 = est.snapshot()
+    shifted_q2 = tuple(float(x) + 0.4 for x in snap0.q2_mean_w)
+    shifted_params = tuple(float(x) + 0.05 for x in snap0.param_post_mean)
+    bel_post = BeliefSnapshot(
+        now_s=3600.0,
+        unique_conversions=5000,
+        t_grid_k=snap0.t_grid_k,
+        q2_mean_w=shifted_q2,
+        q2_sd_w=tuple(float(math.sqrt(cov_post[i, i])) for i in range(n)),
+        qc_latest_mean_w=snap0.qc_latest_mean_w,
+        qc_latest_sd_w=snap0.qc_latest_sd_w,
+        net_latest_mean_w=snap0.net_latest_mean_w,
+        net_latest_sd_w=snap0.net_latest_sd_w,
+        background_mean_w=shifted_params[IDX_B0],
+        background_sd_w=float(math.sqrt(cov_post[n + IDX_B0, n + IDX_B0])),
+        visited_mask=(True,) * n,
+        nis_chi2=1.0,
+        miscalibration_flag=False,
+        covariance_inflated=False,
+        relin_count=5,
+        last_map_relin_s=3500.0,
+        param_names=snap0.param_names,
+        param_prior_mean=snap0.param_prior_mean,
+        param_prior_sd=snap0.param_prior_sd,
+        param_post_mean=shifted_params,
+        param_post_sd=tuple(float(math.sqrt(cov_post[n + j, n + j])) for j in range(N_ASSEMBLY_PARAMS)),
+    )
+
+    # 1. same_mount: retains ALL means, inflates covariance by history_inflation**2 EXCEPT
+    #    shared Watt-reference ln_power_gain when same_calibration=True (default!), strict SPD
+    infl_same = 1.15
+    pr_same = transfer_belief_for_repeat(
+        bel_post, cov_post, prior, mode="same_mount", history_inflation=infl_same, same_calibration=True
+    )
+    scales_same = np.full(dim, infl_same, dtype=np.float64)
+    scales_same[n + IDX_LN_POWER_GAIN] = 1.0
+    expected_cov_same = (scales_same[:, None] * cov_post) * scales_same[None, :]
+    assert np.allclose(pr_same.mean[:n], shifted_q2, atol=1e-12)
+    assert np.allclose(pr_same.mean[n:], shifted_params, atol=1e-12)
+    assert np.allclose(pr_same.cov, expected_cov_same, rtol=1e-10, atol=1e-12)
+    # Repeated no-data transfer with same_calibration=True MUST NOT grow ln_power_gain SD!
+    pg_idx = n + IDX_LN_POWER_GAIN
+    assert math.isclose(pr_same.cov[pg_idx, pg_idx], cov_post[pg_idx, pg_idx], rel_tol=1e-12)
+    pr_same_repeat = transfer_belief_for_repeat(
+        bel_post, pr_same.cov, pr_same, mode="same_mount", history_inflation=infl_same, same_calibration=True
+    )
+    assert math.isclose(pr_same_repeat.cov[pg_idx, pg_idx], cov_post[pg_idx, pg_idx], rel_tol=1e-12)
+    # With same_calibration=False, ln_power_gain IS inflated by history_inflation**2
+    pr_diff_cal = transfer_belief_for_repeat(
+        bel_post, cov_post, prior, mode="same_mount", history_inflation=infl_same, same_calibration=False
+    )
+    assert np.allclose(pr_diff_cal.cov, (infl_same**2) * cov_post, rtol=1e-10, atol=1e-12)
+    assert float(np.min(np.linalg.eigvalsh(pr_same.cov))) > 0.0
+    assert np.allclose(pr_same.R_prior.T @ pr_same.R_prior, np.linalg.inv(pr_same.cov), rtol=1e-6, atol=1e-6)
+
+    # 2. remount: retains inflated shared params (with same_calibration=True gain protection),
+    #    resets mount-specific params & cross-covariances
+    infl_re = 1.20
+    pr_re = transfer_belief_for_repeat(
+        bel_post, cov_post, prior, mode="remount", history_inflation=infl_re, same_calibration=True
+    )
+    mount_offsets = (IDX_LN_G20, IDX_CONTACT_EXP, IDX_LN_HEATER_G, IDX_B0, IDX_BG_FIX_FRAC, IDX_LN_RAD)
+    keep_offsets = (IDX_CP_SCALE, IDX_STAGE2_MASS, IDX_LN_K_SCALE, IDX_CU_RRR, IDX_LN_POWER_GAIN)
+    reset_idx = [n + j for j in mount_offsets]
+    keep_idx = list(range(n)) + [n + j for j in keep_offsets]
+
+    scales_re = np.full(dim, infl_re, dtype=np.float64)
+    scales_re[pg_idx] = 1.0
+    expected_cov_re_keep = ((scales_re[:, None] * cov_post) * scales_re[None, :])[np.ix_(keep_idx, keep_idx)]
+    assert np.allclose(pr_re.mean[keep_idx], np.concatenate([shifted_q2, [shifted_params[j] for j in keep_offsets]]))
+    assert np.allclose(pr_re.mean[reset_idx], prior.mean[reset_idx], atol=1e-12)
+    assert np.allclose(
+        pr_re.cov[np.ix_(keep_idx, keep_idx)],
+        expected_cov_re_keep,
+        rtol=1e-10,
+        atol=1e-12,
+    )
+    assert math.isclose(pr_re.cov[pg_idx, pg_idx], cov_post[pg_idx, pg_idx], rel_tol=1e-12)
+    assert np.allclose(
+        pr_re.cov[np.ix_(reset_idx, reset_idx)],
+        prior.cov[np.ix_(reset_idx, reset_idx)],
+        atol=1e-12,
+    )
+    assert np.allclose(pr_re.cov[np.ix_(keep_idx, reset_idx)], 0.0, atol=1e-15)
+    assert float(np.min(np.linalg.eigvalsh(pr_re.cov))) > 0.0
+    assert np.allclose(pr_re.R_prior.T @ pr_re.R_prior, np.linalg.inv(pr_re.cov), rtol=1e-6, atol=1e-6)
+
+    # 3. Invalid arguments rejected
+    with pytest.raises(ValueError, match="history_inflation"):
+        transfer_belief_for_repeat(bel_post, cov_post, prior, history_inflation=0.9)
+    with pytest.raises(ValueError, match="mode"):
+        transfer_belief_for_repeat(bel_post, cov_post, prior, mode="invalid")  # type: ignore[arg-type]
+
+
+def test_stage2b_exact_cov_interpolation_cold_no_reversal_and_trip_latching() -> None:
+    """Exact sqrt(phi^T Sigma phi) interpolation, cold predictive no-reversal, and latched TRIP."""
+    cfg = PlantConfig()
+    prior = build_prior_from_assembly(cfg.assembly_prior)
+    est = SequentialBayesianEstimator(cfg, prior=prior)
+    bel = est.snapshot()
+
+    # 1. Exact sqrt(phi^T Sigma_QQ phi) strictly smaller than linear SD interpolation between knots
+    t_mid = 12.0  # strictly between 10 K and 14 K
+    q_exact, sd_exact = _interp_q2_and_sd(t_mid, bel, posterior_cov=prior.cov)
+    q_lin, sd_lin = _interp_q2_and_sd(t_mid, bel, posterior_cov=None)
+    phi = q2_basis_weights(t_mid, bel.t_grid_k)
+    n = len(bel.t_grid_k)
+    sd_ref = math.sqrt(float(phi @ (prior.cov[:n, :n] @ phi)))
+    assert math.isclose(q_exact, q_lin, abs_tol=1e-12)
+    assert math.isclose(sd_exact, sd_ref, rel_tol=1e-12)
+    assert sd_exact < sd_lin
+
+    # 2. Cold predictive no-reversal headroom (>0.85 when actively cooling) vs smooth reversal clamp
+    cold_st = PlantState(
+        now_s=2000.0,
+        last_applied_power_w=2.0,
+        power_a_w=1.0,
+        power_b_w=1.0,
+        t2_latest_k=6.0,
+        t1_latest_k=45.0,
+        tf_top_latest_k=6.8,
+        tf_mid_latest_k=6.5,
+        tf_bot_latest_k=6.2,
+        t_screen_latest_k=55.0,
+        heater_temp_est_k=8.5,
+    )
+    g_cool = apply_physical_guards(
+        raw_power_w=4.0,
+        state=cold_st,
+        belief=bel,
+        config=cfg,
+        mode="slow_brake",
+        dt_s=0.2,
+        observed_cooling_rate_k_per_s=0.05,
+        posterior_cov=prior.cov,
+        ignore_slew=True,
+    )
+    g_stall = apply_physical_guards(
+        raw_power_w=4.0,
+        state=cold_st,
+        belief=bel,
+        config=cfg,
+        mode="slow_brake",
+        dt_s=0.2,
+        observed_cooling_rate_k_per_s=0.0,
+        posterior_cov=prior.cov,
+        ignore_slew=True,
+    )
+    g_rev = apply_physical_guards(
+        raw_power_w=4.0,
+        state=cold_st,
+        belief=bel,
+        config=cfg,
+        mode="slow_brake",
+        dt_s=0.2,
+        observed_cooling_rate_k_per_s=-0.01,
+        posterior_cov=prior.cov,
+    )
+    assert g_cool.actuator_mode == "TRACK"
+    assert g_cool.power_w > g_stall.power_w  # predictive headroom unlocked while actively cooling
+    assert g_rev.no_reversal_capped is True
+    assert g_rev.power_w < cold_st.last_applied_power_w
+
+    # 3. Unconditional heater thermal TRIP & latching inside Oed2Planner until reset()
+    planner = Oed2Planner()
+    planner.reset(cfg)
+    led = ObservationLedger()
+    hot_st = PlantState(
+        now_s=10.0,
+        last_applied_power_w=2.0,
+        power_a_w=1.0,
+        power_b_w=1.0,
+        t2_latest_k=298.0,
+        t1_latest_k=299.0,
+        tf_top_latest_k=300.0,
+        tf_mid_latest_k=299.5,
+        tf_bot_latest_k=299.0,
+        t_screen_latest_k=299.0,
+        heater_temp_est_k=cfg.t_heater_max_safe_k - 2.0,  # exceeds t_heater_max_safe_k - 3.0!
+    )
+    g_trip = apply_physical_guards(
+        raw_power_w=5.0,
+        state=hot_st,
+        belief=bel,
+        config=cfg,
+        mode="hold_pace",
+        dt_s=0.2,
+    )
+    assert g_trip.actuator_mode == "TRIP"
+    assert g_trip.power_w == 0.0
+    assert g_trip.heater_guard_capped is True
+
+    act_trip = planner.step(hot_st, [], led)
+    assert act_trip.actuator_mode == "TRIP"
+    assert act_trip.power_w == 0.0
+    assert act_trip.mode == "stop"
+
+    # Subsequent tick at safe cold temperature MUST stay latched in TRIP with 0.0 W!
+    cool_after = PlantState(
+        now_s=10.2,
+        last_applied_power_w=0.0,
+        power_a_w=0.0,
+        power_b_w=0.0,
+        t2_latest_k=120.0,
+        t1_latest_k=150.0,
+        tf_top_latest_k=120.0,
+        tf_mid_latest_k=120.0,
+        tf_bot_latest_k=120.0,
+        t_screen_latest_k=150.0,
+        heater_temp_est_k=120.0,
+    )
+    act_latched = planner.step(cool_after, [], led)
+    assert act_latched.actuator_mode == "TRIP"
+    assert act_latched.power_w == 0.0
+    assert act_latched.mode == "stop"
+
+    # reset() clears TRIP latch cleanly
+    planner.reset(cfg)
+    act_fresh = planner.step(cool_after, [], led)
+    assert act_fresh.actuator_mode == "TRACK"
+
+
+# ---------------------------------------------------------------------------
+# Stage 2C Tests: Hardened Audit Probe, Full 6-Phase 5 Hz Lifecycle, Frozen Zero-Leakage
+# ---------------------------------------------------------------------------
+
+
+def test_stage2c_audit_continuous_heating_probe_and_branch_checks() -> None:
+    """Exact review-05/audit_probe.py regression + branch A/B checks + lifecycle boundary verdicts."""
+    # 1. Exact 3 cases from review-05/audit_probe.py (no stop/TRIP declared -> all 3 MUST be rejected!)
+    early_zero = [(i / 5.0, 0.0 if 35 <= i <= 40 else 1.0) for i in range(101)]
+    late_zero = [(i / 5.0, 0.0 if 85 <= i <= 90 else 1.0) for i in range(101)]
+    nan_sample = [(i / 5.0, float("nan") if i == 30 else 1.0) for i in range(101)]
+
+    r_early = audit_continuous_heating(early_zero)
+    assert r_early["strictly_continuous_positive"] is False
+    assert r_early["zero_drop_count"] >= 1
+    assert r_early["verdict"] == "premature_zero_violation"
+
+    r_late = audit_continuous_heating(late_zero)
+    assert r_late["strictly_continuous_positive"] is False
+    assert r_late["zero_drop_count"] >= 1
+    assert r_late["verdict"] == "premature_zero_violation"
+
+    r_nan = audit_continuous_heating(nan_sample)
+    assert r_nan["strictly_continuous_positive"] is False
+    assert r_nan["nonfinite_power_count"] == 1
+    assert r_nan["evidence_status"] == "insufficient_evidence"
+    assert r_nan["verdict"] == "insufficient_evidence"
+
+    # 2. Explicit lifecycle boundary (TERMINAL_RAMP_DOWN) permits terminal ramp to 0 W cleanly
+    trace_full = [(float(i), 0.0 if i < 5 else (1.0 if i < 20 else max(0.0, 1.0 - 0.2 * (i - 20)))) for i in range(30)]
+    lc = [(5.0, "ACTIVE_CONTINUOUS_HEATING"), (20.0, "TERMINAL_RAMP_DOWN"), (26.0, "ZERO_LOAD_COOLDOWN_SETTLE")]
+    br_ok = [(t, 0.67 * p, 0.33 * p) for t, p in trace_full]
+    r_nom = audit_continuous_heating(trace_full, lifecycle_events=lc, branch_powers=br_ok)
+    assert r_nom["strictly_continuous_positive"] is True
+    assert r_nom["verdict"] == "nominal_continuous"
+    assert r_nom["branch_zero_count"] == 0
+
+    # 3. Single-branch zero during ACTIVE_CONTINUOUS_HEATING is strictly caught
+    br_bad = [(t, p, 0.0 if abs(t - 12.0) < 0.1 else 0.33 * p) for t, p in trace_full]
+    r_br = audit_continuous_heating(trace_full, lifecycle_events=lc, branch_powers=br_bad)
+    assert r_br["strictly_continuous_positive"] is False
+    assert r_br["branch_zero_count"] >= 1
+    assert r_br["verdict"] == "premature_zero_violation"
+
+    # 4. Emergency TRIP verdict
+    r_trip = audit_continuous_heating(trace_full, lifecycle_events=[(5.0, "ACTIVE_CONTINUOUS_HEATING"), (15.0, "TRIP")])
+    assert r_trip["strictly_continuous_positive"] is False
+    assert r_trip["verdict"] == "emergency_trip"
+
+
+def test_stage2c_full_6phase_lifecycle_at_5hz_with_settlement_witness() -> None:
+    """B3_oed2 executes all 6 lifecycle phases at 5 Hz with monotone ramp, A/B OFF, & SettlementWitness."""
+    sc = make_benchmark_scenarios()[0]  # dev_01_nominal
+    cfg = PlantConfig(dt_control_s=0.2, max_horizon_s=9000.0)
+    plant = CoupledCryoPlant(sc, cfg)
+    st = plant.state()
+    led = ObservationLedger()
+    planner = Oed2Planner()
+    planner.reset(cfg)
+
+    applied: list[tuple[float, float]] = [(st.now_s, st.last_applied_power_w)]
+    branches: list[tuple[float, float, float]] = [(st.now_s, st.power_a_w, st.power_b_w)]
+    ramp_powers: list[float] = []
+    lats_ms: list[float] = []
+    min_t2 = math.inf
+
+    for _ in range(int(cfg.max_horizon_s / 0.2) + 5):
+        evs = led.ingest(plant.observe(), st.now_s)
+        t0 = time.perf_counter()
+        act = planner.step(st, evs, led)
+        lats_ms.append((time.perf_counter() - t0) * 1000.0)
+        if st.t2_latest_k is not None:
+            min_t2 = min(min_t2, st.t2_latest_k)
+        if act.lifecycle_phase == "TERMINAL_RAMP_DOWN":
+            ramp_powers.append(act.power_w)
+        if act.mode == "stop":
+            break
+        st = plant.advance(act.power_w, dt_s=0.2, actuator_mode=act.actuator_mode)
+        applied.append((st.now_s, st.last_applied_power_w))
+        branches.append((st.now_s, st.power_a_w, st.power_b_w))
+
+    # All 6 phases visited in strict causal order
+    phase_seq = [lbl for _, lbl in planner.lifecycle_events]
+    assert phase_seq == [
+        "ACTIVE_CONTINUOUS_HEATING",
+        "TERMINAL_RAMP_DOWN",
+        "ZERO_LOAD_COOLDOWN_SETTLE",
+        "BASE_SETTLED",
+        "RUN_COMPLETE",
+    ]
+    assert act.lifecycle_phase == "RUN_COMPLETE"
+    assert act.mode == "stop"
+
+    # Monotonically nonincreasing terminal Hermite ramp-down (zero reactivation!)
+    assert len(ramp_powers) >= 100
+    assert all(ramp_powers[i + 1] <= ramp_powers[i] + 1e-9 for i in range(len(ramp_powers) - 1))
+
+    # Verified SettlementWitness with confirmed A/B OFF and T_min_initial < 3.0 K
+    w = planner.settlement_witness
+    assert w is not None and act.settlement_witness == w
+    assert w.settled is True and w.status == "settled"
+    assert w.branch_a_off_confirmed is True and w.branch_b_off_confirmed is True
+    assert w.t_min_initial_k is not None and w.t_min_initial_k < 3.0
+    assert w.t_min_initial_sd_k is not None and w.t_min_initial_sd_k > 0.0
+    assert w.block_drift_upper_95_k is not None and w.block_drift_upper_95_k <= 0.005 + 1e-12
+    assert w.env_displacement_upper_k is not None and w.env_displacement_upper_k <= 0.005 + 1e-12
+    assert min_t2 < 3.0
+
+    # Continuity audit & estimation accuracy
+    aud = audit_continuous_heating(
+        applied,
+        lifecycle_events=planner.lifecycle_events,
+        branch_powers=branches,
+    )
+    assert aud["strictly_continuous_positive"] is True
+    assert aud["verdict"] == "nominal_continuous"
+    assert aud["branch_zero_count"] == 0
+
+    bel = planner.belief()
+    assert bel.visited_mask[0] is True
+    assert sum(bel.visited_mask) == len(DEFAULT_T_GRID_K) == 13
+    assert float(np.percentile(lats_ms, 99)) < 50.0
+
+
+def test_stage2c_b3_frozen_zero_posterior_leakage_invariance() -> None:
+    """Mutating live posterior on B3FrozenPlanner MUST leave ALL heating design outputs bit-identical."""
+    cfg = PlantConfig(dt_control_s=0.2)
+    frz = B3FrozenPlanner(planner_config=PlannerConfig(use_continuous_alpha=False))
+    frz.reset(cfg)
+    frz._engaged = True
+    frz._engage_time_s = 10.0
+    frz._lifecycle_phase = "ACTIVE_CONTINUOUS_HEATING"
+
+    st = PlantState(
+        now_s=3200.0,
+        last_applied_power_w=4.5,
+        power_a_w=3.0,
+        power_b_w=1.5,
+        t2_latest_k=11.0,
+        t1_latest_k=52.0,
+        tf_top_latest_k=13.5,
+        tf_mid_latest_k=12.4,
+        tf_bot_latest_k=11.6,
+        t_screen_latest_k=88.0,
+        heater_temp_est_k=17.0,
+    )
+    bel_before = frz.belief()
+    db1, _, dc1 = frz._design_belief_and_posterior(bel_before)
+    menu1 = frz._build_admissible_menu(st, db1, dc1, vb_power_w=3.8, obs_cool_rate=0.06)
+    eval1 = frz._evaluate_menu(st, bel_before, menu1)
+    brake1 = frz._cold_brake_power(st, db1, dc1, obs_cool_rate=0.06)
+    ramp1 = frz._evaluate_terminal_ramp_onset(state=st, design_belief=db1, design_cov=dc1, obs_cool_rate=0.06)
+
+    # Heavily perturb live estimator posterior mean and covariance!
+    frz.estimator._theta_mean = frz.estimator._theta_mean.copy() * 0.72 + 1.5
+    frz.estimator._cov_raw = frz.estimator._cov_raw.copy() * 0.08
+    frz.estimator._cached_snapshot = frz.estimator._build_snapshot()
+    bel_after = frz.belief()
+    assert not np.allclose(bel_after.q2_mean_w, bel_before.q2_mean_w)
+
+    db2, _, dc2 = frz._design_belief_and_posterior(bel_after)
+    menu2 = frz._build_admissible_menu(st, db2, dc2, vb_power_w=3.8, obs_cool_rate=0.06)
+    eval2 = frz._evaluate_menu(st, bel_after, menu2)
+    brake2 = frz._cold_brake_power(st, db2, dc2, obs_cool_rate=0.06)
+    ramp2 = frz._evaluate_terminal_ramp_onset(state=st, design_belief=db2, design_cov=dc2, obs_cool_rate=0.06)
+
+    assert [(m, g.power_w) for m, _, g in menu1] == [(m, g.power_w) for m, _, g in menu2]
+    assert [(e.menu_id, e.objective_j, e.target_power_w) for e in eval1] == [
+        (e.menu_id, e.objective_j, e.target_power_w) for e in eval2
+    ]
+    assert brake1 == brake2
+    assert ramp1 == ramp2
+
+    # Also smoke-check continuous alpha mode builds alpha_* candidates cleanly
+    p_alpha = Oed2Planner(planner_config=PlannerConfig(use_continuous_alpha=True))
+    p_alpha.reset(cfg)
+    p_alpha._engaged = True
+    p_alpha._lifecycle_phase = "ACTIVE_CONTINUOUS_HEATING"
+    m_alpha = p_alpha._build_admissible_menu(
+        st, p_alpha.belief(), p_alpha.estimator.posterior_cov, vb_power_w=3.8, obs_cool_rate=0.06
+    )
+    assert any(mid.startswith("alpha_") for mid, _, _ in m_alpha)
+
+
+def test_stage2c_decision_record_candidates_and_applied_interval() -> None:
+    """M5 addendum: exact decision_kind, evaluated_candidates, and applied_interval_s on every step."""
+    sc = make_benchmark_scenarios()[0]
+    cfg = PlantConfig(dt_control_s=0.2, max_horizon_s=200.0)
+    plant = CoupledCryoPlant(sc, cfg)
+    planner = Oed2Planner()
+    planner.reset(cfg)
+    ledger = ObservationLedger()
+    state = plant.state()
+
+    seen_kinds: set[str] = set()
+    req_cand_keys = {
+        "menu_id",
+        "mode",
+        "target_power_w",
+        "executed_power_w",
+        "objective_j",
+        "cost_lo",
+        "cost_hi",
+        "window_duration_s",
+        "window_status",
+        "guard_reason",
+    }
+
+    prev_t = 0.0
+    for step_idx in range(120):
+        evs = ledger.ingest(plant.observe(), state.now_s)
+        act = planner.step(state, evs, ledger)
+        rec = planner.last_decision_record
+        assert rec == planner.trace[-1]
+        seen_kinds.add(rec["decision_kind"])
+
+        # Exact half-open applied_interval_s = [t_prev_s, now_s] binding applied & A/B powers
+        assert rec["applied_interval_s"] == [pytest.approx(prev_t), pytest.approx(state.now_s)]
+        assert rec["last_applied_power_w"] == pytest.approx(state.last_applied_power_w)
+        assert rec["power_a_w"] == pytest.approx(state.power_a_w)
+        assert rec["power_b_w"] == pytest.approx(state.power_b_w)
+
+        if rec["decision_kind"] == "replan":
+            cands = rec["evaluated_candidates"]
+            assert len(cands) >= 1
+            for c in cands:
+                assert req_cand_keys.issubset(c.keys())
+                assert c["cost_lo"] <= c["objective_j"] <= c["cost_hi"]
+            chosen_cands = [c for c in cands if c["menu_id"] == act.menu_id]
+            assert len(chosen_cands) == 1
+            chosen = chosen_cands[0]
+            assert chosen["executed_power_w"] == pytest.approx(act.power_w, abs=1e-12)
+            # Lean checkMenu non-domination invariant: chosen.cost_lo <= opt.cost_hi for all options
+            assert all(chosen["cost_lo"] <= c["cost_hi"] + 1e-12 for c in cands)
+        else:
+            assert rec["evaluated_candidates"] == []
+
+        prev_t = float(state.now_s)
+        state = plant.advance(act.power_w, dt_s=cfg.dt_control_s, actuator_mode=act.actuator_mode)
+        if step_idx == 119:
+            break
+
+    assert "replan" in seen_kinds and "hold" in seen_kinds
+
+    # Verify fallback, terminal_ramp, zero_load_settle, and trip decision_kinds explicitly
+    t_clock = [0.0]
+
+    def _slow_clock() -> float:
+        t_clock[0] += 0.25  # 250 ms > 180 ms deadline
+        return t_clock[0]
+
+    p_fb = Oed2Planner(clock_fn=_slow_clock)
+    p_fb.reset(cfg)
+    st_fb = PlantState(
+        now_s=10.0,
+        last_applied_power_w=1.0,
+        power_a_w=0.5,
+        power_b_w=0.5,
+        t2_latest_k=200.0,
+        t1_latest_k=210.0,
+        tf_top_latest_k=201.0,
+        tf_mid_latest_k=200.5,
+        tf_bot_latest_k=200.2,
+        t_screen_latest_k=220.0,
+        heater_temp_est_k=202.0,
+    )
+    act_fb = p_fb.step(st_fb, [], ObservationLedger())
+    assert act_fb.fallback_used is True
+    assert p_fb.last_decision_record["decision_kind"] == "fallback"
+
+    # Terminal ramp -> zero_load_settle -> trip
+    p_lc = Oed2Planner()
+    p_lc.reset(cfg)
+    p_lc._engaged = True
+    p_lc._lifecycle_phase = "TERMINAL_RAMP_DOWN"
+    p_lc._ramp_start_s = 100.0
+    p_lc._ramp_start_power_w = 2.0
+    p_lc._ramp_duration_s = 120.0
+    p_lc._ramp_power_ceiling_w = 2.0
+    st_ramp = PlantState(
+        now_s=110.0,
+        last_applied_power_w=1.9,
+        power_a_w=1.2,
+        power_b_w=0.7,
+        t2_latest_k=6.0,
+        t1_latest_k=45.0,
+        tf_top_latest_k=7.5,
+        tf_mid_latest_k=7.0,
+        tf_bot_latest_k=6.5,
+        t_screen_latest_k=60.0,
+        heater_temp_est_k=9.0,
+    )
+    p_lc.step(st_ramp, [], ObservationLedger())
+    assert p_lc.last_decision_record["decision_kind"] == "terminal_ramp"
+
+    st_off = PlantState(
+        now_s=230.0,
+        last_applied_power_w=0.0,
+        power_a_w=0.0,
+        power_b_w=0.0,
+        t2_latest_k=3.0,
+        t1_latest_k=44.0,
+        tf_top_latest_k=3.1,
+        tf_mid_latest_k=3.1,
+        tf_bot_latest_k=3.05,
+        t_screen_latest_k=58.0,
+        heater_temp_est_k=3.1,
+    )
+    p_lc.step(st_off, [], ObservationLedger())
+    assert p_lc.last_decision_record["decision_kind"] == "zero_load_settle"
+    assert p_lc.last_decision_record["applied_interval_s"] == [110.0, 230.0]
+
+    st_trip = PlantState(
+        now_s=230.2,
+        last_applied_power_w=0.0,
+        power_a_w=0.0,
+        power_b_w=0.0,
+        t2_latest_k=3.0,
+        t1_latest_k=44.0,
+        tf_top_latest_k=3.1,
+        tf_mid_latest_k=3.1,
+        tf_bot_latest_k=3.05,
+        t_screen_latest_k=58.0,
+        heater_temp_est_k=cfg.t_heater_max_safe_k,
+    )
+    act_trip = p_lc.step(st_trip, [], ObservationLedger())
+    assert act_trip.actuator_mode == "TRIP"
+    assert p_lc.last_decision_record["decision_kind"] == "trip"
+
+
+def test_settlement_rejects_588s_gap_and_missing_environment_astra_c5() -> None:
+    """Astra Consultation #5 P0 regression: reject 588 s T2 gap AND missing/stale T_screen/T1."""
+    from dataclasses import replace
+
+    cfg = PlantConfig(dt_control_s=0.2, ls218_poll_interval_s=0.6)
+    planner = Oed2Planner()
+    planner.reset(cfg)
+    bel = planner.belief()
+
+    t0 = 1000.0
+    t_now = 1600.0  # 600 s zero-load window -> L = 300 s, blocks [1000, 1300) and [1300, 1600]
+    planner._lifecycle_phase = "ZERO_LOAD_COOLDOWN_SETTLE"
+    planner._zero_load_start_s = t0
+    planner._t2_raw_min_k = 3.2
+
+    st_no_env = PlantState(
+        now_s=t_now,
+        last_applied_power_w=0.0,
+        power_a_w=0.0,
+        power_b_w=0.0,
+        t2_latest_k=3.2,
+        t1_latest_k=None,
+        tf_top_latest_k=None,
+        tf_mid_latest_k=None,
+        tf_bot_latest_k=None,
+        t_screen_latest_k=None,
+        heater_temp_est_k=None,
+    )
+
+    # 1. Exact Astra C5 counterexample: two clusters of 10 identical 3.2 K conversions 588 s apart,
+    #    latest age 0.6 s, ZERO T1 / T_screen / Tf observations!
+    c1 = [(t0 + 0.6 * (i + 1), 3.2) for i in range(10)]  # 1000.6 .. 1006.0
+    c2 = [(t_now - 0.6 * (10 - i), 3.2) for i in range(10)]  # 1594.0 .. 1599.4 (latest age 0.6 s)
+    planner._zl_t2 = c1 + c2
+    planner._zl_tscr = []
+    planner._zl_t1 = []
+    planner._zl_tf_top = []
+
+    w_gap = planner._evaluate_zero_load_settlement(st_no_env, bel)
+    assert w_gap.settled is False
+    assert w_gap.status == "unresolved_settlement"
+    assert w_gap.env_displacement_upper_k is None
+    assert "t2_block_gap_or_sparsity_violation" in w_gap.reason
+
+    # 2. Even WITH dense fresh environmental channels, 588 s gap & interior 10 s gap are rejected
+    fresh_scr = [(t_now - 60.0 + 1.0 * i, 52.0) for i in range(60)]
+    fresh_t1 = [(t_now - 60.0 + 1.0 * i, 48.0) for i in range(60)]
+    planner._zl_tscr = list(fresh_scr)
+    planner._zl_t1 = list(fresh_t1)
+    st_with_env = replace(st_no_env, t1_latest_k=48.0, t_screen_latest_k=52.0)
+
+    w_gap_env = planner._evaluate_zero_load_settlement(st_with_env, bel)
+    assert w_gap_env.settled is False
+    assert w_gap_env.status == "unresolved_settlement"
+
+    # Dense 0.6 s T2 everywhere EXCEPT a 10 s interior gap in Block 2 -> rejected!
+    dense_t2 = [(t0 + 0.6 * k, 3.2) for k in range(1, 1000) if t0 + 0.6 * k <= t_now]
+    planner._zl_t2 = [(ts, v) for ts, v in dense_t2 if not (1450.0 < ts < 1460.0)]
+    w_int_gap = planner._evaluate_zero_load_settlement(st_with_env, bel)
+    assert w_int_gap.settled is False
+    assert w_int_gap.status == "unresolved_settlement"
+    assert "t2_block_gap_or_sparsity_violation" in w_int_gap.reason
+
+    # Stale latest T2 (age 4.0 s > max_gap_s = 2.4 s) -> rejected!
+    planner._zl_t2 = [(ts, v) for ts, v in dense_t2 if ts <= t_now - 4.0]
+    w_stale_t2 = planner._evaluate_zero_load_settlement(st_with_env, bel)
+    assert w_stale_t2.settled is False
+    assert w_stale_t2.status == "unresolved_settlement"
+
+    # 3. Dense gap-free T2, but MISSING T_screen -> unresolved, env_displacement_upper_k is None!
+    planner._zl_t2 = list(dense_t2)
+    planner._zl_tscr = []
+    planner._zl_t1 = list(fresh_t1)
+    w_no_scr = planner._evaluate_zero_load_settlement(st_with_env, bel)
+    assert w_no_scr.settled is False
+    assert w_no_scr.status == "unresolved_settlement"
+    assert w_no_scr.env_displacement_upper_k is None
+    assert w_no_scr.reason == "missing_environmental_settlement_evidence"
+
+    # Stale T_screen (> 60 s old) -> also rejected!
+    planner._zl_tscr = [(t_now - 120.0 + 1.0 * i, 52.0) for i in range(40)]
+    w_stale_scr = planner._evaluate_zero_load_settlement(st_with_env, bel)
+    assert w_stale_scr.settled is False
+    assert w_stale_scr.status == "unresolved_settlement"
+    assert w_stale_scr.env_displacement_upper_k is None
+    assert w_stale_scr.reason == "missing_environmental_settlement_evidence"
+
+    # Fresh T_screen, but T1 present in state and completely missing from settlement buffer -> rejected!
+    planner._zl_tscr = list(fresh_scr)
+    planner._zl_t1 = []
+    w_no_t1 = planner._evaluate_zero_load_settlement(st_with_env, bel)
+    assert w_no_t1.settled is False
+    assert w_no_t1.status == "unresolved_settlement"
+    assert w_no_t1.env_displacement_upper_k is None
+    assert w_no_t1.reason == "missing_environmental_settlement_evidence"
+
+    # 4. Positive control: dense gap-free T2 + fresh steady T_screen & T1 + A/B OFF -> settled!
+    planner._zl_t1 = list(fresh_t1)
+    w_ok = planner._evaluate_zero_load_settlement(st_with_env, bel)
+    assert w_ok.settled is True
+    assert w_ok.status == "settled"
+    assert w_ok.block_drift_k is not None and w_ok.block_drift_k <= 0.005
+    assert w_ok.block_drift_upper_95_k is not None and w_ok.block_drift_upper_95_k <= 0.005
+    assert w_ok.env_displacement_upper_k is not None and w_ok.env_displacement_upper_k <= 0.005

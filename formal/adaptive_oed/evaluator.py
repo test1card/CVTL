@@ -26,15 +26,18 @@ Strict anti-leakage boundary:
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import math
 import time
+from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from typing import Any
 
 import numpy as np
 from scipy.stats import norm
 
+from .baselines import audit_continuous_heating
 from .contracts import (
     AssemblyPriorSpec,
     BeliefSnapshot,
@@ -46,6 +49,8 @@ from .contracts import (
     ObservationLedger,
     PlantConfig,
     PlantState,
+    QualityFlag,
+    SettlementWitness,
     StoppingStatus,
     TruthReference,
 )
@@ -56,7 +61,10 @@ from .inference import (
     SequentialBayesianEstimator,
     batch_map_laplace,
     build_default_prior,
+    build_prior_from_assembly,
+    estimate_local_cold_tail,
 )
+from .physics import specific_enthalpy_j_kg, true_q2_curve_w
 from .plant import CoupledCryoPlant
 
 # Standard normal z-scores for pointwise 68.27% (1-sigma) and 90% central credible intervals
@@ -137,9 +145,13 @@ def serialize_control_action(action: ControlAction) -> dict[str, Any]:
         if action.window_decision is not None
         else None
     )
+    sw = getattr(action, "settlement_witness", None)
     return {
         "power_w": float(action.power_w),
         "mode": str(action.mode),
+        "actuator_mode": str(getattr(action, "actuator_mode", "TRACK")),
+        "lifecycle_phase": str(getattr(action, "lifecycle_phase", "PRE_ENGAGE")),
+        "settlement_status": str(sw.status) if sw is not None else None,
         "menu_id": str(action.menu_id),
         "reason": str(action.reason),
         "no_reversal_capped": bool(action.no_reversal_capped),
@@ -201,10 +213,13 @@ def compute_continuous_domain_coverage(
 ) -> dict[str, Any]:
     """Compute continuous domain coverage as union-of-intervals length in linear-T AND log-T.
 
-    Each valid temperature sample `T` covers `[T - r(T), T + r(T)]` clipped to
-    `[t_domain_min_k, t_domain_max_k]`, where local half-resolution `r(T)` smoothly respects
-    both `0.5 * target_resolution_k` and cold-end proportionality (`min(0.5 * res, 0.15 * T)`
-    with a 0.5 K floor) so skipping `4.5 K` cannot be masked by a wide 2.5 K radius!
+    ZERO exterior dilation:
+    - Every sample `T` covers `[T - r(T), T + r(T)]` clipped strictly inside
+      `[max(t_domain_min_k, min_t2), min(t_domain_max_k, max_t2)]` so coverage never pads
+      beyond the actually observed extrema `[min_t2, max_t2]`.
+    - `cold_end_physically_reached` requires exact traversal `min_t2 <= t_domain_min_k`
+      (zero exterior tolerance; e.g. `5.0 K` NEVER certifies reaching `4.5 K`).
+    - `warm_end_physically_reached` requires exact traversal `max_t2 >= t_domain_max_k`.
     """
     t_lo = float(config.t_domain_min_k)
     t_hi = float(config.t_domain_max_k)
@@ -223,13 +238,19 @@ def compute_continuous_domain_coverage(
             "covered_intervals_k": [],
         }
 
+    min_t2 = min(valid)
+    max_t2 = max(valid)
+    clip_lo = max(t_lo, min_t2)
+    clip_hi = min(t_hi, max_t2)
+
     intervals: list[tuple[float, float]] = []
-    for t in valid:
-        half_r = min(0.5 * res_k, max(0.5, 0.15 * max(t, t_lo)))
-        a = max(t_lo, t - half_r)
-        b = min(t_hi, t + half_r)
-        if b > a:
-            intervals.append((a, b))
+    if clip_hi > clip_lo:
+        for t in valid:
+            half_r = min(0.5 * res_k, max(0.5, 0.15 * max(t, t_lo)))
+            a = max(clip_lo, t - half_r)
+            b = min(clip_hi, t + half_r)
+            if b > a:
+                intervals.append((a, b))
 
     merged = _merge_intervals(intervals)
     lin_len = sum(hi - lo for lo, hi in merged)
@@ -239,14 +260,9 @@ def compute_continuous_domain_coverage(
     log_denom = math.log(t_hi) - math.log(max(t_lo, 1e-6))
     log_frac = min(1.0, max(0.0, log_len / max(log_denom, 1e-12)))
 
-    min_t2 = min(valid)
-    max_t2 = max(valid)
-    # Strict extreme-region checks: cold end (e.g. 4.5 K) requires reaching within <= 0.75 K
-    # (or 15% of t_domain_min_k), warm end requires starting/visiting within <= 0.5*res_k.
-    cold_tol_k = max(0.5, min(0.15 * t_lo, 0.25 * res_k))
-    warm_tol_k = max(1.0, 0.5 * res_k)
-    cold_reached = bool(min_t2 <= t_lo + cold_tol_k)
-    warm_reached = bool(max_t2 >= t_hi - warm_tol_k)
+    # Exact physical extreme traversal — ZERO exterior tolerance!
+    cold_reached = bool(min_t2 <= t_lo + 1e-12)
+    warm_reached = bool(max_t2 >= t_hi - 1e-12)
 
     return {
         "linear_cov_frac": float(lin_frac),
@@ -600,46 +616,64 @@ def verify_release_by_replay(
     config: PlantConfig,
     claimed_belief: BeliefSnapshot,
     *,
+    target_window_schedule: Sequence[tuple[float, float | None]] | None = None,
+    relin_every_windows: int | None = None,
     tol_w: float = 1e-4,
     sd_rel_tol: float = 1e-3,
 ) -> dict[str, Any]:
     """Independently replay `SequentialBayesianEstimator` from immutable `(ledger, applied_powers)`
     BEFORE exposing hidden truth, and verify strict numerical parity of `claimed_belief`.
+
+    When `target_window_schedule` (`Sequence[(time_s, target_window_s)]`) is supplied, forwards
+    each tick's recorded adaptive `target_window_s` into `est.update(..., target_window_s=...)`
+    so adaptive-window controllers (`B3_oed2`) replay bit-for-bit identically.
     """
-    est = SequentialBayesianEstimator(
-        config,
-        prior=build_default_prior(assembly_prior=config.assembly_prior),
-        noise=NoiseModelConfig(target_window_span_k=config.target_resolution_k),
-    )
+    est_kwargs: dict[str, Any] = {
+        "prior": build_prior_from_assembly(config.assembly_prior),
+        "noise": NoiseModelConfig(target_window_span_k=config.target_resolution_k),
+    }
+    if relin_every_windows is not None:
+        est_kwargs["relin_every_windows"] = int(relin_every_windows)
+    est = SequentialBayesianEstimator(config, **est_kwargs)
     replay_ledger = ObservationLedger()
     events = sorted(
         ledger.events,
         key=lambda e: (e.available_time_s, e.sample_time_s, e.channel, e.conversion_id),
     )
     powers = sorted((float(t), float(p)) for t, p in (applied_powers or []))
-    p_idx = 0
     cur_p = 0.0
+
+    win_sched = sorted(
+        (
+            (float(t), None if w is None else float(w))
+            for t, w in (target_window_schedule or ())
+        ),
+        key=lambda x: x[0],
+    )
+    w_idx = 0
+    cur_win_s: float | None = None
 
     latest_vals: dict[str, float] = {}
     idx = 0
     n_ev = len(events)
-    while idx < n_ev:
-        t_avail = float(events[idx].available_time_s)
+
+    def _step_at(t_now: float, p_val: float | None) -> None:
+        nonlocal idx, w_idx, cur_win_s
         batch: list[InputEvent] = []
-        while idx < n_ev and abs(float(events[idx].available_time_s) - t_avail) <= 1e-12:
+        while idx < n_ev and float(events[idx].available_time_s) <= t_now + 1e-12:
             ev = events[idx]
             batch.append(ev)
             if ev.quality == "good" and math.isfinite(ev.value):
                 latest_vals[ev.channel] = float(ev.value)
             idx += 1
-        while p_idx < len(powers) and powers[p_idx][0] <= t_avail + 1e-12:
-            cur_p = powers[p_idx][1]
-            p_idx += 1
-        p_a = latest_vals.get("P_a", cur_p)
+        while w_idx < len(win_sched) and win_sched[w_idx][0] <= t_now + 1e-12:
+            cur_win_s = win_sched[w_idx][1]
+            w_idx += 1
+        p_a = latest_vals.get("P_a", p_val if p_val is not None else 0.0)
         p_b = latest_vals.get("P_b", 0.0)
-        p_app = cur_p if applied_powers else (p_a + p_b)
+        p_app = p_val if p_val is not None else (p_a + p_b)
         st = PlantState(
-            now_s=t_avail,
+            now_s=t_now,
             last_applied_power_w=p_app,
             power_a_w=p_a,
             power_b_w=p_b,
@@ -652,8 +686,21 @@ def verify_release_by_replay(
             heater_temp_est_k=None,
             done=False,
         )
-        accepted = replay_ledger.ingest(batch, t_avail)
-        est.update(st, accepted, replay_ledger)
+        accepted = replay_ledger.ingest(batch, t_now)
+        est.update(st, accepted, replay_ledger, target_window_s=cur_win_s)
+
+    if powers:
+        for t_tick, p_tick in powers:
+            cur_p = p_tick
+            _step_at(t_tick, p_tick)
+        # Flush any events stamped strictly after the last applied_powers tick
+        while idx < n_ev:
+            t_avail = float(events[idx].available_time_s)
+            _step_at(t_avail, cur_p)
+    else:
+        while idx < n_ev:
+            t_avail = float(events[idx].available_time_s)
+            _step_at(t_avail, None)
 
     replayed = est.snapshot()
     reasons: list[str] = []
@@ -667,16 +714,22 @@ def verify_release_by_replay(
             "passed": False,
             "reasons": ["shape_mismatch"],
             "max_mean_diff_w": None,
+            "min_sd_ratio": None,
+            "max_sd_ratio": None,
             "min_sd_ratio_vs_replay": None,
             "max_sd_ratio_vs_replay": None,
+            "visited_mask_match": False,
         }
     if not (np.all(np.isfinite(c_mean)) and np.all(np.isfinite(c_sd)) and np.all(c_sd > 0.0)):
         return {
             "passed": False,
             "reasons": ["nonfinite_or_nonpositive_claimed_belief"],
             "max_mean_diff_w": None,
+            "min_sd_ratio": None,
+            "max_sd_ratio": None,
             "min_sd_ratio_vs_replay": None,
             "max_sd_ratio_vs_replay": None,
+            "visited_mask_match": False,
         }
 
     max_mean_diff = float(np.max(np.abs(c_mean - r_mean)))
@@ -693,9 +746,10 @@ def verify_release_by_replay(
         reasons.append(
             f"q2_sd_inflated_vs_replay:max_ratio={max_sd_ratio:.6f}>{1.0 + float(sd_rel_tol):.6f}"
         )
-    if tuple(bool(v) for v in claimed_belief.visited_mask) != tuple(
+    visited_mask_match = tuple(bool(v) for v in claimed_belief.visited_mask) == tuple(
         bool(v) for v in replayed.visited_mask
-    ):
+    )
+    if not visited_mask_match:
         diff_idxs = [
             i
             for i in range(max(len(claimed_belief.visited_mask), len(replayed.visited_mask)))
@@ -711,8 +765,11 @@ def verify_release_by_replay(
         "passed": len(reasons) == 0,
         "reasons": reasons,
         "max_mean_diff_w": max_mean_diff,
+        "min_sd_ratio": min_sd_ratio,
+        "max_sd_ratio": max_sd_ratio,
         "min_sd_ratio_vs_replay": min_sd_ratio,
         "max_sd_ratio_vs_replay": max_sd_ratio,
+        "visited_mask_match": visited_mask_match,
         "replayed_windows": len(est.windows),
     }
 
@@ -723,6 +780,8 @@ def verify_belief_provenance(
     config: PlantConfig,
     *,
     applied_powers: list[tuple[float, float]] | None = None,
+    target_window_schedule: Sequence[tuple[float, float | None]] | None = None,
+    relin_every_windows: int | None = None,
     tol_w: float = 1e-4,
     sd_rel_tol: float = 1e-3,
 ) -> dict[str, Any]:
@@ -732,9 +791,871 @@ def verify_belief_provenance(
         applied_powers=applied_powers,
         config=config,
         claimed_belief=belief,
+        target_window_schedule=target_window_schedule,
+        relin_every_windows=relin_every_windows,
         tol_w=tol_w,
         sd_rel_tol=sd_rel_tol,
     )
+
+
+def _coerce_plant_state_for_replay(raw: PlantState | dict[str, Any]) -> PlantState:
+    if isinstance(raw, PlantState):
+        return raw
+    return PlantState(
+        now_s=float(raw["now_s"]),
+        last_applied_power_w=float(raw["last_applied_power_w"]),
+        power_a_w=float(raw["power_a_w"]),
+        power_b_w=float(raw["power_b_w"]),
+        t2_latest_k=None if raw.get("t2_latest_k") is None else float(raw["t2_latest_k"]),
+        t1_latest_k=None if raw.get("t1_latest_k") is None else float(raw["t1_latest_k"]),
+        tf_top_latest_k=None if raw.get("tf_top_latest_k") is None else float(raw["tf_top_latest_k"]),
+        tf_mid_latest_k=None if raw.get("tf_mid_latest_k") is None else float(raw["tf_mid_latest_k"]),
+        tf_bot_latest_k=None if raw.get("tf_bot_latest_k") is None else float(raw["tf_bot_latest_k"]),
+        t_screen_latest_k=None if raw.get("t_screen_latest_k") is None else float(raw["t_screen_latest_k"]),
+        heater_temp_est_k=None if raw.get("heater_temp_est_k") is None else float(raw["heater_temp_est_k"]),
+        virtual_body_t_k=None if raw.get("virtual_body_t_k") is None else float(raw["virtual_body_t_k"]),
+        energy_delivered_j=float(raw.get("energy_delivered_j", 0.0)),
+        done=bool(raw.get("done", False)),
+    )
+
+
+def _coerce_input_event_for_replay(raw: InputEvent | dict[str, Any]) -> InputEvent:
+    if isinstance(raw, InputEvent):
+        return raw
+    val_raw = raw.get("value")
+    val = float("nan") if val_raw is None else float(val_raw)
+    q_raw = str(raw.get("quality", "good"))
+    quality: QualityFlag = (
+        q_raw if q_raw in ("good", "suspect", "bad") else "bad"  # type: ignore[assignment]
+    )
+    return InputEvent(
+        channel=str(raw["channel"]),
+        conversion_id=int(raw["conversion_id"]),
+        sample_time_s=float(raw["sample_time_s"]),
+        available_time_s=float(raw["available_time_s"]),
+        aperture_s=float(raw["aperture_s"]),
+        value=val,
+        unit=str(raw["unit"]),
+        quality=quality,
+        calibration_id=str(raw.get("calibration_id", "nominal_dt670")),
+        source_id=str(raw.get("source_id", "sim_plant")),
+    )
+
+
+def _opt_float_close(a: Any, b: Any, tol: float) -> bool:
+    if a is None and b is None:
+        return True
+    if a is None or b is None:
+        return False
+    fa, fb = float(a), float(b)
+    if not (math.isfinite(fa) and math.isfinite(fb)):
+        return False
+    return abs(fa - fb) <= float(tol)
+
+
+def verify_closed_loop_decisions_by_replay(
+    trace: Sequence[dict[str, Any]],
+    config: PlantConfig,
+    controller_factory: Callable[[PlantConfig], ControllerProtocol],
+    *,
+    decision_records: Sequence[dict[str, Any]] | None = None,
+    power_tol_w: float = 1e-6,
+    cost_tol: float = 1e-6,
+    window_tol_s: float = 1e-6,
+) -> dict[str, Any]:
+    """Independently replay EVERY SINGLE TICK of a closed-loop trace from raw `(state, raw_events)`.
+
+    Architecture (Astra Consultation #5 — Option B + Option A):
+    - Rebuilds a fresh `ObservationLedger` and fresh controller via `controller_factory(config)`
+      from scratch (NEVER initializes from claimed posterior or controller internals).
+    - Zero sampling: verifies EVERY tick in `trace` so relabeled `replan -> hold` ticks (`5a2`),
+      mutated candidate costs (`2c`), or altered `window_duration_s` (`3c`) are caught immediately.
+    """
+    mismatches: list[dict[str, Any]] = []
+    if not trace:
+        mismatches.append(
+            {
+                "tick_index": None,
+                "field": "trace",
+                "reason": "empty_trace",
+            }
+        )
+        return {
+            "decision_provenance_status": "mismatch",
+            "passed": False,
+            "ticks_replayed": 0,
+            "mismatches": mismatches,
+        }
+
+    if decision_records is not None and len(decision_records) != len(trace):
+        mismatches.append(
+            {
+                "tick_index": None,
+                "field": "decision_records",
+                "recorded": len(decision_records),
+                "replayed": len(trace),
+                "reason": "decision_records_length_mismatch",
+            }
+        )
+
+    controller = controller_factory(config)
+    controller.reset(config)
+    ledger = ObservationLedger()
+    ticks_replayed = 0
+
+    for idx, row in enumerate(trace):
+        state = _coerce_plant_state_for_replay(row["state"])
+        raw_events = [_coerce_input_event_for_replay(ev) for ev in row.get("raw_events", ())]
+        new_events = ledger.ingest(raw_events, state.now_s)
+        action = controller.step(state, new_events, ledger)
+        ticks_replayed += 1
+
+        tick_idx = int(row.get("tick_index", idx))
+        now_s = float(state.now_s)
+        rec_act = row.get("action") or {}
+
+        # 1. Action fields on every tick
+        rep_power = float(action.power_w)
+        rec_power = rec_act.get("power_w")
+        if not _opt_float_close(rep_power, rec_power, power_tol_w):
+            mismatches.append(
+                {
+                    "tick_index": tick_idx,
+                    "now_s": now_s,
+                    "field": "power_w",
+                    "recorded": rec_power,
+                    "replayed": rep_power,
+                }
+            )
+        if "mode" in rec_act and str(action.mode) != str(rec_act["mode"]):
+            mismatches.append(
+                {
+                    "tick_index": tick_idx,
+                    "now_s": now_s,
+                    "field": "mode",
+                    "recorded": rec_act["mode"],
+                    "replayed": str(action.mode),
+                }
+            )
+        if str(action.menu_id) != str(rec_act.get("menu_id", "")):
+            mismatches.append(
+                {
+                    "tick_index": tick_idx,
+                    "now_s": now_s,
+                    "field": "menu_id",
+                    "recorded": rec_act.get("menu_id"),
+                    "replayed": str(action.menu_id),
+                }
+            )
+        rep_act_mode = str(getattr(action, "actuator_mode", "TRACK"))
+        if "actuator_mode" in rec_act and rep_act_mode != str(rec_act["actuator_mode"]):
+            mismatches.append(
+                {
+                    "tick_index": tick_idx,
+                    "now_s": now_s,
+                    "field": "actuator_mode",
+                    "recorded": rec_act["actuator_mode"],
+                    "replayed": rep_act_mode,
+                }
+            )
+        rep_lc = str(getattr(action, "lifecycle_phase", "PRE_ENGAGE"))
+        if "lifecycle_phase" in rec_act and rep_lc != str(rec_act["lifecycle_phase"]):
+            mismatches.append(
+                {
+                    "tick_index": tick_idx,
+                    "now_s": now_s,
+                    "field": "lifecycle_phase",
+                    "recorded": rec_act["lifecycle_phase"],
+                    "replayed": rep_lc,
+                }
+            )
+
+        # 2. Window decision parity (catches 3c on action trace)
+        rep_win_dur = (
+            float(action.window_decision.duration_s)
+            if action.window_decision is not None
+            else None
+        )
+        rep_win_status = (
+            str(action.window_decision.status)
+            if action.window_decision is not None
+            else None
+        )
+        if "window_duration_s" in rec_act and not _opt_float_close(
+            rep_win_dur, rec_act.get("window_duration_s"), window_tol_s
+        ):
+            mismatches.append(
+                {
+                    "tick_index": tick_idx,
+                    "now_s": now_s,
+                    "field": "window_duration_s",
+                    "recorded": rec_act.get("window_duration_s"),
+                    "replayed": rep_win_dur,
+                }
+            )
+        if "window_status" in rec_act and rep_win_status != rec_act.get("window_status"):
+            mismatches.append(
+                {
+                    "tick_index": tick_idx,
+                    "now_s": now_s,
+                    "field": "window_status",
+                    "recorded": rec_act.get("window_status"),
+                    "replayed": rep_win_status,
+                }
+            )
+
+        # 3. Decision-record parity (catches 5a2 relabeled replan->hold, 2c candidate costs, 3c window)
+        if decision_records is not None and idx < len(decision_records):
+            rec_dr = decision_records[idx]
+            rep_dr = getattr(controller, "last_decision_record", None)
+            if not isinstance(rep_dr, dict) or not rep_dr:
+                mismatches.append(
+                    {
+                        "tick_index": tick_idx,
+                        "now_s": now_s,
+                        "field": "decision_record",
+                        "reason": "controller_missing_last_decision_record",
+                    }
+                )
+                continue
+
+            rec_kind = str(rec_dr.get("decision_kind", "")).strip().lower()
+            rep_kind = str(rep_dr.get("decision_kind", "")).strip().lower()
+            if rec_kind != rep_kind:
+                mismatches.append(
+                    {
+                        "tick_index": tick_idx,
+                        "now_s": now_s,
+                        "field": "decision_kind",
+                        "recorded": rec_dr.get("decision_kind"),
+                        "replayed": rep_dr.get("decision_kind"),
+                    }
+                )
+            if "replanned" in rec_dr and bool(rec_dr["replanned"]) != bool(rep_dr.get("replanned")):
+                mismatches.append(
+                    {
+                        "tick_index": tick_idx,
+                        "now_s": now_s,
+                        "field": "replanned",
+                        "recorded": rec_dr["replanned"],
+                        "replayed": rep_dr.get("replanned"),
+                    }
+                )
+            if "window_duration_s" in rec_dr and not _opt_float_close(
+                rep_dr.get("window_duration_s"), rec_dr.get("window_duration_s"), window_tol_s
+            ):
+                mismatches.append(
+                    {
+                        "tick_index": tick_idx,
+                        "now_s": now_s,
+                        "field": "decision_record.window_duration_s",
+                        "recorded": rec_dr.get("window_duration_s"),
+                        "replayed": rep_dr.get("window_duration_s"),
+                    }
+                )
+            if "window_status" in rec_dr and rec_dr.get("window_status") != rep_dr.get("window_status"):
+                mismatches.append(
+                    {
+                        "tick_index": tick_idx,
+                        "now_s": now_s,
+                        "field": "decision_record.window_status",
+                        "recorded": rec_dr.get("window_status"),
+                        "replayed": rep_dr.get("window_status"),
+                    }
+                )
+
+            rec_cands = list(rec_dr.get("evaluated_candidates") or ())
+            rep_cands = list(rep_dr.get("evaluated_candidates") or ())
+            if len(rec_cands) != len(rep_cands):
+                mismatches.append(
+                    {
+                        "tick_index": tick_idx,
+                        "now_s": now_s,
+                        "field": "evaluated_candidates.count",
+                        "recorded": len(rec_cands),
+                        "replayed": len(rep_cands),
+                    }
+                )
+            else:
+                for c_idx, (rc, pc) in enumerate(zip(rec_cands, rep_cands)):
+                    if str(rc.get("menu_id")) != str(pc.get("menu_id")):
+                        mismatches.append(
+                            {
+                                "tick_index": tick_idx,
+                                "now_s": now_s,
+                                "field": f"evaluated_candidates[{c_idx}].menu_id",
+                                "recorded": rc.get("menu_id"),
+                                "replayed": pc.get("menu_id"),
+                            }
+                        )
+                    for cost_key in ("cost_lo", "cost_hi", "objective_j"):
+                        if cost_key in rc and not _opt_float_close(
+                            rc.get(cost_key), pc.get(cost_key), cost_tol
+                        ):
+                            mismatches.append(
+                                {
+                                    "tick_index": tick_idx,
+                                    "now_s": now_s,
+                                    "field": f"evaluated_candidates[{c_idx}].{cost_key}",
+                                    "recorded": rc.get(cost_key),
+                                    "replayed": pc.get(cost_key),
+                                }
+                            )
+                    if "window_duration_s" in rc and "window_duration_s" in pc and not _opt_float_close(
+                        rc.get("window_duration_s"), pc.get("window_duration_s"), window_tol_s
+                    ):
+                        mismatches.append(
+                            {
+                                "tick_index": tick_idx,
+                                "now_s": now_s,
+                                "field": f"evaluated_candidates[{c_idx}].window_duration_s",
+                                "recorded": rc.get("window_duration_s"),
+                                "replayed": pc.get("window_duration_s"),
+                            }
+                        )
+
+    passed = len(mismatches) == 0
+    return {
+        "decision_provenance_status": "verified" if passed else "mismatch",
+        "passed": passed,
+        "ticks_replayed": ticks_replayed,
+        "mismatches": mismatches,
+    }
+
+
+def _compute_regime_split(
+    *,
+    q2_mean: np.ndarray,
+    truth: TruthReference,
+    scenario: BenchmarkScenario,
+    config: PlantConfig,
+    obs_t2_k: Sequence[float] | None = None,
+) -> dict[str, Any]:
+    """Compute Astra's exact pointwise 3-metric split (zero temperature-averaging artifact!).
+
+    1. Physical regime departure: evaluates exact stationary reference
+       `Q2_ref(t2_i) = max(true_q2_curve_w(t2_i, scenario), 0.0)` at EVERY recorded
+       `(t2_i, q2_eff_i)` in `(truth.history_t2_k, truth.history_q2_w)` so static runs
+       (`memory_strength_w == 0` and `t1_coupling_w_per_k == 0`) yield exact `0.0 W`!
+    2. Reconstruction error vs path-conditioned `Q2_eff`: interpolates `q2_mean` in log-T
+       onto exact visited-domain `t2_i` points and compares against `q2_eff_i` on matched support.
+    3. Total error vs stationary reference `truth.q2_true_w` on `truth.t_grid_k`.
+    """
+    t_grid = np.asarray(truth.t_grid_k, dtype=np.float64)
+    log_grid = np.log(np.maximum(t_grid, 1e-6))
+    q2_ref_grid = np.asarray(truth.q2_true_w, dtype=np.float64)
+    n_knots = len(truth.t_grid_k)
+
+    n_hist = min(len(truth.history_t2_k), len(truth.history_q2_w))
+    pairs = [
+        (float(truth.history_t2_k[i]), float(truth.history_q2_w[i]))
+        for i in range(n_hist)
+        if math.isfinite(float(truth.history_t2_k[i]))
+        and float(truth.history_t2_k[i]) > 0.0
+        and math.isfinite(float(truth.history_q2_w[i]))
+    ]
+
+    t_lo = float(config.t_domain_min_k)
+    t_hi = float(config.t_domain_max_k)
+    obs_valid = [float(t) for t in (obs_t2_k or ()) if math.isfinite(float(t))]
+    if obs_valid:
+        vis_lo = max(t_lo, min(obs_valid))
+        vis_hi = min(t_hi, max(obs_valid))
+    else:
+        vis_lo = t_lo
+        vis_hi = t_hi
+
+    if pairs:
+        t_arr = np.asarray([p[0] for p in pairs], dtype=np.float64)
+        q_eff_arr = np.asarray([p[1] for p in pairs], dtype=np.float64)
+        q_ref_arr = np.maximum(
+            np.asarray(true_q2_curve_w(t_arr, scenario), dtype=np.float64),
+            0.0,
+        )
+        deltas = q_eff_arr - q_ref_arr
+        dep_rms = float(np.sqrt(np.mean(deltas * deltas)))
+        dep_max = float(np.max(np.abs(deltas)))
+
+        # Matched-support path reconstruction error inside visited core domain
+        in_vis = (t_arr >= vis_lo - 1e-9) & (t_arr <= vis_hi + 1e-9)
+        if not bool(np.any(in_vis)):
+            in_vis = (t_arr >= float(t_grid[0]) - 1e-9) & (t_arr <= float(t_grid[-1]) + 1e-9)
+        if not bool(np.any(in_vis)):
+            # Short startup-only run (e.g. T2 in 280..297 K before crossing 280 K)
+            in_vis = np.ones_like(t_arr, dtype=bool)
+        if bool(np.any(in_vis)) and np.all(np.isfinite(q2_mean)):
+            t_sel = t_arr[in_vis]
+            q_eff_sel = q_eff_arr[in_vis]
+            q_est_sel = np.interp(np.log(np.maximum(t_sel, 1e-6)), log_grid, q2_mean)
+            err_vs_path = q_est_sel - q_eff_sel
+            rmse_vs_path = float(np.sqrt(np.mean(err_vs_path * err_vs_path)))
+            bias_vs_path = float(np.mean(err_vs_path))
+            n_path_points = int(t_sel.size)
+        else:
+            rmse_vs_path = None
+            bias_vs_path = None
+            n_path_points = 0
+
+        # Per-knot matched path diagnostic: exact Q2_ref(T_k) + local mean departure (zero on static!)
+        t_min_h = float(np.min(t_arr))
+        t_max_h = float(np.max(t_arr))
+        res_k = max(float(config.target_resolution_k), 0.5)
+        q2_eff_path: list[float | None] = []
+        order = np.argsort(t_arr)
+        t_sorted = t_arr[order]
+        d_sorted = deltas[order]
+        for idx_k, tg in enumerate(truth.t_grid_k):
+            t_val = float(tg)
+            tol = (
+                min(max(0.12 * t_val, 0.5), 0.5 * res_k)
+                if t_val <= 15.0
+                else max(0.12 * t_val, 0.5 * res_k)
+            )
+            near = np.abs(t_arr - t_val) <= tol
+            if bool(np.any(near)):
+                q2_eff_path.append(float(q2_ref_grid[idx_k] + float(np.mean(deltas[near]))))
+            elif t_min_h <= t_val <= t_max_h and t_sorted.size >= 2:
+                q2_eff_path.append(
+                    float(q2_ref_grid[idx_k] + float(np.interp(t_val, t_sorted, d_sorted)))
+                )
+            else:
+                q2_eff_path.append(None)
+        n_path_knots = sum(1 for v in q2_eff_path if v is not None)
+    else:
+        q2_eff_path = [None] * n_knots
+        rmse_vs_path = None
+        bias_vs_path = None
+        dep_rms = None
+        dep_max = None
+        n_path_points = 0
+        n_path_knots = 0
+
+    err_vs_ref = q2_mean - q2_ref_grid
+    return {
+        "n_path_points": int(n_path_points),
+        "n_path_knots": int(n_path_knots),
+        "q2_eff_path_w": q2_eff_path,
+        "rmse_vs_path_q2_w": rmse_vs_path,
+        "bias_vs_path_q2_w": bias_vs_path,
+        "physical_regime_departure_rms_w": dep_rms,
+        "physical_regime_departure_max_w": dep_max,
+        "rmse_vs_ref_q2_w": _json_float(float(np.sqrt(np.mean(err_vs_ref * err_vs_ref)))),
+        "bias_vs_ref_q2_w": _json_float(float(np.mean(err_vs_ref))),
+    }
+
+
+def _lifecycle_events_to_tuples(
+    lifecycle_events: dict[str, Any] | Sequence[tuple[float, str]] | None,
+) -> list[tuple[float, str]]:
+    """Normalize evaluator lifecycle event dict or sequence into `(time_s, LABEL)` tuples."""
+    if lifecycle_events is None:
+        return []
+    if not isinstance(lifecycle_events, dict):
+        return [(float(t), str(lbl)) for t, lbl in lifecycle_events]
+
+    out: list[tuple[float, str]] = []
+    key_map = (
+        ("engage_time_s", "ACTIVE_CONTINUOUS_HEATING"),
+        ("ramp_begin_s", "TERMINAL_RAMP_DOWN"),
+        ("zero_confirmed_s", "ZERO_LOAD_COOLDOWN_SETTLE"),
+        ("base_settled_s", "BASE_SETTLED"),
+        ("trip_time_s", "TRIP"),
+        ("stop_time_s", "STOP"),
+    )
+    for key, label in key_map:
+        val = lifecycle_events.get(key)
+        if val is not None and math.isfinite(float(val)):
+            out.append((float(val), label))
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def _invoke_audit_continuous_heating(
+    applied_powers: list[tuple[float, float]],
+    *,
+    branch_powers: list[tuple[float, float, float]] | None = None,
+    lifecycle_events: dict[str, Any] | Sequence[tuple[float, str]] | None = None,
+) -> dict[str, Any]:
+    """Call `audit_continuous_heating` cleanly across concurrent `baselines.py` signatures."""
+    sig = inspect.signature(audit_continuous_heating)
+    kwargs: dict[str, Any] = {}
+    if "branch_powers" in sig.parameters and branch_powers is not None:
+        kwargs["branch_powers"] = branch_powers
+    if "lifecycle_events" in sig.parameters and lifecycle_events is not None:
+        lc_tuples = _lifecycle_events_to_tuples(lifecycle_events)
+        if lc_tuples:
+            kwargs["lifecycle_events"] = lc_tuples
+
+    if kwargs or "lifecycle_events" in sig.parameters:
+        return audit_continuous_heating(applied_powers, **kwargs)
+
+    # Legacy fallback when baselines.audit_continuous_heating lacks lifecycle_events kwarg
+    ramp_begin_s = (
+        lifecycle_events.get("ramp_begin_s")
+        if isinstance(lifecycle_events, dict)
+        else None
+    )
+    if ramp_begin_s is not None:
+        active_pts = [(t, p) for t, p in applied_powers if float(t) <= float(ramp_begin_s) + 1e-9]
+        if active_pts:
+            return audit_continuous_heating(active_pts, stop_tail_s=0.0)
+    return audit_continuous_heating(applied_powers)
+
+
+ACHIEVABILITY_BANDS_K: tuple[tuple[str, float, float, bool], ...] = (
+    ("280-300 K", 280.0, 300.0, True),
+    ("20-280 K", 20.0, 280.0, False),
+    ("6-20 K", 6.0, 20.0, False),
+    ("3-6 K", 3.0, 6.0, False),
+)
+
+
+def compute_achievability_map(
+    belief: BeliefSnapshot,
+    truth: TruthReference,
+    config: PlantConfig,
+    *,
+    windows: Sequence[Any] | None = None,
+    obs_t2_k: Sequence[float] | None = None,
+) -> dict[str, Any]:
+    """Compute achievability breakdown across Astra's 4 physical temperature bands + cold tail.
+
+    Reports per-band mean/max posterior SD [mW], relative SD [%], empirical RMSE [mW],
+    visited knot fraction, local temperature resolution [K], and theoretical Watt-reference
+    gain SD lower bounds at 0.25%, 0.50%, and 1.00% gain SD.
+    """
+    t_grid = truth.t_grid_k
+    q2_ref = np.asarray(truth.q2_true_w, dtype=np.float64)
+    q2_mean, q2_sd, belief_visited = _align_belief_to_grid(belief, t_grid)
+
+    t2_samples = [
+        float(t)
+        for t in (obs_t2_k if obs_t2_k is not None else truth.history_t2_k)
+        if math.isfinite(float(t))
+    ]
+    bands_out: list[dict[str, Any]] = []
+    for label, lo_k, hi_k, hi_inclusive in ACHIEVABILITY_BANDS_K:
+        idxs = [
+            i
+            for i, tg in enumerate(t_grid)
+            if (lo_k <= float(tg) <= hi_k if hi_inclusive else lo_k <= float(tg) < hi_k)
+        ]
+        in_band_samples = sorted(
+            t for t in t2_samples if lo_k <= t <= hi_k
+        )
+        if in_band_samples:
+            pts = [lo_k, *in_band_samples, hi_k]
+            local_res_k = float(np.max(np.diff(np.asarray(pts, dtype=np.float64))))
+        else:
+            local_res_k = float(hi_k - lo_k)
+
+        if idxs:
+            sd_sub = q2_sd[idxs]
+            mean_sub = q2_mean[idxs]
+            ref_sub = q2_ref[idxs]
+            err_sub = mean_sub - ref_sub
+            vis_frac = float(sum(1 for i in idxs if belief_visited[i])) / float(len(idxs))
+            mean_sd_mw = _json_float(float(1000.0 * np.mean(sd_sub)))
+            max_sd_mw = _json_float(float(1000.0 * np.max(sd_sub)))
+            rel_sd_pct = _json_float(
+                float(100.0 * np.mean(sd_sub / np.maximum(np.abs(ref_sub), 1e-6)))
+            )
+            rmse_mw = _json_float(float(1000.0 * np.sqrt(np.mean(err_sub * err_sub))))
+            ref_rms_w = float(np.sqrt(np.mean(ref_sub * ref_sub)))
+            gain_bounds = {
+                "gain_0.25pct_mw": float(1000.0 * 0.0025 * ref_rms_w),
+                "gain_0.50pct_mw": float(1000.0 * 0.0050 * ref_rms_w),
+                "gain_1.00pct_mw": float(1000.0 * 0.0100 * ref_rms_w),
+            }
+        else:
+            vis_frac = 0.0
+            mean_sd_mw = None
+            max_sd_mw = None
+            rel_sd_pct = None
+            rmse_mw = None
+            gain_bounds = {
+                "gain_0.25pct_mw": None,
+                "gain_0.50pct_mw": None,
+                "gain_1.00pct_mw": None,
+            }
+
+        bands_out.append(
+            {
+                "band": label,
+                "t_min_k": float(lo_k),
+                "t_max_k": float(hi_k),
+                "knots_k": [float(t_grid[i]) for i in idxs],
+                "n_knots": len(idxs),
+                "mean_sd_mw": mean_sd_mw,
+                "max_sd_mw": max_sd_mw,
+                "rel_sd_pct": rel_sd_pct,
+                "rmse_mw": rmse_mw,
+                "visited_knot_frac": vis_frac,
+                "local_temp_resolution_k": local_res_k,
+                "watt_ref_gain_sd_bounds_mw": gain_bounds,
+            }
+        )
+
+    cold_tail_dict: dict[str, Any] | None = None
+    if windows is not None:
+        ct = estimate_local_cold_tail(windows, belief)
+        cold_tail_dict = asdict(ct)
+
+    return {
+        "target_sd_mw": float(1000.0 * config.target_sd_w),
+        "bands": bands_out,
+        "cold_tail": cold_tail_dict,
+    }
+
+
+def _interp_frozen_q2_and_sd(
+    belief: BeliefSnapshot,
+    temp_k: float,
+) -> tuple[float, float]:
+    grid = np.asarray(belief.t_grid_k, dtype=np.float64)
+    log_g = np.log(np.maximum(grid, 1e-6))
+    lt = math.log(min(max(float(temp_k), float(grid[0])), float(grid[-1])))
+    q2_m = float(np.interp(lt, log_g, np.asarray(belief.q2_mean_w, dtype=np.float64)))
+    q2_s = float(np.interp(lt, log_g, np.asarray(belief.q2_sd_w, dtype=np.float64)))
+    return q2_m, q2_s
+
+
+def run_terminal_stationary_shelves_post_freeze(
+    plant: CoupledCryoPlant,
+    ledger: ObservationLedger,
+    estimator: SequentialBayesianEstimator,
+    config: PlantConfig,
+    *,
+    shelf_powers_w: tuple[float, ...] = (1.2, 0.4, 0.0),
+    aba_return_check: bool = True,
+    shelf_dwell_s: float = 60.0,
+    max_shelf_s: float = 180.0,
+    slope_limit_k_per_min: float = 0.04,
+    tol_w: float = 0.05,
+    settlement_witness: SettlementWitness | None = None,
+) -> dict[str, Any]:
+    """Execute post-freeze terminal stationary control shelves WITHOUT contaminating the descent estimate.
+
+    Strictly separates three outputs AND preserves initial vs post-heat base minima separately:
+      1. `frozen_descent`: pre-shelf `BeliefSnapshot` frozen BEFORE any shelf step executes.
+      2. `t_min_initial_k` (frozen before ANY post-descent heating) vs `t_min_post_heat_k`
+         (measured strictly AFTER shelf heating to detect persistent GM hysteresis).
+      3. `terminal_stationary_controls`: settled shelf measurements, matched-temperature contrasts
+         `D = N_descent - N_stationary` with 3-way decision (`equivalent` | `excluded` | `unresolved`
+         against `tol_w`), plus optional A-B-A return check (`0_pre -> P -> 0_post`).
+      4. `post_shelf_refined_posterior`: post-shelf `BeliefSnapshot` after assimilating shelf data.
+    """
+    # 1. STRICT FREEZE BEFORE ANY SHELF MOTION (both belief AND initial base minimum!)
+    frozen_descent = estimator.snapshot()
+    pre_obs_t2 = [
+        float(ev.value)
+        for ev in ledger.channel_series("T2")
+        if ev.quality == "good" and math.isfinite(ev.value)
+    ]
+    if settlement_witness is not None and settlement_witness.t_min_initial_k is not None:
+        t_min_initial_k: float | None = float(settlement_witness.t_min_initial_k)
+        t_min_initial_sd_k: float | None = (
+            float(settlement_witness.t_min_initial_sd_k)
+            if settlement_witness.t_min_initial_sd_k is not None
+            else None
+        )
+    elif pre_obs_t2:
+        t_min_initial_k = float(min(pre_obs_t2))
+        t_min_initial_sd_k = None
+    elif plant.state().t2_latest_k is not None:
+        t_min_initial_k = float(plant.state().t2_latest_k)
+        t_min_initial_sd_k = None
+    else:
+        t_min_initial_k = None
+        t_min_initial_sd_k = None
+    pre_shelf_now_s = float(plant.state().now_s)
+
+    # Build shelf schedule with optional A-B-A return check (0_pre -> ... -> 0_post)
+    schedule: list[tuple[str, float]] = []
+    if aba_return_check:
+        schedule.append(("0_pre", 0.0))
+        for p in shelf_powers_w:
+            if abs(float(p)) > 1e-9:
+                schedule.append((f"shelf_{float(p):g}W", float(p)))
+        schedule.append(("0_post", 0.0))
+    else:
+        for p in shelf_powers_w:
+            schedule.append((f"shelf_{float(p):g}W", float(p)))
+
+    m_fix = float(config.nominal_fixture_mass_cu_kg)
+    m_s2 = float(config.nominal_stage2_mass_cu_kg)
+    dt_s = float(config.dt_control_s)
+    dwell_req = max(float(shelf_dwell_s), 5.0)
+    max_s = max(float(max_shelf_s), dwell_req)
+
+    shelf_records: list[dict[str, Any]] = []
+    for label, p_cmd in schedule:
+        t_enter = float(plant.state().now_s)
+        t2_ring: list[tuple[float, float, float, float]] = []  # (t_s, t2, h_tot_j, p_app)
+        stable_accum = 0.0
+        settled = False
+        st = plant.state()
+
+        while (st.now_s - t_enter) < max_s - 1e-9:
+            st = plant.advance(p_cmd, dt_s=dt_s, actuator_mode="TRACK")
+            raw_ev = plant.observe()
+            new_ev = ledger.ingest(raw_ev, st.now_s)
+            estimator.update(st, new_ev, ledger)
+
+            t2_ev = [
+                ev
+                for ev in new_ev
+                if ev.channel == "T2" and ev.quality == "good" and math.isfinite(ev.value)
+            ]
+            if t2_ev:
+                t2_val = float(t2_ev[-1].value)
+                tf_val = float(st.tf_mid_latest_k) if st.tf_mid_latest_k is not None else t2_val
+                h_tot = (
+                    m_fix * specific_enthalpy_j_kg("copper_ofhc", tf_val)
+                    + m_s2 * specific_enthalpy_j_kg("copper_ofhc", t2_val)
+                    + 0.10 * specific_enthalpy_j_kg("ss304", t2_val)
+                )
+                t2_ring.append((float(t2_ev[-1].sample_time_s), t2_val, h_tot, float(st.last_applied_power_w)))
+
+            # Check OLS trailing stability slope over last 30 s
+            if len(t2_ring) >= 8 and (t2_ring[-1][0] - t2_ring[0][0]) >= 25.0:
+                t_cut = t2_ring[-1][0] - 30.0
+                win = [r for r in t2_ring if r[0] >= t_cut]
+                if len(win) >= 6 and (win[-1][0] - win[0][0]) >= 15.0:
+                    ts = np.asarray([r[0] - win[0][0] for r in win], dtype=np.float64)
+                    ys = np.asarray([r[1] for r in win], dtype=np.float64)
+                    t_bar = float(np.mean(ts))
+                    y_bar = float(np.mean(ys))
+                    denom = float(np.sum((ts - t_bar) ** 2))
+                    slope_k_min = (
+                        60.0 * float(np.sum((ts - t_bar) * (ys - y_bar))) / denom
+                        if denom > 1e-12
+                        else math.inf
+                    )
+                    if abs(slope_k_min) <= slope_limit_k_per_min:
+                        stable_accum += dt_s
+                    else:
+                        stable_accum = 0.0
+                    if stable_accum >= dwell_req:
+                        settled = True
+                        break
+
+        # Stationary balance over final dwell window
+        tail_cut = (t2_ring[-1][0] - min(dwell_req, 45.0)) if t2_ring else t_enter
+        tail = [r for r in t2_ring if r[0] >= tail_cut] if t2_ring else []
+        if len(tail) >= 2 and (tail[-1][0] - tail[0][0]) > 1.0:
+            dur = tail[-1][0] - tail[0][0]
+            dh_dt = (tail[-1][2] - tail[0][2]) / dur
+            p_mean = float(np.mean([r[3] for r in tail]))
+            n_stat_w = float(p_mean - dh_dt)
+            t2_settled = float(np.mean([r[1] for r in tail]))
+            t2_sd = float(np.std([r[1] for r in tail], ddof=1)) if len(tail) > 2 else 0.01
+            # Conservative uncertainty combining enthalpy slope drift + power + thermometer noise
+            n_stat_sd_w = float(math.hypot(0.015, abs(dh_dt) * 0.25 + 0.005 * p_mean))
+        else:
+            t2_settled = float(st.t2_latest_k) if st.t2_latest_k is not None else float("nan")
+            t2_sd = float("nan")
+            n_stat_w = float(st.last_applied_power_w)
+            n_stat_sd_w = 0.10
+
+        # Matched-temperature contrast D = N_descent - N_stationary
+        q2_desc, q2_desc_sd = _interp_frozen_q2_and_sd(frozen_descent, t2_settled)
+        n_desc_w = float(q2_desc - float(frozen_descent.background_mean_w))
+        n_desc_sd_w = float(math.hypot(q2_desc_sd, float(frozen_descent.background_sd_w)))
+        contrast_d = float(n_desc_w - n_stat_w)
+        sigma_d = float(math.hypot(n_desc_sd_w, n_stat_sd_w))
+        u95_d = 1.96 * sigma_d
+
+        if abs(contrast_d) + u95_d <= tol_w:
+            verdict = "equivalent"
+        elif abs(contrast_d) - u95_d > tol_w:
+            verdict = "excluded"
+        else:
+            verdict = "unresolved"
+
+        shelf_records.append(
+            {
+                "label": label,
+                "commanded_power_w": float(p_cmd),
+                "duration_s": float(st.now_s - t_enter),
+                "settled": bool(settled),
+                "t2_settled_k": _json_float(t2_settled),
+                "t2_sd_k": _json_float(t2_sd),
+                "n_stationary_w": n_stat_w,
+                "n_stationary_sd_w": n_stat_sd_w,
+                "n_descent_frozen_w": n_desc_w,
+                "n_descent_frozen_sd_w": n_desc_sd_w,
+                "contrast_d_w": contrast_d,
+                "contrast_sd_w": sigma_d,
+                "contrast_u95_w": u95_d,
+                "tolerance_w": float(tol_w),
+                "verdict": verdict,
+            }
+        )
+
+    aba_summary: dict[str, Any] | None = None
+    if aba_return_check and len(shelf_records) >= 2:
+        pre = shelf_records[0]
+        post = shelf_records[-1]
+        aba_summary = {
+            "pre_label": pre["label"],
+            "post_label": post["label"],
+            "delta_t2_k": (
+                float(post["t2_settled_k"] - pre["t2_settled_k"])
+                if pre["t2_settled_k"] is not None and post["t2_settled_k"] is not None
+                else None
+            ),
+            "delta_n_stationary_w": float(post["n_stationary_w"] - pre["n_stationary_w"]),
+            "return_consistent": bool(
+                abs(float(post["n_stationary_w"] - pre["n_stationary_w"])) <= tol_w
+            ),
+        }
+
+    # Strictly separate post-heat minimum from frozen `t_min_initial_k` (never overwrite initial!)
+    t_min_post_heat_k: float | None = None
+    if (
+        aba_return_check
+        and shelf_records
+        and shelf_records[-1]["label"] == "0_post"
+        and shelf_records[-1]["t2_settled_k"] is not None
+    ):
+        t_min_post_heat_k = float(shelf_records[-1]["t2_settled_k"])
+    if t_min_post_heat_k is None:
+        post_obs_t2 = [
+            float(ev.value)
+            for ev in ledger.channel_series("T2")
+            if ev.quality == "good"
+            and math.isfinite(ev.value)
+            and float(ev.sample_time_s) > pre_shelf_now_s + 1e-9
+        ]
+        if post_obs_t2:
+            t_min_post_heat_k = float(min(post_obs_t2))
+    delta_t_min_hysteresis_k = (
+        float(t_min_post_heat_k - t_min_initial_k)
+        if t_min_post_heat_k is not None and t_min_initial_k is not None
+        else None
+    )
+
+    # 3. POST-SHELF REFINED POSTERIOR (strictly separate from frozen_descent)
+    post_shelf_refined = estimator.snapshot()
+
+    return {
+        "frozen_descent": frozen_descent,
+        "t_min_initial_k": t_min_initial_k,
+        "t_min_initial_sd_k": t_min_initial_sd_k,
+        "t_min_post_heat_k": t_min_post_heat_k,
+        "delta_t_min_hysteresis_k": delta_t_min_hysteresis_k,
+        "terminal_stationary_controls": {
+            "tolerance_w": float(tol_w),
+            "t_min_initial_k": t_min_initial_k,
+            "t_min_initial_sd_k": t_min_initial_sd_k,
+            "t_min_post_heat_k": t_min_post_heat_k,
+            "delta_t_min_hysteresis_k": delta_t_min_hysteresis_k,
+            "shelves": shelf_records,
+            "aba_return_check": aba_summary,
+        },
+        "post_shelf_refined_posterior": post_shelf_refined,
+    }
 
 
 def evaluate_belief_against_truth(
@@ -758,6 +1679,10 @@ def evaluate_belief_against_truth(
     require_provenance_replay: bool = False,
     provenance_verified: bool | None = None,
     applied_powers: list[tuple[float, float]] | None = None,
+    windows: Sequence[Any] | None = None,
+    branch_powers: list[tuple[float, float, float]] | None = None,
+    lifecycle_events: dict[str, Any] | None = None,
+    settlement_witness: SettlementWitness | None = None,
 ) -> BenchmarkOutcome:
     """Compute standardized `BenchmarkOutcome` with ONE identical external certification rule.
 
@@ -1017,6 +1942,61 @@ def evaluate_belief_against_truth(
     elif provenance_verified is False:
         cert_failures.append("provenance_replay_mismatch")
 
+    # Continuity audit & protocol adherence (evaluated BEFORE finalizing external_certified!)
+    continuity_audit = (
+        _invoke_audit_continuous_heating(
+            applied_powers,
+            branch_powers=branch_powers,
+            lifecycle_events=lifecycle_events,
+        )
+        if applied_powers is not None
+        else None
+    )
+    continuous_oed2_methods = {
+        "B3_oed2",
+        "B3_frozen",
+        "B3_oed2_fixed_window",
+        "joint_assembly_adaptive_oed2",
+    }
+    continuous_required = method in continuous_oed2_methods
+    lc_ev = dict(lifecycle_events) if isinstance(lifecycle_events, dict) else {}
+    protocol_violations: list[str] = []
+    if continuous_required and applied_powers is not None:
+        if int(lc_ev.get("trip_count", 0)) > 0 or lc_ev.get("trip_time_s") is not None:
+            protocol_violations.append("trip_occurred")
+        if continuity_audit is not None and not bool(
+            continuity_audit.get("strictly_continuous_positive", False)
+        ):
+            protocol_violations.append("premature_zero_or_step_violation")
+        if ledger.unique_count < EXT_CERT_MIN_LEDGER_T2_SAMPLES:
+            protocol_violations.append("missing_ledger_evidence")
+        uses_6phase = bool(lc_ev.get("uses_6phase_lifecycle", False)) or (
+            settlement_witness is not None
+        )
+        if (
+            uses_6phase
+            and stopping_status == "target_reached"
+            and (
+                settlement_witness is None
+                or not bool(settlement_witness.settled)
+                or not bool(settlement_witness.branch_a_off_confirmed)
+                or not bool(settlement_witness.branch_b_off_confirmed)
+            )
+        ):
+            protocol_violations.append("incomplete_terminal_zero_load_settle")
+        if stopping_status == "target_reached" and protocol_violations:
+            cert_failures.append("protocol_adherence_failed")
+
+    protocol_adherence: dict[str, Any] = {
+        "profile": "continuous_oed2" if continuous_required else "legacy_or_comparator",
+        "continuous_required": continuous_required,
+        "uses_6phase_lifecycle": bool(lc_ev.get("uses_6phase_lifecycle", False))
+        or (settlement_witness is not None),
+        "passed": len(protocol_violations) == 0,
+        "violations": protocol_violations,
+        "lifecycle_events": lc_ev,
+    }
+
     external_certified = len(cert_failures) == 0
 
     # False confidence: controller claimed target_reached, yet unified external certification failed!
@@ -1109,6 +2089,90 @@ def evaluate_belief_against_truth(
             }
         )
 
+    regime_split = _compute_regime_split(
+        q2_mean=q2_mean,
+        truth=truth,
+        scenario=scenario,
+        config=config,
+        obs_t2_k=obs_t2_list if obs_t2_list else None,
+    )
+    achievability_map = compute_achievability_map(
+        belief=belief,
+        truth=truth,
+        config=config,
+        windows=windows,
+        obs_t2_k=obs_t2_list if obs_t2_list else None,
+    )
+
+    # 4 strictly separated cold/coverage facts (ZERO exterior padding):
+    # (1) raw_min_t2_k (deduplicated ledger) vs sim_min_t2_k (decimated 1 s simulator truth)
+    raw_min_t2_k = obs_cont_cov["min_t2_k"]
+    sim_min_t2_k = sim_cont_cov["min_t2_k"]
+    # (3) sealed_window_support_range_k from actual sealed estimator windows (zero padding)
+    sealed_window_support_range_k: list[float] | None = None
+    win_t2_bounds: list[float] = []
+    if windows:
+        for w in windows:
+            t_s = getattr(w, "t2_start_k", None)
+            t_e = getattr(w, "t2_end_k", None)
+            if t_s is not None and math.isfinite(float(t_s)):
+                win_t2_bounds.append(float(t_s))
+            if t_e is not None and math.isfinite(float(t_e)):
+                win_t2_bounds.append(float(t_e))
+    if win_t2_bounds:
+        sealed_window_support_range_k = [float(min(win_t2_bounds)), float(max(win_t2_bounds))]
+
+    # (4) cold_tail_support_range_k strictly inside [3.0, 4.5 K] (separate from core [4.5, 280 K])
+    cold_tail_pts = [t for t in obs_t2_list if 3.0 - 1e-9 <= t <= float(config.t_domain_min_k) + 1e-9]
+    if win_t2_bounds:
+        cold_tail_pts.extend(
+            t for t in win_t2_bounds if 3.0 - 1e-9 <= t <= float(config.t_domain_min_k) + 1e-9
+        )
+    cold_tail_support_range_k = (
+        [float(min(cold_tail_pts)), float(max(cold_tail_pts))] if cold_tail_pts else None
+    )
+
+    # Initial settled base temperature & explicit higher-base censoring above 3.0 K
+    t_min_initial_k = (
+        float(settlement_witness.t_min_initial_k)
+        if settlement_witness is not None and settlement_witness.t_min_initial_k is not None
+        else None
+    )
+    t_min_initial_sd_k = (
+        float(settlement_witness.t_min_initial_sd_k)
+        if settlement_witness is not None and settlement_witness.t_min_initial_sd_k is not None
+        else None
+    )
+    settlement_status = (
+        str(settlement_witness.status) if settlement_witness is not None else "not_reached"
+    )
+    settlement_witness_dict = (
+        asdict(settlement_witness) if settlement_witness is not None else None
+    )
+    q2_at_3k = float(true_q2_curve_w(3.0, scenario))
+    bg_cold_true = (
+        float(truth.history_background_w[-1])
+        if truth.history_background_w and math.isfinite(float(truth.history_background_w[-1]))
+        else float(truth.background_true_w)
+    )
+    # Physical base temperature exceeds 3.0 K if net cooling at 3.0 K is negative (Q2(3K) < B_cold)
+    # OR if zero-load settled T_min_initial > 3.0 K (e.g. B0=0.18 W, T_screen=165 K -> ~3.098 K)
+    physical_base_above_3k = bool(q2_at_3k < bg_cold_true - 1e-6)
+    settled_above_3k = bool(
+        settlement_witness is not None
+        and settlement_witness.settled
+        and t_min_initial_k is not None
+        and t_min_initial_k > 3.0 + 1e-6
+    )
+    higher_base_censored = bool(settled_above_3k or physical_base_above_3k)
+    higher_base_censoring_note = (
+        f"Physical zero-load equilibrium base exceeds 3.0 K "
+        f"(t_min_initial={t_min_initial_k if t_min_initial_k is not None else 'unsettled'}, "
+        f"Q2(3.0 K)={q2_at_3k:.4f} W vs B_cold={bg_cold_true:.4f} W); sub-base cold tail is physically censored."
+        if higher_base_censored
+        else None
+    )
+
     extra: dict[str, Any] = {
         "scenario_params_qualification": str(getattr(scenario, "origin", "test_only")),
         "target_sd_w": target_sd,
@@ -1121,22 +2185,35 @@ def evaluate_belief_against_truth(
         "stopping_reason": str(stopping_reason),
         "external_certified": external_certified,
         "certification_failures": cert_failures,
+        "regime_split": regime_split,
+        "continuity_audit": continuity_audit,
+        "protocol_adherence": protocol_adherence,
+        "achievability_map": achievability_map,
         "wall_time_s": float(wall_time_s),
         "real_time_factor": float(total_time_s / max(wall_time_s, 1e-9)),
         "total_ticks": len(latencies_ms),
         "p95_abs_err_q2_w": p95_abs_err_q2_w,
         "z_sim_90": z_sim_90,
         "coverage_90_simultaneous_unadjusted": coverage_90_simultaneous_unadjusted,
-        # Separate reporting: simulator cold reach vs ledger obs reach vs where Q2 was recovered
-        "sim_min_t2_k": sim_cont_cov["min_t2_k"],
+        # 4 strictly separated cold/coverage facts:
+        "raw_min_t2_k": raw_min_t2_k,
+        "sim_min_t2_k": sim_min_t2_k,
         "sim_max_t2_k": sim_cont_cov["max_t2_k"],
-        "obs_min_t2_k": obs_cont_cov["min_t2_k"],
+        "obs_min_t2_k": raw_min_t2_k,
         "obs_max_t2_k": obs_cont_cov["max_t2_k"],
-        "min_t2_k": sim_cont_cov["min_t2_k"],
+        "min_t2_k": sim_min_t2_k,
         "max_t2_k": sim_cont_cov["max_t2_k"],
-        "min_obs_t2_k": obs_cont_cov["min_t2_k"],
-        "t2_min_reached_k": sim_cont_cov["min_t2_k"],
+        "min_obs_t2_k": raw_min_t2_k,
+        "t2_min_reached_k": sim_min_t2_k,
         "t2_max_reached_k": sim_cont_cov["max_t2_k"],
+        "sealed_window_support_range_k": sealed_window_support_range_k,
+        "cold_tail_support_range_k": cold_tail_support_range_k,
+        "t_min_initial_k": t_min_initial_k,
+        "t_min_initial_sd_k": t_min_initial_sd_k,
+        "settlement_status": settlement_status,
+        "settlement_witness": settlement_witness_dict,
+        "higher_base_censored": higher_base_censored,
+        "higher_base_censoring_note": higher_base_censoring_note,
         "obs_t2_sample_count": len(obs_t2_list),
         "belief_unique_conversions": int(belief.unique_conversions),
         "belief_extremes_visited": belief_extremes_visited,
@@ -1333,10 +2410,25 @@ def _execute_closed_loop_core(
     trace: list[dict[str, Any]] = []
     latencies_ms: list[float] = []
     applied_powers: list[tuple[float, float]] = []
+    branch_powers: list[tuple[float, float, float]] = []
     belief_checkpoints: list[tuple[float, BeliefSnapshot]] = []
     next_checkpoint_s = 0.0
     deadline_miss_count = 0
     fallback_count = 0
+
+    phases_seen: list[str] = []
+    lifecycle_events: dict[str, Any] = {
+        "phases_seen": phases_seen,
+        "engage_time_s": None,
+        "ramp_begin_s": None,
+        "zero_confirmed_s": None,
+        "base_settled_s": None,
+        "trip_time_s": None,
+        "stop_time_s": None,
+        "trip_count": 0,
+        "uses_6phase_lifecycle": False,
+    }
+    final_settlement_witness: SettlementWitness | None = None
 
     final_stop_status: StoppingStatus = "incomplete"
     final_stop_reason = "loop_not_started"
@@ -1352,7 +2444,38 @@ def _execute_closed_loop_core(
         tick_ms = (time.perf_counter() - t0) * 1000.0
 
         latencies_ms.append(tick_ms)
-        applied_powers.append((float(state.now_s), float(state.last_applied_power_w)))
+        now_t = float(state.now_s)
+        applied_powers.append((now_t, float(state.last_applied_power_w)))
+        branch_powers.append((now_t, float(state.power_a_w), float(state.power_b_w)))
+
+        phase = str(getattr(action, "lifecycle_phase", "PRE_ENGAGE"))
+        if not phases_seen or phases_seen[-1] != phase:
+            phases_seen.append(phase)
+        if phase == "ACTIVE_CONTINUOUS_HEATING" and lifecycle_events["engage_time_s"] is None:
+            lifecycle_events["engage_time_s"] = now_t
+        elif phase == "TERMINAL_RAMP_DOWN":
+            lifecycle_events["uses_6phase_lifecycle"] = True
+            if lifecycle_events["ramp_begin_s"] is None:
+                lifecycle_events["ramp_begin_s"] = now_t
+        elif phase == "ZERO_LOAD_COOLDOWN_SETTLE":
+            lifecycle_events["uses_6phase_lifecycle"] = True
+            if lifecycle_events["zero_confirmed_s"] is None:
+                lifecycle_events["zero_confirmed_s"] = now_t
+        elif phase in ("BASE_SETTLED", "RUN_COMPLETE"):
+            lifecycle_events["uses_6phase_lifecycle"] = True
+            if phase == "BASE_SETTLED" and lifecycle_events["base_settled_s"] is None:
+                lifecycle_events["base_settled_s"] = now_t
+        if str(getattr(action, "actuator_mode", "TRACK")) == "TRIP":
+            lifecycle_events["trip_count"] = int(lifecycle_events["trip_count"]) + 1
+            if lifecycle_events["trip_time_s"] is None:
+                lifecycle_events["trip_time_s"] = now_t
+        sw = getattr(action, "settlement_witness", None)
+        if sw is not None:
+            final_settlement_witness = sw
+            lifecycle_events["uses_6phase_lifecycle"] = True
+            if sw.settled and lifecycle_events["base_settled_s"] is None:
+                lifecycle_events["base_settled_s"] = now_t
+
         if tick_ms > deadline_ms:
             deadline_miss_count += 1
         if action.fallback_used:
@@ -1386,14 +2509,20 @@ def _execute_closed_loop_core(
         if stop_status != "continue":
             final_stop_status = stop_status
             final_stop_reason = stop_reason
+            lifecycle_events["stop_time_s"] = float(state.now_s)
             break
 
         if state.done or state.now_s >= config.max_horizon_s - 1e-9:
             final_stop_status = "incomplete"
             final_stop_reason = f"horizon_reached:{stop_reason}"
+            lifecycle_events["stop_time_s"] = float(state.now_s)
             break
 
-        state = plant.advance(action.power_w, dt_s=config.dt_control_s)
+        state = plant.advance(
+            action.power_w,
+            dt_s=config.dt_control_s,
+            actuator_mode=action.actuator_mode,
+        )
 
     wall_time_s = time.perf_counter() - wall_t0
 
@@ -1403,6 +2532,7 @@ def _execute_closed_loop_core(
     final_belief = controller.belief()
     est_obj = getattr(controller, "estimator", getattr(controller, "_estimator", None))
     post_cov = getattr(est_obj, "posterior_cov", None) if est_obj is not None else None
+    est_windows = getattr(est_obj, "windows", None) if est_obj is not None else None
 
     outcome = evaluate_belief_against_truth(
         scenario=scenario,
@@ -1422,6 +2552,10 @@ def _execute_closed_loop_core(
         belief_checkpoints=belief_checkpoints,
         posterior_cov=post_cov if isinstance(post_cov, np.ndarray) else None,
         applied_powers=applied_powers,
+        windows=est_windows,
+        branch_powers=branch_powers,
+        lifecycle_events=lifecycle_events,
+        settlement_witness=final_settlement_witness,
     )
     return outcome, trace, ledger, truth, latencies_ms, wall_time_s
 
@@ -1500,6 +2634,11 @@ def evaluate_oracle_known_assembly(
     rad_eps_a_true = 4.0e-3  # sum(_RAD_EPS_A_M2) in CoupledCryoPlant
     cp_scale_true = max(float(truth.cp_scale_true), 0.2)
     base_ap = config.assembly_prior
+    s2_mass_true = (
+        float(scenario.stage2_mass_cu_kg_override)
+        if scenario.stage2_mass_cu_kg_override is not None
+        else float(config.nominal_stage2_mass_cu_kg) * cp_scale_true
+    )
 
     oracle_spec = AssemblyPriorSpec(
         origin="evaluator_only_oracle_diagnostic",
@@ -1517,19 +2656,24 @@ def evaluate_oracle_known_assembly(
         heater_contact_log_sd=1e-4,
         fixture_mass_cu_kg_mean=float(config.nominal_fixture_mass_cu_kg),
         fixture_weighing_sd_kg=1e-5,
-        stage2_mass_cu_kg_mean=float(config.nominal_stage2_mass_cu_kg) * cp_scale_true,
+        stage2_mass_cu_kg_mean=s2_mass_true,
         stage2_mass_cu_kg_sd=1e-5,
         background_b0_w_mean=float(scenario.background_b0_w),
         background_b0_w_sd=1e-5,
+        bg_fix_frac_mean=float(getattr(scenario, "background_fix_frac", 0.45)),
+        bg_fix_frac_sd=1e-4,
         rad_eps_a_m2_mean=rad_eps_a_true,
         rad_eps_a_log_sd=1e-4,
+        power_gain_mean=float(getattr(scenario, "power_gain_true", 1.0)),
+        power_gain_sd=1e-5,
+        initial_heater_temp_sd_k=1e-3,
         q2_prior_rel_sd=base_ap.q2_prior_rel_sd,
         q2_prior_floor_w=base_ap.q2_prior_floor_w,
         q2_corr_length_log_t=base_ap.q2_corr_length_log_t,
     )
-    oracle_prior = build_default_prior(
-        truth.t_grid_k,
-        assembly_prior=oracle_spec,
+    oracle_prior = build_prior_from_assembly(
+        oracle_spec,
+        t_grid_k=truth.t_grid_k,
     )
     noise = NoiseModelConfig(target_window_span_k=config.target_resolution_k)
     map_res = batch_map_laplace(
@@ -1703,10 +2847,23 @@ def outcome_to_flat_dict(outcome: BenchmarkOutcome) -> dict[str, Any]:
     row["wall_time_s"] = extra.get("wall_time_s")
     row["real_time_factor"] = extra.get("real_time_factor")
     row["total_ticks"] = extra.get("total_ticks")
+    row["raw_min_t2_k"] = extra.get("raw_min_t2_k")
     row["sim_min_t2_k"] = extra.get("sim_min_t2_k")
     row["obs_min_t2_k"] = extra.get("obs_min_t2_k")
     row["min_t2_k"] = extra.get("min_t2_k")
     row["max_t2_k"] = extra.get("max_t2_k")
+    row["t_min_initial_k"] = extra.get("t_min_initial_k")
+    row["t_min_initial_sd_k"] = extra.get("t_min_initial_sd_k")
+    row["settlement_status"] = extra.get("settlement_status")
+    row["higher_base_censored"] = extra.get("higher_base_censored")
+    sw_rng = extra.get("sealed_window_support_range_k")
+    row["sealed_window_min_k"] = sw_rng[0] if isinstance(sw_rng, list) and len(sw_rng) == 2 else None
+    row["sealed_window_max_k"] = sw_rng[1] if isinstance(sw_rng, list) and len(sw_rng) == 2 else None
+    ct_rng = extra.get("cold_tail_support_range_k")
+    row["cold_tail_min_k"] = ct_rng[0] if isinstance(ct_rng, list) and len(ct_rng) == 2 else None
+    row["cold_tail_max_k"] = ct_rng[1] if isinstance(ct_rng, list) and len(ct_rng) == 2 else None
+    pa = extra.get("protocol_adherence") or {}
+    row["protocol_adherence_passed"] = pa.get("passed")
     row["cold_end_physically_reached"] = extra.get("cold_end_physically_reached")
     row["cold_end_q2_recovered"] = extra.get("cold_end_q2_recovered")
     row["cold_end_covered"] = extra.get("cold_end_covered")
@@ -1729,6 +2886,16 @@ def outcome_to_flat_dict(outcome: BenchmarkOutcome) -> dict[str, Any]:
     row["nis_chi2"] = extra.get("nis_chi2")
     row["background_err_w"] = extra.get("background_err_w")
     row["qc_final_err_w"] = extra.get("qc_final_err_w")
+    reg = extra.get("regime_split") or {}
+    row["rmse_vs_path_q2_w"] = reg.get("rmse_vs_path_q2_w")
+    row["bias_vs_path_q2_w"] = reg.get("bias_vs_path_q2_w")
+    row["physical_regime_departure_rms_w"] = reg.get("physical_regime_departure_rms_w")
+    row["physical_regime_departure_max_w"] = reg.get("physical_regime_departure_max_w")
+    cont = extra.get("continuity_audit") or {}
+    row["strictly_continuous_positive"] = cont.get("strictly_continuous_positive")
+    row["zero_drop_count"] = cont.get("zero_drop_count")
+    row["abrupt_step_count"] = cont.get("abrupt_step_count")
+    row["max_abs_slew_w_per_s"] = cont.get("max_abs_slew_w_per_s")
     row["stopping_reason"] = extra.get("stopping_reason")
     cert_fail = extra.get("certification_failures", [])
     row["certification_failures"] = ";".join(cert_fail) if isinstance(cert_fail, list) else str(cert_fail)
@@ -1736,6 +2903,7 @@ def outcome_to_flat_dict(outcome: BenchmarkOutcome) -> dict[str, Any]:
 
 
 __all__ = [
+    "ACHIEVABILITY_BANDS_K",
     "DEFAULT_DEADLINE_MS",
     "ERROR_VS_TIME_STRIDE_S",
     "EXT_CERT_MAX_RMSE_MULT",
@@ -1744,6 +2912,7 @@ __all__ = [
     "EXT_CERT_MIN_LEDGER_T2_SAMPLES",
     "Z_68",
     "Z_90",
+    "compute_achievability_map",
     "compute_continuous_domain_coverage",
     "compute_knot_mask_continuous_coverage",
     "compute_provenance_digests",
@@ -1756,9 +2925,11 @@ __all__ = [
     "run_closed_loop",
     "run_closed_loop_with_oracle_bound",
     "run_gauge_shift_counterexample",
+    "run_terminal_stationary_shelves_post_freeze",
     "serialize_control_action",
     "serialize_input_event",
     "serialize_plant_state",
     "verify_belief_provenance",
+    "verify_closed_loop_decisions_by_replay",
     "verify_release_by_replay",
 ]

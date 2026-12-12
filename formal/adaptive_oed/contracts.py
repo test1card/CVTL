@@ -36,9 +36,39 @@ ActionMode = Literal[
     "step_down_excite",
     "cold_shelf",
     "stationary_shelf",
+    "terminal_ramp",
+    "zero_load_settle",
     "stop",
 ]
 ActuatorMode = Literal["TRACK", "TRIP"]
+LifecyclePhase = Literal[
+    "PRE_ENGAGE",
+    "ACTIVE_CONTINUOUS_HEATING",
+    "TERMINAL_RAMP_DOWN",
+    "ZERO_LOAD_COOLDOWN_SETTLE",
+    "BASE_SETTLED",
+    "RUN_COMPLETE",
+]
+
+
+@dataclass(frozen=True)
+class SettlementWitness:
+    """Verified initial zero-load base-temperature settlement record (frozen before post-run heat)."""
+
+    settled: bool
+    status: Literal["settled", "unresolved_settlement", "not_reached"]
+    t_min_initial_k: float | None
+    t_min_initial_sd_k: float | None
+    t_raw_min_k: float | None
+    block_drift_k: float | None
+    block_drift_upper_95_k: float | None
+    env_displacement_upper_k: float | None
+    zero_load_duration_s: float
+    branch_a_off_confirmed: bool
+    branch_b_off_confirmed: bool
+    t1_at_settle_k: float | None = None
+    t_screen_at_settle_k: float | None = None
+    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -83,7 +113,7 @@ class ObservationLedger:
         self._rejected_bad_count: int = 0
         self._late_arrival_count: int = 0
         self._quarantined_holdout_count: int = 0
-        self._bad_events: list[tuple[str, float]] = []
+        self._bad_event_records: list[tuple[str, float, float]] = []
 
     def ingest(self, events: list[InputEvent], now_s: float) -> list[InputEvent]:
         """Atomically validate and accept only new, causal, good-quality unique conversions.
@@ -121,7 +151,9 @@ class ObservationLedger:
             if ev.quality != "good" or not math.isfinite(ev.value):
                 self._seen.add(key)
                 self._rejected_bad_count += 1
-                self._bad_events.append((ev.channel, float(ev.sample_time_s)))
+                self._bad_event_records.append(
+                    (ev.channel, float(ev.sample_time_s), float(ev.available_time_s))
+                )
                 continue
             if ev.available_time_s + 1e-12 < self._last_available_s:
                 self._late_arrival_count += 1
@@ -158,7 +190,23 @@ class ObservationLedger:
 
     @property
     def bad_events(self) -> tuple[tuple[str, float], ...]:
-        return tuple(self._bad_events)
+        return tuple((ch, t_s) for ch, t_s, _ in self._bad_event_records)
+
+    @property
+    def bad_event_records(self) -> tuple[tuple[str, float, float], ...]:
+        """Full `(channel, sample_time_s, available_time_s)` records for rejected bad events."""
+        return tuple(self._bad_event_records)
+
+    def bad_events_as_of(self, now_s: float) -> tuple[tuple[str, float], ...]:
+        """Return rejected `(channel, sample_time_s)` causally available by `available_time_s <= now_s`."""
+        if not math.isfinite(now_s):
+            raise ValueError(f"now_s must be finite, got {now_s}")
+        cutoff = float(now_s)
+        return tuple(
+            (ch, t_s)
+            for ch, t_s, t_avail in self._bad_event_records
+            if t_avail <= cutoff + 1e-12
+        )
 
     def latest_by_channel(self) -> dict[str, InputEvent]:
         out: dict[str, InputEvent] = {}
@@ -382,6 +430,8 @@ class ControlAction:
     stopping_decision: StoppingDecision | None = None
     evidence_event_count: int = 0
     actuator_mode: ActuatorMode = "TRACK"
+    lifecycle_phase: LifecyclePhase = "PRE_ENGAGE"
+    settlement_witness: SettlementWitness | None = None
 
 
 @dataclass(frozen=True)

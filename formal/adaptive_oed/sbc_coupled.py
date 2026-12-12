@@ -221,8 +221,8 @@ def draw_prior_theta(
 
     if _param_index(names, "ln_power_gain") is not None:
         ln_pg = _get(0.0, "ln_power_gain")
-        power_gain = math.exp(float(np.clip(ln_pg, -1.0, 1.0)))
-        if not (-1.0 <= ln_pg <= 1.0):
+        power_gain = math.exp(float(np.clip(ln_pg, -0.10, 0.10)))
+        if not (-0.10 <= ln_pg <= 0.10):
             clipped.append("ln_power_gain")
     else:
         pg_raw = _get(1.0, "power_gain")
@@ -1199,6 +1199,44 @@ def _run_single_trial(spec: TrialSpec) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _descriptive_rank_hist(ranks: Sequence[float], n_bins: int = 10) -> dict[str, Any]:
+    """Descriptive 10-bin rank histogram ONLY for correlated pooled cross-knot arrays.
+
+    Never computes i.i.d. KS or chi-squared p-values across knots drawn from the same trial.
+    """
+    arr = np.asarray([r for r in ranks if math.isfinite(r)], dtype=np.float64)
+    n = int(arr.size)
+    if n == 0:
+        hist_list = [0] * n_bins
+    else:
+        clipped = np.clip(arr, 1e-12, 1.0 - 1e-12)
+        hist, _ = np.histogram(clipped, bins=np.linspace(0.0, 1.0, n_bins + 1))
+        hist_list = [int(x) for x in hist]
+    return {
+        "n": n,
+        "hist_10": hist_list,
+        "ks_stat": None,
+        "ks_pvalue": None,
+        "ks_p_value": None,
+        "chi2_stat": None,
+        "chi2_pvalue": None,
+        "chi2_p_value": None,
+        "independence_note": "descriptive_only_within_trial_knot_correlation",
+    }
+
+
+def _holm_bonferroni_min_p(pvalues: Sequence[float | None]) -> float | None:
+    """Holm-Bonferroni adjusted minimum p-value across m correlated marginal tests.
+
+    In step-down Holm-Bonferroni, the smallest adjusted p-value is `min(1.0, m * min_i p_i)`
+    and controls family-wise error rate without assuming independence across knots.
+    """
+    valid = [float(p) for p in pvalues if p is not None and math.isfinite(p)]
+    if not valid:
+        return None
+    return float(min(1.0, len(valid) * min(valid)))
+
+
 def _rank_uniformity_stats(ranks: Sequence[float], n_bins: int = 10) -> dict[str, Any]:
     arr = np.asarray([r for r in ranks if math.isfinite(r)], dtype=np.float64)
     n = int(arr.size)
@@ -1292,13 +1330,31 @@ def _aggregate_stage(
 
     # 2. Net cooling power N(T_k) per-knot table
     per_knot_net: list[dict[str, Any]] = []
+    all_net_hits = 0
+    all_net_den = 0
+    vis_net_hits = 0
+    vis_net_den = 0
+    all_net_ranks: list[float] = []
+    vis_net_ranks: list[float] = []
     for i, tk in enumerate(t_grid):
         errs = [float(tr[stage_key]["net_err"][i]) for tr in trials]
         sds = [float(tr[stage_key]["net_sd"][i]) for tr in trials]
         ranks = [float(tr[stage_key]["net_rank"][i]) for tr in trials]
         hits = [bool(tr[stage_key]["net_hit90"][i]) for tr in trials]
+        vis = [bool(tr[stage_key]["visited_mask"][i]) for tr in trials]
         k_net = sum(hits)
         ci_net = clopper_pearson_ci95(k_net, n_trials)
+        all_net_hits += k_net
+        all_net_den += n_trials
+        all_net_ranks.extend(ranks)
+
+        vis_indices = [idx for idx, v in enumerate(vis) if v]
+        n_vis = len(vis_indices)
+        k_net_vis = sum(hits[idx] for idx in vis_indices)
+        vis_net_hits += k_net_vis
+        vis_net_den += n_vis
+        vis_net_ranks.extend(ranks[idx] for idx in vis_indices)
+
         per_knot_net.append(
             {
                 "t_k": tk,
@@ -1362,6 +1418,21 @@ def _aggregate_stage(
     miscal_count = sum(1 for tr in trials if tr[stage_key]["miscalibrated"])
     visit_4p5_count = sum(1 for tr in trials if tr[stage_key]["visited_4p5"])
 
+    q2_pooled_all_desc = _descriptive_rank_hist(all_q2_ranks)
+    q2_pooled_vis_desc = _descriptive_rank_hist(vis_q2_ranks)
+    n_pooled_all_desc = _descriptive_rank_hist(all_net_ranks)
+    n_pooled_vis_desc = _descriptive_rank_hist(vis_net_ranks)
+
+    min_knot_ks_p_holm = _holm_bonferroni_min_p(
+        [row["rank_all"]["ks_pvalue"] for row in per_knot_q2]
+    )
+    min_knot_vis_ks_p_holm = _holm_bonferroni_min_p(
+        [row["rank_visited"]["ks_pvalue"] for row in per_knot_q2]
+    )
+    net_min_knot_ks_p_holm = _holm_bonferroni_min_p(
+        [row["rank"]["ks_pvalue"] for row in per_knot_net]
+    )
+
     return {
         "n_trials": n_trials,
         "visit_4p5_count": visit_4p5_count,
@@ -1376,14 +1447,47 @@ def _aggregate_stage(
         "median_nis_chi2": float(np.median(trial_nis)),
         "miscalibration_count": miscal_count,
         "miscalibration_rate": float(miscal_count / max(n_trials, 1)),
+        "min_knot_ks_p_holm": min_knot_ks_p_holm,
+        "min_knot_visited_ks_p_holm": min_knot_vis_ks_p_holm,
+        "net_min_knot_ks_p_holm": net_min_knot_ks_p_holm,
         "q2_pooled_all_knots_cov90": float(all_q2_hits / max(all_q2_den, 1)),
         "q2_pooled_all_knots_denom": all_q2_den,
         "q2_pooled_visited_knots_cov90": (
             float(vis_q2_hits / vis_q2_den) if vis_q2_den > 0 else None
         ),
         "q2_pooled_visited_knots_denom": vis_q2_den,
-        "q2_pooled_all_rank": _rank_uniformity_stats(all_q2_ranks),
-        "q2_pooled_visited_rank": _rank_uniformity_stats(vis_q2_ranks),
+        "n_pooled_all_knots_cov90": float(all_net_hits / max(all_net_den, 1)),
+        "n_pooled_all_knots_denom": all_net_den,
+        "n_pooled_visited_knots_cov90": (
+            float(vis_net_hits / vis_net_den) if vis_net_den > 0 else None
+        ),
+        "n_pooled_visited_knots_denom": vis_net_den,
+        "q2_pooled_all_rank": q2_pooled_all_desc,
+        "q2_pooled_visited_rank": q2_pooled_vis_desc,
+        "n_pooled_all_rank": n_pooled_all_desc,
+        "n_pooled_visited_rank": n_pooled_vis_desc,
+        "pooled_descriptive": {
+            "q2_pooled_all": {
+                "cov90": float(all_q2_hits / max(all_q2_den, 1)),
+                "denom": all_q2_den,
+                **q2_pooled_all_desc,
+            },
+            "q2_pooled_visited": {
+                "cov90": float(vis_q2_hits / vis_q2_den) if vis_q2_den > 0 else None,
+                "denom": vis_q2_den,
+                **q2_pooled_vis_desc,
+            },
+            "n_pooled_all": {
+                "cov90": float(all_net_hits / max(all_net_den, 1)),
+                "denom": all_net_den,
+                **n_pooled_all_desc,
+            },
+            "n_pooled_visited": {
+                "cov90": float(vis_net_hits / vis_net_den) if vis_net_den > 0 else None,
+                "denom": vis_net_den,
+                **n_pooled_vis_desc,
+            },
+        },
         "multivariate_chi2": {
             "q2_13d": {
                 "df": n_knots,
@@ -1477,8 +1581,29 @@ def _render_markdown(summary: dict[str, Any]) -> str:
                 "",
                 f"- **4.5 K visit rate:** `{st['visit_4p5_count']}/{st['n_trials']}` (`{_fmt_pct(st['visit_4p5_rate'])}`), mean visited knots: `{st['mean_visited_knots']:.2f}/13`",
                 f"- **Q2 accuracy:** mean RMSE `{st['mean_q2_rmse_w']:.4f} W` (median `{st['median_q2_rmse_w']:.4f} W`), mean bias `{st['mean_q2_bias_w']:+.4f} W`, mean SD `{st['mean_q2_sd_w']:.4f} W`, mean maxSD `{st['mean_q2_max_sd_w']:.4f} W`",
-                f"- **Pooled Q2 90% coverage (diagnostic only — knots correlated):** all-knot `{_fmt_pct(st['q2_pooled_all_knots_cov90'])}` (`denom={st['q2_pooled_all_knots_denom']}`), visited-only `{_fmt_pct(st['q2_pooled_visited_knots_cov90'])}` (`denom={st['q2_pooled_visited_knots_denom']}`)",
+                f"- **Trial-level Holm-Bonferroni min per-knot KS p:** `min_knot_ks_p_holm = {_fmt_p(st['min_knot_ks_p_holm'])}` (Q2 all-knot), `{_fmt_p(st['min_knot_visited_ks_p_holm'])}` (Q2 visited), `{_fmt_p(st['net_min_knot_ks_p_holm'])}` (Net N all-knot)",
                 f"- **NIS chi^2:** mean `{st['mean_nis_chi2']:.3f}`, median `{st['median_nis_chi2']:.3f}`, miscalibration rate `{st['miscalibration_count']}/{st['n_trials']}` (`{_fmt_pct(st['miscalibration_rate'])}`)",
+                "",
+                "### Pooled Cross-Knot Summary (Descriptive Only — Within-Trial Knot Correlation)",
+                "",
+                "| Pooled Array | 90% Cov (Descriptive) | Denom | KS p | $\\chi^2_{10}$ p | 10-Bin Rank Hist |",
+                "|---|---:|---:|---:|---:|---|",
+            ]
+        )
+        for p_label, p_key in (
+            ("`q2_pooled_all`", "q2_pooled_all"),
+            ("`q2_pooled_visited`", "q2_pooled_visited"),
+            ("`n_pooled_all`", "n_pooled_all"),
+            ("`n_pooled_visited`", "n_pooled_visited"),
+        ):
+            pd = st["pooled_descriptive"][p_key]
+            lines.append(
+                f"| {p_label} | {_fmt_pct(pd['cov90'])} | {pd['denom']} | "
+                f"— (corr.) | — (corr.) | `{pd['hist_10']}` |"
+            )
+
+        lines.extend(
+            [
                 "",
                 "### Multivariate Mahalanobis $\\chi^2$ SBC (1 Trial = 1 Independent Replicate)",
                 "",
@@ -1729,6 +1854,51 @@ def run_sbc_campaign(
     return summary
 
 
+def _compact_policy_summary(summary: dict[str, Any], out_dir: Path) -> dict[str, Any]:
+    st = summary["stages"]["stop"]
+    return {
+        "policy": summary["policy"],
+        "n_trials": summary["n_trials"],
+        "wall_time_s": round(summary["wall_time_s"], 2),
+        "b0_truncation_rate": summary["b0_truncation_rate"],
+        "physical_clip_rate": summary["physical_clip_rate"],
+        "max_energy_ledger_uW": round(summary["max_energy_ledger_uW"], 4),
+        "stop_visit_4p5_rate": st["visit_4p5_rate"],
+        "stop_mean_q2_rmse_w": round(st["mean_q2_rmse_w"], 4),
+        "stop_mean_q2_bias_w": round(st["mean_q2_bias_w"], 4),
+        "stop_mean_nis_chi2": round(st["mean_nis_chi2"], 3),
+        "stop_min_knot_ks_p_holm": st["min_knot_ks_p_holm"],
+        "stop_maha_q2_cov90": st["multivariate_chi2"]["q2_13d"]["cov90"],
+        "stop_maha_full_cov90": st["multivariate_chi2"]["full_joint"]["cov90"],
+        "output_dir": str(out_dir),
+    }
+
+
+def _render_comparison_markdown(summaries: list[dict[str, Any]]) -> str:
+    lines: list[str] = [
+        "# Coupled 5-Node SBC Multi-Policy Comparison",
+        "",
+        "| Policy | Trials | Wall [s] | B0 Trunc | Max Ledger [uW] | 4.5 K Visit | Q2 RMSE [W] | Q2 Bias [W] | Pooled Cov90 (All / Vis, desc.) | Min Knot KS p (Holm) | Maha Q2 90% [CI] | Maha Full 90% [CI] | NIS |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---|---|---:|",
+    ]
+    for s in summaries:
+        st = s["stages"]["stop"]
+        mq2 = st["multivariate_chi2"]["q2_13d"]
+        mfull = st["multivariate_chi2"]["full_joint"]
+        lines.append(
+            f"| `{s['policy']}` | {s['n_trials']} | {s['wall_time_s']:.1f} | "
+            f"{_fmt_pct(s['b0_truncation_rate'])} | {s['max_energy_ledger_uW']:.4f} | "
+            f"{_fmt_pct(st['visit_4p5_rate'])} | {st['mean_q2_rmse_w']:.4f} | "
+            f"{st['mean_q2_bias_w']:+.4f} | {_fmt_pct(st['q2_pooled_all_knots_cov90'])} / "
+            f"{_fmt_pct(st['q2_pooled_visited_knots_cov90'])} | "
+            f"{_fmt_p(st['min_knot_ks_p_holm'])} | "
+            f"{_fmt_pct(mq2['cov90'])} {_fmt_ci(mq2['cov90_ci95'])} | "
+            f"{_fmt_pct(mfull['cov90'])} {_fmt_ci(mfull['cov90_ci95'])} | "
+            f"{st['mean_nis_chi2']:.3f} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Run parallel coupled 5-node Simulation-Based Calibration (SBC) for OED2."
@@ -1739,10 +1909,23 @@ def main(argv: list[str] | None = None) -> int:
         "--policy",
         choices=VALID_POLICIES,
         default="continuous_vb",
-        help="Control policy to calibrate under coupled 5-node prior predictive",
+        help="Single control policy to calibrate (ignored when --policies is provided)",
+    )
+    parser.add_argument(
+        "--policies",
+        type=str,
+        default=None,
+        help="Comma-separated list of policies to run with common random numbers (e.g. free,continuous_vb,snodgrass_deriv)",
     )
     parser.add_argument("--output", type=Path, required=True, help="Output directory for SBC artifacts")
-    parser.add_argument("--seed-base", type=int, default=20261212, help="Deterministic base seed")
+    parser.add_argument(
+        "--seed-base",
+        "--seed",
+        dest="seed_base",
+        type=int,
+        default=20261212,
+        help="Deterministic base seed",
+    )
     parser.add_argument("--checkpoint-s", type=float, default=2400.0, help="Fixed checkpoint time [s]")
     parser.add_argument("--max-horizon-s", type=float, default=28_800.0, help="Max sim horizon [s]")
     parser.add_argument("--dt-control-s", type=float, default=0.2, help="Control tick dt [s]")
@@ -1755,40 +1938,63 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     cli_str = " ".join(sys.argv)
-    summary = run_sbc_campaign(
-        n_trials=args.n_trials,
-        workers=args.workers,
-        policy=args.policy,
-        output_dir=args.output,
-        seed_base=args.seed_base,
-        checkpoint_s=args.checkpoint_s,
-        max_horizon_s=args.max_horizon_s,
-        dt_control_s=args.dt_control_s,
-        target_sd_w=args.target_sd_w,
-        with_ripple=args.with_ripple,
-        cli_command=cli_str,
-    )
-    st = summary["stages"]["stop"]
-    print(
-        json.dumps(
-            {
-                "policy": summary["policy"],
-                "n_trials": summary["n_trials"],
-                "wall_time_s": round(summary["wall_time_s"], 2),
-                "b0_truncation_rate": summary["b0_truncation_rate"],
-                "physical_clip_rate": summary["physical_clip_rate"],
-                "max_energy_ledger_uW": round(summary["max_energy_ledger_uW"], 4),
-                "stop_visit_4p5_rate": st["visit_4p5_rate"],
-                "stop_mean_q2_rmse_w": round(st["mean_q2_rmse_w"], 4),
-                "stop_mean_q2_bias_w": round(st["mean_q2_bias_w"], 4),
-                "stop_mean_nis_chi2": round(st["mean_nis_chi2"], 3),
-                "stop_maha_q2_cov90": st["multivariate_chi2"]["q2_13d"]["cov90"],
-                "stop_maha_full_cov90": st["multivariate_chi2"]["full_joint"]["cov90"],
-                "output_dir": str(args.output),
-            },
-            indent=2,
+
+    if args.policies is not None:
+        policy_list = [p.strip() for p in args.policies.split(",") if p.strip()]
+        if not policy_list:
+            parser.error("--policies must list at least one valid policy")
+        for p in policy_list:
+            if p not in VALID_POLICIES:
+                parser.error(f"Unsupported policy {p!r}; expected one of {VALID_POLICIES}")
+    else:
+        policy_list = [args.policy]
+
+    if len(policy_list) == 1:
+        summary = run_sbc_campaign(
+            n_trials=args.n_trials,
+            workers=args.workers,
+            policy=policy_list[0],
+            output_dir=args.output,
+            seed_base=args.seed_base,
+            checkpoint_s=args.checkpoint_s,
+            max_horizon_s=args.max_horizon_s,
+            dt_control_s=args.dt_control_s,
+            target_sd_w=args.target_sd_w,
+            with_ripple=args.with_ripple,
+            cli_command=cli_str,
         )
+        print(json.dumps(_compact_policy_summary(summary, args.output), indent=2))
+        return 0
+
+    summaries: list[dict[str, Any]] = []
+    compact_rows: list[dict[str, Any]] = []
+    args.output.mkdir(parents=True, exist_ok=True)
+    for pol in policy_list:
+        pol_dir = args.output / pol
+        summary = run_sbc_campaign(
+            n_trials=args.n_trials,
+            workers=args.workers,
+            policy=pol,
+            output_dir=pol_dir,
+            seed_base=args.seed_base,
+            checkpoint_s=args.checkpoint_s,
+            max_horizon_s=args.max_horizon_s,
+            dt_control_s=args.dt_control_s,
+            target_sd_w=args.target_sd_w,
+            with_ripple=args.with_ripple,
+            cli_command=cli_str,
+        )
+        summaries.append(summary)
+        compact_rows.append(_compact_policy_summary(summary, pol_dir))
+
+    (args.output / "sbc_comparison.json").write_text(
+        json.dumps({"policies": compact_rows}, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
     )
+    (args.output / "sbc_comparison.md").write_text(
+        _render_comparison_markdown(summaries), encoding="utf-8"
+    )
+    print(json.dumps({"policies": compact_rows, "output_dir": str(args.output)}, indent=2))
     return 0
 
 

@@ -827,12 +827,14 @@ def test_snodgrass_deriv_controller_smooth_continuous_heating_on_dev01() -> None
     last_mode = "free"
     dt_step = 0.5
     max_steps = int(cfg.max_horizon_s / dt_step) + 1
+    stop_time_s: float | None = None
     for _ in range(max_steps):
         evs = ledger.ingest(plant.observe(), st.now_s)
         act = ctrl.step(st, evs, ledger)
         last_mode = act.mode
         assert act.actuator_mode == "TRACK"
         if act.mode == "stop":
+            stop_time_s = st.now_s
             st = plant.advance(0.0, dt_s=dt_step, actuator_mode=act.actuator_mode)
             applied_trace.append((st.now_s, st.last_applied_power_w))
             break
@@ -843,6 +845,7 @@ def test_snodgrass_deriv_controller_smooth_continuous_heating_on_dev01() -> None
             break
 
     assert last_mode == "stop"
+    assert stop_time_s is not None
     assert ctrl.phase == "done"
     assert max_t_heater_true < cfg.t_heater_max_safe_k
     bel = ctrl.belief()
@@ -850,7 +853,10 @@ def test_snodgrass_deriv_controller_smooth_continuous_heating_on_dev01() -> None
     assert all(math.isfinite(x) and x > 0.0 for x in bel.q2_sd_w)
     assert plant.truth_for_evaluator().energy_ledger_max_residual_w <= 1e-6
 
-    audit = audit_continuous_heating(applied_trace)
+    audit = audit_continuous_heating(
+        applied_trace,
+        lifecycle_events=[(stop_time_s, "STOP")],
+    )
     assert audit["engaged"] is True
     assert audit["zero_drop_count"] == 0
     assert audit["abrupt_step_count"] == 0
@@ -862,10 +868,15 @@ def test_snodgrass_deriv_controller_smooth_continuous_heating_on_dev01() -> None
 
 def test_audit_continuous_heating_detects_drops_and_abrupt_steps() -> None:
     """audit_continuous_heating accurately flags zero drops, abrupt steps, and unengaged runs."""
-    # 1. Clean smooth positive trace with final shutdown inside stop_tail_s
+    # 1. Clean smooth positive trace with explicit STOP lifecycle boundary
     smooth = [(float(i), 0.0 if i < 5 else (0.1 + 0.2 * min(i - 5, 20))) for i in range(60)]
-    smooth.append((61.0, 0.0))  # inside 5 s stop tail
-    res_ok = audit_continuous_heating(smooth, engage_threshold_w=0.05, stop_tail_s=5.0, max_step_w=1.5)
+    smooth.append((61.0, 0.0))  # post-STOP shutdown
+    res_ok = audit_continuous_heating(
+        smooth,
+        engage_threshold_w=0.05,
+        max_step_w=1.5,
+        lifecycle_events=[(60.0, "STOP")],
+    )
     assert res_ok["engaged"] is True
     assert res_ok["engage_time_s"] == 5.0
     assert res_ok["zero_drop_count"] == 0

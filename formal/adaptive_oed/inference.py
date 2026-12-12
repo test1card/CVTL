@@ -47,7 +47,7 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_left, bisect_right
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 
@@ -396,6 +396,10 @@ class CartridgeWindowInput:
     gap_power_w: float | None = None
     power_first_half_w: float | None = None
     power_second_half_w: float | None = None
+    var_grad_corr_k2: float = 0.0
+    var_contact_ou_w2: float = 0.0
+    dh_top_rate_w: float | None = None
+    dh_bot_rate_w: float | None = None
 
 
 @dataclass(frozen=True)
@@ -739,8 +743,8 @@ class NoiseModelConfig:
     power_rel_noise: float = 0.002
     corr_residual_w: float = 0.015
     corr_residual_tau_s: float = 25.0
-    grad_model_floor_k: float = 0.020
-    grad_rel_floor: float = 0.04
+    grad_model_floor_k: float = 0.001
+    grad_rel_floor: float = 0.0
     ss304_fixture_kg: float = _HEATER_SS_KG
     ss304_stage2_kg: float = _STAGE2_SS_KG
     min_window_samples: int = 4
@@ -996,6 +1000,10 @@ class WindowSummary:
     t1_mid_k: float | None = None
     power_first_half_w: float | None = None
     power_second_half_w: float | None = None
+    var_grad_corr_k2: float = 0.0
+    var_contact_ou_w2: float = 0.0
+    dh_top_rate_w: float | None = None
+    dh_bot_rate_w: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1017,6 +1025,7 @@ class ColdTailEstimate:
     t1_mean_k: float | None
     t_screen_mean_k: float | None
     note: str = ""
+    t_min_loaded_is_projected: bool = True
 
 
 @dataclass(frozen=True)
@@ -1035,6 +1044,7 @@ class MapLaplaceResult:
     n_windows: int
     visited_mask: tuple[bool, ...]
     snapshot: BeliefSnapshot
+    theta_mode: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -1208,16 +1218,16 @@ def integrate_power_zoh(
     )
 
 
-def _weighted_temp_noise_var(
+def _weighted_temp_noise_components(
     times: np.ndarray,
     weights: np.ndarray,
     noise: NoiseModelConfig,
     *,
     ripple_weight: float = 1.0,
-) -> float:
-    """Exact quadratic form w^T (K_white + K_ou + K_gm) w for any linear combination of T(t)."""
+) -> tuple[float, float]:
+    """Split linear temperature noise variance w^T K w into (var_ind_white_gm, var_ou_corr)."""
     if times.size == 0 or float(np.dot(weights, weights)) <= 0.0:
-        return 0.0
+        return 0.0, 0.0
     var_w = (noise.white_k**2) * float(np.dot(weights, weights))
     if noise.ou_k > 0.0 and noise.ou_tau_s > 0.0:
         diff = np.abs(times[:, None] - times[None, :])
@@ -1233,7 +1243,21 @@ def _weighted_temp_noise_var(
         var_gm = 0.5 * (gm_amp**2) * (c_proj * c_proj + s_proj * s_proj)
     else:
         var_gm = 0.0
-    return max(var_w + var_ou + var_gm, 1e-14)
+    return max(var_w + var_gm, 0.0), max(var_ou, 0.0)
+
+
+def _weighted_temp_noise_var(
+    times: np.ndarray,
+    weights: np.ndarray,
+    noise: NoiseModelConfig,
+    *,
+    ripple_weight: float = 1.0,
+) -> float:
+    """Exact quadratic form w^T (K_white + K_ou + K_gm) w for any linear combination of T(t)."""
+    var_ind, var_ou = _weighted_temp_noise_components(
+        times, weights, noise, ripple_weight=ripple_weight
+    )
+    return max(var_ind + var_ou, 1e-14)
 
 
 def _ols_trend_and_weights(
@@ -1479,21 +1503,36 @@ class _CausalWindowBuilder:
         t_end: float,
         fallback: float,
     ) -> float:
+        """Exact trapezoidal time-average on `[t_start, t_end]` with interpolated boundaries.
+
+        Guarantees exact time-centroid `0.5 * (t_start + t_end)` across staggered channels
+        (`T2`, `Tf_top`, `Tf_mid`, `Tf_bot`, `T_screen`, `T1`), eliminating timestamp-stagger bias.
+        """
         if not times:
             return fallback
-        selected: list[float] = []
-        for idx in range(len(times) - 1, -1, -1):
-            ti = times[idx]
-            if ti < t_start - 1e-9:
-                break
-            if ti <= t_end + 1e-9:
-                selected.append(vals[idx])
-        if selected:
-            return float(np.mean(selected))
-        for idx in range(len(times) - 1, -1, -1):
-            if times[idx] <= t_end + 1e-9:
-                return float(vals[idx])
-        return fallback
+        va, _, _ = _interp_to_boundary(times, vals, t_start)
+        if not math.isfinite(va):
+            return fallback
+        span = t_end - t_start
+        if span <= 1e-12:
+            return va
+        vb, _, _ = _interp_to_boundary(times, vals, t_end)
+        if not math.isfinite(vb):
+            return va
+
+        i_lo = bisect_right(times, t_start + 1e-12)
+        i_hi = bisect_left(times, t_end - 1e-12)
+        area = 0.0
+        prev_t = t_start
+        prev_v = va
+        for idx in range(i_lo, i_hi):
+            ti = float(times[idx])
+            vi = float(vals[idx])
+            area += 0.5 * (prev_v + vi) * (ti - prev_t)
+            prev_t = ti
+            prev_v = vi
+        area += 0.5 * (prev_v + vb) * (t_end - prev_t)
+        return float(area / span)
 
     def _required_channels(self) -> set[str]:
         req = {"t2"}
@@ -1565,7 +1604,7 @@ class _CausalWindowBuilder:
         sl_t: np.ndarray,
         sl_t2: np.ndarray,
         k_edge: int,
-    ) -> tuple[float, float, float, float, float, float, float, float, float, bool, bool]:
+    ) -> tuple[float, float, float, float, float, float, float, float, float, bool, bool, float | None, float | None, float, float]:
         """Compute common-boundary `[t_a, t_b]` aligned measured 3-zone copper body enthalpy rate.
 
         Strictly excludes unmeasured Node 0 (heater cartridge) when 3-zone fixture sensors are
@@ -1573,7 +1612,8 @@ class _CausalWindowBuilder:
 
         Returns:
             (dh_fix_rate, var_fix_dh, tf_top_start, tf_top_end, tf_top_mid, tf_mid_mid,
-             tf_bot_mid, dt_contact_k, dt_internal_k, has_fix, has_grad)
+             tf_bot_mid, dt_contact_k, dt_internal_k, has_fix, has_grad,
+             dh_top_rate, dh_bot_rate, var_dh_top, var_dh_bot)
         """
         has_any_fix = any(len(ts) >= 2 for ts, _ in self._tf_series.values())
         if not has_any_fix:
@@ -1598,7 +1638,7 @@ class _CausalWindowBuilder:
             for i in range(sl_t.size - k_edge, sl_t.size):
                 w_h[i] = self._fixture.heat_capacity_j_per_k(float(sl_t2[i])) / (k_edge * duration)
             var_dh = _weighted_temp_noise_var(sl_t, w_h, self._noise, ripple_weight=1.0)
-            return dh_fix_rate, var_dh, t2_a, t2_b, t2_mid, t2_mid, t2_mid, 0.0, 0.0, False, False
+            return dh_fix_rate, var_dh, t2_a, t2_b, t2_mid, t2_mid, t2_mid, 0.0, 0.0, False, False, None, None, 0.0, 0.0
 
         # Strictly measured 3-zone copper body nodes (0.120, 0.620, 0.180 kg Cu; 0 SS304)
         # Unmeasured Node 0 (0.052 kg Cu + 0.020 kg SS304) is propagated in the forward model!
@@ -1609,6 +1649,8 @@ class _CausalWindowBuilder:
         )
         zone_mids: dict[str, float] = {}
         zone_bounds: dict[str, tuple[float, float]] = {}
+        zone_dh_rates: dict[str, float] = {}
+        zone_dh_vars: dict[str, float] = {}
         dh_fix_total = 0.0
         var_fix_total = 0.0
         fallback_mid = float(np.mean(sl_t2))
@@ -1631,6 +1673,7 @@ class _CausalWindowBuilder:
                 m_ss * ss304_enthalpy_j_per_kg(vb) if m_ss > 0.0 else 0.0
             )
             dh_zone = (hb - ha) / duration
+            zone_dh_rates[zname] = dh_zone
             dh_fix_total += dh_zone
 
             ca = m_cu * copper_cp_j_per_kg_k(va) + (
@@ -1659,6 +1702,7 @@ class _CausalWindowBuilder:
                 c_mid = 0.5 * (ca + cb)
                 dt_des = math.hypot(desync_a, desync_b)
                 var_z += (c_mid * rate_est * dt_des / duration) ** 2
+            zone_dh_vars[zname] = var_z
             var_fix_total += var_z
             zone_mids[zname] = self._window_mean_in_interval(ts, vs, t_a, t_b, 0.5 * (va + vb))
 
@@ -1672,7 +1716,10 @@ class _CausalWindowBuilder:
         weigh_rel = max(self._config.assembly_prior.fixture_weighing_sd_kg, 0.0) / m_fix_nom
         var_fix_total += (weigh_rel * dh_fix_total) ** 2
 
-        dt_contact = tf_bot_m - float(np.mean(sl_t2))
+        t2_trap_mid = self._window_mean_in_interval(
+            self._t2_times, self._t2_vals, t_a, t_b, fallback_mid
+        )
+        dt_contact = tf_bot_m - t2_trap_mid
         has_grad = len(self._tf_series["tf_top"][0]) >= 2 and len(self._tf_series["tf_bot"][0]) >= 2
         dt_internal = (tf_top_m - tf_bot_m) if has_grad else 0.0
         return (
@@ -1687,6 +1734,10 @@ class _CausalWindowBuilder:
             dt_internal,
             True,
             has_grad,
+            zone_dh_rates.get("tf_top") if has_grad else None,
+            zone_dh_rates.get("tf_bot") if has_grad else None,
+            zone_dh_vars.get("tf_top", 0.0),
+            zone_dh_vars.get("tf_bot", 0.0),
         )
 
     def _fixture_brackets_end(self, t_b: float) -> bool:
@@ -1764,6 +1815,15 @@ class _CausalWindowBuilder:
             # Wait 1 conversion cadence so 3-zone fixture channels causally bracket t_b cleanly
             if not flush_final and not self._fixture_brackets_end(t_b):
                 break
+            if flush_final and not self._fixture_brackets_end(t_b):
+                # Trim end back to the last causally bracketed T2 sample to avoid edge extrapolation
+                while (
+                    seal_end_idx > self._cursor + min_n - 1
+                    and not self._fixture_brackets_end(float(self._t2_times[seal_end_idx]))
+                ):
+                    seal_end_idx -= 1
+                advance_to = seal_end_idx + 1
+                t_b = float(self._t2_times[seal_end_idx])
 
             sl_t = np.asarray(self._t2_times[self._cursor : seal_end_idx + 1], dtype=np.float64)
             sl_v = np.asarray(self._t2_vals[self._cursor : seal_end_idx + 1], dtype=np.float64)
@@ -1786,7 +1846,9 @@ class _CausalWindowBuilder:
                 t_a_eff, t_b_eff, dur_eff = t_a, t_b, duration
 
             t_mid = 0.5 * (t_a_eff + t_b_eff)
-            t2_mid = float(np.mean(sl_v))
+            t2_mid = self._window_mean_in_interval(
+                self._t2_times, self._t2_vals, t_a_eff, t_b_eff, float(np.mean(sl_v))
+            )
             t2_start_k = float(np.mean(sl_v[:k_edge]))
             t2_end_k = float(np.mean(sl_v[-k_edge:]))
             t2_min_win = float(min(t2_start_k, t2_end_k, float(np.min(sl_v))))
@@ -1838,6 +1900,10 @@ class _CausalWindowBuilder:
                 dt_internal_k,
                 has_fix,
                 has_grad,
+                dh_top_rate,
+                dh_bot_rate,
+                var_dh_top,
+                var_dh_bot,
             ) = self._fixture_aligned_enthalpy(t_a_eff, t_b_eff, dur_eff, sl_t, sl_v, k_edge)
 
             dh_nom_rate = dh_fix_rate + dh_s2_rate
@@ -1928,15 +1994,24 @@ class _CausalWindowBuilder:
             var_curv_s2 = (0.03 * dc_dt_s2 * (t_span_fit**2) / max(dur_eff, 1.0)) ** 2
             var_curv_fix = (0.03 * dc_dt_fix * (t_span_fit**2) / max(dur_eff, 1.0)) ** 2
 
-            # Contact delta-T window-mean noise & nonlinear contact-quadrature variance
+            # Contact delta-T window-mean noise split into independent (white+GM) vs OU-correlated
             t34_m = max(0.5 * (tf_bot_m + t2_mid), 2.0)
             g_prior = max(self._config.assembly_prior.contact_g20_w_per_k_mean, 0.1) * (
                 (t34_m / 20.0) ** self._config.assembly_prior.contact_exp_mean
             )
             q_c_approx = abs(g_prior * dt_contact_k)
             w_mean = np.full(sl_t.size, 1.0 / sl_t.size, dtype=np.float64)
-            var_dt_mean = 2.0 * _weighted_temp_noise_var(sl_t, w_mean, self._noise, ripple_weight=0.8)
-            var_contact_dt_w2 = (g_prior**2) * var_dt_mean if has_fix else 0.0
+            var_ind_top, var_ou_top = _weighted_temp_noise_components(
+                sl_t, w_mean, self._noise, ripple_weight=0.20
+            )
+            var_ind_bot, var_ou_bot = _weighted_temp_noise_components(
+                sl_t, w_mean, self._noise, ripple_weight=0.60
+            )
+            var_ind_t2, var_ou_t2 = _weighted_temp_noise_components(
+                sl_t, w_mean, self._noise, ripple_weight=1.00
+            )
+            var_contact_ind_w2 = (g_prior**2) * (var_ind_bot + var_ind_t2) if has_fix else 0.0
+            var_contact_ou_w2 = (g_prior**2) * (var_ou_bot + var_ou_t2) if has_fix else 0.0
             var_qc_quad = (
                 (0.015 * q_c_approx * min(t_span_fit / max(t34_m, 4.0), 1.0)) ** 2
                 if has_fix
@@ -1947,11 +2022,11 @@ class _CausalWindowBuilder:
             # with initial T_h0 variance added dynamically; add tiny intra-half power step variance.
             var_p_intra = (0.03 * abs(p_h2 - p_h1)) ** 2 if has_fix else 0.0
             var_fix = max(
-                var_fix_dh + p_res.var_w2 + var_p_intra + var_curv_fix + var_contact_dt_w2 + var_qc_quad,
+                var_fix_dh + p_res.var_w2 + var_p_intra + var_curv_fix + var_contact_ind_w2 + var_qc_quad,
                 1e-8,
             )
             var_s2 = max(
-                var_s2_dh + var_curv_s2 + var_contact_dt_w2 + var_qc_quad,
+                var_s2_dh + var_curv_s2 + var_contact_ind_w2 + var_qc_quad,
                 1e-8,
             )
             if has_fix:
@@ -1978,11 +2053,39 @@ class _CausalWindowBuilder:
                 var_dh_tot = _weighted_temp_noise_var(sl_t, w_tot, self._noise, ripple_weight=1.0)
                 var_tot = max(var_dh_tot + p_res.var_w2 + var_curv_s2 + var_curv_fix, 1e-8)
 
+            # Propagate Node-1/Node-3 dH/L and contact noise cleanly into grad variance
+            k12_nom, _ = copper_conductivity_and_drrr(
+                max(0.5 * (tf_top_m + tf_mid_m), 2.0), self._config.assembly_prior.cu_rrr_mean
+            )
+            k23_nom, _ = copper_conductivity_and_drrr(
+                max(0.5 * (tf_mid_m + tf_bot_m), 2.0), self._config.assembly_prior.cu_rrr_mean
+            )
+            g12_nom = max(_G12_GEOM_M * self._config.assembly_prior.cu_k_scale_mean * k12_nom, 1e-4)
+            g23_nom = max(_G23_GEOM_M * self._config.assembly_prior.cu_k_scale_mean * k23_nom, 1e-4)
+            var_grad_dh_k2 = (
+                var_dh_top / (g12_nom * g12_nom)
+                + var_dh_bot / (g23_nom * g23_nom)
+                + var_contact_ind_w2 / (g23_nom * g23_nom)
+                if has_grad
+                else 0.0
+            )
             var_grad = max(
-                var_dt_mean
+                var_ind_top
+                + var_ind_bot
+                + var_grad_dh_k2
                 + (self._noise.grad_model_floor_k + self._noise.grad_rel_floor * abs(dt_internal_k))
                 ** 2,
-                1e-6,
+                1e-7,
+            )
+            var_grad_corr = (
+                max(
+                    var_ou_top
+                    + var_ou_bot
+                    + var_contact_ou_w2 / (g23_nom * g23_nom),
+                    0.0,
+                )
+                if has_grad
+                else 0.0
             )
 
             # Strict full-interval [t_a, t_b] domain check: exclude flat-clamped 4.2 K & cold cliffs!
@@ -2045,6 +2148,10 @@ class _CausalWindowBuilder:
                 t1_mid_k=t1_mid,
                 power_first_half_w=p_h1,
                 power_second_half_w=p_h2,
+                var_grad_corr_k2=var_grad_corr,
+                var_contact_ou_w2=var_contact_ou_w2,
+                dh_top_rate_w=dh_top_rate,
+                dh_bot_rate_w=dh_bot_rate,
             )
             sealed.append(summary)
             self._last_sealed_t_end = t_b_eff
@@ -2181,7 +2288,14 @@ def _forward_window_channels(
     var_fix_eff = window.var_fix_w2 + var_th0_w2
 
     out: list[tuple[str, float, float, np.ndarray, float, float]] = [
-        ("fix", window.y_fix_w, float(pred_fix), jac_fix, var_fix_eff, 0.25 * window.var_corr_w2),
+        (
+            "fix",
+            window.y_fix_w,
+            float(pred_fix),
+            jac_fix,
+            var_fix_eff,
+            0.25 * window.var_corr_w2 + window.var_contact_ou_w2,
+        ),
     ]
 
     # Channel 2: Stage-2 enthalpy balance ONLY when full [t_a, t_b] is inside declared Q2 domain
@@ -2198,46 +2312,93 @@ def _forward_window_channels(
         jac_s2[n_knots + IDX_CONTACT_EXP] = -dqc_dexp * inv_ks2
         jac_s2[n_knots + IDX_STAGE2_MASS] = -pred_s2 * dk_s2_dms2 * inv_ks2
         jac_s2[n_knots + IDX_CP_SCALE] = -pred_s2 * dk_s2_dcp * inv_ks2
-        out.append(("s2", window.y_s2_w, float(pred_s2), jac_s2, window.var_s2_w2, window.var_corr_w2))
+        out.append(
+            (
+                "s2",
+                window.y_s2_w,
+                float(pred_s2),
+                jac_s2,
+                window.var_s2_w2,
+                window.var_corr_w2 + window.var_contact_ou_w2,
+            )
+        )
 
     # Channel 3: Internal copper bar conduction drop y_grad = mean(Tf_top - Tf_bot)
     if window.has_internal_grad:
-        w_top = window.w_top_cap
-        w_bot = window.w_bot_cap
-        q_net_123 = q_c - f_bg * b0 - q_rad - q01_bar
-        q12 = q01_bar + (_BG1_REL * f_bg) * b0 + window.rad_frac_top * q_rad + w_top * q_net_123
-        q23 = q_c - (_BG3_REL * f_bg) * b0 - window.rad_frac_bot * q_rad - w_bot * q_net_123
-
         k12_base, dk12_drrr = copper_conductivity_and_drrr(window.t12_mid_k, cu_rrr)
         k23_base, dk23_drrr = copper_conductivity_and_drrr(window.t23_mid_k, cu_rrr)
         g12 = _G12_GEOM_M * k_scale * k12_base
         g23 = _G23_GEOM_M * k_scale * k23_base
         inv_g12 = 1.0 / max(g12, 1e-6)
         inv_g23 = 1.0 / max(g23, 1e-6)
-        dt12 = q12 * inv_g12
-        dt23 = q23 * inv_g23
-        pred_grad = dt12 + dt23
 
-        c_net = w_top * inv_g12 - w_bot * inv_g23
-        c_q01 = inv_g12 - c_net
-        c_bg = _BG1_REL * inv_g12 - _BG3_REL * inv_g23 - c_net
+        if window.dh_top_rate_w is not None and window.dh_bot_rate_w is not None:
+            # Exact Node-1 & Node-3 energy conservation (unbiased during non-stationary thermal waves)
+            dh_top = float(window.dh_top_rate_w)
+            dh_bot = float(window.dh_bot_rate_w)
+            q12 = q01_bar + (_BG1_REL * f_bg) * b0 + window.rad_frac_top * q_rad - s_cp * dh_top
+            q23 = q_c - (_BG3_REL * f_bg) * b0 - window.rad_frac_bot * q_rad + s_cp * dh_bot
+            dt12 = q12 * inv_g12
+            dt23 = q23 * inv_g23
+            pred_grad = dt12 + dt23
 
-        jac_grad = np.zeros(dim, dtype=np.float64)
-        jac_grad[n_knots + IDX_B0] = c_bg * f_bg
-        jac_grad[n_knots + IDX_BG_FIX_FRAC] = c_bg * b0 * df_bg
-        jac_grad[n_knots + IDX_LN_RAD] = (
-            window.rad_frac_top * inv_g12 - window.rad_frac_bot * inv_g23 - c_net
-        ) * q_rad
-        jac_grad[n_knots + IDX_LN_G20] = (inv_g23 + c_net) * dqc_dlng20
-        jac_grad[n_knots + IDX_CONTACT_EXP] = (inv_g23 + c_net) * dqc_dexp
-        jac_grad[n_knots + IDX_CP_SCALE] = c_q01 * cart_out.dq01_ds_cp
-        jac_grad[n_knots + IDX_LN_HEATER_G] = c_q01 * cart_out.dq01_dln_gh
-        jac_grad[n_knots + IDX_LN_POWER_GAIN] = c_q01 * cart_out.dq01_dln_pg
-        jac_grad[n_knots + IDX_LN_K_SCALE] = -pred_grad
-        jac_grad[n_knots + IDX_CU_RRR] = -(
-            dt12 * (dk12_drrr / max(k12_base, 1e-9)) + dt23 * (dk23_drrr / max(k23_base, 1e-9))
+            c_bg = _BG1_REL * inv_g12 - _BG3_REL * inv_g23
+            jac_grad = np.zeros(dim, dtype=np.float64)
+            jac_grad[n_knots + IDX_B0] = c_bg * f_bg
+            jac_grad[n_knots + IDX_BG_FIX_FRAC] = c_bg * b0 * df_bg
+            jac_grad[n_knots + IDX_LN_RAD] = (
+                window.rad_frac_top * inv_g12 - window.rad_frac_bot * inv_g23
+            ) * q_rad
+            jac_grad[n_knots + IDX_LN_G20] = inv_g23 * dqc_dlng20
+            jac_grad[n_knots + IDX_CONTACT_EXP] = inv_g23 * dqc_dexp
+            jac_grad[n_knots + IDX_CP_SCALE] = (
+                (cart_out.dq01_ds_cp - dh_top) * inv_g12 + dh_bot * inv_g23
+            )
+            jac_grad[n_knots + IDX_LN_HEATER_G] = cart_out.dq01_dln_gh * inv_g12
+            jac_grad[n_knots + IDX_LN_POWER_GAIN] = cart_out.dq01_dln_pg * inv_g12
+            jac_grad[n_knots + IDX_LN_K_SCALE] = -pred_grad
+            jac_grad[n_knots + IDX_CU_RRR] = -(
+                dt12 * (dk12_drrr / max(k12_base, 1e-9)) + dt23 * (dk23_drrr / max(k23_base, 1e-9))
+            )
+        else:
+            w_top = window.w_top_cap
+            w_bot = window.w_bot_cap
+            q_net_123 = q_c - f_bg * b0 - q_rad - q01_bar
+            q12 = q01_bar + (_BG1_REL * f_bg) * b0 + window.rad_frac_top * q_rad + w_top * q_net_123
+            q23 = q_c - (_BG3_REL * f_bg) * b0 - window.rad_frac_bot * q_rad - w_bot * q_net_123
+            dt12 = q12 * inv_g12
+            dt23 = q23 * inv_g23
+            pred_grad = dt12 + dt23
+
+            c_net = w_top * inv_g12 - w_bot * inv_g23
+            c_q01 = inv_g12 - c_net
+            c_bg = _BG1_REL * inv_g12 - _BG3_REL * inv_g23 - c_net
+
+            jac_grad = np.zeros(dim, dtype=np.float64)
+            jac_grad[n_knots + IDX_B0] = c_bg * f_bg
+            jac_grad[n_knots + IDX_BG_FIX_FRAC] = c_bg * b0 * df_bg
+            jac_grad[n_knots + IDX_LN_RAD] = (
+                window.rad_frac_top * inv_g12 - window.rad_frac_bot * inv_g23 - c_net
+            ) * q_rad
+            jac_grad[n_knots + IDX_LN_G20] = (inv_g23 + c_net) * dqc_dlng20
+            jac_grad[n_knots + IDX_CONTACT_EXP] = (inv_g23 + c_net) * dqc_dexp
+            jac_grad[n_knots + IDX_CP_SCALE] = c_q01 * cart_out.dq01_ds_cp
+            jac_grad[n_knots + IDX_LN_HEATER_G] = c_q01 * cart_out.dq01_dln_gh
+            jac_grad[n_knots + IDX_LN_POWER_GAIN] = c_q01 * cart_out.dq01_dln_pg
+            jac_grad[n_knots + IDX_LN_K_SCALE] = -pred_grad
+            jac_grad[n_knots + IDX_CU_RRR] = -(
+                dt12 * (dk12_drrr / max(k12_base, 1e-9)) + dt23 * (dk23_drrr / max(k23_base, 1e-9))
+            )
+        out.append(
+            (
+                "grad",
+                window.y_grad_k,
+                float(pred_grad),
+                jac_grad,
+                window.var_grad_k2,
+                window.var_grad_corr_k2,
+            )
         )
-        out.append(("grad", window.y_grad_k, float(pred_grad), jac_grad, window.var_grad_k2, 0.0))
 
     return out
 
@@ -2452,8 +2613,8 @@ def _evaluate_miscalibration(
         return nis_chi2, False, False, 1.0, 0.0
 
     inflation = max(1.0, nis_chi2)
-    rms_resid_sq = float(np.mean(raw_resids_w**2))
-    mean_noise_var = float(np.mean(var_totals_w2))
+    rms_resid_sq = float(np.mean(raw_resids_w**2)) if raw_resids_w.size > 0 else 0.0
+    mean_noise_var = float(np.mean(var_totals_w2)) if var_totals_w2.size > 0 else 0.0
     excess_var = max(0.0, rms_resid_sq - mean_noise_var)
     discrepancy_sd = math.sqrt(excess_var)
     return nis_chi2, True, True, inflation, discrepancy_sd
@@ -2845,6 +3006,18 @@ def solve_map_laplace(
     c_s2_nom_arr = np.maximum(m_s2_nom_arr * c_s2_cu_arr + c_s2_ss_arr, 1e-6)
     w_top_arr = np.array([w.w_top_cap for w in windows], dtype=np.float64)
     w_bot_arr = np.array([w.w_bot_cap for w in windows], dtype=np.float64)
+    has_zone_dh_arr = np.array(
+        [w.dh_top_rate_w is not None and w.dh_bot_rate_w is not None for w in windows],
+        dtype=bool,
+    )
+    dh_top_arr = np.array(
+        [0.0 if w.dh_top_rate_w is None else float(w.dh_top_rate_w) for w in windows],
+        dtype=np.float64,
+    )
+    dh_bot_arr = np.array(
+        [0.0 if w.dh_bot_rate_w is None else float(w.dh_bot_rate_w) for w in windows],
+        dtype=np.float64,
+    )
     y_obs_arr = np.array([w.y_obs_w for w in windows], dtype=np.float64)
     y_fix_arr = np.array([w.y_fix_w for w in windows], dtype=np.float64)
     y_s2_arr = np.array([w.y_s2_w for w in windows], dtype=np.float64)
@@ -2853,6 +3026,8 @@ def solve_map_laplace(
     var_fix_arr = np.array([w.var_fix_w2 for w in windows], dtype=np.float64)
     var_s2_arr = np.array([w.var_s2_w2 for w in windows], dtype=np.float64)
     var_grad_arr = np.array([w.var_grad_k2 for w in windows], dtype=np.float64)
+    var_grad_corr_arr = np.array([w.var_grad_corr_k2 for w in windows], dtype=np.float64)
+    var_contact_ou_arr = np.array([w.var_contact_ou_w2 for w in windows], dtype=np.float64)
     var_corr_arr = np.array([w.var_corr_w2 for w in windows], dtype=np.float64)
     has_fix_arr = np.array([w.has_fixture_sensor for w in windows], dtype=bool)
     has_grad_arr = np.array([w.has_internal_grad for w in windows], dtype=bool)
@@ -2881,15 +3056,20 @@ def solve_map_laplace(
     ]
     last_q01_box: list[float | None] = [None]
 
+    tau_ou_eff = max(float(noise.ou_tau_s), 0.0)
+    tau_fix_s2 = max(float(noise.corr_residual_tau_s), tau_ou_eff)
+
     def _whiten_channel(
         idxs: np.ndarray,
         raw_r: np.ndarray,
         jac_m: np.ndarray,
         v_ind_a: np.ndarray,
         v_corr_a: np.ndarray,
+        *,
+        tau_s: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         k_n = idxs.size
-        tau_c = noise.corr_residual_tau_s
+        tau_c = float(noise.corr_residual_tau_s) if tau_s is None else float(tau_s)
         if k_n == 0:
             return (
                 np.zeros(0, dtype=np.float64),
@@ -3033,7 +3213,14 @@ def solve_map_laplace(
             jac_fix[:, n_knots + IDX_CP_SCALE] = (-dq01_dcp_all[i] - pred_fix) * inv_scp
             r_fix = y_fix_arr[i] - pred_fix
             var_fix_eff = var_fix_arr[i] + ((dq01_dth0_all[i] * inv_scp) * sigma_th0_k) ** 2
-            zf, gf, _ = _whiten_channel(i, r_fix, jac_fix, var_fix_eff, 0.25 * var_corr_arr[i])
+            zf, gf, _ = _whiten_channel(
+                i,
+                r_fix,
+                jac_fix,
+                var_fix_eff,
+                0.25 * var_corr_arr[i] + var_contact_ou_arr[i],
+                tau_s=tau_fix_s2,
+            )
             g_blocks.append(gf)
             z_blocks.append(zf)
 
@@ -3051,7 +3238,14 @@ def solve_map_laplace(
                 jac_s2[:, n_knots + IDX_STAGE2_MASS] = -pred_s2 * dk_s2_dms2[j] * inv_ks2
                 jac_s2[:, n_knots + IDX_CP_SCALE] = -pred_s2 * dk_s2_dcp[j] * inv_ks2
                 r_s2 = y_s2_arr[j] - pred_s2
-                zs, gs, ss = _whiten_channel(j, r_s2, jac_s2, var_s2_arr[j], var_corr_arr[j])
+                zs, gs, ss = _whiten_channel(
+                    j,
+                    r_s2,
+                    jac_s2,
+                    var_s2_arr[j],
+                    var_corr_arr[j] + var_contact_ou_arr[j],
+                    tau_s=tau_fix_s2,
+                )
                 g_blocks.append(gs)
                 z_blocks.append(zs)
                 nis_z_blocks.append(zs)
@@ -3061,21 +3255,25 @@ def solve_map_laplace(
             if idx_grad.size > 0:
                 g = idx_grad
                 q01_g = q01_all[g]
-                q_net = q_c_all[g] - f_bg * b0 - q_rad_arr[g] - q01_g
-                q12 = q01_g + (_BG1_REL * f_bg) * b0 + rad_ft_arr[g] * q_rad_arr[g] + w_top_arr[g] * q_net
-                q23 = q_c_all[g] - (_BG3_REL * f_bg) * b0 - rad_fb_arr[g] * q_rad_arr[g] - w_bot_arr[g] * q_net
-
-                # Single source of truth: vectorized Monograph-177 conductivity from .physics
                 k12_b, dk12 = copper_conductivity_and_drrr(t12_arr[g], cu_rrr)
                 k23_b, dk23 = copper_conductivity_and_drrr(t23_arr[g], cu_rrr)
-
                 inv_g12 = 1.0 / np.maximum(_G12_GEOM_M * k_scale * k12_b, 1e-6)
                 inv_g23 = 1.0 / np.maximum(_G23_GEOM_M * k_scale * k23_b, 1e-6)
+
+                use_z = has_zone_dh_arr[g]
+                q_net = q_c_all[g] - f_bg * b0 - q_rad_arr[g] - q01_g
+                q12_exact = q01_g + (_BG1_REL * f_bg) * b0 + rad_ft_arr[g] * q_rad_arr[g] - s_cp * dh_top_arr[g]
+                q23_exact = q_c_all[g] - (_BG3_REL * f_bg) * b0 - rad_fb_arr[g] * q_rad_arr[g] + s_cp * dh_bot_arr[g]
+                q12_qs = q01_g + (_BG1_REL * f_bg) * b0 + rad_ft_arr[g] * q_rad_arr[g] + w_top_arr[g] * q_net
+                q23_qs = q_c_all[g] - (_BG3_REL * f_bg) * b0 - rad_fb_arr[g] * q_rad_arr[g] - w_bot_arr[g] * q_net
+                q12 = np.where(use_z, q12_exact, q12_qs)
+                q23 = np.where(use_z, q23_exact, q23_qs)
+
                 dt12 = q12 * inv_g12
                 dt23 = q23 * inv_g23
                 pred_g = dt12 + dt23
 
-                c_net = w_top_arr[g] * inv_g12 - w_bot_arr[g] * inv_g23
+                c_net = np.where(use_z, 0.0, w_top_arr[g] * inv_g12 - w_bot_arr[g] * inv_g23)
                 c_q01 = inv_g12 - c_net
                 c_bg = _BG1_REL * inv_g12 - _BG3_REL * inv_g23 - c_net
 
@@ -3087,7 +3285,11 @@ def solve_map_laplace(
                 ) * q_rad_arr[g]
                 jac_g[:, n_knots + IDX_LN_G20] = (inv_g23 + c_net) * q_c_all[g]
                 jac_g[:, n_knots + IDX_CONTACT_EXP] = (inv_g23 + c_net) * dqc_dexp_all[g]
-                jac_g[:, n_knots + IDX_CP_SCALE] = c_q01 * dq01_dcp_all[g]
+                jac_g[:, n_knots + IDX_CP_SCALE] = np.where(
+                    use_z,
+                    (dq01_dcp_all[g] - dh_top_arr[g]) * inv_g12 + dh_bot_arr[g] * inv_g23,
+                    c_q01 * dq01_dcp_all[g],
+                )
                 jac_g[:, n_knots + IDX_LN_HEATER_G] = c_q01 * dq01_dgh_all[g]
                 jac_g[:, n_knots + IDX_LN_POWER_GAIN] = c_q01 * dq01_dpg_all[g]
                 jac_g[:, n_knots + IDX_LN_K_SCALE] = -pred_g
@@ -3095,9 +3297,18 @@ def solve_map_laplace(
                     dt12 * (dk12 / np.maximum(k12_b, 1e-9))
                     + dt23 * (dk23 / np.maximum(k23_b, 1e-9))
                 )
-                inv_sg = 1.0 / np.sqrt(np.maximum(var_grad_arr[g], 1e-10))
-                z_blocks.append((y_grad_arr[g] - pred_g) * inv_sg)
-                g_blocks.append(jac_g * inv_sg[:, None])
+                r_grad = y_grad_arr[g] - pred_g
+                zg, gg, _ = _whiten_channel(
+                    g,
+                    r_grad,
+                    jac_g,
+                    var_grad_arr[g],
+                    var_grad_corr_arr[g],
+                    tau_s=tau_ou_eff,
+                )
+                z_blocks.append(zg)
+                g_blocks.append(gg)
+                nis_z_blocks.append(zg)
 
         if not g_blocks:
             return (
@@ -3154,6 +3365,199 @@ def solve_map_laplace(
     signs = np.where(np.diag(R_final) >= 0.0, 1.0, -1.0)
     R_final = signs[:, None] * R_final
     cov_raw = _cov_from_r(R_final)
+    theta_mode_saved = theta.copy()
+
+    # Exact 1D numerical marginalization over the bilinear (B0, bg_fix_frac) hyperbola when
+    # fixture-sensored channels are active so curved likelihoods near B0 ~ 0 keep calibrated
+    # marginal & joint covariance (Law of Total Covariance, < 0.5 ms).
+    if idx_fix.size > 0:
+        b0_idx = n_knots + IDX_B0
+        f_idx = n_knots + IDX_BG_FIX_FRAC
+        # Compute exact whitened sensitivity vector g_nl to the bilinear remainder Delta(f * B0)
+        s_cp_m = max(float(theta[n_knots + IDX_CP_SCALE]), 0.25)
+        m_s2_m = max(float(theta[n_knots + IDX_STAGE2_MASS]), 0.02)
+        k_scale_m = math.exp(float(np.clip(theta[n_knots + IDX_LN_K_SCALE], -3.0, 3.0)))
+        cu_rrr_m = float(np.clip(theta[n_knots + IDX_CU_RRR], 10.0, 500.0))
+        c_s2_true_m = m_s2_m * c_s2_cu_arr + s_cp_m * c_s2_ss_arr
+        kappa_s2_m = np.maximum(c_s2_true_m / c_s2_nom_arr, 0.1)
+
+        # Build whitened nonlinear sensitivity vector g_nl aligned row-for-row with G_mat / z_vec
+        g_nl_blocks: list[np.ndarray] = []
+        if idx_tot.size > 0:
+            g_nl_blocks.append(np.zeros(idx_tot.size, dtype=np.float64))
+
+        # Recompute cartridge dth0 variance for exact match to var_fix_eff at converged theta
+        cart_m = UnifiedCartridgeState()
+        ln_gh_m = float(np.clip(theta[n_knots + IDX_LN_HEATER_G], -4.0, 4.0))
+        ln_pg_m = float(np.clip(theta[n_knots + IDX_LN_POWER_GAIN], -0.10, 0.10))
+        dq01_dth0_m = np.zeros(m_win, dtype=np.float64)
+        for k in idx_fix:
+            co_m = propagate_cartridge_window(
+                cart_m, cart_inputs[int(k)], s_cp_m, ln_gh_m, ln_pg_m, table=node0_table
+            )
+            dq01_dth0_m[k] = co_m.dq01_dth0
+        inv_scp_m = 1.0 / s_cp_m
+        var_fix_eff_m = var_fix_arr[idx_fix] + ((dq01_dth0_m[idx_fix] * inv_scp_m) * sigma_th0_k) ** 2
+        # Channel fix: pred_fix = (... - f*B0 ...) / s_cp -> d(pred_fix)/d(f*B0) = -1/s_cp
+        _, g_nl_fix, _ = _whiten_channel(
+            idx_fix,
+            np.zeros(idx_fix.size, dtype=np.float64),
+            np.full((idx_fix.size, 1), -inv_scp_m, dtype=np.float64),
+            var_fix_eff_m,
+            0.25 * var_corr_arr[idx_fix] + var_contact_ou_arr[idx_fix],
+            tau_s=tau_fix_s2,
+        )
+        g_nl_blocks.append(g_nl_fix[:, 0])
+
+        if idx_s2.size > 0:
+            # Channel s2: pred_s2 = (... - (1-f)*B0 ...) / kappa_s2 -> d(pred_s2)/d(f*B0) = +1/kappa_s2
+            _, g_nl_s2, _ = _whiten_channel(
+                idx_s2,
+                np.zeros(idx_s2.size, dtype=np.float64),
+                (1.0 / kappa_s2_m[idx_s2])[:, None],
+                var_s2_arr[idx_s2],
+                var_corr_arr[idx_s2] + var_contact_ou_arr[idx_s2],
+                tau_s=tau_fix_s2,
+            )
+            g_nl_blocks.append(g_nl_s2[:, 0])
+
+        if idx_grad.size > 0:
+            g_i = idx_grad
+            k12_m, _ = copper_conductivity_and_drrr(t12_arr[g_i], cu_rrr_m)
+            k23_m, _ = copper_conductivity_and_drrr(t23_arr[g_i], cu_rrr_m)
+            inv_g12_m = 1.0 / np.maximum(_G12_GEOM_M * k_scale_m * k12_m, 1e-6)
+            inv_g23_m = 1.0 / np.maximum(_G23_GEOM_M * k_scale_m * k23_m, 1e-6)
+            use_z_m = has_zone_dh_arr[g_i]
+            c_net_m = np.where(use_z_m, 0.0, w_top_arr[g_i] * inv_g12_m - w_bot_arr[g_i] * inv_g23_m)
+            c_bg_m = _BG1_REL * inv_g12_m - _BG3_REL * inv_g23_m - c_net_m
+            _, g_nl_grad, _ = _whiten_channel(
+                g_i,
+                np.zeros(g_i.size, dtype=np.float64),
+                c_bg_m[:, None],
+                var_grad_arr[g_i],
+                var_grad_corr_arr[g_i],
+                tau_s=tau_ou_eff,
+            )
+            g_nl_blocks.append(g_nl_grad[:, 0])
+
+        g_nl_vec = np.concatenate(g_nl_blocks)
+        if float(np.dot(g_nl_vec, g_nl_vec)) > 1e-12:
+            # Exact 1D quadrature over bg_fix_frac f: conditioned on f_k, the remaining 23-D
+            # state eta = (Q2, B0, ..., ln_power_gain) is EXACTLY conditional-Gaussian even along
+            # arbitrarily thin hyperbolas f*B0 = B_fix (zero 2D grid-miss, < 0.5 ms total).
+            eta_idx = np.array([k for k in range(dim) if k != f_idx], dtype=int)
+            b0_loc = int(np.nonzero(eta_idx == b0_idx)[0][0])
+            n_eta = int(eta_idx.size)
+            eye_eta = np.eye(n_eta, dtype=np.float64)
+
+            A_eta = A_final[:, eta_idx]
+            a_f = A_final[:, f_idx]
+            g_nl_full = np.concatenate([np.zeros(dim, dtype=np.float64), g_nl_vec])
+            rhs_0 = np.concatenate([-prior.R_prior @ (theta - prior.mean), z_vec])
+
+            # Precompute O(M * 23^2) inner products once outside the 1D quadrature loop
+            P0 = A_eta.T @ A_eta
+            P0 = 0.5 * (P0 + P0.T)
+            v_ag = A_eta.T @ g_nl_full
+            g2 = float(np.dot(g_nl_full, g_nl_full))
+            at_r0 = A_eta.T @ rhs_0
+            at_af = A_eta.T @ a_f
+            g_r0 = float(np.dot(g_nl_full, rhs_0))
+            g_af = float(np.dot(g_nl_full, a_f))
+            r0_r0 = float(np.dot(rhs_0, rhs_0))
+            r0_af = float(np.dot(rhs_0, a_f))
+            af_af = float(np.dot(a_f, a_f))
+
+            b0_hat = float(theta[b0_idx])
+            f_hat_raw = float(theta[f_idx])
+            f_hat_eff = float(np.clip(f_hat_raw, 0.05, 0.95))
+            df_hat = 1.0 if 0.05 < f_hat_raw < 0.95 else 0.0
+
+            f_pr_mu = float(prior.mean[f_idx])
+            f_pr_sd = math.sqrt(max(float(prior.cov[f_idx, f_idx]), 1e-12))
+            f_lo = min(f_pr_mu - 4.0 * f_pr_sd, f_hat_raw - 3.0 * f_pr_sd)
+            f_hi = max(f_pr_mu + 4.0 * f_pr_sd, f_hat_raw + 3.0 * f_pr_sd)
+            n_q = 35
+            f_nodes = np.linspace(f_lo, f_hi, n_q, dtype=np.float64)
+
+            log_w_arr = np.full(n_q, -np.inf, dtype=np.float64)
+            mu_mat = np.zeros((dim, n_q), dtype=np.float64)
+            cov_eta_list: list[np.ndarray | None] = [None] * n_q
+
+            for q_i in range(n_q):
+                fk = float(f_nodes[q_i])
+                df_k = fk - f_hat_raw
+                fe_k = min(max(fk, 0.05), 0.95)
+                dfe = fe_k - f_hat_eff
+                c_off = b0_hat * (dfe - df_hat * df_k)
+
+                Pk = P0.copy()
+                if dfe != 0.0:
+                    Pk[:, b0_loc] += dfe * v_ag
+                    Pk[b0_loc, :] += dfe * v_ag
+                    Pk[b0_loc, b0_loc] += (dfe * dfe) * g2
+                    Pk = 0.5 * (Pk + Pk.T)
+
+                bk = at_r0 - df_k * at_af - c_off * v_ag
+                if dfe != 0.0:
+                    bk[b0_loc] += dfe * (g_r0 - df_k * g_af - c_off * g2)
+
+                r_norm2 = (
+                    r0_r0
+                    + (df_k * df_k) * af_af
+                    + (c_off * c_off) * g2
+                    - 2.0 * df_k * r0_af
+                    - 2.0 * c_off * g_r0
+                    + 2.0 * df_k * c_off * g_af
+                )
+                try:
+                    c_k = cho_factor(Pk + 1e-12 * eye_eta, lower=True)
+                    d_eta_k = cho_solve(c_k, bk)
+                    cov_eta_k = cho_solve(c_k, eye_eta)
+                    cov_eta_k = 0.5 * (cov_eta_k + cov_eta_k.T)
+                except np.linalg.LinAlgError:
+                    continue
+
+                quad_k = max(r_norm2 - float(np.dot(bk, d_eta_k)), 0.0)
+                logdet_k = 2.0 * float(np.sum(np.log(np.maximum(np.diag(c_k[0]), 1e-30))))
+                log_w_arr[q_i] = -0.5 * quad_k - 0.5 * logdet_k
+
+                mu_k = theta.copy()
+                mu_k[eta_idx] += d_eta_k
+                mu_k[f_idx] = fk
+                mu_mat[:, q_i] = mu_k
+                cov_eta_list[q_i] = cov_eta_k
+
+            max_lw = float(np.max(log_w_arr))
+            if math.isfinite(max_lw):
+                w_norm = np.exp(log_w_arr - max_lw)
+                w_sum = float(np.sum(w_norm))
+                if w_sum > 1e-30 and math.isfinite(w_sum):
+                    w_norm /= w_sum
+                    theta_marg = mu_mat @ w_norm
+                    diff_m = mu_mat - theta_marg[:, None]
+                    cov_between = (diff_m * w_norm[None, :]) @ diff_m.T
+                    cov_within_eta = np.zeros((n_eta, n_eta), dtype=np.float64)
+                    for q_i in range(n_q):
+                        wk = float(w_norm[q_i])
+                        ck = cov_eta_list[q_i]
+                        if wk > 1e-15 and ck is not None:
+                            cov_within_eta += wk * ck
+                    cov_marg = cov_between.copy()
+                    cov_marg[np.ix_(eta_idx, eta_idx)] += cov_within_eta
+                    cov_marg = 0.5 * (cov_marg + cov_marg.T)
+
+                    try:
+                        c_m = cho_factor(cov_marg + 1e-12 * np.eye(dim), lower=True)
+                        inv_l_m = solve_triangular(c_m[0], np.eye(dim, dtype=np.float64), lower=True)
+                        _, r_m = np.linalg.qr(inv_l_m, mode="reduced")
+                        s_m = np.where(np.diag(r_m) >= 0.0, 1.0, -1.0)
+                        R_final = s_m[:, None] * r_m
+                        cov_raw = cov_marg
+                        theta = theta_marg
+                        _clip_physical_theta(theta, n_knots)
+                    except np.linalg.LinAlgError:
+                        pass
 
     nis_chi2, miscal, inflated, infl_factor, disc_sd = _evaluate_miscalibration(
         nis_z,
@@ -3193,6 +3597,7 @@ def solve_map_laplace(
         n_windows=len(windows),
         visited_mask=visited,
         snapshot=snap,
+        theta_mode=theta_mode_saved,
     )
 
 
@@ -3221,7 +3626,7 @@ def batch_map_laplace(
             raise ValueError(f"now_s must be finite, got {now_s}")
         cutoff = float(now_s)
         events = tuple(ev for ev in ledger.events if ev.available_time_s <= cutoff + 1e-12)
-        bad_ev = tuple((ch, t_b) for ch, t_b in ledger.bad_events if t_b <= cutoff + 1e-12)
+        bad_ev = ledger.bad_events_as_of(cutoff)
         t_now = cutoff
         n_unique = len(events)
     else:
@@ -3453,7 +3858,9 @@ class SequentialBayesianEstimator:
             relin_count=self._relin_count + 1,
         )
         self._theta_mean = res.theta_map.copy()
-        self._theta_lin = res.theta_map.copy()
+        self._theta_lin = (
+            res.theta_mode.copy() if res.theta_mode is not None else res.theta_map.copy()
+        )
         self._R = res.R_factor.copy()
         self._rhs = self._R @ (self._theta_mean - self._prior.mean)
         self._cov_raw = res.cov.copy()
@@ -3479,6 +3886,8 @@ class SequentialBayesianEstimator:
         self._raw_resids.clear()
         self._var_totals.clear()
         n_knots = self._prior.n_knots
+        tau_ou_eff = max(float(self._noise.ou_tau_s), 0.0)
+        tau_fix_s2 = max(float(self._noise.corr_residual_tau_s), tau_ou_eff)
         for w in self._windows:
             chans = _forward_window_channels(
                 self._theta_lin,
@@ -3490,18 +3899,25 @@ class SequentialBayesianEstimator:
             )
             for tag, y_obs, y_pred, jac, v_ind, v_corr in chans:
                 r_raw = y_obs - y_pred
+                tau_ch = (
+                    tau_ou_eff
+                    if tag == "grad"
+                    else (tau_fix_s2 if tag in ("fix", "s2") else self._noise.corr_residual_tau_s)
+                )
                 z_k, _, s_k = whiteners[tag].step(
                     w.t_mid_s,
                     r_raw,
                     jac,
                     v_ind,
                     v_corr,
-                    self._noise.corr_residual_tau_s,
+                    tau_ch,
                 )
                 if tag in ("tot", "s2"):
                     self._nis_history.append(z_k * z_k)
                     self._raw_resids.append(r_raw)
                     self._var_totals.append(s_k)
+                elif tag == "grad":
+                    self._nis_history.append(z_k * z_k)
         self._whiteners = whiteners
         self._cart_state = cart_state
         self._cached_snapshot = res.snapshot
@@ -3543,8 +3959,10 @@ class SequentialBayesianEstimator:
             self._seen_keys.add(key)
             fresh.append(ev)
 
-        if ledger is not None and ledger.bad_events:
-            self._builder.record_bad_events(ledger.bad_events)
+        if ledger is not None:
+            bad_now = ledger.bad_events_as_of(state.now_s)
+            if bad_now:
+                self._builder.record_bad_events(bad_now)
         if inline_bad:
             self._builder.record_bad_events(inline_bad)
 
@@ -3585,24 +4003,32 @@ class SequentialBayesianEstimator:
                 s_cp_lin = max(float(self._theta_lin[n_knots + IDX_CP_SCALE]), 0.25)
                 gp_lin = math.exp(float(np.clip(self._theta_lin[n_knots + IDX_LN_POWER_GAIN], -0.10, 0.10)))
                 self._latest_q01_bar_w = gp_lin * w.power_avg_w - s_cp_lin * (h_b - h_a) / w.duration_s
+            tau_ou_eff = max(float(self._noise.ou_tau_s), 0.0)
+            tau_fix_s2 = max(float(self._noise.corr_residual_tau_s), tau_ou_eff)
             for tag, y_obs, pred_lin, jac, v_ind, v_corr in chans:
                 r_lin = y_obs - pred_lin
+                tau_ch = (
+                    tau_ou_eff
+                    if tag == "grad"
+                    else (tau_fix_s2 if tag in ("fix", "s2") else self._noise.corr_residual_tau_s)
+                )
                 z_k, g_k, s_k = self._whiteners[tag].step(
                     w.t_mid_s,
                     r_lin,
                     jac,
                     v_ind,
                     v_corr,
-                    self._noise.corr_residual_tau_s,
+                    tau_ch,
                 )
-                if tag in ("tot", "s2"):
+                if tag in ("tot", "s2", "grad"):
                     delta_cur = self._theta_mean - self._theta_lin
                     innov_pred = z_k - float(np.dot(g_k, delta_cur))
                     pred_var_norm = 1.0 + float(g_k @ (self._cov_raw @ g_k))
                     nis_k = (innov_pred * innov_pred) / max(pred_var_norm, 1e-12)
                     self._nis_history.append(nis_k)
-                    self._raw_resids.append(r_lin - float(np.dot(jac, delta_cur)))
-                    self._var_totals.append(s_k)
+                    if tag in ("tot", "s2"):
+                        self._raw_resids.append(r_lin - float(np.dot(jac, delta_cur)))
+                        self._var_totals.append(s_k)
 
                 d_k = z_k + float(np.dot(g_k, self._theta_lin - prior_mu))
                 self._R, self._rhs = _srif_qr_update(self._R, self._rhs, g_k, d_k)
@@ -3676,12 +4102,14 @@ def predict_information_gain(
     prev_dh_rate_w: float | None = None,
     has_fixture_sensor: bool = True,
     precomputed_h_mat: np.ndarray | None = None,
+    power_profile_fn: Callable[[float], float] | None = None,
 ) -> PredictedGain:
-    """Fast non-mutating predictive posterior gain over `horizon_s` for a candidate power.
+    """Fast non-mutating predictive posterior gain over `horizon_s` for a candidate power/ramp.
 
-    Uses the UPDATED posterior assembly parameters (`cu_cp_scale`, `stage2_mass_cu_kg`,
-    `G_c`, `cu_rrr`, `B_0`, `epsA`, `G_h-f`) and FULL `22x22` posterior covariance so the
-    planner evaluates how reducing assembly uncertainty improves `Q2(T)` uncertainty!
+    Uses L-stable enthalpy-form implicit Backward-Euler substeps (`dt_sub <= 0.5 s` cold,
+    `<= 2.0 s` warm) so stiff cold-end states never blow up (zero explicit-Euler oscillation),
+    propagates Node-0 heater cartridge storage alongside `T2` for time-varying ramps
+    (`power_profile_fn`), and includes local cold-tail Fisher information below `t_grid[0]`.
     """
     _ = prev_dh_rate_w
     cfg = config if config is not None else PlantConfig()
@@ -3734,6 +4162,7 @@ def predict_information_gain(
     k_scale_est = math.exp(float(np.clip(theta_cur[n + IDX_LN_K_SCALE], -3.0, 3.0)))
     rrr_est = float(np.clip(theta_cur[n + IDX_CU_RRR], 10.0, 500.0))
     ln_gh_est = float(np.clip(theta_cur[n + IDX_LN_HEATER_G], -4.0, 4.0))
+    gh_est = math.exp(ln_gh_est)
     f_bg_est = float(np.clip(theta_cur[n + IDX_BG_FIX_FRAC], 0.05, 0.95))
     f_s2_est = 1.0 - f_bg_est
     ln_pg_est = float(np.clip(theta_cur[n + IDX_LN_POWER_GAIN], -0.10, 0.10))
@@ -3746,6 +4175,11 @@ def predict_information_gain(
     fix_scale = max(float(cfg.assembly_prior.fixture_mass_cu_kg_mean), 1e-6) / 0.972
     node0_table = _get_node0_table(_HEATER_CU_KG * fix_scale, nm.ss304_fixture_kg)
     m_s2_nom = max(cfg.assembly_prior.stage2_mass_cu_kg_mean, 0.02)
+    m_cu_body_tot = max(
+        (fixture.cu_hot_kg - _HEATER_CU_KG * fix_scale) + fixture.cu_mid_kg + fixture.cu_tail_kg,
+        0.05,
+    )
+    m_cu_all_tot = fixture.cu_hot_kg + fixture.cu_mid_kg + fixture.cu_tail_kg
 
     t_cur = (
         float(local_state.t2_latest_k)
@@ -3766,13 +4200,15 @@ def predict_information_gain(
         if window_duration_s is not None and window_duration_s >= nm.min_window_s
         else min(max(nm.min_window_s * 3.0, 9.0), h_rem)
     )
-    n_steps = max(1, min(8, math.ceil(h_rem / max(win_s, 1.0))))
+    n_steps = max(1, min(24 if power_profile_fn is not None else 12, math.ceil(h_rem / max(win_s, 1.0))))
     dt_step = h_rem / float(n_steps)
 
     t_start = t_cur
     rates: list[float] = []
     pred_visited = list(belief.visited_mask)
     grid, _, _ = _cached_log_grid(pr.t_grid_k)
+    t_grid_lo = float(pr.t_grid_k[0])
+    q2_prior_lo = max(float(q2_prior_curve_w(t_grid_lo)), 1e-6)
     max_span_res = max(2.5 * cfg.target_resolution_k, 10.0)
 
     rho_step = math.exp(-dt_step / max(nm.corr_residual_tau_s, 1.0))
@@ -3787,7 +4223,7 @@ def predict_information_gain(
     t_h_init = (
         float(local_state.heater_temp_est_k)
         if local_state.heater_temp_est_k is not None and math.isfinite(local_state.heater_temp_est_k)
-        else tf_top_init + float(local_state.last_applied_power_w) / max(math.exp(ln_gh_est), 0.1)
+        else tf_top_init + float(local_state.last_applied_power_w) / max(gh_est, 0.1)
     )
     cart_pred = UnifiedCartridgeState(
         t_s=float(local_state.now_s),
@@ -3796,37 +4232,140 @@ def predict_information_gain(
         w_dth0=0.0,
         initialized=True,
     )
-    t_clock = float(local_state.now_s)
+    t_h_sub = float(t_h_init)
+    t_clock_0 = float(local_state.now_s)
+    t_clock = t_clock_0
+    ts4_scr = max(t_screen, 2.0) ** 4
+
+    def _q2_and_slope(temp_k: float) -> tuple[float, float]:
+        t = min(max(float(temp_k), 2.0), cfg.t_max_safe_k)
+        if t >= t_grid_lo:
+            phi_s = q2_basis_weights(t, pr.t_grid_k)
+            val = float(np.dot(phi_s, q2_vals))
+            eps = 1e-4 * max(1.0, t)
+            t_p = min(t + eps, cfg.t_max_safe_k)
+            t_m = max(t - eps, t_grid_lo)
+            vp = float(np.dot(q2_basis_weights(t_p, pr.t_grid_k), q2_vals))
+            vm = float(np.dot(q2_basis_weights(t_m, pr.t_grid_k), q2_vals))
+            return val, (vp - vm) / max(t_p - t_m, 1e-9)
+        # Smooth monotone scaled-prior cold-tail continuation down to 2.8 K (no flat 4.5 K clamp)
+        scale_lo = max(float(q2_vals[0]), 0.0) / q2_prior_lo
+        val = scale_lo * float(q2_prior_curve_w(t))
+        eps = 1e-4
+        vp = scale_lo * float(q2_prior_curve_w(min(t + eps, t_grid_lo)))
+        vm = scale_lo * float(q2_prior_curve_w(max(t - eps, 2.0)))
+        return val, (vp - vm) / max(min(t + eps, t_grid_lo) - max(t - eps, 2.0), 1e-9)
+
+    def _total_h_and_c(temp_k: float, *, exclude_node0: bool) -> tuple[float, float]:
+        t = min(max(float(temp_k), 2.0), cfg.t_max_safe_k)
+        m_cu_fix = m_cu_body_tot if exclude_node0 else m_cu_all_tot
+        m_ss_fix = 0.0 if exclude_node0 else nm.ss304_fixture_kg
+        h_cu = copper_enthalpy_j_per_kg(t)
+        c_cu = copper_cp_j_per_kg_k(t)
+        h_ss = ss304_enthalpy_j_per_kg(t)
+        c_ss = ss304_cp_j_per_kg_k(t)
+        h_tot = (s_cp * m_cu_fix + m_s2) * h_cu + s_cp * (m_ss_fix + nm.ss304_stage2_kg) * h_ss
+        c_tot = max(
+            (s_cp * m_cu_fix + m_s2) * c_cu + s_cp * (m_ss_fix + nm.ss304_stage2_kg) * c_ss,
+            0.08,
+        )
+        return h_tot, c_tot
+
+    def _implicit_be_substep(t_old: float, dt_sub: float, p_eff_w: float, *, exclude_node0: bool) -> float:
+        """L-stable safeguarded Newton solve for H(T) - H(T_old) + dt * (N(T) - P_eff) = 0."""
+        h_old, _ = _total_h_and_c(t_old, exclude_node0=exclude_node0)
+        t_val = t_old
+        lo_b = 2.0
+        hi_b = float(cfg.t_max_safe_k)
+        for _ in range(10):
+            h_val, c_val = _total_h_and_c(t_val, exclude_node0=exclude_node0)
+            q2_v, dq2_dt = _q2_and_slope(t_val)
+            rad_v = SIGMA_SB * (ts4_scr - max(t_val, 2.0) ** 4)
+            net_v = q2_v - b0_est - eps_a_est * rad_v - p_eff_w
+            res = (h_val - h_old) + dt_sub * net_v
+            if abs(res) <= 1e-11 * max(1.0, abs(h_val), dt_sub * (abs(q2_v) + abs(p_eff_w))):
+                break
+            if res < 0.0:
+                lo_b = max(lo_b, t_val)
+            else:
+                hi_b = min(hi_b, t_val)
+            dnet_dt = max(dq2_dt, 0.0) + 4.0 * eps_a_est * SIGMA_SB * (max(t_val, 2.0) ** 3)
+            jac = max(c_val + dt_sub * dnet_dt, 1e-6)
+            t_next = t_val - res / jac
+            if not (lo_b <= t_next <= hi_b):
+                t_next = 0.5 * (lo_b + hi_b)
+            if abs(t_next - t_val) <= 1e-9 * max(1.0, t_val):
+                t_val = t_next
+                break
+            t_val = t_next
+        return min(max(t_val, 2.0), float(cfg.t_max_safe_k))
 
     for step_idx in range(n_steps):
-        # Substep temperature evolution (6 substeps) so cold-end small C(T) stays accurate
         t_step_start = t_cur
-        n_sub = 6
-        dt_sub = dt_step / n_sub
-        for _ in range(n_sub):
-            phi_s = q2_basis_weights(t_cur, pr.t_grid_k)
-            q2_s = float(np.dot(phi_s, q2_vals))
-            rad_s = SIGMA_SB * (max(t_screen, 2.0) ** 4 - max(t_cur, 2.0) ** 4)
-            net_cool_s = q2_s - b0_est - eps_a_est * rad_s - gp_est * p_cand
-            c_fix_s = s_cp * fixture.heat_capacity_j_per_k(t_cur)
-            c_s2_s = m_s2 * copper_cp_j_per_kg_k(t_cur) + s_cp * nm.ss304_stage2_kg * ss304_cp_j_per_kg_k(t_cur)
-            c_tot_s = max(c_fix_s + c_s2_s, 0.08)
-            rate_s = net_cool_s / c_tot_s
-            t_cur = min(max(t_cur - rate_s * dt_sub, 2.9), cfg.t_max_safe_k)
+        t_rel_start = t_clock - t_clock_0
+        dt_sub_max = 0.5 if t_cur <= 20.0 else 2.0
+        n_sub = max(2, math.ceil(dt_step / dt_sub_max))
+        dt_sub = dt_step / float(n_sub)
+        p_win_accum = 0.0
+        for sub_i in range(n_sub):
+            tau_mid = t_rel_start + (sub_i + 0.5) * dt_sub
+            p_sub = (
+                max(0.0, float(power_profile_fn(tau_mid)))
+                if power_profile_fn is not None
+                else p_cand
+            )
+            p_win_accum += p_sub
+            if power_profile_fn is not None and use_fix:
+                # Propagate 1-node cartridge implicitly alongside T2 during time-varying ramps
+                g_c_sub = max(g20_est * (max(t_cur / 20.0, 0.05) ** c_exp_est), 0.02)
+                dt_c_sub = min(max(gp_est * p_sub / g_c_sub, 0.0), 40.0)
+                tf_top_sub = min(t_cur + dt_c_sub, float(cfg.t_max_safe_k))
+                h0_old, c0_old = node0_table.eval_h_and_c(t_h_sub)
+                t_h_sub, _, _, _, _, _, _, q01_sub, _ = _backward_euler_substep(
+                    t_h_sub,
+                    h0_old,
+                    c0_old,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    tf_top_sub,
+                    gp_est * p_sub,
+                    dt_sub,
+                    s_cp,
+                    gh_est,
+                    node0_table,
+                )
+                t_cur = _implicit_be_substep(t_cur, dt_sub, q01_sub, exclude_node0=True)
+            else:
+                t_cur = _implicit_be_substep(t_cur, dt_sub, gp_est * p_sub, exclude_node0=False)
 
+        p_step_avg = p_win_accum / float(n_sub)
         t_step_end = t_cur
         t_mid = 0.5 * (t_step_start + t_step_end)
         step_span = abs(t_step_start - t_step_end)
         rates.append((t_step_start - t_step_end) / dt_step)
         t_step_clock_end = t_clock + dt_step
-        # Strict full-interval [t_step_start, t_step_end] domain check
-        if min(t_step_start, t_step_end) < float(pr.t_grid_k[0]) - 0.10:
+
+        in_core_domain = min(t_step_start, t_step_end) >= t_grid_lo - 0.10
+        in_cold_tail = (not in_core_domain) and t_mid >= 2.85
+        if not (in_core_domain or in_cold_tail):
             t_clock = t_step_clock_end
             continue
 
-        phi_mid = q2_basis_weights(t_mid, pr.t_grid_k)
-        q2_mid = float(np.dot(phi_mid, q2_vals))
-        rad_drive = SIGMA_SB * (max(t_screen, 2.0) ** 4 - max(t_mid, 2.0) ** 4)
+        if in_core_domain:
+            phi_mid = q2_basis_weights(t_mid, pr.t_grid_k)
+            q2_mid = float(np.dot(phi_mid, q2_vals))
+            cold_tail_model_var = 0.0
+        else:
+            # Local cold-tail scaled-prior Fisher sensitivity onto knot 0 + assembly params
+            phi_mid = np.zeros(n, dtype=np.float64)
+            scale_c = max(float(q2_prior_curve_w(t_mid)) / q2_prior_lo, 0.0)
+            phi_mid[0] = scale_c
+            q2_mid = max(float(q2_vals[0]) * scale_c, 0.0)
+            cold_tail_model_var = (0.05 * max(q2_mid, 0.2)) ** 2
+
+        rad_drive = SIGMA_SB * (ts4_scr - max(t_mid, 2.0) ** 4)
         q_rad = eps_a_est * rad_drive
         c_fix_nom = fixture.heat_capacity_j_per_k(t_mid)
         c_s2_cu = copper_cp_j_per_kg_k(t_mid)
@@ -3844,7 +4383,7 @@ def predict_information_gain(
         w_unit[:k_edge] = -1.0 / (k_edge * dt_step)
         w_unit[-k_edge:] = 1.0 / (k_edge * dt_step)
         var_slope = _weighted_temp_noise_var(ts_syn, w_unit, nm, ripple_weight=1.0)
-        sigma_p = nm.power_noise_w + nm.power_rel_noise * abs(p_cand)
+        sigma_p = nm.power_noise_w + nm.power_rel_noise * abs(p_step_avg)
         var_p = (sigma_p**2) / max(1.0, dt_step / max(cfg.keithley_poll_interval_s, 0.2))
 
         weight = ou_eff_factor if step_idx > 0 else 1.0
@@ -3852,10 +4391,10 @@ def predict_information_gain(
         if use_fix:
             t34_ratio = max(t_mid / 20.0, 0.05)
             g_c = g20_est * (t34_ratio**c_exp_est)
-            net_tot = q2_mid - b0_est - q_rad - gp_est * p_cand
+            net_tot = q2_mid - b0_est - q_rad - gp_est * p_step_avg
             c_tot_true = s_cp * c_fix_nom + m_s2 * c_s2_cu + s_cp * c_s2_ss
             frac_fix = (s_cp * c_fix_nom) / max(c_tot_true, 1e-6)
-            q_c_pred = gp_est * p_cand + f_bg_est * b0_est + q_rad + frac_fix * net_tot
+            q_c_pred = gp_est * p_step_avg + f_bg_est * b0_est + q_rad + frac_fix * net_tot
             dt_c = q_c_pred / max(g_c, 0.02)
             ln_t34 = math.log(t34_ratio)
 
@@ -3866,7 +4405,7 @@ def predict_information_gain(
                     t_end_s=t_step_clock_end,
                     tf_top_start_k=t_step_start + dt_c,
                     tf_top_end_k=t_step_end + dt_c,
-                    power_avg_w=p_cand,
+                    power_avg_w=p_step_avg,
                 ),
                 s_cp,
                 ln_gh_est,
@@ -3890,7 +4429,7 @@ def predict_information_gain(
             var_fix = max((c_fix_nom**2) * var_slope * 0.4 + var_p + 0.25 * nm.corr_residual_w**2, 1e-6)
             h_mat += (weight / var_fix) * np.outer(jac_fix, jac_fix)
 
-            # Channel 2: Stage-2
+            # Channel 2: Stage-2 (core spline or scaled cold-tail Fisher contribution)
             c_s2_true = m_s2 * c_s2_cu + s_cp * c_s2_ss
             kappa_s2 = max(c_s2_true / max(c_s2_nom, 1e-6), 0.1)
             inv_ks2 = 1.0 / kappa_s2
@@ -3903,7 +4442,10 @@ def predict_information_gain(
             jac_s2[n + IDX_CONTACT_EXP] = -q_c_pred * ln_t34 * inv_ks2
             jac_s2[n + IDX_STAGE2_MASS] = -pred_s2 * (c_s2_cu / max(c_s2_nom, 1e-6)) * inv_ks2
             jac_s2[n + IDX_CP_SCALE] = -pred_s2 * (c_s2_ss / max(c_s2_nom, 1e-6)) * inv_ks2
-            var_s2 = max((c_s2_nom**2) * var_slope + nm.corr_residual_w**2, 1e-6)
+            var_s2 = max(
+                (c_s2_nom**2) * var_slope + nm.corr_residual_w**2 + cold_tail_model_var,
+                1e-6,
+            )
             h_mat += (weight / var_s2) * np.outer(jac_s2, jac_s2)
 
             # Channel 3: internal gradient (informs k_scale & RRR via .physics)
@@ -3914,10 +4456,14 @@ def predict_information_gain(
             jac_grad = np.zeros(dim, dtype=np.float64)
             jac_grad[n + IDX_LN_K_SCALE] = -dt_int
             jac_grad[n + IDX_CU_RRR] = -dt_int * (dk_drrr / max(k_base, 1e-9))
-            var_grad = max((nm.grad_model_floor_k + nm.grad_rel_floor * abs(dt_int)) ** 2, 1e-4)
+            var_grad = max(
+                2.0 * (nm.ou_k**2)
+                + (nm.grad_model_floor_k + nm.grad_rel_floor * abs(dt_int)) ** 2,
+                1e-5,
+            )
             h_mat += (weight / var_grad) * np.outer(jac_grad, jac_grad)
         else:
-            p_in = gp_est * p_cand
+            p_in = gp_est * p_step_avg
             c_tot_nom = c_fix_nom + c_s2_nom
             c_tot_true = s_cp * c_fix_nom + m_s2 * c_s2_cu + s_cp * c_s2_ss
             kappa_tot = max(c_tot_true / max(c_tot_nom, 1e-6), 0.1)
@@ -3930,13 +4476,16 @@ def predict_information_gain(
             jac[n + IDX_LN_POWER_GAIN] = -p_in * inv_k
             jac[n + IDX_CP_SCALE] -= pred_tot * ((c_fix_nom + c_s2_ss) / max(c_tot_nom, 1e-6)) * inv_k
             jac[n + IDX_STAGE2_MASS] -= pred_tot * (c_s2_cu / max(c_tot_nom, 1e-6)) * inv_k
-            var_tot = max((c_tot_nom**2) * var_slope + var_p + nm.corr_residual_w**2, 1e-6)
+            var_tot = max(
+                (c_tot_nom**2) * var_slope + var_p + nm.corr_residual_w**2 + cold_tail_model_var,
+                1e-6,
+            )
             h_mat += (weight / var_tot) * np.outer(jac, jac)
 
         t_clock = t_step_clock_end
 
-        # Only mark a knot visited if the step satisfies resolution span bound!
-        if step_span <= max_span_res:
+        # Only mark a core knot visited if the step actually traverses near it within span bound
+        if in_core_domain and step_span <= max_span_res:
             lo_t, hi_t = min(t_step_start, t_step_end), max(t_step_start, t_step_end)
             for i, tk in enumerate(grid):
                 if not pred_visited[i] and (lo_t - 0.65) <= tk <= (hi_t + 0.65):
@@ -3983,13 +4532,20 @@ def estimate_local_cold_tail(
     band_k: float = 0.35,
     t_ref_k: float = 4.2,
     support_half_width_k: float = 0.45,
+    theta_map: np.ndarray | None = None,
+    cartridge_q01_bars: Sequence[float] | None = None,
+    config: PlantConfig | None = None,
+    noise: NoiseModelConfig | None = None,
 ) -> ColdTailEstimate:
     """Estimate local cold-tail operating summary strictly from narrow-band empirical support.
 
-    Honors Astra's cold-tail linearity bound: fits `N(T) = s_cold * (T - T_min_loaded)` ONLY
-    over windows within `band_k` (default `0.35 K`) of the observed finite-time minimum `T2`,
-    reports `N(4.2 K)` / `Q2(4.2 K)` ONLY when actual window support exists near `4.2 K`, and
-    records concurrent environmental `(T1, T_screen)` state.
+    Fixes:
+    - Includes exact 5-node Node-0 cartridge storage `Delta H_0 / L` via `q01_bar = g*P - dH_0/L`
+      for all 3-zone fixture windows (eliminating `-5.1 to -27.0 mW` ramp bias).
+    - Requires genuine bracketing around `t_ref_k` (`4.2 K`) before setting `has_4p2k_support=True`
+      (rejects unbracketed warm-side intervals such as `4.63 -> 4.57 K` or `4.776 -> 4.416 K`).
+    - Caps root extrapolation strictly to `<= 0.35 K` below observed minimum and explicitly flags
+      `t_min_loaded_is_projected` so projected roots are never conflated with settled bases.
     """
     if not windows:
         return ColdTailEstimate(
@@ -4008,37 +4564,97 @@ def estimate_local_cold_tail(
             t1_mean_k=None,
             t_screen_mean_k=None,
             note="no_windows_available",
+            t_min_loaded_is_projected=True,
         )
 
-    s_cp = (
-        max(float(belief.param_post_mean[IDX_CP_SCALE]), 0.25)
-        if len(belief.param_post_mean) > IDX_CP_SCALE
-        else 1.0
-    )
-    m_s2 = (
-        max(float(belief.stage2_mass_post_mean_kg), 0.02)
-        if belief.stage2_mass_post_mean_kg is not None
-        else float(windows[0].nominal_stage2_mass_cu_kg)
-    )
-    g_p = (
-        math.exp(float(np.clip(belief.param_post_mean[IDX_LN_POWER_GAIN], -0.10, 0.10)))
-        if len(belief.param_post_mean) > IDX_LN_POWER_GAIN
-        else 1.0
-    )
-    eps_a = (
-        math.exp(float(np.clip(belief.param_post_mean[IDX_LN_RAD], -14.0, 0.0)))
-        if len(belief.param_post_mean) > IDX_LN_RAD
-        else 0.008
-    )
+    n_k = len(belief.t_grid_k)
+    if theta_map is not None and theta_map.size >= n_k + N_ASSEMBLY_PARAMS:
+        asm_vec = theta_map[n_k : n_k + N_ASSEMBLY_PARAMS]
+        s_cp = max(float(asm_vec[IDX_CP_SCALE]), 0.25)
+        m_s2 = max(float(asm_vec[IDX_STAGE2_MASS]), 0.02)
+        ln_gh = float(np.clip(asm_vec[IDX_LN_HEATER_G], -4.0, 4.0))
+        ln_pg = float(np.clip(asm_vec[IDX_LN_POWER_GAIN], -0.10, 0.10))
+        eps_a = math.exp(float(np.clip(asm_vec[IDX_LN_RAD], -14.0, 0.0)))
+    else:
+        s_cp = (
+            max(float(belief.param_post_mean[IDX_CP_SCALE]), 0.25)
+            if len(belief.param_post_mean) > IDX_CP_SCALE
+            else 1.0
+        )
+        m_s2 = (
+            max(float(belief.stage2_mass_post_mean_kg), 0.02)
+            if belief.stage2_mass_post_mean_kg is not None
+            else float(windows[0].nominal_stage2_mass_cu_kg)
+        )
+        ln_gh = (
+            float(np.clip(belief.param_post_mean[IDX_LN_HEATER_G], -4.0, 4.0))
+            if len(belief.param_post_mean) > IDX_LN_HEATER_G
+            else math.log(0.85)
+        )
+        ln_pg = (
+            float(np.clip(belief.param_post_mean[IDX_LN_POWER_GAIN], -0.10, 0.10))
+            if len(belief.param_post_mean) > IDX_LN_POWER_GAIN
+            else 0.0
+        )
+        eps_a = (
+            math.exp(float(np.clip(belief.param_post_mean[IDX_LN_RAD], -14.0, 0.0)))
+            if len(belief.param_post_mean) > IDX_LN_RAD
+            else 0.008
+        )
+    g_p = math.exp(ln_pg)
 
-    def _window_empirical_net(w: WindowSummary) -> tuple[float, float]:
+    # Recompute exact Node-0 cartridge q01_bar = g*P - s_cp*dH_0/L across all fixture windows
+    q01_by_idx: dict[int, float] = {}
+    if cartridge_q01_bars is not None and len(cartridge_q01_bars) == len(windows):
+        for i_w, qv in enumerate(cartridge_q01_bars):
+            q01_by_idx[i_w] = float(qv)
+    else:
+        fix_indices = [i_w for i_w, w in enumerate(windows) if w.has_fixture_sensor]
+        if fix_indices:
+            cfg_eff = config if config is not None else PlantConfig()
+            nm_eff = noise if noise is not None else NoiseModelConfig()
+            fix_scale = max(float(cfg_eff.assembly_prior.fixture_mass_cu_kg_mean), 1e-6) / 0.972
+            node0_tbl = _get_node0_table(_HEATER_CU_KG * fix_scale, nm_eff.ss304_fixture_kg)
+            cart_ins = [
+                CartridgeWindowInput(
+                    t_start_s=windows[i_w].t_start_s,
+                    t_end_s=windows[i_w].t_end_s,
+                    tf_top_start_k=(
+                        windows[i_w].tf_top_start_k
+                        if windows[i_w].tf_top_start_k > 0.0
+                        else windows[i_w].tf_top_mid_k
+                    ),
+                    tf_top_end_k=(
+                        windows[i_w].tf_top_end_k
+                        if windows[i_w].tf_top_end_k > 0.0
+                        else windows[i_w].tf_top_mid_k
+                    ),
+                    power_avg_w=windows[i_w].power_avg_w,
+                    gap_power_w=windows[i_w].gap_power_w,
+                    power_first_half_w=windows[i_w].power_first_half_w,
+                    power_second_half_w=windows[i_w].power_second_half_w,
+                )
+                for i_w in fix_indices
+            ]
+            cart_outs = propagate_cartridge_trajectory(
+                cart_ins, s_cp, ln_gh, ln_pg, table=node0_tbl
+            )
+            for i_w, co in zip(fix_indices, cart_outs):
+                q01_by_idx[i_w] = float(co.q01_bar_w)
+
+    def _window_empirical_net(idx_w: int, w: WindowSummary) -> tuple[float, float]:
         c_s2_nom = (
             w.nominal_stage2_mass_cu_kg * w.c_s2_cu_per_kg_j_per_k + w.c_s2_ss_nom_j_per_k
         )
         kappa_s2 = (
             m_s2 * w.c_s2_cu_per_kg_j_per_k + s_cp * w.c_s2_ss_nom_j_per_k
         ) / max(c_s2_nom, 1e-6)
-        n_w = g_p * w.power_avg_w - s_cp * w.dh_fixture_rate_w - kappa_s2 * w.dh_stage2_rate_w
+        p_in_eff = (
+            q01_by_idx[idx_w]
+            if (w.has_fixture_sensor and idx_w in q01_by_idx)
+            else g_p * w.power_avg_w
+        )
+        n_w = p_in_eff - s_cp * w.dh_fixture_rate_w - kappa_s2 * w.dh_stage2_rate_w
         v_w = max(w.var_tot_w2 + w.var_corr_w2, 1e-8)
         return float(n_w), float(v_w)
 
@@ -4046,7 +4662,8 @@ def estimate_local_cold_tail(
         min(float(w.t2_start_k), float(w.t2_end_k), float(w.t2_mid_k)) for w in windows
     )
     band = max(float(band_k), 0.05)
-    tail_wins = [w for w in windows if float(w.t2_mid_k) <= t2_min_meas + band]
+    tail_pairs = [(i_w, w) for i_w, w in enumerate(windows) if float(w.t2_mid_k) <= t2_min_meas + band]
+    tail_wins = [w for _, w in tail_pairs]
 
     t1_vals = [float(w.t1_mid_k) for w in tail_wins if w.t1_mid_k is not None and math.isfinite(w.t1_mid_k)]
     if not t1_vals:
@@ -4058,13 +4675,15 @@ def estimate_local_cold_tail(
     # Local weighted linear fit N(T) = a + s_cold * (T - t_bar) inside [t2_min, t2_min + band_k]
     t_min_loaded: float | None = None
     t_min_loaded_sd: float | None = None
+    t_min_is_projected = True
     slope_cold: float | None = None
     slope_cold_sd: float | None = None
     note = "narrow_band_linear_fit"
+    max_root_extrap_k = 0.35
 
-    if len(tail_wins) >= 2:
-        ts = np.array([float(w.t2_mid_k) for w in tail_wins], dtype=np.float64)
-        ns_vs = [_window_empirical_net(w) for w in tail_wins]
+    if len(tail_pairs) >= 2:
+        ts = np.array([float(w.t2_mid_k) for _, w in tail_pairs], dtype=np.float64)
+        ns_vs = [_window_empirical_net(i_w, w) for i_w, w in tail_pairs]
         ys = np.array([x[0] for x in ns_vs], dtype=np.float64)
         ws = np.array([1.0 / x[1] for x in ns_vs], dtype=np.float64)
         t_span = float(np.max(ts) - np.min(ts))
@@ -4081,10 +4700,21 @@ def estimate_local_cold_tail(
                 slope_cold = s_hat
                 slope_cold_sd = math.sqrt(var_s)
                 if s_hat > 1e-3:
-                    t_min_loaded = float(t_bar - y_bar / s_hat)
-                    # Delta-method SD for T_min = t_bar - a / s (a and s orthogonal at weighted t_bar)
-                    var_tmin = var_a / (s_hat * s_hat) + ((y_bar / (s_hat * s_hat)) ** 2) * var_s
-                    t_min_loaded_sd = math.sqrt(max(var_tmin, 1e-12))
+                    t_root = float(t_bar - y_bar / s_hat)
+                    extrap_k = t2_min_meas - t_root
+                    if extrap_k > max_root_extrap_k + 1e-9:
+                        note = "root_extrapolation_exceeds_0p35k_limit"
+                        t_min_loaded = None
+                        t_min_loaded_sd = None
+                        t_min_is_projected = True
+                    else:
+                        t_min_loaded = t_root
+                        var_tmin = var_a / (s_hat * s_hat) + ((y_bar / (s_hat * s_hat)) ** 2) * var_s
+                        t_min_loaded_sd = math.sqrt(max(var_tmin, 1e-12))
+                        root_bracketed = bool(float(np.min(ys)) <= 0.0 <= float(np.max(ys)))
+                        t_min_is_projected = not (
+                            root_bracketed and t_root >= t2_min_meas - 1e-9
+                        )
                 else:
                     note = "flat_or_nonpositive_cold_slope"
         else:
@@ -4092,39 +4722,54 @@ def estimate_local_cold_tail(
             if abs(y_bar) <= 0.05:
                 t_min_loaded = t_bar
                 t_min_loaded_sd = max(0.02, 0.5 * t_span)
-    elif len(tail_wins) == 1:
+                t_min_is_projected = False
+    elif len(tail_pairs) == 1:
         note = "single_cold_window"
-        y0, _ = _window_empirical_net(tail_wins[0])
+        y0, _ = _window_empirical_net(*tail_pairs[0])
         if abs(y0) <= 0.05:
-            t_min_loaded = float(tail_wins[0].t2_mid_k)
+            t_min_loaded = float(tail_pairs[0][1].t2_mid_k)
             t_min_loaded_sd = 0.05
+            t_min_is_projected = False
 
-    # Conditional 4.2 K readout ONLY when actual windows support [t_ref - hw, t_ref + hw]
-    near_4p2 = [
-        w
-        for w in windows
-        if (
-            abs(float(w.t2_mid_k) - t_ref_k) <= support_half_width_k
-            or (
-                min(float(w.t2_start_k), float(w.t2_end_k)) - 0.15
-                <= t_ref_k
-                <= max(float(w.t2_start_k), float(w.t2_end_k)) + 0.15
-            )
+    # Genuine bracketing check around t_ref_k (4.2 K):
+    # Require either (a) a single narrow crossing window (span <= 0.35 K, lo <= t_ref <= hi), or
+    # (b) >= 2 local windows within support_half_width_k whose endpoints & midpoints bracket t_ref.
+    near_4p2_pairs: list[tuple[int, WindowSummary]] = []
+    has_narrow_crossing = False
+    for i_w, w in enumerate(windows):
+        w_lo = min(float(w.t2_start_k), float(w.t2_end_k))
+        w_hi = max(float(w.t2_start_k), float(w.t2_end_k))
+        w_span = w_hi - w_lo
+        narrow_bracket = (w_lo <= t_ref_k + 1e-9) and (t_ref_k <= w_hi + 1e-9) and (w_span <= 0.35 + 1e-9)
+        if narrow_bracket:
+            has_narrow_crossing = True
+        if abs(float(w.t2_mid_k) - t_ref_k) <= support_half_width_k or narrow_bracket:
+            near_4p2_pairs.append((i_w, w))
+
+    has_multi_bracket = False
+    if len(near_4p2_pairs) >= 2:
+        mids_4 = [float(w.t2_mid_k) for _, w in near_4p2_pairs]
+        los_4 = [min(float(w.t2_start_k), float(w.t2_end_k)) for _, w in near_4p2_pairs]
+        his_4 = [max(float(w.t2_start_k), float(w.t2_end_k)) for _, w in near_4p2_pairs]
+        has_multi_bracket = (
+            min(los_4) <= t_ref_k + 1e-9
+            and max(his_4) >= t_ref_k - 1e-9
+            and min(mids_4) <= t_ref_k + 1e-9
+            and max(mids_4) >= t_ref_k - 1e-9
         )
-    ]
-    has_4p2 = len(near_4p2) >= 1
+
+    has_4p2 = has_narrow_crossing or has_multi_bracket
     net_4p2: float | None = None
     net_4p2_sd: float | None = None
     q2_4p2: float | None = None
     q2_4p2_sd: float | None = None
 
     if has_4p2:
-        ts4 = np.array([float(w.t2_mid_k) for w in near_4p2], dtype=np.float64)
-        nv4 = [_window_empirical_net(w) for w in near_4p2]
+        ts4 = np.array([float(w.t2_mid_k) for _, w in near_4p2_pairs], dtype=np.float64)
+        nv4 = [_window_empirical_net(i_w, w) for i_w, w in near_4p2_pairs]
         ys4 = np.array([x[0] for x in nv4], dtype=np.float64)
         ws4 = np.array([1.0 / x[1] for x in nv4], dtype=np.float64)
-        if len(near_4p2) >= 2 and float(np.max(ts4) - np.min(ts4)) >= 0.05:
-            # Local weighted linear interpolation/evaluation at t_ref_k
+        if len(near_4p2_pairs) >= 2 and float(np.max(ts4) - np.min(ts4)) >= 0.05:
             dx = ts4 - t_ref_k
             w00 = float(np.sum(ws4))
             w01 = float(np.sum(ws4 * dx))
@@ -4143,7 +4788,7 @@ def estimate_local_cold_tail(
             net_4p2 = float(np.sum(ws4 * ys4) / max(w00, 1e-18))
             net_4p2_sd = math.sqrt(1.0 / max(w00, 1e-18))
 
-        rad_4p2 = float(np.mean([w.rad_drive_w_per_m2 for w in near_4p2])) * eps_a
+        rad_4p2 = float(np.mean([w.rad_drive_w_per_m2 for _, w in near_4p2_pairs])) * eps_a
         q2_4p2 = float(net_4p2 + belief.background_mean_w + rad_4p2)
         q2_4p2_sd = math.hypot(float(net_4p2_sd), float(belief.background_sd_w))
 
@@ -4153,7 +4798,7 @@ def estimate_local_cold_tail(
         t_min_loaded_sd_k=t_min_loaded_sd,
         slope_cold_w_per_k=slope_cold,
         slope_cold_sd_w_per_k=slope_cold_sd,
-        n_fit_windows=len(tail_wins),
+        n_fit_windows=len(tail_pairs),
         fit_band_k=band,
         net_4p2k_w=net_4p2,
         net_4p2k_sd_w=net_4p2_sd,
@@ -4163,6 +4808,7 @@ def estimate_local_cold_tail(
         t1_mean_k=t1_mean,
         t_screen_mean_k=t_scr_mean,
         note=note,
+        t_min_loaded_is_projected=t_min_is_projected,
     )
 
 

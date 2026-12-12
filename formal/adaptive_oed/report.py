@@ -38,7 +38,10 @@ METHOD_COLORS: dict[str, str] = {
     "B1_free_with_m2_bayes": "#b45309",
     "B2_cvtl": "#2563eb",
     "B2_cvtl_with_m2_bayes": "#1d4ed8",
+    "Snodgrass_deriv": "#db2777",
+    "Snodgrass_deriv_with_m2_bayes": "#be185d",
     "B2_preopt": "#7c3aed",
+    "B3_frozen": "#0891b2",
     "B3_oed2": "#059669",
     "B3_oed2_fixed_window": "#0d9488",
     "fixed_assembly_prior": "#ea580c",
@@ -51,10 +54,13 @@ METHOD_ORDER: tuple[str, ...] = (
     "B0_stationary",
     "B1_free",
     "B2_cvtl",
+    "Snodgrass_deriv",
     "B0_stationary_with_m2_bayes",
     "B1_free_with_m2_bayes",
     "B2_cvtl_with_m2_bayes",
+    "Snodgrass_deriv_with_m2_bayes",
     "B2_preopt",
+    "B3_frozen",
     "fixed_assembly_prior",
     "joint_assembly_fixed_prog",
     "B3_oed2_fixed_window",
@@ -433,6 +439,8 @@ def _build_track_rows(track_entries: list[dict[str, Any]], *, escape_html: bool)
     for row in track_entries:
         raw_label = str(row.get("addendum_label") or row["method"])
         m_name = html.escape(raw_label) if escape_html else raw_label
+        dep_rms_w = row.get("mean_physical_regime_departure_rms_w")
+        dep_rms_mw = (1000.0 * float(dep_rms_w)) if dep_rms_w is not None else None
         out.append(
             [
                 m_name,
@@ -441,7 +449,12 @@ def _build_track_rows(track_entries: list[dict[str, Any]], *, escape_html: bool)
                 f"{row.get('n_succeeded', 0)}/{row.get('n_scenarios', 0)} ({_fmt_pct(row.get('success_rate'))})",
                 f"{row.get('n_external_certified', 0)}/{row.get('n_scenarios', 0)}",
                 _fmt_num(row.get("median_time_s"), 1, " s"),
+                _fmt_num(row.get("restricted_mean_time_s"), 1, " s"),
+                _fmt_pct(row.get("strictly_continuous_positive_rate")),
+                _fmt_pct(row.get("protocol_adherence_rate")),
                 _fmt_num(row.get("mean_rmse_q2_w"), 3),
+                _fmt_num(row.get("mean_rmse_vs_path_q2_w"), 3),
+                _fmt_num(dep_rms_mw, 2),
                 _fmt_num(row.get("mean_mae_q2_w"), 3),
                 _fmt_num(row.get("max_err_q2_w"), 3),
                 _fmt_num(row.get("mean_bias_q2_w"), 3),
@@ -450,6 +463,7 @@ def _build_track_rows(track_entries: list[dict[str, Any]], *, escape_html: bool)
                 _fmt_pct(row.get("simultaneous_coverage_90_rate")),
                 str(row.get("n_false_confidence", 0)),
                 _fmt_num(row.get("median_min_t2_k"), 2, " K"),
+                _fmt_num(row.get("median_t_min_initial_k"), 3, " K"),
                 _fmt_range_k(row.get("q2_recovered_range_k")),
                 _fmt_pct(row.get("mean_domain_coverage_frac")),
             ]
@@ -474,7 +488,12 @@ def render_html_report(
         "Succeeded",
         "Ext. Cert.",
         "Med. Time",
-        "RMSE (W)",
+        "RMTC",
+        "Cont. Heat+",
+        "Protocol Adherence",
+        "RMSE vs Ref (W)",
+        "RMSE vs Path (W)",
+        "Physical Departure [mW]",
         "MAE (W)",
         "Max Err (W)",
         "Bias (W)",
@@ -483,6 +502,7 @@ def render_html_report(
         "Simul 90%",
         "False Conf",
         "Min T2 Reached",
+        "T_min_initial [K]",
         "Q2 Recovered Range",
         "Cont. Domain Cov",
     ]
@@ -717,6 +737,43 @@ def render_html_report(
     )
     asm_source_note = html.escape(str(asm.get("source_note", "Aggregated from final BeliefSnapshot.")))
 
+    # Achievability Map by Temperature Band (Astra Consultation #3)
+    amap = summary.get("achievability_map", {}) or {}
+    ach_headers = [
+        "Temp Band",
+        "Knots",
+        "Mean SD (mW)",
+        "Max SD (mW)",
+        "Rel SD (%)",
+        "RMSE (mW)",
+        "Visited",
+        "Local Res (K)",
+        "Gain 0.25% LB (mW)",
+        "Gain 0.50% LB (mW)",
+        "Gain 1.00% LB (mW)",
+    ]
+    ach_rows: list[list[str]] = []
+    for b in amap.get("bands", []):
+        gb = b.get("watt_ref_gain_sd_bounds_mw") or {}
+        ach_rows.append(
+            [
+                html.escape(str(b.get("band", ""))),
+                str(b.get("n_knots", 0)),
+                _fmt_num(b.get("mean_sd_mw"), 1),
+                _fmt_num(b.get("max_sd_mw"), 1),
+                _fmt_num(b.get("rel_sd_pct"), 2, "%"),
+                _fmt_num(b.get("rmse_mw"), 1),
+                _fmt_pct(b.get("visited_knot_frac")),
+                _fmt_num(b.get("local_temp_resolution_k"), 2),
+                _fmt_num(gb.get("gain_0.25pct_mw"), 1),
+                _fmt_num(gb.get("gain_0.50pct_mw"), 1),
+                _fmt_num(gb.get("gain_1.00pct_mw"), 1),
+            ]
+        )
+    ach_source = html.escape(
+        f"Source: {amap.get('source_method', 'n/a')} (median across {amap.get('n_runs', 0)} runs)."
+    )
+
     # 5 Hz Latency & Cadence table
     lat_headers = [
         "Method",
@@ -907,6 +964,12 @@ def render_html_report(
   </section>
 
   <section>
+    <h2>6b. Achievability Map by Temperature Band (vs Watt-Reference Gain Lower Bounds)</h2>
+    <p class="muted">{ach_source}</p>
+    {_html_table(ach_headers, ach_rows, "No achievability map available.")}
+  </section>
+
+  <section>
     <h2>7. 5 Hz Real-Time Latency, Replanning Cadence &amp; Energy Conservation</h2>
     <p class="muted">
       Inner control loop executes at <code>dt_control_s = 0.20 s</code> (5 Hz, 200 ms engineering deadline);
@@ -955,7 +1018,12 @@ def render_markdown_report(
         "Succeeded",
         "Ext. Cert.",
         "Med. Time",
-        "RMSE (W)",
+        "RMTC",
+        "Cont. Heat+",
+        "Protocol Adherence",
+        "RMSE vs Ref (W)",
+        "RMSE vs Path (W)",
+        "Physical Departure [mW]",
         "MAE (W)",
         "Max Err (W)",
         "Bias (W)",
@@ -964,6 +1032,7 @@ def render_markdown_report(
         "Simul 90%",
         "False Conf",
         "Min T2",
+        "T_min_initial [K]",
         "Q2 Recovered",
         "Cont. Cov",
     ]
@@ -1157,6 +1226,51 @@ def render_markdown_report(
             )
         )
         lines.append("")
+
+    # Achievability Map by Temperature Band
+    amap = summary.get("achievability_map", {}) or {}
+    lines.append("## 5b. Achievability Map by Temperature Band")
+    lines.append(
+        f"_Source: `{amap.get('source_method', 'n/a')}` (median across {amap.get('n_runs', 0)} runs)._"
+    )
+    lines.append("")
+    ach_md_rows: list[list[str]] = []
+    for b in amap.get("bands", []):
+        gb = b.get("watt_ref_gain_sd_bounds_mw") or {}
+        ach_md_rows.append(
+            [
+                str(b.get("band", "")),
+                str(b.get("n_knots", 0)),
+                _fmt_num(b.get("mean_sd_mw"), 1),
+                _fmt_num(b.get("max_sd_mw"), 1),
+                _fmt_num(b.get("rel_sd_pct"), 2, "%"),
+                _fmt_num(b.get("rmse_mw"), 1),
+                _fmt_pct(b.get("visited_knot_frac")),
+                _fmt_num(b.get("local_temp_resolution_k"), 2),
+                _fmt_num(gb.get("gain_0.25pct_mw"), 1),
+                _fmt_num(gb.get("gain_0.50pct_mw"), 1),
+                _fmt_num(gb.get("gain_1.00pct_mw"), 1),
+            ]
+        )
+    lines.append(
+        _md_table(
+            [
+                "Temp Band",
+                "Knots",
+                "Mean SD (mW)",
+                "Max SD (mW)",
+                "Rel SD (%)",
+                "RMSE (mW)",
+                "Visited",
+                "Local Res (K)",
+                "Gain 0.25% LB (mW)",
+                "Gain 0.50% LB (mW)",
+                "Gain 1.00% LB (mW)",
+            ],
+            ach_md_rows,
+        )
+    )
+    lines.append("")
 
     # 5 Hz Latency & Energy Ledger
     lines.append("## 6. 5 Hz Latency, Replanning Cadence & Energy Conservation")

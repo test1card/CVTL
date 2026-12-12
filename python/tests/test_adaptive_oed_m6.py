@@ -23,31 +23,45 @@ from formal.adaptive_oed.baselines import B1FreeCooldownController
 from formal.adaptive_oed.benchmark import (
     B2PreoptController,
     FixedWindowOed2Planner,
+    SnodgrassM2Controller,
     _reevaluate_non_adaptive_for_target_sd,
     build_benchmark_analytics,
+    build_controller,
+    build_paired_screen_controllers,
     run_benchmark,
 )
 from formal.adaptive_oed.contracts import (
+    AssemblyPriorSpec,
     BeliefSnapshot,
     BenchmarkScenario,
+    ControlAction,
     InputEvent,
     ObservationLedger,
     PlantConfig,
+    PlantState,
+    SettlementWitness,
     TruthReference,
 )
 from formal.adaptive_oed.evaluator import (
     Z_90,
+    compute_achievability_map,
     compute_continuous_domain_coverage,
     compute_schur_conditional_sd_gain_mw,
     evaluate_belief_against_truth,
     evaluate_release_against_truth,
+    outcome_to_flat_dict,
     run_closed_loop,
     run_gauge_shift_counterexample,
+    run_terminal_stationary_shelves_post_freeze,
+    serialize_control_action,
+    serialize_input_event,
+    serialize_plant_state,
+    verify_closed_loop_decisions_by_replay,
     verify_release_by_replay,
 )
 from formal.adaptive_oed.inference import SequentialBayesianEstimator
 from formal.adaptive_oed.physics import DEFAULT_T_GRID_K, true_q2_curve_w
-from formal.adaptive_oed.planner import Oed2Planner
+from formal.adaptive_oed.planner import B3FrozenPlanner, Oed2Planner
 from formal.adaptive_oed.plant import CoupledCryoPlant, make_benchmark_scenarios
 from formal.adaptive_oed.replay import (
     main as replay_main,
@@ -481,24 +495,30 @@ def test_smoke_benchmark_two_tracks_ablations_and_artifacts(tmp_path: Path) -> N
         "B0_stationary",
         "B1_free",
         "B2_cvtl",
+        "Snodgrass_deriv",
         "B0_stationary_with_m2_bayes",
         "B1_free_with_m2_bayes",
         "B2_cvtl_with_m2_bayes",
+        "Snodgrass_deriv_with_m2_bayes",
         "B2_preopt",
         "fixed_assembly_prior",
         "joint_assembly_fixed_prog",
+        "B3_frozen",
         "B3_oed2_fixed_window",
         "B3_oed2",
     }
 
     # Verify outcomes CSV matches JSON count:
-    # 3 scenarios * 2 target_sds * (11 controller methods + 1 evaluator-only oracle_known_assembly) = 72
+    # 3 scenarios * 2 target_sds * (14 controller methods + 1 evaluator-only oracle_known_assembly) = 90
     outcomes_json = json.loads((tmp_path / "outcomes.json").read_text(encoding="utf-8"))
     with (tmp_path / "outcomes.csv").open("r", encoding="utf-8") as f:
         csv_rows = list(csv.DictReader(f))
-    assert len(outcomes_json) == 72
-    assert len(csv_rows) == 72
+    assert len(outcomes_json) == 90
+    assert len(csv_rows) == 90
     assert all(r["scenario_params_qualification"] == "test_only" for r in csv_rows)
+    assert "rmse_vs_path_q2_w" in csv_rows[0]
+    assert "physical_regime_departure_rms_w" in csv_rows[0]
+    assert "strictly_continuous_positive" in csv_rows[0]
     oracle_rows = [o for o in outcomes_json if o["method"] == "oracle_known_assembly"]
     assert len(oracle_rows) == 6
     assert all(o["extra"]["evaluator_only_diagnostic"] is True for o in oracle_rows)
@@ -533,13 +553,18 @@ def test_smoke_benchmark_two_tracks_ablations_and_artifacts(tmp_path: Path) -> N
     }
     assert set(summary["by_split_and_method"].keys()) == {"dev", "held_out", "stress"}
     assert "prior_vs_posterior_assembly" in summary
+    assert "achievability_map" in summary
+    assert len(summary["achievability_map"]["bands"]) == 4
     assert "gauge_counterexample" in summary
     assert summary["gauge_counterexample"]["extra_wait_resolves_q2_bias"] is False
+    assert all("restricted_mean_time_s" in row for row in summary["tracks"]["shared_m2_estimator"])
     assert len(summary["negative_findings"]) > 0
     lat_by_m = {row["method"]: row for row in summary["latency"]}
     assert lat_by_m["B3_oed2"]["dt_control_s"] == pytest.approx(0.2)
-    assert lat_by_m["B3_oed2"]["decision_period_s"] == pytest.approx(2.0)
-    assert lat_by_m["B2_preopt"]["decision_period_s"] == pytest.approx(2.0)
+    assert lat_by_m["B3_oed2"]["decision_period_s"] == pytest.approx(5.0)
+    assert lat_by_m["B3_frozen"]["decision_period_s"] == pytest.approx(5.0)
+    assert lat_by_m["Snodgrass_deriv_with_m2_bayes"]["decision_period_s"] == pytest.approx(5.0)
+    assert lat_by_m["B2_preopt"]["decision_period_s"] == pytest.approx(5.0)
     assert lat_by_m["B1_free"]["decision_period_s"] is None
 
     # Verify HTML & MD report contents and standalone report CLI regeneration
@@ -550,12 +575,20 @@ def test_smoke_benchmark_two_tracks_ablations_and_artifacts(tmp_path: Path) -> N
     assert "Track B — Native Estimator Pipelines" in html_text
     assert "Track C — Joint Assembly Identification Addendum" in html_text
     assert "Prior vs Posterior: Physical Assembly Parameters &amp; Identifiability" in html_text
+    assert "Achievability Map by Temperature Band" in html_text
+    assert "RMTC" in html_text
+    assert "T_min_initial [K]" in html_text
+    assert "Physical Departure [mW]" in html_text
+    assert "Protocol Adherence" in html_text
+    assert "Snodgrass_deriv" in html_text
+    assert "B3_frozen" in html_text
     assert "Schur Conditional Q2 SD Gain by Parameter Group (mW)" in html_text
     assert "Gauge Shift Counterexample" in html_text
     assert "Negative Findings &amp; Failure Boundaries" in html_text
     assert "B2_preopt" in html_text
     assert "oracle_known_assembly" in html_text
     assert "Prior vs Posterior: Physical Assembly Parameters & Identifiability" in md_text
+    assert "Achievability Map by Temperature Band" in md_text
     assert "Gauge Shift Counterexample" in md_text
     assert report_main(["--input", str(tmp_path)]) == 0
 
@@ -564,9 +597,10 @@ def test_smoke_benchmark_two_tracks_ablations_and_artifacts(tmp_path: Path) -> N
     assert replay_res.passed is True
     assert replay_res.total_ticks > 0
 
-    # Ensure FixedWindowOed2Planner & B2PreoptController expose clean names
+    # Ensure FixedWindowOed2Planner, B2PreoptController & SnodgrassM2Controller expose clean names
     assert FixedWindowOed2Planner().name == "B3_oed2_fixed_window"
     assert B2PreoptController().name == "B2_preopt"
+    assert SnodgrassM2Controller().name == "Snodgrass_deriv_with_m2_bayes"
     assert res["output_dir"] == str(tmp_path)
 
 
@@ -1073,11 +1107,21 @@ def test_shadow_replay_analytic_case_branch_power_and_contact_flow(tmp_path: Pat
         }
     )
 
+    # Analytic toy case uses constant_cp=10 J/(kg*K), so strict inventory check refuses unless provisional flag is set
+    with pytest.raises(ValueError, match="unsupported_passport_material_model"):
+        run_journal_shadow_replay_objects(
+            j_neg,
+            p_neg,
+            tmp_path / "shadow_analytic_refuse",
+            target_window_s=6.0,
+        )
+
     out_ok = tmp_path / "shadow_analytic"
     summary = run_journal_shadow_replay_objects(
         j_neg,
         p_neg,
         out_ok,
+        provisional_prior_masses=True,
         target_window_s=6.0,
     )
     assert summary["quarantined_tf_check_records"] == 1
@@ -1094,13 +1138,20 @@ def test_shadow_replay_analytic_case_branch_power_and_contact_flow(tmp_path: Pat
 
     # Write-once protection: re-running into non-empty output dir MUST raise FileExistsError
     with pytest.raises(FileExistsError):
-        run_journal_shadow_replay_objects(j_neg, p_neg, out_ok)
+        run_journal_shadow_replay_objects(
+            j_neg, p_neg, out_ok, provisional_prior_masses=True
+        )
 
     # 2. Negative dissipative heater power (wrong sign!) MUST be rejected
     p_wrong_sign = copy.deepcopy(passport)
     p_wrong_sign["branches"][0]["current_sign"] = -1
     with pytest.raises(ValueError, match="negative_dissipative_heater_power"):
-        run_journal_shadow_replay_objects(journal, p_wrong_sign, tmp_path / "shadow_wrong_sign")
+        run_journal_shadow_replay_objects(
+            journal,
+            p_wrong_sign,
+            tmp_path / "shadow_wrong_sign",
+            provisional_prior_masses=True,
+        )
 
     # 3. Passport referencing Tf_check MUST be refused
     p_bad_tf = copy.deepcopy(passport)
@@ -1127,7 +1178,7 @@ def test_shadow_replay_analytic_case_branch_power_and_contact_flow(tmp_path: Pat
         out_prov,
         provisional_prior_masses=True,
     )
-    assert sum_prov["provisional_stamp"] == "PROVISIONAL_UNCONFIRMED_MASSES"
+    assert "PROVISIONAL_UNCONFIRMED_MASSES" in str(sum_prov["provisional_stamp"])
     assert sum_prov["q2_qualification"] == "prior_conditional_only"
     assert "PROVISIONAL_UNCONFIRMED_MASSES" in (out_prov / "shadow_report.md").read_text(encoding="utf-8")
 
@@ -1152,6 +1203,7 @@ def test_shadow_replay_c1_rehearsal_tf_check_quarantine_and_holdout_isolation(tm
             str(paths["passport"]),
             "--cooldown-end-s",
             "2160",
+            "--provisional-prior-masses",
             "--target-window-s",
             "12.0",
             "--output",
@@ -1185,7 +1237,677 @@ def test_shadow_replay_c1_rehearsal_tf_check_quarantine_and_holdout_isolation(tm
         input_format="tabular",
         mapping_path=paths["mapping"],
         exclude_intervals=[[2584.0, 4504.0]],
+        provisional_prior_masses=True,
         target_window_s=12.0,
     )
     assert sum_excl["excluded_interval_records"] > 0
     assert sum_excl["quarantined_tf_check_records"] > 0
+
+
+# ---------------------------------------------------------------------------
+# Stage 2B Tests: 3-Metric Split, TRIP Forwarding, Continuity & Achievability,
+# Post-Freeze Terminal Shelves, Custom Prior Forwarding, Multiprocess Smoke
+# ---------------------------------------------------------------------------
+
+
+def test_evaluator_three_metric_regime_split_on_memory_and_t1_coupling() -> None:
+    """3-metric evaluator split separates path reconstruction RMSE from physical regime departure."""
+    scenarios = {s.scenario_id: s for s in make_benchmark_scenarios()}
+    for sid in ("stress_04_strong_memory", "stress_07_t1_direct_coupling"):
+        sc = scenarios[sid]
+        cfg = PlantConfig(dt_control_s=0.2, max_horizon_s=120.0, target_sd_w=0.25)
+        ctrl = B2PreoptController(controller_name="B2_preopt")
+        out, _ = run_closed_loop(sc, cfg, ctrl, record_trace=False)
+
+        split = out.extra["regime_split"]
+        assert split["n_path_knots"] >= 1
+        assert math.isfinite(split["rmse_vs_path_q2_w"])
+        assert math.isfinite(split["bias_vs_path_q2_w"])
+        assert math.isfinite(split["physical_regime_departure_rms_w"])
+        assert math.isfinite(split["physical_regime_departure_max_w"])
+        # Memory or T1-coupling induces strictly non-zero physical departure from stationary Q2_ref!
+        assert split["physical_regime_departure_rms_w"] > 0.0
+        assert split["physical_regime_departure_max_w"] >= split["physical_regime_departure_rms_w"]
+
+        # Flat CSV export exposes all four 3-metric split columns cleanly
+        flat = outcome_to_flat_dict(out)
+        assert flat["rmse_vs_path_q2_w"] == pytest.approx(split["rmse_vs_path_q2_w"])
+        assert flat["bias_vs_path_q2_w"] == pytest.approx(split["bias_vs_path_q2_w"])
+        assert flat["physical_regime_departure_rms_w"] == pytest.approx(
+            split["physical_regime_departure_rms_w"]
+        )
+        assert flat["physical_regime_departure_max_w"] == pytest.approx(
+            split["physical_regime_departure_max_w"]
+        )
+
+
+def test_evaluator_forwards_actuator_mode_trip_to_plant_and_trace() -> None:
+    """actuator_mode='TRIP' is forwarded to plant.advance (immediate 0 W cutoff) and serialized in trace."""
+
+    class _TripAtTick5Controller:
+        name = "test_trip_ctrl"
+        decision_period_s = 0.2
+
+        def __init__(self) -> None:
+            self._cfg = PlantConfig()
+            self._est = SequentialBayesianEstimator(self._cfg)
+            self._tick = 0
+
+        def reset(self, config: PlantConfig) -> None:
+            self._cfg = config
+            self._est = SequentialBayesianEstimator(config)
+            self._tick = 0
+
+        def step(
+            self,
+            state: PlantState,
+            new_events: list[InputEvent],
+            ledger: ObservationLedger,
+        ) -> ControlAction:
+            self._est.update(state, new_events, ledger)
+            self._tick += 1
+            if self._tick <= 5:
+                return ControlAction(
+                    power_w=10.0,
+                    mode="active_probe",
+                    reason="warm_track",
+                    menu_id="warm_track",
+                    stopping_decision=None,
+                    actuator_mode="TRACK",
+                )
+            return ControlAction(
+                power_w=0.0,
+                mode="safe_fallback",
+                reason="emergency_trip",
+                menu_id="emergency_trip",
+                stopping_decision=None,
+                actuator_mode="TRIP",
+            )
+
+        def belief(self) -> BeliefSnapshot:
+            return self._est.snapshot()
+
+    scenario = make_benchmark_scenarios()[0]
+    cfg = PlantConfig(dt_control_s=0.2, max_horizon_s=2.0, target_sd_w=0.25)
+    out, trace = run_closed_loop(scenario, cfg, _TripAtTick5Controller(), record_trace=True)
+    assert len(trace) >= 8
+
+    # Before tick 5: TRACK mode ramps applied power > 0 W
+    assert trace[0]["action"]["actuator_mode"] == "TRACK"
+    assert trace[4]["action"]["actuator_mode"] == "TRACK"
+    # Tick 5 (index 5) issues TRIP -> plant immediately cuts applied power to 0.0 W bypassing slew-down!
+    assert trace[5]["action"]["actuator_mode"] == "TRIP"
+    assert trace[6]["state"]["last_applied_power_w"] == pytest.approx(0.0, abs=1e-12)
+    assert trace[7]["state"]["last_applied_power_w"] == pytest.approx(0.0, abs=1e-12)
+    assert out.total_time_s > 0.0
+
+
+def test_evaluator_continuity_audit_and_achievability_map() -> None:
+    """Continuity audit and 4-band achievability map (incl. Watt-reference bounds) populate outcome.extra & CSV."""
+    scenario = make_benchmark_scenarios()[0]
+    cfg = PlantConfig(dt_control_s=0.2, max_horizon_s=60.0, target_sd_w=0.25)
+    ctrl = SnodgrassM2Controller()
+    out, _ = run_closed_loop(scenario, cfg, ctrl, record_trace=False)
+
+    audit = out.extra["continuity_audit"]
+    assert "strictly_continuous_positive" in audit
+    assert "zero_drop_count" in audit
+    assert "abrupt_step_count" in audit
+    assert "max_abs_slew_w_per_s" in audit
+
+    amap = out.extra["achievability_map"]
+    bands_by_label = {b["band"]: b for b in amap["bands"]}
+    assert set(bands_by_label.keys()) == {"280-300 K", "20-280 K", "6-20 K", "3-6 K"}
+    for bdata in bands_by_label.values():
+        assert "watt_ref_gain_sd_bounds_mw" in bdata
+        assert set(bdata["watt_ref_gain_sd_bounds_mw"].keys()) == {
+            "gain_0.25pct_mw",
+            "gain_0.50pct_mw",
+            "gain_1.00pct_mw",
+        }
+        assert "mean_sd_mw" in bdata
+        assert "visited_knot_frac" in bdata
+
+    # Direct compute_achievability_map call with estimator windows populates cold_tail diagnostics
+    truth, _ = _make_full_truth_and_ledger(scenario)
+    amap_direct = compute_achievability_map(
+        ctrl.belief(),
+        truth,
+        cfg,
+        windows=ctrl._estimator.windows,
+    )
+    assert "cold_tail" in amap_direct
+    assert amap_direct["cold_tail"] is not None
+    assert "n_fit_windows" in amap_direct["cold_tail"]
+    assert "has_4p2k_support" in amap_direct["cold_tail"]
+
+    flat = outcome_to_flat_dict(out)
+    assert flat["strictly_continuous_positive"] == audit["strictly_continuous_positive"]
+    assert flat["zero_drop_count"] == audit["zero_drop_count"]
+    assert flat["abrupt_step_count"] == audit["abrupt_step_count"]
+
+
+def test_post_freeze_terminal_stationary_shelves_keeps_descent_immutable() -> None:
+    """run_terminal_stationary_shelves_post_freeze freezes descent BEFORE shelves and returns 3 separate products."""
+    scenario = make_benchmark_scenarios()[0]
+    cfg = PlantConfig(dt_control_s=0.2, max_horizon_s=20.0, target_sd_w=0.25)
+    plant = CoupledCryoPlant(scenario, cfg)
+    ledger = ObservationLedger()
+    estimator = SequentialBayesianEstimator(cfg)
+
+    # Run a short descent segment first
+    st = plant.state()
+    for _ in range(40):
+        evs = ledger.ingest(plant.observe(), st.now_s)
+        estimator.update(st, evs, ledger)
+        st = plant.advance(1.0, dt_s=cfg.dt_control_s, actuator_mode="TRACK")
+
+    snap_before = estimator.snapshot()
+    windows_before = len(estimator.windows)
+
+    products = run_terminal_stationary_shelves_post_freeze(
+        plant,
+        ledger,
+        estimator,
+        cfg,
+        shelf_powers_w=(0.8, 0.4),
+        aba_return_check=True,
+        shelf_dwell_s=5.0,
+        max_shelf_s=10.0,
+        tol_w=0.05,
+    )
+
+    assert {
+        "frozen_descent",
+        "t_min_initial_k",
+        "t_min_post_heat_k",
+        "delta_t_min_hysteresis_k",
+        "terminal_stationary_controls",
+        "post_shelf_refined_posterior",
+    }.issubset(set(products.keys()))
+    frozen = products["frozen_descent"]
+    controls = products["terminal_stationary_controls"]
+    refined = products["post_shelf_refined_posterior"]
+
+    # 1. Frozen descent is strictly identical to pre-shelf snapshot (zero contamination!)
+    assert frozen.q2_mean_w == snap_before.q2_mean_w
+    assert frozen.q2_sd_w == snap_before.q2_sd_w
+    assert frozen.now_s == pytest.approx(snap_before.now_s)
+    assert frozen.unique_conversions == snap_before.unique_conversions
+
+    # 2. Terminal stationary controls execute A-B-A return check and 3-way verdicts
+    assert controls["tolerance_w"] == pytest.approx(0.05)
+    assert len(controls["shelves"]) == 4  # 0_pre -> 0.8 W -> 0.4 W -> 0_post
+    for sh in controls["shelves"]:
+        assert sh["verdict"] in ("equivalent", "excluded", "unresolved")
+        assert math.isfinite(sh["n_stationary_w"])
+        assert math.isfinite(sh["contrast_d_w"])
+    aba = controls["aba_return_check"]
+    assert aba is not None
+    assert aba["pre_label"] == "0_pre"
+    assert aba["post_label"] == "0_post"
+    assert math.isfinite(aba["delta_t2_k"])
+    assert math.isfinite(aba["delta_n_stationary_w"])
+
+    # 3. Post-shelf refined posterior strictly advances beyond frozen descent
+    assert refined.now_s > frozen.now_s
+    assert refined.unique_conversions > frozen.unique_conversions
+    assert len(estimator.windows) >= windows_before
+
+
+def test_build_controller_honors_custom_assembly_prior() -> None:
+    """build_controller forwards custom config.assembly_prior (no silent build_default_prior override!)."""
+    custom_spec = AssemblyPriorSpec(
+        background_b0_w_mean=0.42,
+        background_b0_w_sd=0.07,
+        cu_cp_scale_mean=1.08,
+        cu_cp_scale_sd=0.04,
+    )
+    cfg = PlantConfig(
+        dt_control_s=0.2,
+        max_horizon_s=30.0,
+        target_sd_w=0.25,
+        assembly_prior=custom_spec,
+    )
+    methods_to_check = (
+        "B0_stationary_with_m2_bayes",
+        "B1_free_with_m2_bayes",
+        "B2_cvtl_with_m2_bayes",
+        "Snodgrass_deriv_with_m2_bayes",
+        "B2_preopt",
+        "fixed_assembly_prior",
+        "joint_assembly_fixed_prog",
+        "B3_frozen",
+        "B3_oed2_fixed_window",
+        "B3_oed2",
+    )
+    for m in methods_to_check:
+        ctrl = build_controller(m, cfg)
+        ctrl.reset(cfg)
+        snap = ctrl.belief()
+        assert snap.background_mean_w == pytest.approx(0.42, abs=1e-6), (
+            f"{m} ignored custom background_b0_w_mean (got {snap.background_mean_w})"
+        )
+        assert snap.background_sd_w == pytest.approx(0.07, abs=1e-6), (
+            f"{m} ignored custom background_b0_w_sd (got {snap.background_sd_w})"
+        )
+        if snap.param_names and "cu_cp_scale" in snap.param_names:
+            idx = snap.param_names.index("cu_cp_scale")
+            assert snap.param_prior_mean[idx] == pytest.approx(1.08, abs=1e-6), (
+                f"{m} ignored custom cu_cp_scale_mean"
+            )
+
+
+def test_benchmark_multiprocess_workers_smoke(tmp_path: Path) -> None:
+    """run_benchmark(..., workers=2) executes cleanly with BLAS-pinned ProcessPoolExecutor."""
+    scenarios = [make_benchmark_scenarios()[0]]
+    cfg = PlantConfig(dt_control_s=0.2, max_horizon_s=30.0, target_sd_w=0.30)
+    res = run_benchmark(
+        tmp_path,
+        mode="smoke",
+        target_sd_grid=(0.30,),
+        include_ablations=False,
+        tracks="native",
+        scenarios=scenarios,
+        base_config=cfg,
+        workers=2,
+        bootstrap_samples=50,
+        record_sample_trace=False,
+    )
+    assert len(res["outcomes"]) == 8  # 5 native + fixed/joint addendum + oracle_known_assembly
+    assert (tmp_path / "summary.json").is_file()
+    assert (tmp_path / "report.html").is_file()
+
+
+# ---------------------------------------------------------------------------
+# Stage 2C Tests: Cold-Probe Zero Exterior Dilation, Exact Static Regime Split,
+# Higher-Base Censoring & T_min_initial vs T_min_post_heat, Shared Terminal Settle
+# ---------------------------------------------------------------------------
+
+
+def test_cold_probe_zero_exterior_dilation_and_four_cold_facts() -> None:
+    """Regression for review-05/cold_probe.py: 5.0 K MUST NOT pass 4.5 K, zero exterior dilation, 4 facts."""
+    cfg = PlantConfig()  # t_domain_min_k=4.5, t_domain_max_k=280.0
+    observed = [280.0 - i / 10.0 for i in range(2751)]
+    assert min(observed) == pytest.approx(5.0)
+
+    r = compute_continuous_domain_coverage(observed, cfg)
+    assert r["min_t2_k"] == pytest.approx(5.0)
+    assert r["cold_end_physically_reached"] is False
+    assert r["warm_end_physically_reached"] is True
+    # Zero exterior dilation: no covered interval extends below min(observed) = 5.0 K!
+    assert r["covered_intervals_k"]
+    assert r["covered_intervals_k"][0][0] >= 5.0 - 1e-12
+    expected_log_frac = math.log(280.0 / 5.0) / math.log(280.0 / 4.5)
+    assert r["continuous_cov_frac"] == pytest.approx(expected_log_frac, abs=1e-9)
+
+    # Exact traversal to 4.5 K passes
+    observed_exact = [*observed, 4.5]
+    r_ok = compute_continuous_domain_coverage(observed_exact, cfg)
+    assert r_ok["cold_end_physically_reached"] is True
+
+    # 4 strictly separated cold/coverage facts in evaluate_belief_against_truth
+    scenario = make_benchmark_scenarios()[0]
+    truth, ledger = _make_full_truth_and_ledger(scenario, t_min_reached_k=3.2, t_max_reached_k=290.0)
+    belief = _make_belief(
+        tuple(truth.q2_true_w),
+        (0.10,) * len(DEFAULT_T_GRID_K),
+        with_assembly_params=True,
+    )
+    out = evaluate_belief_against_truth(
+        scenario=scenario,
+        config=cfg,
+        method="B3_oed2",
+        stopping_status="target_reached",
+        stopping_reason="ok",
+        total_time_s=1800.0,
+        belief=belief,
+        truth=truth,
+        ledger=ledger,
+        latencies_ms=[1.0],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=1.0,
+    )
+    assert out.extra["raw_min_t2_k"] == pytest.approx(3.2)
+    assert out.extra["sim_min_t2_k"] == pytest.approx(3.2)
+    assert out.extra["cold_end_physically_reached"] is True
+    assert out.extra["q2_recovered_range_k"] == [4.5, 280.0]
+    assert out.extra["cold_tail_support_range_k"] is not None
+    assert out.extra["cold_tail_support_range_k"][0] == pytest.approx(3.2)
+    assert out.extra["cold_tail_support_range_k"][1] <= 4.5 + 1e-9
+
+
+def test_regime_split_zero_on_static_and_positive_on_memory_t1() -> None:
+    """Pointwise regime split MUST report exact 0.0 W physical departure on static runs and >0 on memory/T1."""
+    scenarios = {s.scenario_id: s for s in make_benchmark_scenarios()}
+
+    # 1. Static nominal scenario: memory_strength_w == 0 and t1_coupling_w_per_k == 0 -> exact 0.0 W!
+    sc_static = scenarios["dev_01_nominal"]
+    assert sc_static.memory_strength_w == 0.0
+    assert sc_static.t1_coupling_w_per_k == 0.0
+    cfg = PlantConfig(dt_control_s=0.2, max_horizon_s=120.0, target_sd_w=0.25)
+    out_static, _ = run_closed_loop(sc_static, cfg, B2PreoptController(), record_trace=False)
+    split_static = out_static.extra["regime_split"]
+    assert split_static["n_path_points"] >= 1
+    assert split_static["physical_regime_departure_rms_w"] < 1e-12
+    assert split_static["physical_regime_departure_max_w"] < 1e-12
+
+    # 2. Memory and T1-coupled stress scenarios -> strictly positive physical departure!
+    for sid in ("stress_04_strong_memory", "stress_07_t1_direct_coupling"):
+        out_dyn, _ = run_closed_loop(scenarios[sid], cfg, B2PreoptController(), record_trace=False)
+        split_dyn = out_dyn.extra["regime_split"]
+        assert split_dyn["physical_regime_departure_rms_w"] > 1e-4
+        assert split_dyn["physical_regime_departure_max_w"] >= split_dyn["physical_regime_departure_rms_w"]
+
+
+def test_higher_base_censoring_and_t_min_initial_vs_post_heat_separation() -> None:
+    """Higher-base (B0=0.18 W, T_screen=165 K -> ~3.098 K) flags censoring and separates T_min_initial vs post-heat."""
+    base_sc = make_benchmark_scenarios()[0]
+    sc_high_base = replace(
+        base_sc,
+        scenario_id="stress_high_base_test",
+        background_b0_w=0.18,
+        screen_final_k=165.0,
+    )
+    cfg = PlantConfig(dt_control_s=0.2, max_horizon_s=20.0, target_sd_w=0.25)
+    truth, ledger = _make_full_truth_and_ledger(sc_high_base, t_min_reached_k=3.098, t_max_reached_k=290.0)
+    truth_hb = replace(truth, background_true_w=0.18, history_background_w=(0.18,))
+    witness = SettlementWitness(
+        settled=True,
+        status="settled",
+        t_min_initial_k=3.098,
+        t_min_initial_sd_k=0.004,
+        t_raw_min_k=3.091,
+        block_drift_k=-0.002,
+        block_drift_upper_95_k=0.006,
+        env_displacement_upper_k=0.001,
+        zero_load_duration_s=120.0,
+        branch_a_off_confirmed=True,
+        branch_b_off_confirmed=True,
+        t1_at_settle_k=48.0,
+        t_screen_at_settle_k=165.0,
+        reason="settled_above_3k",
+    )
+    belief = _make_belief(
+        tuple(truth_hb.q2_true_w),
+        (0.10,) * len(DEFAULT_T_GRID_K),
+        with_assembly_params=True,
+    )
+    out = evaluate_belief_against_truth(
+        scenario=sc_high_base,
+        config=cfg,
+        method="B3_oed2",
+        stopping_status="target_reached",
+        stopping_reason="ok",
+        total_time_s=2500.0,
+        belief=belief,
+        truth=truth_hb,
+        ledger=ledger,
+        latencies_ms=[1.0],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=1.0,
+        settlement_witness=witness,
+    )
+    assert out.extra["higher_base_censored"] is True
+    assert out.extra["higher_base_censoring_note"] is not None
+    assert out.extra["t_min_initial_k"] == pytest.approx(3.098)
+    assert out.extra["settlement_status"] == "settled"
+    flat = outcome_to_flat_dict(out)
+    assert flat["higher_base_censored"] is True
+    assert flat["t_min_initial_k"] == pytest.approx(3.098)
+
+    # Verify post-freeze terminal shelves NEVER overwrite t_min_initial_k and store t_min_post_heat_k separately
+    plant = CoupledCryoPlant()
+    st = plant.reset(sc_high_base, cfg)
+    ld = ObservationLedger()
+    est = SequentialBayesianEstimator(cfg)
+    for _ in range(25):
+        evs = ld.ingest(plant.observe(), st.now_s)
+        est.update(st, evs, ld)
+        st = plant.advance(0.0, dt_s=cfg.dt_control_s, actuator_mode="TRACK")
+
+    products = run_terminal_stationary_shelves_post_freeze(
+        plant,
+        ld,
+        est,
+        cfg,
+        shelf_powers_w=(1.0,),
+        aba_return_check=True,
+        shelf_dwell_s=5.0,
+        max_shelf_s=8.0,
+        tol_w=0.05,
+        settlement_witness=witness,
+    )
+    assert products["t_min_initial_k"] == pytest.approx(3.098)
+    assert products["terminal_stationary_controls"]["t_min_initial_k"] == pytest.approx(3.098)
+    assert products["t_min_post_heat_k"] is not None
+    assert products["t_min_post_heat_k"] != pytest.approx(3.098)
+    assert products["delta_t_min_hysteresis_k"] == pytest.approx(
+        products["t_min_post_heat_k"] - 3.098
+    )
+
+
+def test_shared_terminal_zero_load_settle_and_lifecycle_adherence() -> None:
+    """Shared terminal zero-load settle FSM + protocol adherence enforcement on continuous OED2."""
+    cfg = PlantConfig(dt_control_s=0.2, max_horizon_s=40.0, target_sd_w=0.25)
+    ctrls = build_paired_screen_controllers(cfg, enable_terminal_settle=True)
+    assert set(ctrls.keys()) == {
+        "B2_preopt",
+        "Snodgrass_deriv_with_m2_bayes",
+        "B3_frozen",
+        "B3_oed2",
+    }
+    assert isinstance(ctrls["B3_frozen"], B3FrozenPlanner)
+
+    # Trigger terminal ramp-down on SnodgrassM2Controller(enable_terminal_settle=True) -> verify lifecycle & trace
+    sc = make_benchmark_scenarios()[0]
+    snod = SnodgrassM2Controller(enable_terminal_settle=True)
+    out_snod, trace_snod = run_closed_loop(sc, cfg, snod, record_trace=True)
+    assert len(trace_snod) > 0
+    assert "lifecycle_phase" in trace_snod[0]["action"]
+    assert out_snod.extra["protocol_adherence"]["profile"] == "legacy_or_comparator"
+
+    # Protocol adherence rejects B3_oed2 target_reached if TRIP or premature zero drop occurred
+    truth, ledger = _make_full_truth_and_ledger(sc, t_min_reached_k=4.5, t_max_reached_k=290.0)
+    belief = _make_belief(
+        tuple(truth.q2_true_w),
+        (0.10,) * len(DEFAULT_T_GRID_K),
+        with_assembly_params=True,
+    )
+    bad_powers = [(0.0, 0.0), (10.0, 2.0), (20.0, 0.0), (30.0, 2.0), (40.0, 2.0)]
+    out_trip = evaluate_belief_against_truth(
+        scenario=sc,
+        config=cfg,
+        method="B3_oed2",
+        stopping_status="target_reached",
+        stopping_reason="claimed_after_trip",
+        total_time_s=40.0,
+        belief=belief,
+        truth=truth,
+        ledger=ledger,
+        latencies_ms=[1.0],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.5,
+        applied_powers=bad_powers,
+        lifecycle_events={"trip_count": 1, "trip_time_s": 20.0, "uses_6phase_lifecycle": True},
+        settlement_witness=None,
+    )
+    assert out_trip.succeeded is False
+    assert out_trip.extra["external_certified"] is False
+    assert out_trip.extra["protocol_adherence"]["passed"] is False
+    assert "trip_occurred" in out_trip.extra["protocol_adherence"]["violations"]
+    assert "premature_zero_or_step_violation" in out_trip.extra["protocol_adherence"]["violations"]
+    assert "incomplete_terminal_zero_load_settle" in out_trip.extra["protocol_adherence"]["violations"]
+    assert "protocol_adherence_failed" in out_trip.extra["certification_failures"]
+
+
+def test_verify_closed_loop_decisions_by_replay_passes_live_and_catches_2c_3c_5a2() -> None:
+    """Astra Consultation #5: full-tick closed-loop decision replay + adaptive window release replay.
+
+    Verifies:
+      1. Live Oed2Planner prefix (`t_init_k=140.0`, ~25 s) passes full-tick replay cleanly AND
+         passes `verify_release_by_replay(..., target_window_schedule=...)` bit-for-bit.
+      2. Mutating a candidate cost (`2c`), `window_duration_s` (`3c`), or relabeling a `REPLAN`
+         tick to `HOLD` (`5a2`) is IMMEDIATELY caught (`passed is False`, `mismatch`).
+    """
+    scenario = make_benchmark_scenarios()[0]
+    cfg = PlantConfig(
+        dt_control_s=0.2,
+        max_horizon_s=25.0,
+        t_init_k=140.0,
+        target_sd_w=0.25,
+    )
+
+    def _factory(_cfg: PlantConfig) -> Oed2Planner:
+        return Oed2Planner(clock_fn=lambda: 0.0)
+
+    plant = CoupledCryoPlant()
+    state = plant.reset(scenario, cfg)
+    ledger = ObservationLedger()
+    planner = _factory(cfg)
+    planner.reset(cfg)
+
+    trace: list[dict[str, object]] = []
+    decision_records: list[dict[str, object]] = []
+    applied_powers: list[tuple[float, float]] = []
+    target_window_schedule: list[tuple[float, float | None]] = []
+
+    tick_idx = 0
+    while True:
+        raw_events = plant.observe()
+        new_events = ledger.ingest(raw_events, state.now_s)
+        # Capture exact pre-step active target_window_s forwarded into estimator.update()
+        prev_win = getattr(planner, "_active_window", None)
+        t2_cur = (
+            float(state.t2_latest_k)
+            if state.t2_latest_k is not None and math.isfinite(state.t2_latest_k)
+            else float(cfg.t_init_k)
+        )
+        if prev_win is not None and prev_win.status == "within_model_budget":
+            tw_s: float | None = (
+                max(float(prev_win.duration_s), 15.0)
+                if t2_cur > float(planner._planner_cfg.cold_brake_entry_k)
+                else float(prev_win.duration_s)
+            )
+        else:
+            tw_s = None
+        target_window_schedule.append((float(state.now_s), tw_s))
+        applied_powers.append((float(state.now_s), float(state.last_applied_power_w)))
+
+        action = planner.step(state, new_events, ledger)
+        trace.append(
+            {
+                "tick_index": tick_idx,
+                "now_s": float(state.now_s),
+                "state": serialize_plant_state(state),
+                "raw_events": [serialize_input_event(ev) for ev in raw_events],
+                "action": serialize_control_action(action),
+            }
+        )
+        decision_records.append(copy.deepcopy(planner.last_decision_record))
+        tick_idx += 1
+
+        if (action.stopping_decision is not None and action.stopping_decision.status != "continue") or (
+            state.done or state.now_s >= cfg.max_horizon_s - 1e-9
+        ):
+            break
+        state = plant.advance(
+            action.power_w,
+            dt_s=cfg.dt_control_s,
+            actuator_mode=action.actuator_mode,
+        )
+
+    # Confirm live prefix actually executed REPLAN ticks with evaluated_candidates & window_duration_s
+    replan_indices = [
+        i
+        for i, dr in enumerate(decision_records)
+        if str(dr.get("decision_kind", "")).upper() == "REPLAN"
+        and len(dr.get("evaluated_candidates", [])) > 0
+        and dr.get("window_duration_s") is not None
+    ]
+    assert len(replan_indices) >= 1, "Expected at least one live REPLAN tick in 25 s prefix at 140 K"
+    r_idx = replan_indices[0]
+
+    # 1a. Unmodified full-tick closed-loop decision replay MUST PASS
+    ok_res = verify_closed_loop_decisions_by_replay(
+        trace,
+        cfg,
+        _factory,
+        decision_records=decision_records,
+    )
+    assert ok_res["passed"] is True
+    assert ok_res["decision_provenance_status"] == "verified"
+    assert ok_res["ticks_replayed"] == len(trace)
+    assert ok_res["mismatches"] == []
+
+    # 1b. Adaptive-window belief replay (`verify_release_by_replay`) MUST PASS with tightened keys
+    rel_res = verify_release_by_replay(
+        ledger,
+        applied_powers,
+        cfg,
+        planner.belief(),
+        target_window_schedule=target_window_schedule,
+        relin_every_windows=36,
+    )
+    assert rel_res["passed"] is True
+    assert rel_res["visited_mask_match"] is True
+    assert rel_res["max_mean_diff_w"] <= 1e-4
+    assert 0.999 <= rel_res["min_sd_ratio"] <= rel_res["max_sd_ratio"] <= 1.001
+
+    # 2. Attack (2c): mutate a candidate cost (`cost_lo`) on a REPLAN tick -> MUST BE CAUGHT!
+    dr_2c = copy.deepcopy(decision_records)
+    dr_2c[r_idx]["evaluated_candidates"][0]["cost_lo"] = (
+        float(dr_2c[r_idx]["evaluated_candidates"][0]["cost_lo"]) + 0.05
+    )
+    res_2c = verify_closed_loop_decisions_by_replay(
+        trace,
+        cfg,
+        _factory,
+        decision_records=dr_2c,
+    )
+    assert res_2c["passed"] is False
+    assert res_2c["decision_provenance_status"] == "mismatch"
+    assert any("cost_lo" in str(m["field"]) for m in res_2c["mismatches"])
+
+    # 3. Attack (3c): mutate `window_duration_s` (both on trace action AND on decision_records) -> CAUGHT!
+    tr_3c = copy.deepcopy(trace)
+    tr_3c[r_idx]["action"]["window_duration_s"] = (
+        float(tr_3c[r_idx]["action"]["window_duration_s"]) + 5.0
+    )
+    res_3c_action = verify_closed_loop_decisions_by_replay(
+        tr_3c,
+        cfg,
+        _factory,
+        decision_records=decision_records,
+    )
+    assert res_3c_action["passed"] is False
+    assert res_3c_action["decision_provenance_status"] == "mismatch"
+    assert any(m["field"] == "window_duration_s" for m in res_3c_action["mismatches"])
+
+    dr_3c = copy.deepcopy(decision_records)
+    dr_3c[r_idx]["window_duration_s"] = float(dr_3c[r_idx]["window_duration_s"]) + 5.0
+    res_3c_dr = verify_closed_loop_decisions_by_replay(
+        trace,
+        cfg,
+        _factory,
+        decision_records=dr_3c,
+    )
+    assert res_3c_dr["passed"] is False
+    assert res_3c_dr["decision_provenance_status"] == "mismatch"
+    assert any(m["field"] == "decision_record.window_duration_s" for m in res_3c_dr["mismatches"])
+
+    # 4. Attack (5a2): relabel a REPLAN tick to HOLD -> MUST BE CAUGHT (zero sampling)!
+    dr_5a2 = copy.deepcopy(decision_records)
+    dr_5a2[r_idx]["decision_kind"] = "HOLD"
+    res_5a2 = verify_closed_loop_decisions_by_replay(
+        trace,
+        cfg,
+        _factory,
+        decision_records=dr_5a2,
+    )
+    assert res_5a2["passed"] is False
+    assert res_5a2["decision_provenance_status"] == "mismatch"
+    assert any(m["field"] == "decision_kind" for m in res_5a2["mismatches"])

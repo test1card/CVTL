@@ -31,6 +31,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from .contracts import (
     AssemblyPriorSpec,
     ControllerProtocol,
@@ -46,6 +48,7 @@ from .inference import (
     SequentialBayesianEstimator,
     build_default_prior,
 )
+from .physics import specific_enthalpy_j_kg, specific_heat_j_kg_k
 from .planner import Oed2Planner, PlannerConfig
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -397,15 +400,27 @@ def _check_passport_forbids_tf_check(passport: dict[str, Any]) -> None:
         )
 
 
+_DEFAULT_POWER_MAX_GAP_S = 15.0
+_DEFAULT_OED2_SS304_MASS_KG = 0.020
+_C1_NOMINAL_CU_ZONE_FRACS: dict[str, float] = {
+    "Tf_top": (0.052 + 0.120) / 0.972,
+    "Tf_mid": 0.620 / 0.972,
+    "Tf_bot": 0.180 / 0.972,
+}
+
+
 def _reconstruct_branch_power_events(
     *,
     journal: dict[str, Any],
     passport: dict[str, Any],
     filtered_records: list[dict[str, Any]],
 ) -> tuple[list[InputEvent], dict[str, list[float]]]:
-    """Causally reconstruct `P_b = s_b * U_b * I_b` with `previous` hold and `bad` propagation.
+    """Causally reconstruct `P_b = s_b * U_b * I_b` with `previous` hold, expiry, and `bad` propagation.
 
-    Returns `(power_events, branch_bad_times_by_out_channel)`.
+    Enforces `max_gap_s` freshness on BOTH sense operands (`U` and `I`) whenever a power sample is
+    emitted: if either operand is expired (`|t_now - t_operand| > max_gap_s`), missing, or has
+    `quality != "good"`, emits `quality="bad"` so stale/unknown heater power never enters clean
+    inference windows. Returns `(power_events, branch_bad_times_by_out_channel)`.
     Rejects negative dissipative heater power (`P < -1e-6 W`).
     """
     channels_meta = journal["channels"]
@@ -416,7 +431,7 @@ def _reconstruct_branch_power_events(
     for recs in by_ch.values():
         recs.sort(key=lambda r: float(r["t_s"]))
 
-    per_branch_series: list[tuple[str, list[tuple[float, float, float, float, QualityFlag]]]] = []
+    per_branch_series: list[tuple[str, float, list[tuple[float, float, float, float, QualityFlag]]]] = []
     for br in branches:
         u_ch = str(br["voltage_channel"])
         i_ch = str(br["current_channel"])
@@ -431,18 +446,25 @@ def _reconstruct_branch_power_events(
                     f"Branch {br['id']} channel {ch_name!r} must use 'previous' reconstruction"
                 )
 
+        u_max_gap_s = float(channels_meta[u_ch].get("max_gap_s", _DEFAULT_POWER_MAX_GAP_S))
+        i_max_gap_s = float(channels_meta[i_ch].get("max_gap_s", _DEFAULT_POWER_MAX_GAP_S))
+        branch_max_gap_s = min(u_max_gap_s, i_max_gap_s)
+
         u_recs = by_ch.get(u_ch, [])
         i_recs = by_ch.get(i_ch, [])
         u_idx = 0
         i_idx = 0
         cur_u: dict[str, Any] | None = None
         cur_i: dict[str, Any] | None = None
+        first_seen_t: float | None = None
         series: list[tuple[float, float, float, float, QualityFlag]] = []
 
         while u_idx < len(u_recs) or i_idx < len(i_recs):
             t_u = float(u_recs[u_idx]["t_s"]) if u_idx < len(u_recs) else math.inf
             t_i = float(i_recs[i_idx]["t_s"]) if i_idx < len(i_recs) else math.inf
             t_now = min(t_u, t_i)
+            if first_seen_t is None:
+                first_seen_t = t_now
             if t_u <= t_now + 1e-12:
                 cur_u = u_recs[u_idx]
                 u_idx += 1
@@ -450,8 +472,17 @@ def _reconstruct_branch_power_events(
                 cur_i = i_recs[i_idx]
                 i_idx += 1
             if cur_u is None or cur_i is None:
+                # Tolerate brief startup stagger within max_gap_s; emit bad once partner is overdue
+                if (t_now - first_seen_t) > branch_max_gap_s + 1e-9:
+                    present = cur_u if cur_u is not None else cur_i
+                    assert present is not None
+                    avail_miss = max(t_now, float(present["available_at_s"]))
+                    ap_miss = max(0.0, float(present["aperture_end_s"]) - float(present["aperture_start_s"]))
+                    series.append((t_now, avail_miss, ap_miss, float("nan"), "bad"))
                 continue
 
+            u_sample_t = float(cur_u["t_s"])
+            i_sample_t = float(cur_i["t_s"])
             avail_t = max(
                 t_now,
                 float(cur_u["available_at_s"]),
@@ -461,13 +492,17 @@ def _reconstruct_branch_power_events(
             ap_i = max(0.0, float(cur_i["aperture_end_s"]) - float(cur_i["aperture_start_s"]))
             ap_s = max(ap_u, ap_i)
 
+            u_fresh = abs(t_now - u_sample_t) <= u_max_gap_s + 1e-9
+            i_fresh = abs(t_now - i_sample_t) <= i_max_gap_s + 1e-9
             u_ok = (
-                cur_u.get("quality") == "good"
+                u_fresh
+                and cur_u.get("quality") == "good"
                 and cur_u.get("value") is not None
                 and math.isfinite(float(cur_u["value"]))
             )
             i_ok = (
-                cur_i.get("quality") == "good"
+                i_fresh
+                and cur_i.get("quality") == "good"
                 and cur_i.get("value") is not None
                 and math.isfinite(float(cur_i["value"]))
             )
@@ -484,14 +519,14 @@ def _reconstruct_branch_power_events(
             p_w = max(0.0, p_w)
             series.append((t_now, avail_t, ap_s, p_w, "good"))
 
-        per_branch_series.append((str(br["id"]), series))
+        per_branch_series.append((str(br["id"]), branch_max_gap_s, series))
 
     events: list[InputEvent] = []
     bad_times: dict[str, list[float]] = {}
 
     if len(per_branch_series) <= 2:
         out_names = ("P_a", "P_b")
-        for b_idx, (br_id, series) in enumerate(per_branch_series):
+        for b_idx, (br_id, _b_gap, series) in enumerate(per_branch_series):
             out_ch = out_names[b_idx]
             bad_times[out_ch] = []
             for conv_id, (t_s, avail_t, ap_s, val, qual) in enumerate(series):
@@ -512,20 +547,20 @@ def _reconstruct_branch_power_events(
                     )
                 )
     else:
-        # >2 branches: causally combine into P_total with right-held values and bad propagation
+        # >2 branches: causally combine into P_total with right-held values, expiry, and bad propagation
         out_ch = "P_total"
         bad_times[out_ch] = []
         cursors = [0] * len(per_branch_series)
         cur_vals: list[tuple[float, float, float, float, QualityFlag] | None] = [None] * len(per_branch_series)
         conv_id = 0
-        while any(cursors[i] < len(per_branch_series[i][1]) for i in range(len(per_branch_series))):
+        while any(cursors[i] < len(per_branch_series[i][2]) for i in range(len(per_branch_series))):
             next_t = min(
-                per_branch_series[i][1][cursors[i]][0]
+                per_branch_series[i][2][cursors[i]][0]
                 for i in range(len(per_branch_series))
-                if cursors[i] < len(per_branch_series[i][1])
+                if cursors[i] < len(per_branch_series[i][2])
             )
             for i in range(len(per_branch_series)):
-                ser = per_branch_series[i][1]
+                ser = per_branch_series[i][2]
                 if cursors[i] < len(ser) and ser[cursors[i]][0] <= next_t + 1e-12:
                     cur_vals[i] = ser[cursors[i]]
                     cursors[i] += 1
@@ -533,7 +568,11 @@ def _reconstruct_branch_power_events(
                 continue
             avail_t = max(next_t, *(v[1] for v in cur_vals if v is not None))
             ap_s = max(v[2] for v in cur_vals if v is not None)
-            if any(v[4] != "good" for v in cur_vals if v is not None):
+            stale_branch = any(
+                v is None or abs(next_t - v[0]) > per_branch_series[i][1] + 1e-9
+                for i, v in enumerate(cur_vals)
+            )
+            if stale_branch or any(v[4] != "good" for v in cur_vals if v is not None):
                 bad_times[out_ch].append(next_t)
                 val, qual = float("nan"), "bad"
             else:
@@ -631,13 +670,346 @@ def _load_or_adapt_journal(
     raise ValueError(f"Unsupported --format {input_format!r}")
 
 
+def _classify_passport_part_model(part: dict[str, Any]) -> tuple[str, str]:
+    """Classify a passport part's enthalpy/cp model as `copper_ofhc`, `ss304`, `null`, or `unsupported`.
+
+    Uses quantitative agreement against NIST `copper_ofhc` and `ss304` tables on [4, 300] K so
+    non-copper/non-SS304 materials (constant_cp, Al6061, G10, ceramic heaters, etc.) are never
+    silently collapsed into OFHC copper mass.
+    """
+    model = part.get("model")
+    if model is None:
+        return "null", "model is null"
+    if not isinstance(model, dict):
+        return "unsupported", f"non-dict model {type(model).__name__}"
+
+    kind = str(model.get("kind", "")).strip()
+    if kind == "constant_cp":
+        cp_val = model.get("cp_J_kg_K")
+        return (
+            "unsupported",
+            f"constant_cp({cp_val} J/(kg*K)) does not match cryogenic NIST copper_ofhc or ss304",
+        )
+
+    if kind == "cp_table":
+        t_arr = np.asarray(model.get("T_K", []), dtype=np.float64)
+        cp_arr = np.asarray(model.get("cp_J_kg_K", []), dtype=np.float64)
+        mask = (t_arr >= 4.0) & (t_arr <= 300.0)
+        t_ov = t_arr[mask]
+        cp_ov = cp_arr[mask]
+        if t_ov.size < 2:
+            return "unsupported", "cp_table has insufficient overlap with NIST [4, 300] K domain"
+        if t_ov.size > 48:
+            idx = np.linspace(0, t_ov.size - 1, 48, dtype=int)
+            t_ov = t_ov[idx]
+            cp_ov = cp_ov[idx]
+        cu_ref = np.array([specific_heat_j_kg_k("copper_ofhc", float(t)) for t in t_ov], dtype=np.float64)
+        ss_ref = np.array([specific_heat_j_kg_k("ss304", float(t)) for t in t_ov], dtype=np.float64)
+        cu_rel = np.abs(cp_ov - cu_ref) / np.maximum(cu_ref, 1e-12)
+        ss_rel = np.abs(cp_ov - ss_ref) / np.maximum(ss_ref, 1e-12)
+        cu_max, cu_med = float(np.max(cu_rel)), float(np.median(cu_rel))
+        ss_max, ss_med = float(np.max(ss_rel)), float(np.median(ss_rel))
+        cu_ok = cu_max <= 0.12 and cu_med <= 0.05
+        ss_ok = ss_max <= 0.12 and ss_med <= 0.05
+        if cu_ok and (not ss_ok or cu_med <= ss_med):
+            return "copper_ofhc", f"cp_table matches NIST copper_ofhc (med_rel={cu_med:.2%}, max_rel={cu_max:.2%})"
+        if ss_ok:
+            return "ss304", f"cp_table matches NIST ss304 (med_rel={ss_med:.2%}, max_rel={ss_max:.2%})"
+        return (
+            "unsupported",
+            f"cp_table diverges from both NIST copper_ofhc (max={cu_max:.1%}) and ss304 (max={ss_max:.1%})",
+        )
+
+    if kind == "H_table":
+        t_arr = np.asarray(model.get("T_K", []), dtype=np.float64)
+        h_arr = np.asarray(model.get("H_J_kg", []), dtype=np.float64)
+        mask = (t_arr >= 4.0) & (t_arr <= 300.0)
+        t_ov = t_arr[mask]
+        h_ov = h_arr[mask]
+        if t_ov.size < 2:
+            return "unsupported", "H_table has insufficient overlap with NIST [4, 300] K domain"
+        if t_ov.size > 48:
+            idx = np.linspace(0, t_ov.size - 1, 48, dtype=int)
+            t_ov = t_ov[idx]
+            h_ov = h_ov[idx]
+        dh_tab = np.diff(h_ov)
+        cu_h = np.array([specific_enthalpy_j_kg("copper_ofhc", float(t)) for t in t_ov], dtype=np.float64)
+        ss_h = np.array([specific_enthalpy_j_kg("ss304", float(t)) for t in t_ov], dtype=np.float64)
+        dh_cu = np.diff(cu_h)
+        dh_ss = np.diff(ss_h)
+        cu_rel = np.abs(dh_tab - dh_cu) / np.maximum(np.abs(dh_cu), 1e-12)
+        ss_rel = np.abs(dh_tab - dh_ss) / np.maximum(np.abs(dh_ss), 1e-12)
+        cu_max, cu_med = float(np.max(cu_rel)), float(np.median(cu_rel))
+        ss_max, ss_med = float(np.max(ss_rel)), float(np.median(ss_rel))
+        cu_ok = cu_max <= 0.12 and cu_med <= 0.05
+        ss_ok = ss_max <= 0.12 and ss_med <= 0.05
+        if cu_ok and (not ss_ok or cu_med <= ss_med):
+            return "copper_ofhc", f"H_table matches NIST copper_ofhc (med_rel={cu_med:.2%}, max_rel={cu_max:.2%})"
+        if ss_ok:
+            return "ss304", f"H_table matches NIST ss304 (med_rel={ss_med:.2%}, max_rel={ss_max:.2%})"
+        return (
+            "unsupported",
+            f"H_table diverges from both NIST copper_ofhc (max={cu_max:.1%}) and ss304 (max={ss_max:.1%})",
+        )
+
+    return "unsupported", f"unsupported model kind {kind!r}"
+
+
+def _translate_passport_inventory(
+    *,
+    passport: dict[str, Any],
+    channel_map: dict[str, str],
+    provisional_prior_masses: bool,
+) -> dict[str, Any]:
+    """Validate and translate `passport['parts']` into OED2 fixture Cu/SS304 masses with audit trail."""
+    parts = passport.get("parts", []) or []
+    missing_mass_parts: list[str] = []
+    missing_model_parts: list[str] = []
+    unsupported_parts: list[dict[str, Any]] = []
+    part_translations: list[dict[str, Any]] = []
+    warnings: list[str] = []
+
+    cu_mass_kg = 0.0
+    ss304_mass_kg = 0.0
+    known_other_mass_kg = 0.0
+    cu_mass_by_zone: dict[str, float] = {"Tf_top": 0.0, "Tf_mid": 0.0, "Tf_bot": 0.0}
+
+    for part in parts:
+        pid = str(part.get("id", "<unnamed>"))
+        mass_raw = part.get("mass_kg")
+        temp_ch = str(part.get("temperature_channel", ""))
+        mapped_ch = channel_map.get(temp_ch)
+        mat_class, mat_detail = _classify_passport_part_model(part)
+        model_obj = part.get("model")
+        model_kind = str(model_obj.get("kind")) if isinstance(model_obj, dict) else None
+
+        if mass_raw is None:
+            missing_mass_parts.append(pid)
+        if mat_class == "null":
+            missing_model_parts.append(pid)
+
+        mass_val = None if mass_raw is None else float(mass_raw)
+        if mat_class == "copper_ofhc":
+            mapped_role = f"fixture_copper:{mapped_ch or temp_ch or 'unmapped'}"
+            if mass_val is not None:
+                cu_mass_kg += mass_val
+                if mapped_ch in cu_mass_by_zone:
+                    cu_mass_by_zone[mapped_ch] += mass_val
+        elif mat_class == "ss304":
+            mapped_role = f"fixture_ss304:{mapped_ch or temp_ch or 'unmapped'}"
+            if mass_val is not None:
+                ss304_mass_kg += mass_val
+        elif mat_class == "unsupported":
+            mapped_role = "unsupported_material_provisional"
+            unsupported_parts.append(
+                {
+                    "id": pid,
+                    "model_kind": model_kind,
+                    "temperature_channel": temp_ch,
+                    "mass_kg": mass_val,
+                    "detail": mat_detail,
+                }
+            )
+            if mass_val is not None:
+                known_other_mass_kg += mass_val
+        else:
+            mapped_role = "unconfirmed_null_model"
+
+        part_translations.append(
+            {
+                "id": pid,
+                "model_kind": model_kind,
+                "material_class": mat_class,
+                "material_detail": mat_detail,
+                "mass_kg": mass_val,
+                "temperature_channel": temp_ch,
+                "mapped_channel": mapped_ch,
+                "mapped_role": mapped_role,
+            }
+        )
+
+    if (missing_mass_parts or missing_model_parts) and not provisional_prior_masses:
+        raise ValueError(
+            "unconfirmed_passport_masses_or_models: parts with null mass_kg="
+            f"{missing_mass_parts}, null model={missing_model_parts}. "
+            "Supply weighed passport masses or pass --provisional-prior-masses explicitly."
+        )
+
+    if unsupported_parts and not provisional_prior_masses:
+        desc = ", ".join(
+            f"{u['id']}({u['model_kind']}: {u['detail']})" for u in unsupported_parts
+        )
+        raise ValueError(
+            f"unsupported_passport_material_model: OED2 fixture prior supports NIST copper_ofhc "
+            f"and ss304 only; found unsupported part(s): {desc}. "
+            "Supply NIST Cu/SS304 passport models or pass --provisional-prior-masses explicitly."
+        )
+
+    stamps: list[str] = []
+    if missing_mass_parts or missing_model_parts:
+        stamps.append("PROVISIONAL_UNCONFIRMED_MASSES")
+    if unsupported_parts:
+        stamps.append("PROVISIONAL_UNSUPPORTED_MATERIAL_MODEL")
+        warnings.append(
+            "Unsupported material model(s) provisionally overridden via --provisional-prior-masses: "
+            + ", ".join(f"{u['id']} ({u['detail']})" for u in unsupported_parts)
+        )
+    provisional_stamp = "+".join(stamps) if stamps else None
+
+    # Determine copper mass passed into OED2's copper fixture prior
+    if cu_mass_kg > 0.0:
+        m_fix_cu_kg = cu_mass_kg
+    elif provisional_prior_masses:
+        m_fix_cu_kg = known_other_mass_kg if known_other_mass_kg > 0.0 else 0.972
+        warnings.append(
+            f"No confirmed copper_ofhc parts in passport; provisionally assigning "
+            f"{m_fix_cu_kg:.4f} kg to OED2 copper fixture prior."
+        )
+    else:
+        raise ValueError(
+            "no_copper_parts_in_passport: passport contains zero confirmed copper_ofhc mass "
+            f"(ss304_mass_kg={ss304_mass_kg:.4f} kg). Pass --provisional-prior-masses explicitly "
+            "to override."
+        )
+
+    # Flag SS304 mass discrepancy vs OED2's fixed 0.020 kg heater-sheath assumption
+    if ss304_mass_kg > 0.0 and abs(ss304_mass_kg - _DEFAULT_OED2_SS304_MASS_KG) > 0.005:
+        warnings.append(
+            f"Passport contains {ss304_mass_kg:.4f} kg confirmed ss304 vs OED2 default "
+            f"{_DEFAULT_OED2_SS304_MASS_KG:.4f} kg SS304 heater sheath; sub-10 K fixture heat "
+            f"capacity may be understated by OED2's default C1 SS304 assumption."
+        )
+
+    # Flag non-C1 copper zone distribution when zone channels are mapped
+    zoned_cu = sum(cu_mass_by_zone.values())
+    if cu_mass_kg > 0.0 and zoned_cu > 0.0:
+        unmapped_cu = cu_mass_kg - zoned_cu
+        if unmapped_cu > 1e-6:
+            warnings.append(
+                f"{unmapped_cu:.4f} kg of copper_ofhc sits on non-C1 temperature channel(s) "
+                "outside (Tf_top, Tf_mid, Tf_bot)."
+            )
+        for z_ch, nom_frac in _C1_NOMINAL_CU_ZONE_FRACS.items():
+            actual_frac = cu_mass_by_zone[z_ch] / cu_mass_kg
+            if abs(actual_frac - nom_frac) > 0.12:
+                warnings.append(
+                    f"Non-C1 copper zone fraction on {z_ch}: passport={actual_frac:.3f} vs "
+                    f"OED2 C1 default={nom_frac:.3f}."
+                )
+
+    return {
+        "provisional_stamp": provisional_stamp,
+        "fixture_mass_cu_kg": float(m_fix_cu_kg),
+        "confirmed_cu_mass_kg": float(cu_mass_kg),
+        "fixture_mass_ss304_kg": float(ss304_mass_kg),
+        "default_oed2_ss304_kg": _DEFAULT_OED2_SS304_MASS_KG,
+        "missing_mass_parts": missing_mass_parts,
+        "missing_model_parts": missing_model_parts,
+        "unsupported_material_parts": unsupported_parts,
+        "parts": part_translations,
+        "warnings": warnings,
+    }
+
+
+def _evaluate_contact_flow_exact_window(
+    *,
+    cf_indexed_journal: dict[str, Any],
+    cf_passport: dict[str, Any],
+    a_s: float,
+    b_s: float,
+) -> dict[str, Any]:
+    """Evaluate `tools.contact_flow.analyze` directly on the exact OED2 window `[a_s, b_s]`."""
+    from tools.contact_flow.analyze import NotDetermined, evaluate, prepare
+
+    a = float(a_s)
+    b = float(b_s)
+    length_s = b - a
+    if length_s <= 0.0:
+        return {
+            "window_id": f"exact:{a:.3f}-{b:.3f}",
+            "a_s": a,
+            "b_s": b,
+            "L_s": length_s,
+            "status": "not_determined",
+            "reasons": ["nonpositive_window_length"],
+            "measurable_combination_W": None,
+            "qc_W": None,
+        }
+
+    base, weights, reasons, _available = prepare(cf_indexed_journal, cf_passport, a, b, math.inf)
+    measurement_ok = not reasons
+    u_pars = (cf_passport.get("uncertainty") or {}).get("parameters", []) or []
+    d = len(u_pars)
+    bg_known = cf_passport["background"]["status"] == "known"
+    field_ok = cf_passport["field_correction"]["status"] in ("validated", "test_only")
+    owner_ok = (
+        cf_indexed_journal["origin"]["kind"] == "test_only"
+        or cf_passport["status"] == "owner_accepted"
+    )
+    unc_ok = (cf_passport.get("uncertainty") or {}).get("kind") != "unknown"
+
+    all_reasons = list(reasons)
+    if not bg_known:
+        all_reasons.append("unknown_object_background")
+    if not field_ok:
+        all_reasons.append("unknown_transient_field_correction")
+    if not owner_ok:
+        all_reasons.append("assembly_passport_not_owner_accepted")
+    if not unc_ok:
+        all_reasons.append("unknown_uncertainty_model")
+
+    meas_comb: float | None = None
+    qc_w: float | None = None
+    status = "not_determined"
+    if measurement_ok:
+        try:
+            nominal = evaluate(base, weights, cf_passport, length_s, np.zeros((1, d)))[0]
+            eh, eb, dh, _dur = nominal
+            if field_ok:
+                meas_comb = float((eh - dh) / length_s)
+            if not all_reasons:
+                qc_w = float((eh + eb - dh) / length_s)
+                status = "conditional_estimate"
+        except (NotDetermined, FloatingPointError, ValueError) as exc:
+            all_reasons.append(str(exc))
+            meas_comb = None
+            qc_w = None
+            status = "not_determined"
+
+    return {
+        "window_id": f"exact:{a:.3f}-{b:.3f}",
+        "a_s": a,
+        "b_s": b,
+        "L_s": length_s,
+        "status": status,
+        "reasons": all_reasons,
+        "measurable_combination_W": meas_comb,
+        "qc_W": qc_w,
+    }
+
+
+def _match_exact_cf_row(
+    cf_rows: list[dict[str, Any]],
+    a_s: float,
+    b_s: float,
+    *,
+    tol_s: float = 1e-6,
+) -> dict[str, Any] | None:
+    """Return a `contact_flow` grid row ONLY when both endpoints `[a_s, b_s]` match within `tol_s`."""
+    for cr in cf_rows:
+        if abs(float(cr["a_s"]) - a_s) <= tol_s and abs(float(cr["b_s"]) - b_s) <= tol_s:
+            return cr
+    return None
+
+
 def _audit_channel_gaps_and_bads(
     journal: dict[str, Any],
+    passport: dict[str, Any],
     filtered_records: list[dict[str, Any]],
     channel_map: dict[str, str],
     power_bad_times: dict[str, list[float]],
 ) -> tuple[list[tuple[str, float, float]], list[tuple[str, float]]]:
-    """Identify inter-sample gaps > `max_gap_s` and `bad` record timestamps on mapped channels."""
+    """Identify inter-sample gaps > `max_gap_s` and `bad` timestamps on mapped temp & sense channels."""
     channels_meta = journal["channels"]
     by_ch: dict[str, list[dict[str, Any]]] = {}
     for rec in filtered_records:
@@ -645,9 +1017,17 @@ def _audit_channel_gaps_and_bads(
 
     gaps: list[tuple[str, float, float]] = []
     bads: list[tuple[str, float]] = []
-    for orig_ch, canon_ch in channel_map.items():
-        if canon_ch not in ("T2", "Tf_top", "Tf_mid", "Tf_bot", "T_screen"):
-            continue
+    checked_channels: list[str] = [
+        orig_ch
+        for orig_ch, canon_ch in channel_map.items()
+        if canon_ch in ("T2", "Tf_top", "Tf_mid", "Tf_bot", "T_screen")
+    ]
+    for br in passport.get("branches", []) or []:
+        for sense_ch in (str(br["voltage_channel"]), str(br["current_channel"])):
+            if sense_ch not in checked_channels and sense_ch in channels_meta:
+                checked_channels.append(sense_ch)
+
+    for orig_ch in checked_channels:
         recs = sorted(by_ch.get(orig_ch, []), key=lambda r: float(r["t_s"]))
         max_gap = float(channels_meta[orig_ch]["max_gap_s"])
         prev_good_t: float | None = None
@@ -673,7 +1053,11 @@ def _render_shadow_markdown(summary: dict[str, Any]) -> str:
         "",
     ]
     if summary.get("provisional_stamp"):
-        lines.append(f"> **WARNING: `{summary['provisional_stamp']}`** — Passport had unconfirmed `mass_kg: null` or `model: null` parts; run used provisional prior masses only.")
+        lines.append(
+            f"> **WARNING: `{summary['provisional_stamp']}`** — Passport had unconfirmed "
+            "`mass_kg: null`, `model: null`, or unsupported non-Cu/non-SS304 material model(s); "
+            "run used explicit provisional prior override."
+        )
         lines.append("")
 
     lines.extend(
@@ -771,15 +1155,40 @@ def _render_shadow_markdown(summary: dict[str, Any]) -> str:
     else:
         lines.append("- None flagged.")
 
+    inv = summary.get("inventory_translation", {}) or {}
+    if inv:
+        lines.extend(
+            [
+                "",
+                "## 3b. Passport Inventory & Material Model Translation",
+                f"- Confirmed copper OFHC mass: **{inv.get('confirmed_cu_mass_kg', 0.0):.4f} kg** (prior Cu mass used: `{inv.get('fixture_mass_cu_kg', 0.0):.4f} kg`)",
+                f"- Confirmed SS304 mass: **{inv.get('fixture_mass_ss304_kg', 0.0):.4f} kg** (OED2 default SS304 sheath: `{inv.get('default_oed2_ss304_kg', 0.02):.4f} kg`)",
+            ]
+        )
+        for warn in inv.get("warnings", []) or []:
+            lines.append(f"- **Warning:** {warn}")
+        lines.extend(
+            [
+                "",
+                "| Part ID | Model Kind | Material Class | Mass (kg) | Passport Channel | Mapped Role |",
+                "|---|---|---|---:|---|---|",
+            ]
+        )
+        for pr in inv.get("parts", []) or []:
+            ms = f"{float(pr['mass_kg']):.4f}" if pr.get("mass_kg") is not None else "null"
+            lines.append(
+                f"| `{pr['id']}` | `{pr.get('model_kind')}` | `{pr.get('material_class')}` | {ms} | `{pr.get('temperature_channel')}` | `{pr.get('mapped_role')}` |"
+            )
+
     cf = summary.get("contact_flow_comparison", {}) or {}
     lines.extend(
         [
             "",
-            "## 4. Side-by-Side `tools.contact_flow.analyze` Cross-Check",
-            f"- `contact_flow` total windows: **{cf.get('total_windows', 0)}** (determined: {cf.get('determined_windows', 0)}, with measurable combination `(E_h - dH_obj)/L`: {cf.get('measurable_combination_windows', 0)})",
-            f"- Paired OED2 vs `contact_flow` windows: **{cf.get('paired_windows', 0)}**",
-            f"- Median `|(q_c - B_obj)_OED2 - (E_h - dH_obj)/L_cf|`: **{cf.get('median_abs_diff_measurable_comb_w')}** W",
-            f"- Max `|(q_c - B_obj)_OED2 - (E_h - dH_obj)/L_cf|`: **{cf.get('max_abs_diff_measurable_comb_w')}** W",
+            "## 4. Side-by-Side `tools.contact_flow.analyze` Cross-Check (Exact Same-Window Only)",
+            f"- `contact_flow` fixed-grid windows: **{cf.get('total_windows', 0)}** (determined: {cf.get('determined_windows', 0)}, with measurable combination `(E_h - dH_obj)/L`: {cf.get('measurable_combination_windows', 0)})",
+            f"- Exact same-window paired OED2 vs `contact_flow` windows: **{cf.get('n_exact_paired_windows', cf.get('paired_windows', 0))}** (unpaired excluded: {cf.get('n_unpaired_windows', 0)})",
+            f"- Median `|(q_c - B_obj)_OED2 - (E_h - dH_obj)/L_cf|` (exact windows only): **{cf.get('median_abs_diff_measurable_comb_w')}** W",
+            f"- Max `|(q_c - B_obj)_OED2 - (E_h - dH_obj)/L_cf|` (exact windows only): **{cf.get('max_abs_diff_measurable_comb_w')}** W",
             "",
         ]
     )
@@ -817,22 +1226,15 @@ def run_journal_shadow_replay_objects(
     validate_pair(journal, passport)
     _check_passport_forbids_tf_check(passport)
 
-    # 2. Check passport part masses / models (refuse silent fallback to 0.972 kg!)
-    parts = passport.get("parts", [])
-    missing_mass_parts = [str(p["id"]) for p in parts if p.get("mass_kg") is None]
-    missing_model_parts = [str(p["id"]) for p in parts if p.get("model") is None]
-    provisional_stamp: str | None = None
-    if missing_mass_parts or missing_model_parts:
-        if not provisional_prior_masses:
-            raise ValueError(
-                "unconfirmed_passport_masses_or_models: parts with null mass_kg="
-                f"{missing_mass_parts}, null model={missing_model_parts}. "
-                "Supply weighed passport masses or pass --provisional-prior-masses explicitly."
-            )
-        provisional_stamp = "PROVISIONAL_UNCONFIRMED_MASSES"
-        m_fix_kg = 0.972
-    else:
-        m_fix_kg = float(sum(float(p["mass_kg"]) for p in parts))
+    # 2. Validate passport part masses, material models, and temperature channels explicitly
+    channel_map = _build_channel_map(passport, journal)
+    inventory_translation = _translate_passport_inventory(
+        passport=passport,
+        channel_map=channel_map,
+        provisional_prior_masses=provisional_prior_masses,
+    )
+    provisional_stamp: str | None = inventory_translation["provisional_stamp"]
+    m_fix_kg: float = float(inventory_translation["fixture_mass_cu_kg"])
 
     # 3. Quarantine Tf_check & enforce cooldown / holdout exclusion intervals BEFORE ObservationLedger
     excl_intervals = _parse_exclude_intervals(exclude_intervals)
@@ -862,9 +1264,8 @@ def run_journal_shadow_replay_objects(
         passport=passport,
         filtered_records=filtered_records,
     )
-    channel_map = _build_channel_map(passport, journal)
     gaps, bads = _audit_channel_gaps_and_bads(
-        journal, filtered_records, channel_map, power_bad_times
+        journal, passport, filtered_records, channel_map, power_bad_times
     )
 
     # T1 and P_vac regime diagnostics (without mutating theta)
@@ -958,6 +1359,9 @@ def run_journal_shadow_replay_objects(
             batch.append(ev)
             if ev.quality == "good" and math.isfinite(ev.value):
                 latest_good[ev.channel] = float(ev.value)
+            elif ev.channel in ("P_a", "P_b", "P_total"):
+                # Clear expired/bad branch power so stale values never persist in PlantState
+                latest_good.pop(ev.channel, None)
             idx += 1
 
         accepted = ledger.ingest(batch, t_avail)
@@ -994,17 +1398,30 @@ def run_journal_shadow_replay_objects(
 
     cf_rows: list[dict[str, Any]] = []
     cf_error: str | None = None
+    cf_indexed_journal: dict[str, Any] | None = None
     try:
         cf_res = cf_analyze(cf_journal, cf_passport, mode="offline")
         cf_rows = list(cf_res.get("windows", [])) if isinstance(cf_res, dict) else list(cf_res)
+        grouped_cf: dict[str, list[dict[str, Any]]] = {name: [] for name in cf_journal["channels"]}
+        for rec in cf_journal["records"]:
+            grouped_cf[rec["channel"]].append(rec)
+        cf_indexed_journal = {
+            **cf_journal,
+            "_series_index": {
+                name: (recs, np.asarray([float(r["t_s"]) for r in recs], dtype=np.float64))
+                for name, recs in grouped_cf.items()
+            },
+        }
     except (CfInputError, ValueError) as exc:
         cf_error = str(exc)
 
-    # 7. Audit each OED2 sealed window for gaps/bads & pair with overlapping contact_flow window
+    # 7. Audit each OED2 sealed window for gaps/bads & cross-check contact_flow on IDENTICAL [a, b]
     win_csv_rows: list[dict[str, Any]] = []
     abs_diffs_meas: list[float] = []
     clean_count = 0
     bad_or_gap_count = 0
+    n_exact_paired = 0
+    n_unpaired = 0
 
     for w in estimator.windows:
         reasons: list[str] = []
@@ -1021,27 +1438,40 @@ def run_journal_shadow_replay_objects(
             clean_count += 1
 
         oed2_meas_comb = float(w.power_avg_w - w.dh_fixture_rate_w)
-        # Match nearest overlapping contact_flow window by midpoint distance
-        best_cf: dict[str, Any] | None = None
-        best_dist = math.inf
-        for cr in cf_rows:
-            if float(cr["b_s"]) <= w.t_start_s or float(cr["a_s"]) >= w.t_end_s:
-                continue
-            c_mid = 0.5 * (float(cr["a_s"]) + float(cr["b_s"]))
-            dist = abs(c_mid - w.t_mid_s) + 0.25 * abs(float(cr["L_s"]) - w.duration_s)
-            if dist < best_dist:
-                best_dist = dist
-                best_cf = cr
-
-        cf_meas = best_cf.get("measurable_combination_W") if best_cf is not None else None
-        cf_qc = best_cf.get("qc_W") if best_cf is not None else None
-        resid_meas = (
-            float(oed2_meas_comb - float(cf_meas))
-            if cf_meas is not None and math.isfinite(float(cf_meas))
-            else None
+        # Strict identical-window cross-check: use exact-endpoint grid row if present, else evaluate
+        # contact_flow directly on the exact OED2 endpoints [w.t_start_s, w.t_end_s]. Never subtract
+        # averages across mismatched overlapping intervals.
+        exact_cf: dict[str, Any] | None = _match_exact_cf_row(
+            cf_rows, float(w.t_start_s), float(w.t_end_s), tol_s=1e-6
         )
-        if resid_meas is not None:
+        if exact_cf is None and cf_indexed_journal is not None:
+            exact_cf = _evaluate_contact_flow_exact_window(
+                cf_indexed_journal=cf_indexed_journal,
+                cf_passport=cf_passport,
+                a_s=float(w.t_start_s),
+                b_s=float(w.t_end_s),
+            )
+
+        cf_meas = exact_cf.get("measurable_combination_W") if exact_cf is not None else None
+        cf_qc = exact_cf.get("qc_W") if exact_cf is not None else None
+        endpoints_exact = (
+            exact_cf is not None
+            and abs(float(exact_cf["a_s"]) - float(w.t_start_s)) <= 1e-6
+            and abs(float(exact_cf["b_s"]) - float(w.t_end_s)) <= 1e-6
+        )
+        if endpoints_exact and cf_meas is not None and math.isfinite(float(cf_meas)):
+            pairing_status = "exact_same_window"
+            resid_meas: float | None = float(oed2_meas_comb - float(cf_meas))
             abs_diffs_meas.append(abs(resid_meas))
+            n_exact_paired += 1
+        elif exact_cf is not None and endpoints_exact:
+            pairing_status = "unpaired_contact_flow_not_determined"
+            resid_meas = None
+            n_unpaired += 1
+        else:
+            pairing_status = "unpaired_window_mismatch"
+            resid_meas = None
+            n_unpaired += 1
 
         win_csv_rows.append(
             {
@@ -1054,8 +1484,11 @@ def run_journal_shadow_replay_objects(
                 "dh_fixture_rate_w": float(w.dh_fixture_rate_w),
                 "dh_stage2_rate_w": float(w.dh_stage2_rate_w),
                 "oed2_qc_minus_b_obj_w": oed2_meas_comb,
-                "contact_flow_window_id": best_cf["window_id"] if best_cf is not None else "",
-                "contact_flow_status": best_cf["status"] if best_cf is not None else "",
+                "contact_flow_pairing_status": pairing_status,
+                "contact_flow_window_id": exact_cf["window_id"] if exact_cf is not None else "",
+                "contact_flow_a_s": float(exact_cf["a_s"]) if exact_cf is not None else None,
+                "contact_flow_b_s": float(exact_cf["b_s"]) if exact_cf is not None else None,
+                "contact_flow_status": exact_cf["status"] if exact_cf is not None else "",
                 "contact_flow_measurable_comb_w": cf_meas,
                 "contact_flow_qc_w": cf_qc,
                 "residual_vs_measurable_comb_w": resid_meas,
@@ -1087,12 +1520,15 @@ def run_journal_shadow_replay_objects(
     )
     cf_summary = {
         "error": cf_error,
+        "window_pairing_mode": "exact_same_window_only",
         "total_windows": len(cf_rows),
         "determined_windows": sum(1 for r in cf_rows if r.get("status") == "conditional_estimate"),
         "measurable_combination_windows": sum(
             1 for r in cf_rows if r.get("measurable_combination_W") is not None
         ),
-        "paired_windows": len(abs_diffs_meas),
+        "paired_windows": n_exact_paired,
+        "n_exact_paired_windows": n_exact_paired,
+        "n_unpaired_windows": n_unpaired,
         "median_abs_diff_measurable_comb_w": med_diff,
         "max_abs_diff_measurable_comb_w": max(abs_diffs_meas) if abs_diffs_meas else None,
     }
@@ -1110,6 +1546,10 @@ def run_journal_shadow_replay_objects(
         "unvalidated_aperture": unvalidated_aperture,
         "provisional_stamp": provisional_stamp,
         "fixture_mass_used_kg": m_fix_kg,
+        "fixture_mass_cu_kg": float(inventory_translation["fixture_mass_cu_kg"]),
+        "fixture_mass_ss304_kg": float(inventory_translation["fixture_mass_ss304_kg"]),
+        "inventory_translation": inventory_translation,
+        "warnings": list(inventory_translation["warnings"]),
         "hardware_enabled": False,
         "off_ab_status": _OFF_AB_STATUS,
         "quarantined_tf_check_records": quarantined_tf_check,
@@ -1181,7 +1621,10 @@ def run_journal_shadow_replay_objects(
         "dh_fixture_rate_w",
         "dh_stage2_rate_w",
         "oed2_qc_minus_b_obj_w",
+        "contact_flow_pairing_status",
         "contact_flow_window_id",
+        "contact_flow_a_s",
+        "contact_flow_b_s",
         "contact_flow_status",
         "contact_flow_measurable_comb_w",
         "contact_flow_qc_w",

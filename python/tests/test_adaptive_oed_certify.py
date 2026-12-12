@@ -44,16 +44,21 @@ from formal.adaptive_oed.certify_trace import (
     build_prior_chain_witness,
     build_step_certificate,
     build_window_certificate,
+    check_nominal_descent,
+    check_settlement_evidence,
     check_step_certificate,
     check_terminal_release,
     check_trace_chain,
+    has_cooling_direction,
     load_trace_certificates,
     resolve_lean_toolchain,
     safe_fallback_power_rat,
     seal_publication_bundle,
     snapshot_plant_energy,
     verify_certificates_in_lean,
+    verify_nominal_descent_in_lean,
     verify_publication_bundle,
+    verify_settlement_evidence_in_lean,
     verify_terminal_release_in_lean,
     verify_trace_chain_in_lean,
 )
@@ -62,12 +67,15 @@ from formal.adaptive_oed.certify_trace import (
 )
 from formal.adaptive_oed.contracts import (
     BenchmarkScenario,
+    ControlAction,
     InputEvent,
     ObservationLedger,
     PlantConfig,
+    SettlementWitness,
 )
+from formal.adaptive_oed.inference import SequentialBayesianEstimator
 from formal.adaptive_oed.planner import Oed2Planner, PlannerConfig
-from formal.adaptive_oed.plant import CoupledCryoPlant
+from formal.adaptive_oed.plant import CoupledCryoPlant, make_benchmark_scenarios
 from formal.adaptive_oed.windows import select_window
 
 # ---------------------------------------------------------------------------
@@ -174,18 +182,22 @@ def _make_clean_baseline_cert() -> StepCertificate:
         e_out=Fraction(15, 1),
         energy_tol=Fraction(1, 1000),
         now=Fraction(12, 1),
+        interval_start=Fraction(10, 1),
         events=(ev1, ev2),
         bad_events=(bad_ev,),
         prior_ledger_valid=True,
         prior_unique_count=100,
         min_required_samples=10,
         power_w=Fraction(5, 1),
+        power_a_w=Fraction(10, 3),
+        power_b_w=Fraction(5, 3),
         p_env=Fraction(38, 1),
         p_prev=Fraction(6, 1),
         slew_up=Fraction(1, 2),
         slew_down=Fraction(2, 1),
         p_no_rev=Fraction(12, 1),
         deadline_missed=False,
+        decision_kind="REPLAN",
         coverage=Fraction(1, 1),
         min_coverage=Fraction(19, 20),
         max_sd=Fraction(1, 10),
@@ -278,14 +290,15 @@ def _run_real_b2_trace_certificates() -> list[StepCertificate]:
         )
         cert = collector.record_step(
             state_before=state,
+            applied_state=next_state,
             action=action,
             belief=belief,
             accepted_events=accepted,
             bad_events=new_bad,
             dt_s=cfg.dt_control_s,
+            decision_kind="HOLD",
             energy_before=e_before,
             energy_after=e_after,
-            applied_power_w=next_state.last_applied_power_w,
             c_virt_j_per_k=c_virt,
             window_decision=win_dec,
             label=f"b2_{ctrl.phase}_tick_{tick}",
@@ -404,6 +417,7 @@ def test_real_oed2_planner_traced_decision_and_interval_menu_pass_lean() -> None
         )
         cert = build_step_certificate(
             state=state,
+            applied_state=next_state,
             config=cfg,
             action=action,
             belief=belief,
@@ -413,7 +427,7 @@ def test_real_oed2_planner_traced_decision_and_interval_menu_pass_lean() -> None
             prior_unique_count=prior_count,
             min_required_samples=10,
             dt_s=cfg.dt_control_s,
-            power_w_override=p_app,
+            decision_kind="REPLAN",
             thermal=thermal,
             min_coverage=planner_cfg.target_coverage_frac,
             gain_threshold=planner_cfg.min_gain_w_per_hr,
@@ -436,6 +450,194 @@ def test_real_oed2_planner_traced_decision_and_interval_menu_pass_lean() -> None
         lean_res = verify_certificates_in_lean(traced_certs, expected=True)
         assert lean_res.exit_code == 0, f"Lean rejected valid B3 trace:\n{lean_res.stderr}"
         assert lean_res.passed is True
+
+
+def test_real_oed2_planner_positive_power_and_planner_menu_pass_lean() -> None:
+    """Certify ACTUAL decision-time `planner.last_decision_record` & real Keithley 2:1 A/B branch
+    split (`R_A=50 Ohm, R_B=25 Ohm`) across `PRE_ENGAGE -> REPLAN -> HOLD -> REPLAN` in Python & Lean.
+
+    Zero post-hoc menu recomputation, zero hooks/monkeypatches, and zero `0.5*P` A/B fabrication:
+    - Consumes `planner.last_decision_record` natively as emitted inside `Oed2Planner.step(...)`;
+    - Uses real `next_state.power_a_w` / `next_state.power_b_w` applied over `[state.now_s, next_state.now_s)`;
+    - Proves tampering `chosen_mode_id`, candidate cost, `window_cert`, `A/B` split at identical sum
+      (`0.5*P / 0.5*P` and `0.99*P / 0.01*P`), `interval_start > now`, or missing `menu_cert` on
+      `REPLAN` is strictly REJECTED by BOTH Python AND Lean 4 (`decide +kernel`).
+    """
+    use_lean = _has_lean_mathlib()
+    scenario = BenchmarkScenario(scenario_id="cert_b3_decision_time", seed=5053, split="dev")
+    cfg = PlantConfig(dt_control_s=1.0, max_horizon_s=4000.0, t_init_k=191.0)
+    plant = CoupledCryoPlant()
+    state = plant.reset(scenario, cfg)
+    ledger = ObservationLedger()
+
+    planner_cfg = PlannerConfig(
+        decision_period_s=3.0,
+        deadline_ms=2000.0,
+        engage_drop_k=0.5,
+        min_warm_dwell_s=0.0,
+    )
+    planner = Oed2Planner(planner_config=planner_cfg)
+    planner.reset(cfg)
+
+    collector = TraceCertificateCollector(
+        cfg,
+        min_coverage=planner_cfg.target_coverage_frac,
+        min_required_samples=10,
+        gain_threshold=planner_cfg.min_gain_w_per_hr,
+        allow_diminishing_stop=False,
+        default_c_virt_j_per_k=max(planner_cfg.virtual_body_c_min_j_per_k, 18.0),
+    )
+
+    replan_pos_certs: list[StepCertificate] = []
+    hold_pos_certs: list[StepCertificate] = []
+    for tick in range(24):
+        raw = plant.observe()
+        accepted = ledger.ingest(raw, state.now_s)
+        action = planner.step(state, accepted, ledger)
+        belief = planner.belief()
+        decision_record = planner.last_decision_record
+        assert isinstance(decision_record, dict) and "decision_kind" in decision_record
+
+        e_before = snapshot_plant_energy(plant)
+        next_state = plant.advance(action.power_w, dt_s=cfg.dt_control_s)
+        e_after = snapshot_plant_energy(plant)
+
+        cert = collector.record_step(
+            state_before=state,
+            applied_state=next_state,
+            decision_record=decision_record,
+            action=action,
+            belief=belief,
+            accepted_events=accepted,
+            dt_s=cfg.dt_control_s,
+            energy_before=e_before,
+            energy_after=e_after,
+            c_virt_j_per_k=max(planner_cfg.virtual_body_c_min_j_per_k, 18.0),
+            label=f"b3_live_tick_{tick}_{decision_record['decision_kind']}",
+        )
+        if cert.power_w > 0:
+            # Verify genuine Keithley 2:1 branch split from plant (NOT 0.5*P / 0.5*P!)
+            assert cert.power_a_w > cert.power_b_w > 0
+            assert cert.interval_start == Fraction(tick, 1)
+            assert cert.now == Fraction(tick + 1, 1)
+            if cert.decision_kind == "REPLAN":
+                assert len(decision_record["evaluated_candidates"]) >= 2
+                assert cert.menu_cert is not None
+                assert len(cert.menu_cert.options) == len(decision_record["evaluated_candidates"])
+                assert cert.menu_cert.chosen_mode_id == action.menu_id
+                replan_pos_certs.append(cert)
+            elif cert.decision_kind == "HOLD":
+                assert cert.menu_cert is None
+                assert cert.window_cert is None
+                hold_pos_certs.append(cert)
+
+        state = next_state
+        if len(replan_pos_certs) >= 2 and len(hold_pos_certs) >= 2:
+            break
+
+    assert len(replan_pos_certs) >= 2, "expected >= 2 positive-power REPLAN ticks from Oed2Planner"
+    assert len(hold_pos_certs) >= 2, "expected >= 2 positive-power HOLD ticks from Oed2Planner"
+
+    # Full fresh-start trace (including PRE_ENGAGE, REPLAN with menu, HOLD without menu) passes Python & Lean!
+    full_chain = list(collector.certificates)
+    rep_live = audit_certificates(full_chain, run_lean=False)
+    assert rep_live.passed is True, f"Python rejected live B3 trace: {rep_live.chain_failures}"
+    assert rep_live.experiment_execution_ok is True
+
+    # Verify representative positive REPLAN + HOLD steps AND prefix chain in Lean 4 kernel (`decide +kernel`)
+    lean_sample = [replan_pos_certs[0], hold_pos_certs[0], replan_pos_certs[1]]
+    if use_lean:
+        lean_steps = verify_certificates_in_lean(lean_sample, expected=True)
+        assert lean_steps.exit_code == 0, f"Lean rejected live B3 steps:\n{lean_steps.stderr}"
+        assert lean_steps.passed is True
+        # Also verify contiguous fresh chain including HOLD (no menu_cert) + REPLAN (with menu_cert)
+        lean_chain = verify_trace_chain_in_lean(full_chain, require_fresh_start=True, expected=True)
+        assert lean_chain.exit_code == 0, f"Lean rejected live B3 chain:\n{lean_chain.stderr}"
+        assert lean_chain.passed is True
+
+    # --- Tampering tests on the ACTUAL captured positive-power REPLAN certificate ---
+    target = replan_pos_certs[1]
+    assert target.menu_cert is not None and target.window_cert is not None
+    other_opt = next(
+        o for o in target.menu_cert.options if o.mode_id != target.menu_cert.chosen_mode_id
+    )
+    tampered_cases: list[tuple[str, StepCertificate]] = [
+        # 1) Tampered chosen_mode_id
+        (
+            "tamper_chosen_id",
+            replace(
+                target,
+                menu_cert=replace(target.menu_cert, chosen_mode_id="forged_mode_id"),
+            ),
+        ),
+        # 2) Tampered candidate cost (making chosen option strictly dominated by another admissible option)
+        (
+            "tamper_cost_dominated",
+            replace(
+                target,
+                menu_cert=replace(
+                    target.menu_cert,
+                    options=tuple(
+                        replace(o, cost_lo=o.cost_lo - Fraction(10, 1), cost_hi=o.cost_hi - Fraction(10, 1))
+                        if o.mode_id == other_opt.mode_id
+                        else o
+                        for o in target.menu_cert.options
+                    ),
+                ),
+            ),
+        ),
+        # 3) Tampered window_cert (shifted chosen_idx)
+        (
+            "tamper_window",
+            replace(
+                target,
+                window_cert=replace(target.window_cert, chosen_idx=target.window_cert.chosen_idx + 1),
+            ),
+        ),
+        # 4a) Fabricated 50/50 A/B split at IDENTICAL sum P_a + P_b = P
+        (
+            "tamper_ab_50_50_same_sum",
+            replace(
+                target,
+                power_a_w=target.power_w * Fraction(1, 2),
+                power_b_w=target.power_w * Fraction(1, 2),
+            ),
+        ),
+        # 4b) Fabricated 99/1 A/B split at IDENTICAL sum P_a + P_b = P
+        (
+            "tamper_ab_99_1_same_sum",
+            replace(
+                target,
+                power_a_w=target.power_w * Fraction(99, 100),
+                power_b_w=target.power_w * Fraction(1, 100),
+            ),
+        ),
+        # 5) Corrupted half-open interval (interval_start > now)
+        (
+            "tamper_interval_start_after_now",
+            replace(target, interval_start=target.now + Fraction(1, 1)),
+        ),
+    ]
+    for name, bad_c in tampered_cases:
+        py_bad = check_step_certificate(bad_c)
+        assert py_bad.passed is False, f"Python failed to reject {name}"
+    if use_lean:
+        lean_bad = verify_certificates_in_lean([c for _, c in tampered_cases], expected=False)
+        assert lean_bad.exit_code == 0 and lean_bad.passed is True, (
+            f"Lean failed to reject tampered live B3 certs:\n{lean_bad.stderr}"
+        )
+
+    # 6) Missing menu_cert on REPLAN MUST fail check_trace_chain, while HOLD without menu_cert PASSES
+    replan_idx = full_chain.index(replan_pos_certs[0])
+    replan_no_menu_chain = [
+        *full_chain[:replan_idx],
+        replace(full_chain[replan_idx], menu_cert=None),
+        *full_chain[replan_idx + 1 :],
+    ]
+    ok_rnm, fails_rnm = check_trace_chain(replan_no_menu_chain)
+    assert ok_rnm is False and any("missing_menu_cert_on_active_step" in f for f in fails_rnm)
+    if use_lean:
+        assert verify_trace_chain_in_lean(replan_no_menu_chain, expected=False).passed is True
 
 
 # ---------------------------------------------------------------------------
@@ -467,18 +669,27 @@ def test_deadline_miss_fallback_parity_python_and_lean() -> None:
     fb_action = planner.step(state, accepted, ledger)
     assert fb_action.fallback_used is True
 
-    # 2) Build both valid fallback (power_w == safe_fallback_power_rat) and corrupted fallback certs.
+    # 2) Build both valid fallback (power_w == safe_fallback_power_rat, 2:1 branch split) and corrupted fallback certs.
     base = _make_clean_baseline_cert()
+    fb_p = safe_fallback_power_rat(base)  # max(0, 6 - 2) = 4
     valid_fallback = replace(
         base,
         deadline_missed=True,
-        power_w=safe_fallback_power_rat(base),  # max(0, 6 - 2) = 4
+        decision_kind="FALLBACK",
+        power_w=fb_p,
+        power_a_w=fb_p * Fraction(2, 3),
+        power_b_w=fb_p * Fraction(1, 3),
+        menu_cert=None,
         label="valid_deadline_fallback",
     )
     corrupted_fallback = replace(
         base,
         deadline_missed=True,
+        decision_kind="FALLBACK",
         power_w=Fraction(5, 1),  # admissible normally, but != fallback 4!
+        power_a_w=Fraction(10, 3),
+        power_b_w=Fraction(5, 3),
+        menu_cert=None,
         label="corrupted_deadline_fallback",
     )
 
@@ -584,6 +795,13 @@ def test_audit_counterexamples_and_per_field_corruptions_rejected_both_python_an
         ("control_slew_down_violated", replace(valid, power_w=Fraction(3, 1))),
         ("control_no_reversal_violated", replace(valid, power_w=Fraction(15, 1), p_prev=Fraction(15, 1))),
         ("control_deadline_fallback_mismatch", replace(valid, deadline_missed=True, power_w=Fraction(5, 1))),
+        ("branch_50_50_split_same_sum", replace(valid, power_a_w=Fraction(5, 2), power_b_w=Fraction(5, 2))),
+        ("branch_99_1_split_same_sum", replace(valid, power_a_w=Fraction(495, 100), power_b_w=Fraction(5, 100))),
+        ("branch_sum_mismatch", replace(valid, power_a_w=Fraction(0, 1), power_b_w=Fraction(0, 1))),
+        ("interval_start_after_now", replace(valid, interval_start=Fraction(13, 1), now=Fraction(12, 1))),
+        ("decision_kind_trip_in_track", replace(valid, decision_kind="TRIP")),
+        ("decision_kind_fallback_not_missed", replace(valid, decision_kind="FALLBACK")),
+        ("decision_kind_zero_load_nonzero_power", replace(valid, decision_kind="ZERO_LOAD_SETTLE")),
         ("stop_uncalibrated_target_reached", replace(valid, calibrated=False)),
         ("stop_wrong_claimed_status_continue", replace(valid, claimed_stop="continue")),
         ("stop_false_diminishing_returns", replace(valid, coverage=Fraction(1, 2), allow_diminishing_stop=False, claimed_stop="diminishing_returns")),
@@ -815,12 +1033,21 @@ def test_trace_chain_audit_probes_rejected_python_and_lean() -> None:
         assert verify_trace_chain_in_lean(missing_win, expected=False).passed is True
         assert verify_trace_chain_in_lean(missing_menu, expected=False).passed is True
 
-    # Probe 3c: inactive (incomplete or deadline-missed fallback) step MAY omit window_cert/menu_cert
+    # Probe 3c: inactive (incomplete, deadline-missed fallback, or Hold) step MAY omit menu_cert
+    fb_p0 = safe_fallback_power_rat(step0)
     fallback_step = replace(
         step0,
         deadline_missed=True,
-        power_w=safe_fallback_power_rat(step0),
+        decision_kind="FALLBACK",
+        power_w=fb_p0,
+        power_a_w=fb_p0 * Fraction(2, 3),
+        power_b_w=fb_p0 * Fraction(1, 3),
         window_cert=None,
+        menu_cert=None,
+    )
+    hold_step = replace(
+        step0,
+        decision_kind="HOLD",
         menu_cert=None,
     )
     incomplete_step = replace(
@@ -831,6 +1058,7 @@ def test_trace_chain_audit_probes_rejected_python_and_lean() -> None:
         menu_cert=None,
     )
     assert audit_certificates([fallback_step], run_lean=use_lean).passed is True
+    assert audit_certificates([hold_step], run_lean=use_lean).passed is True
     assert audit_certificates([incomplete_step], run_lean=use_lean).passed is True
 
     # Probe 3d: verified structured PriorChainWitness (NOT raw string) allows continuation slice
@@ -911,11 +1139,160 @@ def _make_valid_terminal_release_chain() -> list[StepCertificate]:
     return [step0, step1]
 
 
+def _make_valid_nominal_6phase_release_chain(*, core_bounds: bool = False) -> list[StepCertificate]:
+    """Build a valid 6-phase fresh nominal descent & zero-load terminal release chain.
+
+    Phases:
+      `PRE_ENGAGE -> ACTIVE_CONTINUOUS_HEATING -> TERMINAL_RAMP_DOWN ->
+       ZERO_LOAD_COOLDOWN_SETTLE -> BASE_SETTLED -> RUN_COMPLETE`.
+
+    When `core_bounds=False`, spans `[15, 210] K` with `<= 25 K` gaps (matches Lean
+    `sampleNominal6PhaseChain`, fast for `decide +kernel`).
+    When `core_bounds=True`, spans `[4.5, 280.0] K` with `<= 5.0 K` gaps (passes strict core
+    defaults `t_cold_max_k=4.5, t_warm_min_k=280.0, max_allowed_temp_gap_k=5.0`).
+    """
+    step0_base, step1_base = _make_valid_fresh_chain()
+
+    zero_menu = MenuCertificate(
+        options=(MenuOptionCert("zero_load_settle", Fraction(0), Fraction(0), Fraction(0), True),),
+        chosen_mode_id="zero_load_settle",
+        chosen_power_w=Fraction(0),
+        chosen_cost_lo=Fraction(0),
+        chosen_cost_hi=Fraction(0),
+        possible_winners=("zero_load_settle",),
+    )
+    p3_menu = MenuCertificate(
+        options=(
+            MenuOptionCert("active_3w", Fraction(3), Fraction(4, 5), Fraction(9, 10), True),
+        ),
+        chosen_mode_id="active_3w",
+        chosen_power_w=Fraction(3),
+        chosen_cost_lo=Fraction(4, 5),
+        chosen_cost_hi=Fraction(9, 10),
+        possible_winners=("active_3w",),
+    )
+    p3half_menu = MenuCertificate(
+        options=(
+            MenuOptionCert("ramp_1p5w", Fraction(3, 2), Fraction(4, 5), Fraction(9, 10), True),
+        ),
+        chosen_mode_id="ramp_1p5w",
+        chosen_power_w=Fraction(3, 2),
+        chosen_cost_lo=Fraction(4, 5),
+        chosen_cost_hi=Fraction(9, 10),
+        possible_winners=("ramp_1p5w",),
+    )
+
+    def _ev(cid: int, t_s: Fraction, val_k: Fraction) -> RationalEvent:
+        return RationalEvent(
+            channel="T2",
+            conversion_id=cid,
+            sample_time_s=t_s,
+            available_time_s=t_s + Fraction(1, 5),
+            aperture_s=Fraction(1, 10),
+            value=val_k,
+            is_good=True,
+            unit="K",
+            source_id="ls218",
+        )
+
+    if not core_bounds:
+        batches = [
+            (Fraction(12), (_ev(501, Fraction(10), Fraction(210)), _ev(502, Fraction(11), Fraction(185)))),
+            (Fraction(15), (_ev(503, Fraction(13), Fraction(160)), _ev(504, Fraction(14), Fraction(135)))),
+            (Fraction(18), (_ev(505, Fraction(16), Fraction(110)), _ev(506, Fraction(17), Fraction(85)))),
+            (Fraction(22), (_ev(507, Fraction(20), Fraction(60)), _ev(508, Fraction(21), Fraction(35)))),
+            (Fraction(30), (_ev(509, Fraction(28), Fraction(15)),)),
+            (Fraction(35), (_ev(510, Fraction(34), Fraction(15)),)),
+        ]
+    else:
+        temps = [Fraction(t, 1) for t in range(280, 4, -5)] + [Fraction(9, 2), Fraction(9, 2)]
+        all_evs = [
+            _ev(2001 + i, Fraction(i + 1, 1), t_val)
+            for i, t_val in enumerate(temps)
+        ]
+        # Partition chronologically across the 6 ordered phases
+        batches = [
+            (Fraction(10), tuple(all_evs[0:8])),
+            (Fraction(35), tuple(all_evs[8:32])),
+            (Fraction(50), tuple(all_evs[32:48])),
+            (Fraction(60), tuple(all_evs[48:55])),
+            (Fraction(90), (all_evs[55],)),
+            (Fraction(120), (all_evs[56],)),
+        ]
+
+    total_samples = sum(len(evs) for _, evs in batches)
+    # Exact Keithley 2604B 2:1 branch split (`R_A=50 Ohm, R_B=25 Ohm`: P_a = 2*P_b)
+    specs = [
+        ("PRE_ENGAGE", "HOLD", Fraction(0), Fraction(0), Fraction(0), Fraction(0), False, False, False, False, "continue", zero_menu, "nom_0_pre_engage"),
+        ("ACTIVE_CONTINUOUS_HEATING", "REPLAN", Fraction(0), Fraction(3), Fraction(2), Fraction(1), False, False, False, False, "continue", p3_menu, "nom_1_active"),
+        ("TERMINAL_RAMP_DOWN", "TERMINAL_RAMP", Fraction(3), Fraction(3, 2), Fraction(1), Fraction(1, 2), False, False, False, False, "continue", p3half_menu, "nom_2_ramp_down"),
+        ("ZERO_LOAD_COOLDOWN_SETTLE", "ZERO_LOAD_SETTLE", Fraction(3, 2), Fraction(0), Fraction(0), Fraction(0), True, True, False, False, "continue", zero_menu, "nom_3_zero_settle"),
+        ("BASE_SETTLED", "ZERO_LOAD_SETTLE", Fraction(0), Fraction(0), Fraction(0), Fraction(0), True, True, True, False, "continue", zero_menu, "nom_4_base_settled"),
+        ("RUN_COMPLETE", "ZERO_LOAD_SETTLE", Fraction(0), Fraction(0), Fraction(0), Fraction(0), True, True, True, True, "target_reached", zero_menu, "nom_5_run_complete"),
+    ]
+
+    certs: list[StepCertificate] = []
+    cum = 0
+    prev_now = Fraction(0)
+    for idx, ((now_q, evs), spec) in enumerate(zip(batches, specs)):
+        (
+            phase,
+            dk,
+            p_prev_q,
+            p_w_q,
+            p_a_q,
+            p_b_q,
+            a_off,
+            b_off,
+            settled,
+            frozen,
+            stop_st,
+            m_cert,
+            lbl,
+        ) = spec
+        base = step1_base if idx == len(specs) - 1 else step0_base
+        certs.append(
+            replace(
+                base,
+                now=now_q,
+                interval_start=prev_now,
+                events=evs,
+                bad_events=(),
+                prior_ledger_valid=True,
+                prior_unique_count=cum,
+                min_required_samples=total_samples,
+                p_prev=p_prev_q,
+                power_w=p_w_q,
+                slew_up=Fraction(4, 1),
+                slew_down=Fraction(2, 1),
+                actuator_mode="TRACK",
+                decision_kind=dk,
+                lifecycle_phase=phase,
+                power_a_w=p_a_q,
+                power_b_w=p_b_q,
+                branch_a_off_confirmed=a_off,
+                branch_b_off_confirmed=b_off,
+                settlement_verified=settled,
+                frozen_before_post_heat=frozen,
+                allow_diminishing_stop=False,
+                claimed_stop=stop_st,
+                menu_cert=m_cert,
+                step_index=idx,
+                label=lbl,
+            )
+        )
+        cum += len(evs)
+        prev_now = now_q
+    return certs
+
+
 def test_astra_audit_four_counterexamples_python_and_lean(tmp_path: Path) -> None:
     """Reproduce and reject all 4 Astra audit counterexamples in BOTH Python and Lean (`decide +kernel`)."""
     use_lean = _has_lean_mathlib()
-    release_chain = _make_valid_terminal_release_chain()
-    step0, step1 = release_chain
+    legacy_release_chain = _make_valid_terminal_release_chain()
+    step0, step1 = legacy_release_chain
+    nominal_release_chain = _make_valid_nominal_6phase_release_chain(core_bounds=False)
+    nominal_core_chain = _make_valid_nominal_6phase_release_chain(core_bounds=True)
 
     # --- Astra Fix 1: standalone check_trace_chain rejects invalid step (c_real = -1) ---
     bad_creal = [replace(step0, c_real=Fraction(-1, 1))]
@@ -961,15 +1338,21 @@ def test_astra_audit_four_counterexamples_python_and_lean(tmp_path: Path) -> Non
     # --- Astra Fix 3: separate prefix validity from terminal release (continue + two 297 K events) ---
     # 3a: Valid prefix ending in `continue` passes `check_trace_chain` but FAILS `check_terminal_release`
     assert check_trace_chain([step0])[0] is True
-    ok_cont_rel, fails_cont_rel = check_terminal_release([step0], t_cold_max_k=20.0, t_warm_min_k=200.0)
+    ok_cont_rel, fails_cont_rel = check_terminal_release(
+        [step0], t_cold_max_k=20.0, t_warm_min_k=200.0, max_allowed_temp_gap_k=30.0
+    )
     assert ok_cont_rel is False
     assert any("terminal_step_not_target_reached" in f for f in fails_cont_rel)
     rep_cont_rel = audit_certificates([step0], require_terminal_release=True, run_lean=use_lean)
     assert rep_cont_rel.passed is False
     assert rep_cont_rel.terminal_release_ok is False
+    assert rep_cont_rel.experiment_execution_ok is True
+    assert rep_cont_rel.descent_completion_ok is False
     if use_lean:
         assert rep_cont_rel.lean_passed is False
-        assert verify_terminal_release_in_lean([step0], t_cold_max_k=20, t_warm_min_k=200, expected=False).passed is True
+        assert verify_terminal_release_in_lean(
+            [step0], t_cold_max_k=20, t_warm_min_k=200, max_allowed_temp_gap_k=30, expected=False
+        ).passed is True
 
     # 3b: Two identical 297 K events claiming coverage=1 & TargetReached fail terminal release in Python & Lean
     ev_297_a = RationalEvent("T2", 301, Fraction(10), Fraction(51, 5), Fraction(1, 10), Fraction(297), True)
@@ -985,53 +1368,76 @@ def test_astra_audit_four_counterexamples_python_and_lean(tmp_path: Path) -> Non
             claimed_stop="target_reached",
         )
     ]
-    ok_297, fails_297 = check_terminal_release(two_297_chain, t_cold_max_k=20.0, t_warm_min_k=200.0)
+    ok_297, fails_297 = check_terminal_release(
+        two_297_chain, t_cold_max_k=20.0, t_warm_min_k=200.0, max_allowed_temp_gap_k=30.0
+    )
     assert ok_297 is False
     assert any("missing_cold_t2_support" in f for f in fails_297)
     rep_297 = audit_certificates(two_297_chain, require_terminal_release=True, run_lean=use_lean)
     assert rep_297.passed is False
     if use_lean:
         assert rep_297.lean_passed is False
-        assert verify_terminal_release_in_lean(two_297_chain, t_cold_max_k=20, t_warm_min_k=200, expected=False).passed is True
+        assert verify_terminal_release_in_lean(
+            two_297_chain, t_cold_max_k=20, t_warm_min_k=200, max_allowed_temp_gap_k=30, expected=False
+        ).passed is True
 
     # 3c: Terminal release WITHOUT publication MUST fail (`terminal_release.missing_publication`)
     rep_no_pub = audit_certificates(
-        release_chain,
+        nominal_release_chain,
         require_terminal_release=True,
         t_cold_max_k=20.0,
         t_warm_min_k=200.0,
+        max_allowed_temp_gap_k=30.0,
         publication=None,
         run_lean=False,
     )
     assert rep_no_pub.passed is False
+    assert rep_no_pub.experiment_execution_ok is True
+    assert rep_no_pub.descent_completion_ok is True
+    assert rep_no_pub.curve_validity_ok is False
     assert "terminal_release.missing_publication" in rep_no_pub.terminal_release_failures
-    assert "terminal_release.missing_publication" in rep_no_pub.publication_failures
+    assert "terminal_release.missing_publication" in rep_no_pub.curve_validity_failures
 
     # --- Astra Fix 4: cryptographic publication binding rejects -100/+100/NaN/unsealed payloads ---
     base_pub = {
+        "t_grid_k": [4.5, 6.0, 8.0, 10.0, 14.0, 20.0, 30.0, 50.0, 80.0, 120.0, 170.0, 220.0, 280.0],
         "q2_mean_w": [1.2 + 0.5 * i for i in range(13)],
         "q2_sd_w": [0.10] * 13,
         "visited_mask": [True] * 13,
+        "recovered_mask": [True] * 13,
         "config_digest": "sha256:" + "1" * 64,
         "prior_digest": "sha256:" + "2" * 64,
     }
     # 4a: Unsealed publication (-100 * 13) attached without terminal binding MUST fail
     unsealed_pub = {"q2_mean_w": [-100.0] * 13, "q2_sd_w": [0.10] * 13}
-    ok_unsealed, fails_unsealed = verify_publication_bundle(release_chain, unsealed_pub)
+    ok_unsealed, fails_unsealed = verify_publication_bundle(nominal_release_chain, unsealed_pub)
     assert ok_unsealed is False
     assert "publication.missing_terminal_binding_sha256" in fails_unsealed
-    assert audit_certificates(release_chain, publication=unsealed_pub, require_terminal_release=True).passed is False
+    assert audit_certificates(
+        nominal_release_chain,
+        publication=unsealed_pub,
+        require_terminal_release=True,
+        t_cold_max_k=20.0,
+        t_warm_min_k=200.0,
+        max_allowed_temp_gap_k=30.0,
+    ).passed is False
 
-    # 4b: Properly sealed publication passes audit_certificates & CLI with --require-terminal-release --run-lean
-    sealed_certs, sealed_pub = seal_publication_bundle(release_chain, base_pub)
+    # 4b: Properly sealed publication on valid 6-phase nominal chain passes audit_certificates & CLI
+    sealed_certs, sealed_pub = seal_publication_bundle(nominal_release_chain, base_pub)
     assert verify_publication_bundle(sealed_certs, sealed_pub) == (True, ())
     rep_sealed = audit_certificates(
         sealed_certs,
         publication=sealed_pub,
         require_terminal_release=True,
+        t_cold_max_k=20.0,
+        t_warm_min_k=200.0,
+        max_allowed_temp_gap_k=30.0,
         run_lean=use_lean,
     )
     assert rep_sealed.passed is True
+    assert rep_sealed.experiment_execution_ok is True
+    assert rep_sealed.descent_completion_ok is True
+    assert rep_sealed.curve_validity_ok is True
     assert rep_sealed.publication_checked is True
     assert rep_sealed.publication_ok is True
     if use_lean:
@@ -1044,32 +1450,40 @@ def test_astra_audit_four_counterexamples_python_and_lean(tmp_path: Path) -> Non
         ok_p, fails_p = verify_publication_bundle(sealed_certs, tamp_pub)
         assert ok_p is False and len(fails_p) >= 1
         rep_p = audit_certificates(
-            sealed_certs, publication=tamp_pub, require_terminal_release=True, run_lean=False
+            sealed_certs,
+            publication=tamp_pub,
+            require_terminal_release=True,
+            t_cold_max_k=20.0,
+            t_warm_min_k=200.0,
+            max_allowed_temp_gap_k=30.0,
+            run_lean=False,
         )
         assert rep_p.passed is False
         assert rep_p.publication_ok is False
+        assert rep_p.curve_validity_ok is False
 
     # 4d: Non-positive SD or SD exceeding target_sd on target_reached MUST fail even if re-sealed
     bad_sd_certs, bad_sd_pub = seal_publication_bundle(
-        release_chain, {**base_pub, "q2_sd_w": [0.50] * 13}
+        nominal_release_chain, {**base_pub, "q2_sd_w": [0.50] * 13}
     )
     ok_sd, fails_sd = verify_publication_bundle(bad_sd_certs, bad_sd_pub)
     assert ok_sd is False
     assert "publication.max_q2_sd_exceeds_target_sd" in fails_sd
 
     zero_sd_certs, zero_sd_pub = seal_publication_bundle(
-        release_chain, {**base_pub, "q2_sd_w": [0.0] * 13}
+        nominal_release_chain, {**base_pub, "q2_sd_w": [0.0] * 13}
     )
     ok_zsd, fails_zsd = verify_publication_bundle(zero_sd_certs, zero_sd_pub)
     assert ok_zsd is False
     assert any("q2_sd_w_nonpositive" in f for f in fails_zsd)
 
-    # 4e: CLI end-to-end with sealed vs tampered publication bundle
+    # 4e: CLI end-to-end with default core bounds (4.5, 280, 5) on valid 6-phase sealed bundle vs tampered
+    core_sealed_certs, core_sealed_pub = seal_publication_bundle(nominal_core_chain, base_pub)
     bundle_good = tmp_path / "sealed_release.json"
     out_good = tmp_path / "sealed_report.json"
     bundle_good.write_text(
         json.dumps(
-            {"certificates": [c.to_dict() for c in sealed_certs], "publication": sealed_pub},
+            {"certificates": [c.to_dict() for c in core_sealed_certs], "publication": core_sealed_pub},
             indent=2,
         ),
         encoding="utf-8",
@@ -1090,8 +1504,8 @@ def test_astra_audit_four_counterexamples_python_and_lean(tmp_path: Path) -> Non
     bundle_bad.write_text(
         json.dumps(
             {
-                "certificates": [c.to_dict() for c in sealed_certs],
-                "publication": {**sealed_pub, "q2_mean_w": [-100.0] * 13},
+                "certificates": [c.to_dict() for c in core_sealed_certs],
+                "publication": {**core_sealed_pub, "q2_mean_w": [-100.0] * 13},
             },
             indent=2,
         ),
@@ -1188,8 +1602,8 @@ def test_astra_discussion02_three_counterexamples_python_and_lean() -> None:
             is True
         )
 
-    # 4) Self-sealed 999 W curve on a valid-interior chain is rejected when `require_replay_verified=True`
-    rel_chain = _make_valid_terminal_release_chain()
+    # 4) Self-sealed 999 W curve on a valid-interior 6-phase chain is rejected when `require_replay_verified=True`
+    rel_chain = _make_valid_nominal_6phase_release_chain(core_bounds=False)
     ch_unrep, pub_unrep = seal_publication_bundle(
         rel_chain,
         {"q2_mean_w": [999.0] * 13, "q2_sd_w": [0.05] * 13, "visited_mask": [True] * 13},
@@ -1197,6 +1611,9 @@ def test_astra_discussion02_three_counterexamples_python_and_lean() -> None:
     rep_unrep = audit_certificates(
         ch_unrep,
         require_terminal_release=True,
+        t_cold_max_k=20.0,
+        t_warm_min_k=200.0,
+        max_allowed_temp_gap_k=30.0,
         publication=pub_unrep,
         require_replay_verified=True,
     )
@@ -1206,17 +1623,23 @@ def test_astra_discussion02_three_counterexamples_python_and_lean() -> None:
     ch_rep_ok, pub_rep_ok = seal_publication_bundle(
         rel_chain,
         {
+            "t_grid_k": [4.5, 6.0, 8.0, 10.0, 14.0, 20.0, 30.0, 50.0, 80.0, 120.0, 170.0, 220.0, 280.0],
             "q2_mean_w": [1.5 + 0.4 * i for i in range(13)],
             "q2_sd_w": [0.08] * 13,
             "visited_mask": [True] * 13,
+            "recovered_mask": [True] * 13,
             "replay_verified": True,
-            "replay_max_mean_diff_w": 0.012,
-            "replay_min_sd_ratio": 0.94,
+            "replay_max_mean_diff_w": 1e-5,
+            "replay_min_sd_ratio": 0.9995,
+            "replay_max_sd_ratio": 1.0004,
         },
     )
     rep_rep_ok = audit_certificates(
         ch_rep_ok,
         require_terminal_release=True,
+        t_cold_max_k=20.0,
+        t_warm_min_k=200.0,
+        max_allowed_temp_gap_k=30.0,
         publication=pub_rep_ok,
         require_replay_verified=True,
         run_lean=use_lean,
@@ -1236,10 +1659,14 @@ def test_astra_discussion02_three_counterexamples_python_and_lean() -> None:
     trip_step1 = replace(
         step1,
         now=Fraction(15, 1),
+        interval_start=Fraction(12, 1),
         p_prev=Fraction(5, 1),
         power_w=Fraction(0, 1),
+        power_a_w=Fraction(0, 1),
+        power_b_w=Fraction(0, 1),
         slew_down=Fraction(2, 1),
         actuator_mode="TRIP",
+        decision_kind="TRIP",
         claimed_stop="continue",
         allow_diminishing_stop=False,
         min_required_samples=10,
@@ -1249,13 +1676,17 @@ def test_astra_discussion02_three_counterexamples_python_and_lean() -> None:
     trip_step2 = replace(
         step1,
         now=Fraction(18, 1),
+        interval_start=Fraction(15, 1),
         events=(),
         bad_events=(),
         prior_unique_count=4,
         p_prev=Fraction(0, 1),
         power_w=Fraction(0, 1),
+        power_a_w=Fraction(0, 1),
+        power_b_w=Fraction(0, 1),
         slew_down=Fraction(2, 1),
         actuator_mode="TRIP",
+        decision_kind="TRIP",
         claimed_stop="incomplete",
         horizon_exhausted=True,
         min_required_samples=10,
@@ -1337,5 +1768,894 @@ def test_cli_and_audit_certificates_end_to_end(tmp_path: Path) -> None:
     fast_rep = audit_certificates(chain, run_lean=False)
     assert fast_rep.passed is True
     assert fast_rep.chain_ok is True
+    assert fast_rep.experiment_execution_ok is True
+    assert fast_rep.descent_completion_ok is None
+    assert fast_rep.curve_validity_ok is None
     assert fast_rep.lean_requested is False
     assert fast_rep.lean_passed is None
+
+
+# ---------------------------------------------------------------------------
+# 8. Stage 2C: 6-phase nominal lifecycle, release04.py, review-06 warming,
+#    3 separated verdicts, and build_step_certificate TRIP/lifecycle bridge
+# ---------------------------------------------------------------------------
+
+
+def test_stage2c_nominal_6phase_lifecycle_release04_and_warming_python_and_lean() -> None:
+    """Verify full 6-phase lifecycle, release04.py + review-06 warming rejections,
+    3 separated verdicts, and build_step_certificate bridge parity in Python & Lean."""
+    use_lean = _has_lean_mathlib()
+
+    # 0. Bridge fix: build_step_certificate preserves TRIP, lifecycle_phase, branch powers, & settlement_witness
+    cfg = PlantConfig()
+    plant = CoupledCryoPlant(make_benchmark_scenarios()[0], cfg)
+    sw = SettlementWitness(
+        settled=True,
+        status="settled",
+        t_min_initial_k=3.25,
+        t_min_initial_sd_k=0.002,
+        t_raw_min_k=3.24,
+        block_drift_k=0.001,
+        block_drift_upper_95_k=0.003,
+        env_displacement_upper_k=0.002,
+        zero_load_duration_s=130.0,
+        branch_a_off_confirmed=True,
+        branch_b_off_confirmed=True,
+    )
+    trip_action = ControlAction(
+        power_w=0.0,
+        mode="stop",
+        reason="trip",
+        menu_id="trip",
+        actuator_mode="TRIP",
+        lifecycle_phase="TERMINAL_RAMP_DOWN",
+        settlement_witness=sw,
+    )
+    st_trip = build_step_certificate(
+        state=plant.state(),
+        config=cfg,
+        action=trip_action,
+        belief=SequentialBayesianEstimator(cfg).snapshot(),
+        events=plant.observe(),
+        frozen_before_post_heat=True,
+    )
+    assert st_trip.actuator_mode == "TRIP"
+    assert st_trip.lifecycle_phase == "TERMINAL_RAMP_DOWN"
+    assert st_trip.power_a_w == Fraction(0)
+    assert st_trip.power_b_w == Fraction(0)
+    assert st_trip.branch_a_off_confirmed is True
+    assert st_trip.branch_b_off_confirmed is True
+    assert st_trip.settlement_verified is True
+    assert st_trip.frozen_before_post_heat is True
+
+    # 1. Positive: full 6-phase nominal release passes at strict core defaults (4.5, 280.0, 5.0)
+    core_chain = _make_valid_nominal_6phase_release_chain(core_bounds=True)
+    assert check_nominal_descent(core_chain) == (True, ())
+    assert has_cooling_direction(core_chain) == (True, ())
+    assert check_terminal_release(core_chain) == (True, ())
+
+    core_pub = {
+        "t_grid_k": [4.5, 6.0, 8.0, 10.0, 14.0, 20.0, 30.0, 50.0, 80.0, 120.0, 170.0, 220.0, 280.0],
+        "q2_mean_w": [1.0 + 0.4 * i for i in range(13)],
+        "q2_sd_w": [0.08] * 13,
+        "visited_mask": [True] * 13,
+        "recovered_mask": [True] * 13,
+        "replay_verified": True,
+        "replay_max_mean_diff_w": 1e-5,
+        "replay_min_sd_ratio": 0.9995,
+        "replay_max_sd_ratio": 1.0003,
+    }
+    sealed_core, sealed_core_pub = seal_publication_bundle(core_chain, core_pub)
+    rep_core = audit_certificates(
+        sealed_core,
+        require_terminal_release=True,
+        publication=sealed_core_pub,
+        require_replay_verified=True,
+        run_lean=use_lean,
+    )
+    assert rep_core.passed is True
+    assert rep_core.experiment_execution_ok is True
+    assert rep_core.descent_completion_ok is True
+    assert rep_core.curve_validity_ok is True
+    assert rep_core.nominal_descent_ok is True
+    if use_lean:
+        assert rep_core.lean_passed is True
+        assert verify_nominal_descent_in_lean(core_chain, expected=True).passed is True
+
+    # 3-verdict separation: recovered_mask with interior gap fails ONLY curve_validity_ok
+    gap_rec_mask = [True, True, True, False, True, True, True, True, True, True, True, True, True]
+    sealed_rec_gap, pub_rec_gap = seal_publication_bundle(
+        core_chain, {**core_pub, "recovered_mask": gap_rec_mask}
+    )
+    rep_rec_gap = audit_certificates(
+        sealed_rec_gap,
+        require_terminal_release=True,
+        publication=pub_rec_gap,
+        run_lean=False,
+    )
+    assert rep_rec_gap.passed is False
+    assert rep_rec_gap.experiment_execution_ok is True
+    assert rep_rec_gap.descent_completion_ok is True
+    assert rep_rec_gap.curve_validity_ok is False
+    assert "publication.recovered_interior_gap" in rep_rec_gap.curve_validity_failures
+
+    # Use compact 6-phase chain (`[15, 210] K`, 25 K spacing) for fast Lean kernel negative tests
+    nom = _make_valid_nominal_6phase_release_chain(core_bounds=False)
+    legacy_a, legacy_b = _make_valid_terminal_release_chain()
+
+    # Negative 1 (release04.py case 1): final TRACK at 5 W -> REJECTED in Python & Lean
+    ok_t5, fails_t5 = check_terminal_release(
+        [legacy_a, legacy_b],
+        t_cold_max_k=20.0,
+        t_warm_min_k=200.0,
+        max_allowed_temp_gap_k=30.0,
+        require_nominal_descent=False,
+    )
+    assert ok_t5 is False and any("terminal_step_nonzero_power" in f for f in fails_t5)
+    assert check_terminal_release([legacy_a, legacy_b])[0] is False
+    if use_lean:
+        assert verify_terminal_release_in_lean(
+            [legacy_a, legacy_b],
+            t_cold_max_k=20,
+            t_warm_min_k=200,
+            max_allowed_temp_gap_k=30,
+            require_nominal_descent=False,
+            expected=False,
+        ).passed is True
+
+    # Negative 2 (release04.py case 2): final TRIP at 0 W -> REJECTED in Python & Lean
+    trip_final_legacy = [
+        legacy_a,
+        replace(legacy_b, actuator_mode="TRIP", power_w=Fraction(0), window_cert=None, menu_cert=None),
+    ]
+    ok_trip, fails_trip = check_terminal_release(
+        trip_final_legacy,
+        t_cold_max_k=20.0,
+        t_warm_min_k=200.0,
+        max_allowed_temp_gap_k=30.0,
+        require_nominal_descent=False,
+    )
+    assert ok_trip is False and any("terminal_step_in_trip_mode" in f for f in fails_trip)
+    trip_final_nom = [
+        *nom[:-1],
+        replace(nom[-1], actuator_mode="TRIP", power_w=Fraction(0), window_cert=None, menu_cert=None),
+    ]
+    assert check_nominal_descent(trip_final_nom)[0] is False
+    assert check_terminal_release(
+        trip_final_nom, t_cold_max_k=20.0, t_warm_min_k=200.0, max_allowed_temp_gap_k=30.0
+    )[0] is False
+    if use_lean:
+        assert verify_terminal_release_in_lean(
+            trip_final_nom,
+            t_cold_max_k=20,
+            t_warm_min_k=200,
+            max_allowed_temp_gap_k=30,
+            expected=False,
+        ).passed is True
+
+    # Negative 3: suppressed branch-B OFF confirmation (`branch_b_off_confirmed=False`)
+    suppressed_b_off = [*nom[:3], replace(nom[3], branch_b_off_confirmed=False), *nom[4:]]
+    assert check_nominal_descent(suppressed_b_off)[0] is False
+    assert check_terminal_release(
+        suppressed_b_off, t_cold_max_k=20.0, t_warm_min_k=200.0, max_allowed_temp_gap_k=30.0
+    )[0] is False
+    if use_lean:
+        assert verify_nominal_descent_in_lean(suppressed_b_off, expected=False).passed is True
+        assert verify_terminal_release_in_lean(
+            suppressed_b_off, t_cold_max_k=20, t_warm_min_k=200, max_allowed_temp_gap_k=30, expected=False
+        ).passed is True
+
+    # Negative 4: premature zero during ACTIVE_CONTINUOUS_HEATING + resume
+    zero_menu = nom[0].menu_cert
+    premature_zero = [
+        nom[0],
+        replace(nom[1], power_w=Fraction(0), power_a_w=Fraction(0), power_b_w=Fraction(0), menu_cert=zero_menu),
+        replace(nom[1], now=Fraction(16), events=(), prior_unique_count=4, p_prev=Fraction(0)),
+        *nom[2:],
+    ]
+    ok_pz, fails_pz = check_nominal_descent(premature_zero)
+    assert ok_pz is False and any("active_heating_requires_positive_ab_branches" in f for f in fails_pz)
+    if use_lean:
+        assert verify_nominal_descent_in_lean(premature_zero, expected=False).passed is True
+
+    # Negative 5: phase skip (`ACTIVE -> BASE_SETTLED` and `TERMINAL_RAMP_DOWN -> BASE_SETTLED`)
+    skip_active_to_base = [nom[0], nom[1], replace(nom[4], p_prev=Fraction(3)), nom[5]]
+    skip_ramp_to_base = [nom[0], nom[1], nom[2], replace(nom[4], p_prev=Fraction(3, 2)), nom[5]]
+    assert check_nominal_descent(skip_active_to_base)[0] is False
+    assert check_nominal_descent(skip_ramp_to_base)[0] is False
+    if use_lean:
+        assert verify_nominal_descent_in_lean(skip_active_to_base, expected=False).passed is True
+        assert verify_nominal_descent_in_lean(skip_ramp_to_base, expected=False).passed is True
+
+    # Negative 6: reactivation after TERMINAL_RAMP_DOWN (phase jump + power increase)
+    reactivate_phase = [
+        nom[0],
+        nom[1],
+        nom[2],
+        replace(nom[1], now=Fraction(20), events=(), prior_unique_count=6, p_prev=Fraction(3, 2)),
+        *nom[3:],
+    ]
+    reactivate_power = [
+        nom[0],
+        nom[1],
+        nom[2],
+        replace(
+            nom[2],
+            now=Fraction(20),
+            events=(),
+            prior_unique_count=6,
+            p_prev=Fraction(3, 2),
+            power_w=Fraction(3),
+            power_a_w=Fraction(2),
+            power_b_w=Fraction(1),
+            menu_cert=nom[1].menu_cert,
+        ),
+        *nom[3:],
+    ]
+    assert check_nominal_descent(reactivate_phase)[0] is False
+    assert check_nominal_descent(reactivate_power)[0] is False
+    if use_lean:
+        assert verify_nominal_descent_in_lean(reactivate_phase, expected=False).passed is True
+        assert verify_nominal_descent_in_lean(reactivate_power, expected=False).passed is True
+
+    # Negative 7: post-freeze heat (`frozen_before_post_heat=False` on RUN_COMPLETE)
+    unfrozen = [*nom[:-1], replace(nom[-1], frozen_before_post_heat=False)]
+    assert check_nominal_descent(unfrozen)[0] is False
+    assert check_terminal_release(
+        unfrozen, t_cold_max_k=20.0, t_warm_min_k=200.0, max_allowed_temp_gap_k=30.0
+    )[0] is False
+    if use_lean:
+        assert verify_nominal_descent_in_lean(unfrozen, expected=False).passed is True
+        assert verify_terminal_release_in_lean(
+            unfrozen, t_cold_max_k=20, t_warm_min_k=200, max_allowed_temp_gap_k=30, expected=False
+        ).passed is True
+
+    # Negative 8 (review-06/TerminalScope.lean counterexample 2): warming trajectory `[4, 30, ..., 300]`
+    def _warm_ev(cid: int, t_s: int, val_k: int) -> RationalEvent:
+        return RationalEvent(
+            channel="T2",
+            conversion_id=cid,
+            sample_time_s=Fraction(t_s, 1),
+            available_time_s=Fraction(t_s * 5 + 1, 5),
+            aperture_s=Fraction(1, 10),
+            value=Fraction(val_k, 1),
+            is_good=True,
+            unit="K",
+            source_id="ls218",
+        )
+
+    warming_chain = [
+        replace(
+            nom[0],
+            now=Fraction(12),
+            events=(
+                _warm_ev(601, 1, 4),
+                _warm_ev(602, 2, 30),
+                _warm_ev(603, 3, 60),
+                _warm_ev(604, 4, 90),
+                _warm_ev(605, 5, 120),
+                _warm_ev(606, 6, 150),
+            ),
+            prior_unique_count=0,
+            min_required_samples=11,
+            claimed_stop="continue",
+        ),
+        replace(
+            nom[-1],
+            now=Fraction(20),
+            events=(
+                _warm_ev(607, 13, 180),
+                _warm_ev(608, 14, 210),
+                _warm_ev(609, 15, 240),
+                _warm_ev(610, 16, 270),
+                _warm_ev(611, 17, 300),
+            ),
+            prior_unique_count=6,
+            min_required_samples=11,
+            claimed_stop="target_reached",
+        ),
+    ]
+    ok_cool, cool_fails = has_cooling_direction(warming_chain, t_cold_max_k=4.5, t_warm_min_k=280.0)
+    assert ok_cool is False and len(cool_fails) >= 1
+    ok_warm_rel, warm_fails = check_terminal_release(
+        warming_chain,
+        t_cold_max_k=4.5,
+        t_warm_min_k=280.0,
+        max_allowed_temp_gap_k=30.0,
+        require_nominal_descent=False,
+    )
+    assert ok_warm_rel is False and any("cooling." in f for f in warm_fails)
+    if use_lean:
+        assert verify_terminal_release_in_lean(
+            warming_chain,
+            t_cold_max_k=Fraction(9, 2),
+            t_warm_min_k=280,
+            max_allowed_temp_gap_k=30,
+            require_nominal_descent=False,
+            expected=False,
+        ).passed is True
+
+
+# ---------------------------------------------------------------------------
+# 9. Red-Team audit: 4 residual P0/P1 bypasses closed in Python & Lean 4
+# ---------------------------------------------------------------------------
+
+
+def test_redteam_four_residual_attacks_rejected_python_and_lean() -> None:
+    """Close Red-Team Attacks 6a/6b, 7c, 5b, and 2b/2c/3b in BOTH Python and Lean (`decide +kernel`)."""
+    use_lean = _has_lean_mathlib()
+    nom = _make_valid_nominal_6phase_release_chain(core_bounds=False)
+    base = _make_clean_baseline_cert()
+
+    # --- Attack 6a: good P_a event reading 99 W contradicts power_a_w = 2 W ---
+    ev_pa_99 = RationalEvent(
+        channel="P_a",
+        conversion_id=701,
+        sample_time_s=Fraction(13, 1),
+        available_time_s=Fraction(66, 5),
+        aperture_s=Fraction(1, 50),
+        value=Fraction(99, 1),
+        is_good=True,
+        unit="W",
+        source_id="keithley2604b",
+    )
+    bad_6a_step = replace(nom[1], events=(*nom[1].events, ev_pa_99))
+    res_6a = check_step_certificate(bad_6a_step)
+    assert res_6a.passed is False
+    assert any("pa_event_mismatch" in f for f in res_6a.failures)
+
+    # --- Attack 6b: good P_a event reading 5.0 W contradicts branch_a_off_confirmed = True ---
+    ev_pa_5 = RationalEvent(
+        channel="P_a",
+        conversion_id=702,
+        sample_time_s=Fraction(20, 1),
+        available_time_s=Fraction(101, 5),
+        aperture_s=Fraction(1, 50),
+        value=Fraction(5, 1),
+        is_good=True,
+        unit="W",
+        source_id="keithley2604b",
+    )
+    bad_6b_step = replace(nom[3], events=(*nom[3].events, ev_pa_5))
+    bad_6b_chain = [*nom[:3], bad_6b_step, *nom[4:]]
+    res_6b = check_step_certificate(bad_6b_step)
+    assert res_6b.passed is False
+    assert any("pa_event_contradicts_off_confirmed" in f for f in res_6b.failures)
+    assert check_nominal_descent(bad_6b_chain)[0] is False
+    assert check_terminal_release(
+        bad_6b_chain, t_cold_max_k=20.0, t_warm_min_k=200.0, max_allowed_temp_gap_k=30.0
+    )[0] is False
+
+    # --- Attack 7c: bad/NaN P_a event in bad_events during ACTIVE_CONTINUOUS_HEATING,
+    #     and bad T2 event in bad_events on BASE_SETTLED ---
+    bad_pa_ev = RationalEvent(
+        channel="P_a",
+        conversion_id=703,
+        sample_time_s=Fraction(13, 1),
+        available_time_s=Fraction(66, 5),
+        aperture_s=Fraction(1, 50),
+        value=Fraction(0, 1),
+        is_good=False,
+        unit="W",
+        source_id="keithley2604b",
+    )
+    bad_t2_ev = RationalEvent(
+        channel="T2",
+        conversion_id=704,
+        sample_time_s=Fraction(28, 1),
+        available_time_s=Fraction(141, 5),
+        aperture_s=Fraction(1, 10),
+        value=Fraction(0, 1),
+        is_good=False,
+        unit="K",
+        source_id="ls218",
+    )
+    bad_7c_power_chain = [nom[0], replace(nom[1], bad_events=(bad_pa_ev,)), *nom[2:]]
+    bad_7c_t2_chain = [*nom[:4], replace(nom[4], bad_events=(bad_t2_ev,)), nom[5]]
+    ok_7cp, fails_7cp = check_nominal_descent(bad_7c_power_chain)
+    assert ok_7cp is False and any("active_heating_invalid_power_evidence" in f for f in fails_7cp)
+    ok_7ct, fails_7ct = check_nominal_descent(bad_7c_t2_chain)
+    assert ok_7ct is False and any("base_settled_invalid_t2_evidence" in f for f in fails_7ct)
+
+    # --- Attack 5b: deadline_missed=True with blatantly dominated menu_cert attached ---
+    dom_menu = MenuCertificate(
+        options=(
+            MenuOptionCert("hold_pace", Fraction(4), Fraction(1, 2), Fraction(3, 5), True),
+            MenuOptionCert("bad_dom", Fraction(4), Fraction(9), Fraction(10), True),
+        ),
+        chosen_mode_id="bad_dom",
+        chosen_power_w=Fraction(4),
+        chosen_cost_lo=Fraction(9),
+        chosen_cost_hi=Fraction(10),
+    )
+    bad_5b_step = replace(
+        base,
+        deadline_missed=True,
+        decision_kind="FALLBACK",
+        power_w=Fraction(4),
+        power_a_w=Fraction(8, 3),
+        power_b_w=Fraction(4, 3),
+        menu_cert=dom_menu,
+    )
+    res_5b = check_step_certificate(bad_5b_step)
+    assert res_5b.passed is False
+    assert any("fallback_forbids_menu_cert" in f for f in res_5b.failures)
+    assert any("menu.chosen_strictly_dominated_by" in f for f in res_5b.failures)
+
+    if use_lean:
+        assert verify_certificates_in_lean([bad_6a_step, bad_6b_step, bad_5b_step], expected=False).passed is True
+        assert verify_nominal_descent_in_lean(bad_6b_chain, expected=False).passed is True
+        assert verify_nominal_descent_in_lean(bad_7c_power_chain, expected=False).passed is True
+        assert verify_nominal_descent_in_lean(bad_7c_t2_chain, expected=False).passed is True
+        assert verify_terminal_release_in_lean(
+            bad_6b_chain, t_cold_max_k=20, t_warm_min_k=200, max_allowed_temp_gap_k=30, expected=False
+        ).passed is True
+
+    # --- Attacks 2b/2c/3b: post-hoc tampering of menu_cert, window_cert, power_a/b, lifecycle_phase,
+    #     or decision_kind MUST break publication_binding_sha256 immediately ---
+    base_pub = {
+        "t_grid_k": [4.5, 6.0, 8.0, 10.0, 14.0, 20.0, 30.0, 50.0, 80.0, 120.0, 170.0, 220.0, 280.0],
+        "q2_mean_w": [1.2 + 0.5 * i for i in range(13)],
+        "q2_sd_w": [0.08] * 13,
+        "visited_mask": [True] * 13,
+        "recovered_mask": [True] * 13,
+    }
+    sealed_certs, sealed_pub = seal_publication_bundle(nom, base_pub)
+    assert verify_publication_bundle(sealed_certs, sealed_pub) == (True, ())
+    assert "decisions_digest" in sealed_pub
+
+    assert sealed_certs[1].menu_cert is not None and sealed_certs[1].window_cert is not None
+    tamper_variants = [
+        (
+            "tamper_menu_cost",
+            [
+                sealed_certs[0],
+                replace(
+                    sealed_certs[1],
+                    menu_cert=replace(
+                        sealed_certs[1].menu_cert,
+                        chosen_cost_hi=sealed_certs[1].menu_cert.chosen_cost_hi + Fraction(1, 10),
+                    ),
+                ),
+                *sealed_certs[2:],
+            ],
+        ),
+        (
+            "tamper_window_coeff",
+            [
+                sealed_certs[0],
+                replace(
+                    sealed_certs[1],
+                    window_cert=replace(
+                        sealed_certs[1].window_cert,
+                        b_eff=sealed_certs[1].window_cert.b_eff + Fraction(1, 100),
+                    ),
+                ),
+                *sealed_certs[2:],
+            ],
+        ),
+        (
+            "tamper_ab_power",
+            [
+                sealed_certs[0],
+                replace(
+                    sealed_certs[1],
+                    power_a_w=Fraction(3, 2),
+                    power_b_w=Fraction(3, 2),
+                ),
+                *sealed_certs[2:],
+            ],
+        ),
+        (
+            "tamper_lifecycle_phase",
+            [
+                sealed_certs[0],
+                replace(sealed_certs[1], lifecycle_phase="TERMINAL_RAMP_DOWN"),
+                *sealed_certs[2:],
+            ],
+        ),
+        (
+            "tamper_decision_kind",
+            [
+                sealed_certs[0],
+                replace(sealed_certs[1], decision_kind="HOLD"),
+                *sealed_certs[2:],
+            ],
+        ),
+    ]
+    for label, tamp_certs in tamper_variants:
+        ok_pub, fails_pub = verify_publication_bundle(tamp_certs, sealed_pub)
+        assert ok_pub is False, f"verify_publication_bundle failed to reject {label}"
+        assert "publication.binding_sha256_mismatch" in fails_pub, (
+            f"expected binding_sha256_mismatch for {label}, got {fails_pub}"
+        )
+        assert "publication.decisions_digest_mismatch" in fails_pub, (
+            f"expected decisions_digest_mismatch for {label}, got {fails_pub}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 10. Astra Consultation #5: Exact Rational Settlement Evidence (`7d2` & 588 s gap)
+# ---------------------------------------------------------------------------
+
+
+def _mk_t2_ev(cid: int, t_s: Fraction, temp_k: Fraction) -> RationalEvent:
+    return RationalEvent(
+        channel="T2",
+        conversion_id=cid,
+        sample_time_s=t_s,
+        available_time_s=t_s + Fraction(1, 5),
+        aperture_s=Fraction(1, 10),
+        value=temp_k,
+        is_good=True,
+    )
+
+
+def test_astra5_settlement_evidence_7d2_and_588s_gap_python_and_lean(tmp_path: Path) -> None:
+    """Astra Consultation #5 settlement evidence (`checkSettlementEvidence`) in Python AND Lean 4:
+    1. Valid two-block zero-load `T2` settlement (`L=60 s`, bounded gaps, fresh `T2`, `1 mK <= 5 mK`)
+       passes BOTH Python and Lean (`decide +kernel`) + CLI `--require-settlement-evidence`;
+    2. Red-Team `7d2`: stale 500 s settle dwell with ZERO `T2` events is rejected in Python & Lean;
+    3. Astra #5: two dense clusters separated by a 588 s gap (`101..106 s` & `694..699 s`) is
+       rejected in Python & Lean (even though counts, `L=300`, freshness, and `0 mK` drift pass!);
+    4. Block-mean drift (`10 mK > 5 mK`) and short settle duration (`< 120 s`) are rejected in both.
+    """
+    use_lean = _has_lean_mathlib()
+    base = _make_valid_nominal_6phase_release_chain(core_bounds=False)
+    s0, s1, s2, b3, b4, b5 = base
+
+    base_pub = {
+        "t_grid_k": [4.5, 6.0, 8.0, 10.0, 14.0, 20.0, 30.0, 50.0, 80.0, 120.0, 170.0, 220.0, 280.0],
+        "q2_mean_w": [1.2 + 0.5 * i for i in range(13)],
+        "q2_sd_w": [0.08] * 13,
+        "visited_mask": [True] * 13,
+        "recovered_mask": [True] * 13,
+        "replay_verified": True,
+        "replay_max_mean_diff_w": 1e-5,
+        "replay_min_sd_ratio": 0.9995,
+        "replay_max_sd_ratio": 1.0004,
+    }
+
+    # --- 1. Positive: valid two-block settlement (`t_off=100`, `t_end=220`, `L=60`, drift=1 mK) ---
+    s3_ok = replace(
+        b3,
+        now=Fraction(100),
+        interval_start=Fraction(18),
+        events=(
+            _mk_t2_ev(801, Fraction(40), Fraction(60)),
+            _mk_t2_ev(802, Fraction(80), Fraction(35)),
+        ),
+        prior_unique_count=6,
+        min_required_samples=16,
+    )
+    s4_ok = replace(
+        b4,
+        now=Fraction(210),
+        interval_start=Fraction(100),
+        events=(
+            _mk_t2_ev(803, Fraction(110), Fraction(15)),
+            _mk_t2_ev(804, Fraction(125), Fraction(15001, 1000)),
+            _mk_t2_ev(805, Fraction(140), Fraction(14999, 1000)),
+            _mk_t2_ev(806, Fraction(155), Fraction(15)),
+            _mk_t2_ev(807, Fraction(170), Fraction(15)),
+            _mk_t2_ev(808, Fraction(185), Fraction(14998, 1000)),
+            _mk_t2_ev(809, Fraction(200), Fraction(15)),
+        ),
+        prior_unique_count=8,
+        min_required_samples=16,
+    )
+    s5_ok = replace(
+        b5,
+        now=Fraction(220),
+        interval_start=Fraction(210),
+        events=(_mk_t2_ev(810, Fraction(215), Fraction(14998, 1000)),),
+        prior_unique_count=15,
+        min_required_samples=16,
+    )
+    settled_chain = [s0, s1, s2, s3_ok, s4_ok, s5_ok]
+
+    assert check_settlement_evidence(settled_chain, min_block_samples=4, max_gap_s=20) == (True, ())
+    assert check_terminal_release(
+        settled_chain,
+        t_cold_max_k=20.0,
+        t_warm_min_k=200.0,
+        max_allowed_temp_gap_k=30.0,
+        require_settlement_evidence=True,
+        settle_min_block_samples=4,
+        settle_max_gap_s=20.0,
+    ) == (True, ())
+
+    sealed_ok, pub_ok = seal_publication_bundle(settled_chain, base_pub)
+    rep_ok = audit_certificates(
+        sealed_ok,
+        require_terminal_release=True,
+        t_cold_max_k=20.0,
+        t_warm_min_k=200.0,
+        max_allowed_temp_gap_k=30.0,
+        require_settlement_evidence=True,
+        settle_min_block_samples=4,
+        settle_max_gap_s=20.0,
+        publication=pub_ok,
+        require_replay_verified=True,
+        run_lean=use_lean,
+    )
+    assert rep_ok.passed is True
+    assert rep_ok.settlement_evidence_ok is True
+    assert rep_ok.descent_completion_ok is True
+    assert rep_ok.curve_validity_ok is True
+    if use_lean:
+        assert rep_ok.lean_passed is True
+        assert (
+            verify_settlement_evidence_in_lean(
+                settled_chain, min_block_samples=4, max_gap_s=20, expected=True
+            ).passed
+            is True
+        )
+
+    # --- 2. Negative (`7d2`): 500 s stale zero-load dwell with ZERO `T2` events ---
+    stale_chain = [
+        s0,
+        s1,
+        s2,
+        replace(
+            b3,
+            now=Fraction(100),
+            interval_start=Fraction(18),
+            events=(
+                _mk_t2_ev(821, Fraction(40), Fraction(60)),
+                _mk_t2_ev(822, Fraction(80), Fraction(35)),
+                _mk_t2_ev(823, Fraction(95), Fraction(15)),
+            ),
+            prior_unique_count=6,
+            min_required_samples=10,
+        ),
+        replace(
+            b4,
+            now=Fraction(600),
+            interval_start=Fraction(100),
+            events=(),
+            prior_unique_count=9,
+            min_required_samples=10,
+        ),
+        replace(
+            b5,
+            now=Fraction(605),
+            interval_start=Fraction(600),
+            events=(),
+            prior_unique_count=9,
+            min_required_samples=9,
+        ),
+    ]
+    # Passes legacy release without settlement evidence, REJECTED with settlement evidence
+    assert check_terminal_release(
+        stale_chain,
+        t_cold_max_k=20.0,
+        t_warm_min_k=200.0,
+        max_allowed_temp_gap_k=30.0,
+        require_settlement_evidence=False,
+    ) == (True, ())
+    ok_stale, fails_stale = check_settlement_evidence(stale_chain, min_block_samples=2, max_gap_s=5)
+    assert ok_stale is False
+    assert any("block1_insufficient_samples" in f for f in fails_stale)
+    assert any("block2_insufficient_samples" in f for f in fails_stale)
+    assert any("stale_or_future_latest_t2" in f for f in fails_stale)
+
+    sealed_stale, pub_stale = seal_publication_bundle(stale_chain, base_pub)
+    rep_stale = audit_certificates(
+        sealed_stale,
+        require_terminal_release=True,
+        t_cold_max_k=20.0,
+        t_warm_min_k=200.0,
+        max_allowed_temp_gap_k=30.0,
+        require_settlement_evidence=True,
+        settle_min_block_samples=2,
+        settle_max_gap_s=5.0,
+        publication=pub_stale,
+        require_replay_verified=True,
+        run_lean=False,
+    )
+    assert rep_stale.passed is False
+    assert rep_stale.experiment_execution_ok is True
+    assert rep_stale.settlement_evidence_ok is False
+    assert rep_stale.descent_completion_ok is False
+    if use_lean:
+        assert (
+            verify_settlement_evidence_in_lean(
+                stale_chain, min_block_samples=2, max_gap_s=5, expected=False
+            ).passed
+            is True
+        )
+        assert (
+            verify_terminal_release_in_lean(
+                stale_chain,
+                t_cold_max_k=20.0,
+                t_warm_min_k=200.0,
+                max_allowed_temp_gap_k=30.0,
+                require_settlement_evidence=True,
+                settle_min_block_samples=2,
+                settle_max_gap_s=5.0,
+                expected=False,
+            ).passed
+            is True
+        )
+
+    # --- 3. Negative (Astra #5): 588 s gap between two dense clusters (`101..106 s` & `694..699 s`) ---
+    gap588_chain = [
+        s0,
+        s1,
+        s2,
+        replace(
+            b3,
+            now=Fraction(100),
+            interval_start=Fraction(18),
+            events=(
+                _mk_t2_ev(841, Fraction(40), Fraction(60)),
+                _mk_t2_ev(842, Fraction(80), Fraction(35)),
+            ),
+            prior_unique_count=6,
+            min_required_samples=20,
+        ),
+        replace(
+            b4,
+            now=Fraction(699),
+            interval_start=Fraction(100),
+            events=(
+                _mk_t2_ev(843, Fraction(101), Fraction(15)),
+                _mk_t2_ev(844, Fraction(102), Fraction(15)),
+                _mk_t2_ev(845, Fraction(103), Fraction(15)),
+                _mk_t2_ev(846, Fraction(104), Fraction(15)),
+                _mk_t2_ev(847, Fraction(105), Fraction(15)),
+                _mk_t2_ev(848, Fraction(106), Fraction(15)),
+                _mk_t2_ev(849, Fraction(694), Fraction(15)),
+                _mk_t2_ev(850, Fraction(695), Fraction(15)),
+                _mk_t2_ev(851, Fraction(696), Fraction(15)),
+                _mk_t2_ev(852, Fraction(697), Fraction(15)),
+                _mk_t2_ev(853, Fraction(698), Fraction(15)),
+            ),
+            prior_unique_count=8,
+            min_required_samples=20,
+        ),
+        replace(
+            b5,
+            now=Fraction(700),
+            interval_start=Fraction(699),
+            events=(_mk_t2_ev(854, Fraction(699), Fraction(15)),),
+            prior_unique_count=19,
+            min_required_samples=20,
+        ),
+    ]
+    assert check_terminal_release(
+        gap588_chain,
+        t_cold_max_k=20.0,
+        t_warm_min_k=200.0,
+        max_allowed_temp_gap_k=30.0,
+        require_settlement_evidence=False,
+    ) == (True, ())
+    ok_gap, fails_gap = check_settlement_evidence(gap588_chain, min_block_samples=2, max_gap_s=5)
+    assert ok_gap is False
+    assert any("block1_gap_exceeded" in f for f in fails_gap)
+    assert any("block2_gap_exceeded" in f for f in fails_gap)
+    if use_lean:
+        assert (
+            verify_settlement_evidence_in_lean(
+                gap588_chain, min_block_samples=2, max_gap_s=5, expected=False
+            ).passed
+            is True
+        )
+        assert (
+            verify_terminal_release_in_lean(
+                gap588_chain,
+                t_cold_max_k=20.0,
+                t_warm_min_k=200.0,
+                max_allowed_temp_gap_k=30.0,
+                require_settlement_evidence=True,
+                settle_min_block_samples=2,
+                settle_max_gap_s=5.0,
+                expected=False,
+            ).passed
+            is True
+        )
+
+    # --- 4. Negative: block-mean drift `10 mK > 5 mK` & short `< 120 s` settle duration ---
+    drift_chain = [
+        s0,
+        s1,
+        s2,
+        s3_ok,
+        replace(
+            s4_ok,
+            events=(
+                _mk_t2_ev(863, Fraction(110), Fraction(15010, 1000)),
+                _mk_t2_ev(864, Fraction(125), Fraction(15010, 1000)),
+                _mk_t2_ev(865, Fraction(140), Fraction(15010, 1000)),
+                _mk_t2_ev(866, Fraction(155), Fraction(15010, 1000)),
+                _mk_t2_ev(867, Fraction(170), Fraction(15)),
+                _mk_t2_ev(868, Fraction(185), Fraction(15)),
+                _mk_t2_ev(869, Fraction(200), Fraction(15)),
+            ),
+        ),
+        replace(s5_ok, events=(_mk_t2_ev(870, Fraction(215), Fraction(15)),)),
+    ]
+    ok_drift, fails_drift = check_settlement_evidence(drift_chain, min_block_samples=4, max_gap_s=20)
+    assert ok_drift is False
+    assert any("block_mean_drift_exceeded" in f for f in fails_drift)
+    if use_lean:
+        assert (
+            verify_settlement_evidence_in_lean(
+                drift_chain, min_block_samples=4, max_gap_s=20, expected=False
+            ).passed
+            is True
+        )
+
+    # Short 13 s zero-load dwell (`base` has t_off=22 -> t_end=35, dur=13 s < 120 s)
+    ok_short, fails_short = check_settlement_evidence(base, min_block_samples=1, max_gap_s=20)
+    assert ok_short is False
+    assert any("insufficient_zero_load_duration" in f for f in fails_short)
+
+    # --- 5. CLI `--require-settlement-evidence` passes on settled_chain and rejects gap588_chain ---
+    good_json = tmp_path / "settled_good.json"
+    good_out = tmp_path / "settled_good_report.json"
+    good_json.write_text(
+        json.dumps(
+            {"certificates": [c.to_dict() for c in sealed_ok], "publication": pub_ok}, indent=2
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        certify_cli_main(
+            [
+                "--trace",
+                str(good_json),
+                "--out",
+                str(good_out),
+                "--require-terminal-release",
+                "--require-replay-verified",
+                "--require-settlement-evidence",
+                "--t-cold-max-k",
+                "20",
+                "--t-warm-min-k",
+                "200",
+                "--max-allowed-temp-gap-k",
+                "30",
+                "--settle-min-block-samples",
+                "4",
+                "--settle-max-gap-s",
+                "20",
+            ]
+        )
+        == 0
+    )
+
+    sealed_gap, pub_gap = seal_publication_bundle(gap588_chain, base_pub)
+    bad_json = tmp_path / "settled_gap588.json"
+    bad_out = tmp_path / "settled_gap588_report.json"
+    bad_json.write_text(
+        json.dumps(
+            {"certificates": [c.to_dict() for c in sealed_gap], "publication": pub_gap}, indent=2
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        certify_cli_main(
+            [
+                "--trace",
+                str(bad_json),
+                "--out",
+                str(bad_out),
+                "--require-terminal-release",
+                "--require-replay-verified",
+                "--require-settlement-evidence",
+                "--t-cold-max-k",
+                "20",
+                "--t-warm-min-k",
+                "200",
+                "--max-allowed-temp-gap-k",
+                "30",
+                "--settle-min-block-samples",
+                "2",
+                "--settle-max-gap-s",
+                "5",
+            ]
+        )
+        == 1
+    )
