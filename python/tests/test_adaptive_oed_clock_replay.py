@@ -41,6 +41,7 @@ from formal.adaptive_oed.clock_witness import (
     RecordedClock,
     TickClockWitness,
     compute_clock_config_digest,
+    compute_tick_publication_digest,
     validate_clock_witnesses,
 )
 from formal.adaptive_oed.contracts import PlantConfig
@@ -629,4 +630,273 @@ def test_recorded_clock_forbids_unstaged_call_and_validates_standalone() -> None
     assert aud["structural_valid"] is False
     assert any(
         f["reason"] == "post_plan_present_after_budget_deferral" for f in aud["structural_failures"]
+    )
+
+
+# ---------------------------------------------------------------------------
+# Red-Team Audit Closures (P1-1, P1-2, P2-1, P2-2, P2-3)
+# ---------------------------------------------------------------------------
+
+
+def test_redteam_p1_1_trace_level_timing_and_clock_metadata_tampering_rejected() -> None:
+    """P1-1: `verify_closed_loop_decisions_by_replay` enforces exact parity on trace-level
+    `deadline_fallback_triggered`, `deferred_for_budget`, `clock_witness`,
+    `controller_wall_deadline_exceeded`, and finite `tick_ms`.
+    """
+    cfg, trace, dec, _, _ = _run_scripted_closed_loop(schedule={}, max_horizon_s=2.0)
+    clean_witnesses = [copy.deepcopy(dr["clock_witness"]) for dr in dec]
+
+    # Positive control
+    res_ok = verify_closed_loop_decisions_by_replay(
+        trace,
+        cfg,
+        lambda _c: Oed2Planner(clock_fn=lambda: 0.0),
+        decision_records=dec,
+        use_recorded_clock=True,
+    )
+    assert res_ok["passed"] is True
+    assert res_ok["mismatches"] == []
+
+    # 1. Flip trace[1]["deadline_fallback_triggered"]
+    tr_fb = copy.deepcopy(trace)
+    tr_fb[1]["deadline_fallback_triggered"] = not bool(tr_fb[1]["deadline_fallback_triggered"])
+    r_fb = verify_closed_loop_decisions_by_replay(
+        tr_fb, cfg, lambda _c: Oed2Planner(clock_fn=lambda: 0.0), decision_records=dec
+    )
+    assert r_fb["passed"] is False
+    assert any(m["field"] == "trace.deadline_fallback_triggered" for m in r_fb["mismatches"])
+
+    # 2. Flip trace[1]["deferred_for_budget"]
+    tr_def = copy.deepcopy(trace)
+    tr_def[1]["deferred_for_budget"] = not bool(tr_def[1]["deferred_for_budget"])
+    r_def = verify_closed_loop_decisions_by_replay(
+        tr_def, cfg, lambda _c: Oed2Planner(clock_fn=lambda: 0.0), decision_records=dec
+    )
+    assert r_def["passed"] is False
+    assert any(m["field"] == "trace.deferred_for_budget" for m in r_def["mismatches"])
+
+    # 3. Tamper trace[1]["clock_witness"] while passing clean explicit clock_witnesses
+    tr_cw = copy.deepcopy(trace)
+    tr_cw[1]["clock_witness"]["t_end_monotonic_s"] += 0.05
+    r_cw = verify_closed_loop_decisions_by_replay(
+        tr_cw,
+        cfg,
+        lambda _c: Oed2Planner(clock_fn=lambda: 0.0),
+        decision_records=dec,
+        clock_witnesses=clean_witnesses,
+    )
+    assert r_cw["passed"] is False
+    assert any(m["field"] == "trace.clock_witness" for m in r_cw["mismatches"])
+
+    # 4. Flip trace[1]["controller_wall_deadline_exceeded"]
+    tr_wall = copy.deepcopy(trace)
+    tr_wall[1]["controller_wall_deadline_exceeded"] = not bool(
+        tr_wall[1]["controller_wall_deadline_exceeded"]
+    )
+    r_wall = verify_closed_loop_decisions_by_replay(
+        tr_wall, cfg, lambda _c: Oed2Planner(clock_fn=lambda: 0.0), decision_records=dec
+    )
+    assert r_wall["passed"] is False
+    assert any(
+        m["field"] == "trace.controller_wall_deadline_exceeded" for m in r_wall["mismatches"]
+    )
+
+    # 5. Non-finite trace[1]["tick_ms"]
+    tr_nan = copy.deepcopy(trace)
+    tr_nan[1]["tick_ms"] = float("nan")
+    r_nan = verify_closed_loop_decisions_by_replay(
+        tr_nan, cfg, lambda _c: Oed2Planner(clock_fn=lambda: 0.0), decision_records=dec
+    )
+    assert r_nan["passed"] is False
+    assert any(m["field"] == "trace.tick_ms" for m in r_nan["mismatches"])
+
+
+def test_redteam_p1_2_decision_record_clock_witness_and_tick_ms_parity() -> None:
+    """P1-2: (a) `decision_records[i]["clock_witness"]` must match validated `raw_witnesses[i]`
+    even when `use_recorded_clock=False`; (b) `decision_records[i]["tick_ms"]` must match replayed
+    value within `1e-6` when `clock_replay_used=True`.
+    """
+    cfg, trace, dec, _, _ = _run_scripted_closed_loop(schedule={}, max_horizon_s=2.0)
+    clean_witnesses = [copy.deepcopy(dr["clock_witness"]) for dr in dec]
+
+    # (a) use_recorded_clock=False, tamper decision_records[1]["clock_witness"]
+    dec_cw = copy.deepcopy(dec)
+    dec_cw[1]["clock_witness"]["t_end_monotonic_s"] += 0.0123
+    r_no_clk = verify_closed_loop_decisions_by_replay(
+        trace,
+        cfg,
+        lambda _c: Oed2Planner(clock_fn=lambda: 0.0),
+        decision_records=dec_cw,
+        clock_witnesses=clean_witnesses,
+        use_recorded_clock=False,
+    )
+    assert r_no_clk["clock_replay_used"] is False
+    assert r_no_clk["passed"] is False
+    assert any(m["field"] == "decision_record.clock_witness" for m in r_no_clk["mismatches"])
+
+    # (b) use_recorded_clock=True, tamper decision_records[1]["tick_ms"]
+    dec_ms = copy.deepcopy(dec)
+    dec_ms[1]["tick_ms"] = float(dec_ms[1]["tick_ms"]) + 5.0
+    r_ms = verify_closed_loop_decisions_by_replay(
+        trace,
+        cfg,
+        lambda _c: Oed2Planner(clock_fn=lambda: 0.0),
+        decision_records=dec_ms,
+        use_recorded_clock=True,
+    )
+    assert r_ms["clock_replay_used"] is True
+    assert r_ms["passed"] is False
+    assert any(
+        m["field"] == "decision_record.tick_ms"
+        and m.get("reason") == "recorded_clock_tick_ms_mismatch"
+        for m in r_ms["mismatches"]
+    )
+
+
+def test_redteam_p2_1_validate_clock_witnesses_lengths_tick0_prior_and_dr_flags() -> None:
+    """P2-1: standalone `validate_clock_witnesses` checks exact sequence lengths, forbids
+    `had_prior_decision=True` on tick 0, and cross-checks `deferred_for_budget` and
+    `deadline_fallback_triggered` against `decision_records`.
+    """
+    cfg, trace, dec, _, _ = _run_scripted_closed_loop(schedule={}, max_horizon_s=2.0)
+    pcfg = PlannerConfig()
+    cfg_d = compute_clock_config_digest(cfg, pcfg)
+    witnesses = [copy.deepcopy(dr["clock_witness"]) for dr in dec]
+    now_seq = [float(r["now_s"]) for r in trace]
+    pub_seq = [str(w["publication_digest"]) for w in witnesses]
+    assert len(witnesses) >= 4
+
+    # 1. Truncated expected_now_s_seq, expected_publication_digests, and decision_records
+    aud_len = validate_clock_witnesses(
+        witnesses,
+        expected_deadline_budget_ms=180.0,
+        expected_now_s_seq=now_seq[:-1],
+        expected_config_digest=cfg_d,
+        expected_publication_digests=pub_seq[:-1],
+        decision_records=dec[:-1],
+    )
+    assert aud_len["structural_valid"] is False
+    reasons = {f["reason"] for f in aud_len["structural_failures"]}
+    assert "expected_now_s_seq_length_mismatch" in reasons
+    assert "expected_publication_digests_length_mismatch" in reasons
+    assert "decision_records_length_mismatch" in reasons
+
+    # 2. had_prior_decision=True on tick 0 forbidden
+    w_t0 = copy.deepcopy(witnesses)
+    w_t0[0]["had_prior_decision"] = True
+    aud_t0 = validate_clock_witnesses(
+        w_t0,
+        expected_deadline_budget_ms=180.0,
+        expected_now_s_seq=now_seq,
+        expected_config_digest=cfg_d,
+        expected_publication_digests=pub_seq,
+    )
+    assert aud_t0["structural_valid"] is False
+    assert any(
+        f["reason"] == "had_prior_decision_true_on_first_tick"
+        for f in aud_t0["structural_failures"]
+    )
+
+    # 3. decision_records["deferred_for_budget"] and ["deadline_fallback_triggered"] cross-checked
+    dec_bad = copy.deepcopy(dec)
+    dec_bad[1]["deferred_for_budget"] = not bool(dec_bad[1]["deferred_for_budget"])
+    dec_bad[2]["deadline_fallback_triggered"] = not bool(
+        dec_bad[2]["deadline_fallback_triggered"]
+    )
+    aud_dr = validate_clock_witnesses(
+        witnesses,
+        expected_deadline_budget_ms=180.0,
+        expected_now_s_seq=now_seq,
+        expected_config_digest=cfg_d,
+        expected_publication_digests=pub_seq,
+        decision_records=dec_bad,
+    )
+    assert aud_dr["structural_valid"] is False
+    dr_reasons = {f["reason"] for f in aud_dr["structural_failures"]}
+    assert "decision_record_deferred_for_budget_mismatch" in dr_reasons
+    assert "decision_record_deadline_fallback_triggered_mismatch" in dr_reasons
+
+
+def test_redteam_p2_2_full_state_and_branch_config_digests() -> None:
+    """P2-2: `compute_tick_publication_digest` binds full `PlantState` fields and
+    `compute_clock_config_digest` binds `PlannerConfig` branching thresholds/mode.
+    """
+    cfg, trace, _dec, _, _ = _run_scripted_closed_loop(schedule={}, max_horizon_s=1.0)
+    st0 = _coerce_plant_state_for_replay(trace[0]["state"])
+    evs0 = [_coerce_input_event_for_replay(e) for e in trace[0]["raw_events"]]
+
+    base_pub = compute_tick_publication_digest(
+        tick_index=0, state=st0, new_events=evs0, ledger_unique_count=len(evs0)
+    )
+    for field_name, alt_val in (
+        ("heater_temp_est_k", float(st0.heater_temp_est_k) + 1.5),
+        ("done", not bool(st0.done)),
+        ("t1_latest_k", float(st0.t1_latest_k or 50.0) + 2.0),
+        ("tf_top_latest_k", float(st0.tf_top_latest_k or 30.0) + 0.5),
+        ("tf_mid_latest_k", float(st0.tf_mid_latest_k or 30.0) + 0.5),
+        ("tf_bot_latest_k", float(st0.tf_bot_latest_k or 30.0) + 0.5),
+        ("t_screen_latest_k", float(st0.t_screen_latest_k or 88.0) + 3.0),
+        ("virtual_body_t_k", 19.5),
+        ("energy_delivered_j", float(st0.energy_delivered_j) + 10.0),
+    ):
+        alt_st = replace(st0, **{field_name: alt_val})
+        alt_pub = compute_tick_publication_digest(
+            tick_index=0, state=alt_st, new_events=evs0, ledger_unique_count=len(evs0)
+        )
+        assert alt_pub != base_pub, f"publication digest ignored state.{field_name}"
+
+    base_pcfg = PlannerConfig()
+    base_cfg_d = compute_clock_config_digest(cfg, base_pcfg)
+    for pfield, pval in (
+        ("cold_replan_t2_k", base_pcfg.cold_replan_t2_k + 2.0),
+        ("cold_brake_entry_k", base_pcfg.cold_brake_entry_k + 2.0),
+        ("engagement_mode", "190K"),
+    ):
+        alt_pcfg = replace(base_pcfg, **{pfield: pval})
+        assert (
+            compute_clock_config_digest(cfg, alt_pcfg) != base_cfg_d
+        ), f"config digest ignored PlannerConfig.{pfield}"
+
+
+def test_redteam_p2_3_custom_planner_deadline_aligns_external_wall_deadline() -> None:
+    """P2-3: custom `PlannerConfig(deadline_ms=50.0)` aligns external `external_deadline_ms` and
+    `controller_wall_deadline_exceeded` in `_execute_closed_loop_core` and replay verification.
+    """
+    custom_pcfg = PlannerConfig(deadline_ms=50.0)
+    cfg, trace, dec, _, _ = _run_scripted_closed_loop(
+        schedule={},
+        max_horizon_s=2.0,
+        planner_cfg=custom_pcfg,
+    )
+    assert len(trace) >= 3
+    for row in trace:
+        assert row["external_deadline_ms"] == pytest.approx(50.0)
+        assert row["controller_wall_deadline_exceeded"] is (float(row["tick_ms"]) > 50.0)
+
+    res_ok = verify_closed_loop_decisions_by_replay(
+        trace,
+        cfg,
+        lambda _c: Oed2Planner(planner_config=custom_pcfg, clock_fn=lambda: 0.0),
+        decision_records=dec,
+        use_recorded_clock=True,
+    )
+    assert res_ok["passed"] is True
+    assert res_ok["mismatches"] == []
+
+    # If external_deadline_ms is removed, replay still uses custom_pcfg.deadline_ms (50.0) and
+    # catches a false wall-deadline flag at tick_ms = 60.0 (> 50.0, < 180.0)!
+    tr_bad = copy.deepcopy(trace)
+    del tr_bad[1]["external_deadline_ms"]
+    tr_bad[1]["tick_ms"] = 60.0
+    tr_bad[1]["controller_wall_deadline_exceeded"] = False
+    res_bad = verify_closed_loop_decisions_by_replay(
+        tr_bad,
+        cfg,
+        lambda _c: Oed2Planner(planner_config=custom_pcfg, clock_fn=lambda: 0.0),
+        decision_records=dec,
+        use_recorded_clock=True,
+    )
+    assert res_bad["passed"] is False
+    assert any(
+        m["field"] == "trace.controller_wall_deadline_exceeded" for m in res_bad["mismatches"]
     )

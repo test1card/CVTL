@@ -96,6 +96,9 @@ def compute_clock_config_digest(
     """Compute a deterministic SHA-256 hex digest binding witnesses to clock-relevant config."""
     deadline_ms = float(getattr(planner_cfg, "deadline_ms", 180.0))
     decision_period_s = float(getattr(planner_cfg, "decision_period_s", 5.0))
+    cold_replan_t2_k = float(getattr(planner_cfg, "cold_replan_t2_k", 18.0))
+    cold_brake_entry_k = float(getattr(planner_cfg, "cold_brake_entry_k", 24.0))
+    engagement_mode = str(getattr(planner_cfg, "engagement_mode", "causal_cooling_onset"))
     payload = {
         "dt_control_s": _canonical_float(config.dt_control_s),
         "max_horizon_s": _canonical_float(config.max_horizon_s),
@@ -105,6 +108,9 @@ def compute_clock_config_digest(
         "deadline_ms": _canonical_float(deadline_ms),
         "defer_budget_frac": _canonical_float(defer_budget_frac),
         "decision_period_s": _canonical_float(decision_period_s),
+        "cold_replan_t2_k": _canonical_float(cold_replan_t2_k),
+        "cold_brake_entry_k": _canonical_float(cold_brake_entry_k),
+        "engagement_mode": engagement_mode,
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
@@ -117,7 +123,7 @@ def compute_tick_publication_digest(
     new_events: Sequence[InputEvent],
     ledger_unique_count: int,
 ) -> str:
-    """Compute a deterministic SHA-256 hex digest binding a witness to its exact tick inputs."""
+    """Compute a deterministic SHA-256 hex digest binding a witness to its exact full tick inputs."""
     ev_rows = [
         [
             str(ev.channel),
@@ -131,11 +137,22 @@ def compute_tick_publication_digest(
     ]
     payload = {
         "tick_index": int(tick_index),
-        "now_s": _canonical_float(state.now_s),
-        "last_applied_power_w": _canonical_float(state.last_applied_power_w),
-        "power_a_w": _canonical_float(state.power_a_w),
-        "power_b_w": _canonical_float(state.power_b_w),
-        "t2_latest_k": _canonical_float(state.t2_latest_k),
+        "state": {
+            "now_s": _canonical_float(state.now_s),
+            "last_applied_power_w": _canonical_float(state.last_applied_power_w),
+            "power_a_w": _canonical_float(state.power_a_w),
+            "power_b_w": _canonical_float(state.power_b_w),
+            "t2_latest_k": _canonical_float(state.t2_latest_k),
+            "t1_latest_k": _canonical_float(state.t1_latest_k),
+            "tf_top_latest_k": _canonical_float(state.tf_top_latest_k),
+            "tf_mid_latest_k": _canonical_float(state.tf_mid_latest_k),
+            "tf_bot_latest_k": _canonical_float(state.tf_bot_latest_k),
+            "t_screen_latest_k": _canonical_float(state.t_screen_latest_k),
+            "heater_temp_est_k": _canonical_float(state.heater_temp_est_k),
+            "virtual_body_t_k": _canonical_float(state.virtual_body_t_k),
+            "energy_delivered_j": _canonical_float(state.energy_delivered_j),
+            "done": bool(state.done),
+        },
         "ledger_unique_count": int(ledger_unique_count),
         "new_events": ev_rows,
     }
@@ -569,6 +586,36 @@ def validate_clock_witnesses(
                 "expected": int(expected_tick_count),
             }
         )
+    if expected_now_s_seq is not None and len(witnesses) != len(expected_now_s_seq):
+        structural_failures.append(
+            {
+                "tick_index": None,
+                "reason": "expected_now_s_seq_length_mismatch",
+                "recorded": len(witnesses),
+                "expected": len(expected_now_s_seq),
+            }
+        )
+    if (
+        expected_publication_digests is not None
+        and len(witnesses) != len(expected_publication_digests)
+    ):
+        structural_failures.append(
+            {
+                "tick_index": None,
+                "reason": "expected_publication_digests_length_mismatch",
+                "recorded": len(witnesses),
+                "expected": len(expected_publication_digests),
+            }
+        )
+    if decision_records is not None and len(witnesses) != len(decision_records):
+        structural_failures.append(
+            {
+                "tick_index": None,
+                "reason": "decision_records_length_mismatch",
+                "recorded": len(witnesses),
+                "expected": len(decision_records),
+            }
+        )
 
     for idx, raw in enumerate(witnesses):
         if isinstance(raw, TickClockWitness):
@@ -657,6 +704,14 @@ def validate_clock_witnesses(
                 }
             )
 
+        if (i == 0 or w.tick_index == 0) and w.had_prior_decision:
+            structural_failures.append(
+                {
+                    "tick_index": i,
+                    "reason": "had_prior_decision_true_on_first_tick",
+                }
+            )
+
         # Stage-presence & strict ordering invariants
         if w.t_budget_check_s is not None and w.t_post_infer_s is None:
             structural_failures.append(
@@ -737,7 +792,14 @@ def validate_clock_witnesses(
 
         if decision_records is not None and i < len(decision_records):
             dr = decision_records[i]
-            if isinstance(dr, dict):
+            if not isinstance(dr, dict):
+                structural_failures.append(
+                    {
+                        "tick_index": i,
+                        "reason": "invalid_decision_record_entry",
+                    }
+                )
+            else:
                 rec_fb = bool(dr.get("fallback_used", False))
                 if rec_fb != w.deadline_fallback_triggered:
                     structural_failures.append(
@@ -748,6 +810,28 @@ def validate_clock_witnesses(
                             "witness_deadline_fallback_triggered": w.deadline_fallback_triggered,
                         }
                     )
+                if "deadline_fallback_triggered" in dr:
+                    dr_dfb = dr["deadline_fallback_triggered"]
+                    if not isinstance(dr_dfb, bool) or dr_dfb != w.deadline_fallback_triggered:
+                        structural_failures.append(
+                            {
+                                "tick_index": i,
+                                "reason": "decision_record_deadline_fallback_triggered_mismatch",
+                                "decision_record_deadline_fallback_triggered": dr_dfb,
+                                "witness_deadline_fallback_triggered": w.deadline_fallback_triggered,
+                            }
+                        )
+                if "deferred_for_budget" in dr:
+                    dr_def = dr["deferred_for_budget"]
+                    if not isinstance(dr_def, bool) or dr_def != w.deferred_for_budget:
+                        structural_failures.append(
+                            {
+                                "tick_index": i,
+                                "reason": "decision_record_deferred_for_budget_mismatch",
+                                "decision_record_deferred_for_budget": dr_def,
+                                "witness_deferred_for_budget": w.deferred_for_budget,
+                            }
+                        )
                 if w.deferred_for_budget and bool(dr.get("replanned", False)):
                     structural_failures.append(
                         {

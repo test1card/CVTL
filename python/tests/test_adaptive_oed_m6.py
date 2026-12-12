@@ -2935,16 +2935,20 @@ def test_verify_closed_loop_decisions_by_replay_next63_positive_tie_and_all_10_b
     assert res_pos["decision_provenance_status"] == "verified"
     assert res_pos["mismatches"] == []
 
-    # Non-deterministic wall-clock `tick_ms` value variation still passes if finite, fails if NaN/missing
+    # Non-deterministic wall-clock `tick_ms` value variation passes if finite when `use_recorded_clock=False`,
+    # fails if NaN/missing, and is strictly verified against replayed witness timing when `use_recorded_clock=True`.
     d_tick_ok = copy.deepcopy(dec)
     d_tick_ok[-1]["tick_ms"] = 42.5
     assert verify_closed_loop_decisions_by_replay(
-        trace, cfg, _factory, decision_records=d_tick_ok
+        trace, cfg, _factory, decision_records=d_tick_ok, use_recorded_clock=False
     )["passed"] is True
+    assert verify_closed_loop_decisions_by_replay(
+        trace, cfg, _factory, decision_records=d_tick_ok, use_recorded_clock=True
+    )["passed"] is False
     d_tick_nan = copy.deepcopy(dec)
     d_tick_nan[-1]["tick_ms"] = float("nan")
     assert verify_closed_loop_decisions_by_replay(
-        trace, cfg, _factory, decision_records=d_tick_nan
+        trace, cfg, _factory, decision_records=d_tick_nan, use_recorded_clock=False
     )["passed"] is False
 
     # 1a. next63 (a): mutate dr["menu_id"] = alt_menu
