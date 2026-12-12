@@ -90,6 +90,7 @@ from .inference import (
     copper_cp_j_per_kg_k,
     predict_information_gain,
     q2_basis_weights,
+    resolve_fixture_cu_masses,
     ss304_cp_j_per_kg_k,
     validate_t_grid_k,
 )
@@ -1091,7 +1092,7 @@ class Oed2Planner(ControllerProtocol):
         return float(p_clamped)
 
     def _local_updated_capacity_j_per_k(self, temp_k: float, belief: BeliefSnapshot) -> float:
-        """Compute local assembly heat capacity from the given belief's `cu_cp_scale` & `stage2_mass`."""
+        """Compute local assembly heat capacity from belief's `cu_cp_scale`, `stage2_mass`, and actual inventory."""
         s_cp = (
             max(float(belief.param_post_mean[IDX_CP_SCALE]), 0.25)
             if len(belief.param_post_mean) == N_ASSEMBLY_PARAMS
@@ -1102,10 +1103,18 @@ class Oed2Planner(ControllerProtocol):
             if belief.stage2_mass_post_mean_kg is not None
             else max(float(self._config.assembly_prior.stage2_mass_cu_kg_mean), 0.02)
         )
-        m_fix = max(float(self._config.assembly_prior.fixture_mass_cu_kg_mean), 0.05)
+        noise = self._estimator.noise
+        m_cu_n0, m_cu_top, m_cu_mid, m_cu_bot = resolve_fixture_cu_masses(
+            self._config.assembly_prior.fixture_mass_cu_kg_mean,
+            noise,
+        )
+        m_fix = max(m_cu_n0 + m_cu_top + m_cu_mid + m_cu_bot, 0.05)
+        m_ss_tot = float(
+            noise.ss304_fixture_kg + noise.ss304_fixture_body_kg + noise.ss304_stage2_kg
+        )
         cp_cu = copper_cp_j_per_kg_k(temp_k)
         cp_ss = ss304_cp_j_per_kg_k(temp_k)
-        return max((s_cp * m_fix + m_s2) * cp_cu + s_cp * 0.10 * cp_ss, 0.08)
+        return max((s_cp * m_fix + m_s2) * cp_cu + s_cp * m_ss_tot * cp_ss, 0.08)
 
     def _local_path_capacity_j_per_k(self, state: PlantState, belief: BeliefSnapshot) -> float:
         """Non-isothermal full-state path heat capacity `C_path` [J/K] (Astra Consultation #3)."""
@@ -1124,8 +1133,9 @@ class Oed2Planner(ControllerProtocol):
             if belief.stage2_mass_post_mean_kg is not None
             else max(float(self._config.assembly_prior.stage2_mass_cu_kg_mean), 0.02)
         )
+        noise = self._estimator.noise
         m_fix = max(float(self._config.assembly_prior.fixture_mass_cu_kg_mean), 0.05)
-        scale_m = m_fix / 0.972
+        m_cu_n0, m_cu_top, m_cu_mid, m_cu_bot = resolve_fixture_cu_masses(m_fix, noise)
 
         t_top = (
             float(state.tf_top_latest_k)
@@ -1148,11 +1158,26 @@ class Oed2Planner(ControllerProtocol):
             else t_top
         )
 
-        c_h = s_cp * (0.052 * scale_m * copper_cp_j_per_kg_k(t_h) + 0.020 * ss304_cp_j_per_kg_k(t_h))
-        c_top = s_cp * (0.120 * scale_m * copper_cp_j_per_kg_k(t_top))
-        c_mid = s_cp * (0.620 * scale_m * copper_cp_j_per_kg_k(t_mid))
-        c_bot = s_cp * (0.180 * scale_m * copper_cp_j_per_kg_k(t_bot))
-        c_s2 = m_s2 * copper_cp_j_per_kg_k(t2) + s_cp * 0.080 * ss304_cp_j_per_kg_k(t2)
+        c_h = s_cp * (
+            m_cu_n0 * copper_cp_j_per_kg_k(t_h)
+            + float(noise.ss304_fixture_kg) * ss304_cp_j_per_kg_k(t_h)
+        )
+        c_top = s_cp * (
+            m_cu_top * copper_cp_j_per_kg_k(t_top)
+            + float(noise.ss304_tf_top_kg) * ss304_cp_j_per_kg_k(t_top)
+        )
+        c_mid = s_cp * (
+            m_cu_mid * copper_cp_j_per_kg_k(t_mid)
+            + float(noise.ss304_tf_mid_kg) * ss304_cp_j_per_kg_k(t_mid)
+        )
+        c_bot = s_cp * (
+            m_cu_bot * copper_cp_j_per_kg_k(t_bot)
+            + float(noise.ss304_tf_bot_kg) * ss304_cp_j_per_kg_k(t_bot)
+        )
+        c_s2 = (
+            m_s2 * copper_cp_j_per_kg_k(t2)
+            + s_cp * float(noise.ss304_stage2_kg) * ss304_cp_j_per_kg_k(t2)
+        )
         return max(c_h + c_top + c_mid + c_bot + c_s2, 0.12)
 
     def _compute_cold_feasibility(

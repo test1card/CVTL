@@ -787,6 +787,25 @@ class C1FixtureMasses:
             ss304_mid_kg=ss_mid_val,
         )
 
+    @classmethod
+    def from_zone_masses(
+        cls,
+        *,
+        cu_hot_kg: float,
+        cu_mid_kg: float,
+        cu_tail_kg: float,
+        ss304_kg: float = 0.020,
+        ss304_mid_kg: float = 0.0,
+    ) -> C1FixtureMasses:
+        """Construct C1FixtureMasses directly from explicit as-built per-zone Cu and SS304 masses."""
+        return cls(
+            cu_hot_kg=cu_hot_kg,
+            cu_mid_kg=cu_mid_kg,
+            cu_tail_kg=cu_tail_kg,
+            ss304_fasteners_kg=ss304_kg,
+            ss304_mid_kg=ss304_mid_kg,
+        )
+
     def enthalpy_j(self, tf_hot_k: float | None, tf_mid_k: float, tf_tail_k: float | None) -> float:
         th = tf_mid_k if tf_hot_k is None else tf_hot_k
         tt = tf_mid_k if tf_tail_k is None else tf_tail_k

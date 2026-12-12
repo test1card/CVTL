@@ -1388,6 +1388,10 @@ class NoiseModelConfig:
     ss304_tf_mid_kg: float = 0.0
     ss304_tf_bot_kg: float = 0.0
     ss304_stage2_kg: float = _STAGE2_SS_KG
+    cu_node0_kg: float | None = None
+    cu_tf_top_kg: float | None = None
+    cu_tf_mid_kg: float | None = None
+    cu_tf_bot_kg: float | None = None
     min_window_samples: int = 4
     min_window_s: float = 3.0
     max_window_s: float = 45.0
@@ -1416,11 +1420,98 @@ class NoiseModelConfig:
                 or float(val) < 0.0
             ):
                 raise ValueError(f"{fname} must be a non-negative finite number, got {val!r}")
+            object.__setattr__(self, fname, float(val))
+        cu_zone_names = ("cu_node0_kg", "cu_tf_top_kg", "cu_tf_mid_kg", "cu_tf_bot_kg")
+        cu_vals: dict[str, float | None] = {}
+        for fname in cu_zone_names:
+            val = getattr(self, fname)
+            if val is None:
+                cu_vals[fname] = None
+                continue
+            if (
+                isinstance(val, (bool, np.bool_))
+                or not isinstance(val, (int, float, np.number))
+                or not math.isfinite(float(val))
+                or float(val) < 0.0
+            ):
+                raise ValueError(f"{fname} must be a non-negative finite number or None, got {val!r}")
+            fval = float(val)
+            object.__setattr__(self, fname, fval)
+            cu_vals[fname] = fval
+        body_vals = (cu_vals["cu_tf_top_kg"], cu_vals["cu_tf_mid_kg"], cu_vals["cu_tf_bot_kg"])
+        any_cu_set = any(v is not None for v in cu_vals.values())
+        all_body_set = all(v is not None for v in body_vals)
+        if any_cu_set and not all_body_set:
+            raise ValueError(
+                "Explicit per-zone copper masses require cu_tf_top_kg, cu_tf_mid_kg, and "
+                "cu_tf_bot_kg together (cu_node0_kg is optional and defaults to 0.0 when body zones are set)"
+            )
+        if all_body_set:
+            tot_cu = (0.0 if cu_vals["cu_node0_kg"] is None else float(cu_vals["cu_node0_kg"])) + sum(
+                float(v) for v in body_vals if v is not None
+            )
+            if tot_cu <= 0.0:
+                raise ValueError(
+                    "Explicit per-zone copper masses must sum to a strictly positive total mass"
+                )
 
     @property
     def ss304_fixture_body_kg(self) -> float:
         """Total SS304 mass attached to fixture body zones (Tf_top + Tf_mid + Tf_bot)."""
         return float(self.ss304_tf_top_kg + self.ss304_tf_mid_kg + self.ss304_tf_bot_kg)
+
+    @property
+    def has_explicit_cu_zones(self) -> bool:
+        """True iff explicit as-built per-zone copper masses were supplied."""
+        return (
+            self.cu_tf_top_kg is not None
+            and self.cu_tf_mid_kg is not None
+            and self.cu_tf_bot_kg is not None
+        )
+
+    @property
+    def cu_fixture_total_kg(self) -> float | None:
+        """Total explicit as-built copper fixture mass [kg], or None when using scaled defaults."""
+        if not self.has_explicit_cu_zones:
+            return None
+        m_n0 = 0.0 if self.cu_node0_kg is None else float(self.cu_node0_kg)
+        assert (
+            self.cu_tf_top_kg is not None
+            and self.cu_tf_mid_kg is not None
+            and self.cu_tf_bot_kg is not None
+        )
+        return float(m_n0 + float(self.cu_tf_top_kg) + float(self.cu_tf_mid_kg) + float(self.cu_tf_bot_kg))
+
+
+def resolve_fixture_cu_masses(
+    total_cu_kg: float,
+    noise: NoiseModelConfig | None = None,
+) -> tuple[float, float, float, float]:
+    """Resolve `(m_cu_node0, m_cu_tf_top, m_cu_tf_mid, m_cu_tf_bot)` [kg] consistently across OED2.
+
+    When `noise` carries explicit per-zone Cu masses (`has_explicit_cu_zones=True`), returns the
+    exact as-built Node-0 and 3-zone masses without re-splitting by nominal C1 fractions.
+    Otherwise preserves the legacy C1 scaled fractions (`0.052 / 0.120 / 0.620 / 0.180` of `0.972 kg`)
+    bit-for-bit.
+    """
+    if noise is not None and noise.has_explicit_cu_zones:
+        m_n0 = 0.0 if noise.cu_node0_kg is None else float(noise.cu_node0_kg)
+        assert (
+            noise.cu_tf_top_kg is not None
+            and noise.cu_tf_mid_kg is not None
+            and noise.cu_tf_bot_kg is not None
+        )
+        return (
+            m_n0,
+            float(noise.cu_tf_top_kg),
+            float(noise.cu_tf_mid_kg),
+            float(noise.cu_tf_bot_kg),
+        )
+    fixture = C1FixtureMasses.scaled_to_cu_mass(total_cu_kg)
+    fix_scale = max(float(total_cu_kg), 1e-6) / 0.972
+    m_n0 = _HEATER_CU_KG * fix_scale
+    m_top = max(fixture.cu_hot_kg - m_n0, 1e-6)
+    return (m_n0, m_top, float(fixture.cu_mid_kg), float(fixture.cu_tail_kg))
 
 
 @dataclass(frozen=True)
@@ -2965,18 +3056,33 @@ class _CausalWindowBuilder:
         self._config = config
         self._noise = noise
         self._t_grid_k = t_grid_k
-        self._fixture = C1FixtureMasses.scaled_to_cu_mass(
-            config.assembly_prior.fixture_mass_cu_kg_mean,
-            ss304_kg=noise.ss304_fixture_kg,
-            ss304_mid_kg=noise.ss304_fixture_body_kg,
-        )
-        fix_scale = max(config.assembly_prior.fixture_mass_cu_kg_mean, 1e-6) / 0.972
-        self._m_cu_htr: float = _HEATER_CU_KG * fix_scale
+        if noise.has_explicit_cu_zones:
+            m_cu_n0, m_cu_top, m_cu_mid, m_cu_bot = resolve_fixture_cu_masses(
+                config.assembly_prior.fixture_mass_cu_kg_mean,
+                noise,
+            )
+            self._fixture = C1FixtureMasses.from_zone_masses(
+                cu_hot_kg=m_cu_n0 + m_cu_top,
+                cu_mid_kg=m_cu_mid,
+                cu_tail_kg=m_cu_bot,
+                ss304_kg=noise.ss304_fixture_kg,
+                ss304_mid_kg=noise.ss304_fixture_body_kg,
+            )
+            self._m_cu_htr: float = m_cu_n0
+            self._m_cu_top_node: float = m_cu_top
+        else:
+            self._fixture = C1FixtureMasses.scaled_to_cu_mass(
+                config.assembly_prior.fixture_mass_cu_kg_mean,
+                ss304_kg=noise.ss304_fixture_kg,
+                ss304_mid_kg=noise.ss304_fixture_body_kg,
+            )
+            fix_scale = max(config.assembly_prior.fixture_mass_cu_kg_mean, 1e-6) / 0.972
+            self._m_cu_htr = _HEATER_CU_KG * fix_scale
+            self._m_cu_top_node = max(self._fixture.cu_hot_kg - self._m_cu_htr, 1e-6)
         self._m_ss_htr: float = self._fixture.ss304_fasteners_kg
         self._m_ss_top: float = float(noise.ss304_tf_top_kg)
         self._m_ss_mid: float = float(noise.ss304_tf_mid_kg)
         self._m_ss_bot: float = float(noise.ss304_tf_bot_kg)
-        self._m_cu_top_node: float = max(self._fixture.cu_hot_kg - self._m_cu_htr, 1e-6)
         self._t2_times: list[float] = []
         self._t2_vals: list[float] = []
         self._t1_times: list[float] = []
@@ -4011,7 +4117,12 @@ class _CausalWindowBuilder:
                 zone_mids[zname] = self._window_mean_in_interval(ts, vs, t_a, t_b, 0.5 * (va + vb))
 
             # Weighing uncertainty on passport fixture copper mass (separate from cp_scale!)
-            m_fix_nom = max(self._config.assembly_prior.fixture_mass_cu_kg_mean, 1e-3)
+            m_fix_nom = max(
+                float(self._noise.cu_fixture_total_kg)
+                if self._noise.cu_fixture_total_kg is not None
+                else float(self._config.assembly_prior.fixture_mass_cu_kg_mean),
+                1e-3,
+            )
             weigh_rel = max(self._config.assembly_prior.fixture_weighing_sd_kg, 0.0) / m_fix_nom
             var_fix_total += (weigh_rel * dh_fix_total) ** 2
 
@@ -4114,7 +4225,12 @@ class _CausalWindowBuilder:
         tf_top_start, tf_top_end = zone_bounds.get("tf_top", (tf_top_m, tf_top_m))
 
         # Weighing uncertainty on passport fixture copper mass (separate from cp_scale!)
-        m_fix_nom = max(self._config.assembly_prior.fixture_mass_cu_kg_mean, 1e-3)
+        m_fix_nom = max(
+            float(self._noise.cu_fixture_total_kg)
+            if self._noise.cu_fixture_total_kg is not None
+            else float(self._config.assembly_prior.fixture_mass_cu_kg_mean),
+            1e-3,
+        )
         weigh_rel = max(self._config.assembly_prior.fixture_weighing_sd_kg, 0.0) / m_fix_nom
         var_fix_total += (weigh_rel * dh_fix_total) ** 2
 
@@ -7219,8 +7335,11 @@ def solve_map_laplace(
     nf = int(idx_fix.size)
     ns = int(idx_s2.size)
 
-    fix_scale = max(float(prior.assembly_prior.fixture_mass_cu_kg_mean), 1e-6) / 0.972
-    node0_table = _get_node0_table(_HEATER_CU_KG * fix_scale, noise.ss304_fixture_kg)
+    m_cu_node0_map, *_ = resolve_fixture_cu_masses(
+        prior.assembly_prior.fixture_mass_cu_kg_mean,
+        noise,
+    )
+    node0_table = _get_node0_table(m_cu_node0_map, noise.ss304_fixture_kg)
     sigma_th0_k = max(float(prior.assembly_prior.initial_heater_temp_sd_k), 0.0)
     gh_prior = max(float(prior.assembly_prior.heater_contact_w_per_k_mean), 0.1)
     seg_arr = np.array([int(w.segment_id) for w in windows], dtype=np.int64)
@@ -8296,9 +8415,12 @@ class SequentialBayesianEstimator:
         self._last_fix_seg_id: int | None = None
         self._last_chan_seg_id: dict[str, int] = {}
         self._seg_first_power: dict[int, float] = {}
-        fix_scale = max(float(self._prior.assembly_prior.fixture_mass_cu_kg_mean), 1e-6) / 0.972
+        m_cu_node0_est, *_ = resolve_fixture_cu_masses(
+            self._prior.assembly_prior.fixture_mass_cu_kg_mean,
+            self._noise,
+        )
         self._node0_table: FastNode0EnthalpyTable = _get_node0_table(
-            _HEATER_CU_KG * fix_scale, self._noise.ss304_fixture_kg
+            m_cu_node0_est, self._noise.ss304_fixture_kg
         )
         self._sigma_th0_k: float = max(float(self._prior.assembly_prior.initial_heater_temp_sd_k), 0.0)
         self._cart_state: UnifiedCartridgeState = UnifiedCartridgeState()
@@ -9479,19 +9601,31 @@ def predict_information_gain(
     ln_pg_est = float(np.clip(theta_cur[n + IDX_LN_POWER_GAIN], -0.10, 0.10))
     gp_est = math.exp(ln_pg_est)
 
-    fixture = C1FixtureMasses.scaled_to_cu_mass(
+    m_cu_n0_pred, m_cu_top_pred, m_cu_mid_pred, m_cu_bot_pred = resolve_fixture_cu_masses(
         cfg.assembly_prior.fixture_mass_cu_kg_mean,
-        ss304_kg=nm.ss304_fixture_kg,
-        ss304_mid_kg=nm.ss304_fixture_body_kg,
+        nm,
     )
-    fix_scale = max(float(cfg.assembly_prior.fixture_mass_cu_kg_mean), 1e-6) / 0.972
-    node0_table = _get_node0_table(_HEATER_CU_KG * fix_scale, nm.ss304_fixture_kg)
+    if nm.has_explicit_cu_zones:
+        fixture = C1FixtureMasses.from_zone_masses(
+            cu_hot_kg=m_cu_n0_pred + m_cu_top_pred,
+            cu_mid_kg=m_cu_mid_pred,
+            cu_tail_kg=m_cu_bot_pred,
+            ss304_kg=nm.ss304_fixture_kg,
+            ss304_mid_kg=nm.ss304_fixture_body_kg,
+        )
+    else:
+        fixture = C1FixtureMasses.scaled_to_cu_mass(
+            cfg.assembly_prior.fixture_mass_cu_kg_mean,
+            ss304_kg=nm.ss304_fixture_kg,
+            ss304_mid_kg=nm.ss304_fixture_body_kg,
+        )
+    node0_table = _get_node0_table(m_cu_n0_pred, nm.ss304_fixture_kg)
     m_s2_nom = max(cfg.assembly_prior.stage2_mass_cu_kg_mean, 0.02)
     m_cu_body_tot = max(
-        (fixture.cu_hot_kg - _HEATER_CU_KG * fix_scale) + fixture.cu_mid_kg + fixture.cu_tail_kg,
+        m_cu_top_pred + m_cu_mid_pred + m_cu_bot_pred,
         0.05,
     )
-    m_cu_all_tot = fixture.cu_hot_kg + fixture.cu_mid_kg + fixture.cu_tail_kg
+    m_cu_all_tot = m_cu_n0_pred + m_cu_top_pred + m_cu_mid_pred + m_cu_bot_pred
 
     t_cur = (
         float(local_state.t2_latest_k)
@@ -9934,8 +10068,11 @@ def estimate_local_cold_tail(
         if fix_indices:
             cfg_eff = config if config is not None else PlantConfig()
             nm_eff = noise if noise is not None else NoiseModelConfig()
-            fix_scale = max(float(cfg_eff.assembly_prior.fixture_mass_cu_kg_mean), 1e-6) / 0.972
-            node0_tbl = _get_node0_table(_HEATER_CU_KG * fix_scale, nm_eff.ss304_fixture_kg)
+            m_cu_n0_diag, *_ = resolve_fixture_cu_masses(
+                cfg_eff.assembly_prior.fixture_mass_cu_kg_mean,
+                nm_eff,
+            )
+            node0_tbl = _get_node0_table(m_cu_n0_diag, nm_eff.ss304_fixture_kg)
             cart_ins = [
                 CartridgeWindowInput(
                     t_start_s=windows[i_w].t_start_s,
