@@ -4041,6 +4041,7 @@ def run_terminal_stationary_shelves_post_freeze(
                     t1_recent=t1_seam,
                     tf_recent=tf_seam,
                     recomp_t_min=float(validated_initial_witness.t_min_initial_k),
+                    noise_config=est_noise if isinstance(est_noise, NoiseModelConfig) else None,
                 )
                 env_u_sb = float(validated_initial_witness.env_displacement_upper_k)
                 rel_env_tol = 0.05 if same_relin_seam else 0.20

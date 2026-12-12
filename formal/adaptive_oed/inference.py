@@ -1316,6 +1316,7 @@ class NoiseModelConfig:
                 or float(val) < 0.0
             ):
                 raise ValueError(f"{fname} must be a non-negative finite number, got {val!r}")
+            object.__setattr__(self, fname, float(val))
         cu_zone_names = ("cu_node0_kg", "cu_tf_top_kg", "cu_tf_mid_kg", "cu_tf_bot_kg")
         cu_vals: dict[str, float | None] = {}
         for fname in cu_zone_names:
@@ -1330,7 +1331,9 @@ class NoiseModelConfig:
                 or float(val) < 0.0
             ):
                 raise ValueError(f"{fname} must be a non-negative finite number or None, got {val!r}")
-            cu_vals[fname] = float(val)
+            fval = float(val)
+            object.__setattr__(self, fname, fval)
+            cu_vals[fname] = fval
         body_vals = (cu_vals["cu_tf_top_kg"], cu_vals["cu_tf_mid_kg"], cu_vals["cu_tf_bot_kg"])
         any_cu_set = any(v is not None for v in cu_vals.values())
         all_body_set = all(v is not None for v in body_vals)

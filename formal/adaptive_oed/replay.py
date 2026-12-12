@@ -84,6 +84,79 @@ _SUPPORT_TOL_S: float = 1e-9
 DEFAULT_CONTACT_FLOW_AGREEMENT_TOL_W: float = 1e-2
 
 
+def _summarize_contact_flow_agreement(
+    abs_diffs_meas: Sequence[float],
+    *,
+    cf_paired: bool,
+    cf_tol_w: float,
+    inventory_unsupported_or_unconfirmed: bool,
+    n_unresolved: int,
+    has_sealed_windows: bool,
+) -> tuple[str, str | None, bool | None, float | None, float | None, int]:
+    """Evaluate fail-closed contact_flow pairing & numeric agreement (guards non-finite diffs)."""
+    all_diffs_finite = all(
+        (not isinstance(d, (bool, np.bool_))) and math.isfinite(float(d)) for d in abs_diffs_meas
+    )
+    if abs_diffs_meas and all_diffs_finite:
+        finite_diffs = [float(d) for d in abs_diffs_meas]
+        med_diff: float | None = float(np.median(finite_diffs))
+        max_diff: float | None = float(max(finite_diffs))
+    else:
+        med_diff = None
+        max_diff = None
+
+    n_exceeding_tol = (
+        sum(
+            1
+            for d in abs_diffs_meas
+            if isinstance(d, (bool, np.bool_))
+            or (not math.isfinite(float(d)))
+            or float(d) > cf_tol_w
+        )
+        if cf_paired
+        else 0
+    )
+
+    if not cf_paired:
+        numeric_agreement_passed: bool | None = None
+    elif not all_diffs_finite or max_diff is None:
+        numeric_agreement_passed = False
+    else:
+        numeric_agreement_passed = bool(max_diff <= cf_tol_w)
+
+    if inventory_unsupported_or_unconfirmed:
+        cf_status = "unresolved"
+        cf_unresolved_reason: str | None = "unsupported_or_unconfirmed_inventory"
+    elif cf_paired:
+        if numeric_agreement_passed:
+            cf_status = "resolved"
+            cf_unresolved_reason = None
+        elif not all_diffs_finite or max_diff is None:
+            cf_status = "numeric_mismatch"
+            cf_unresolved_reason = "nonfinite_abs_diff"
+        else:
+            cf_status = "numeric_mismatch"
+            cf_unresolved_reason = f"max_abs_diff_exceeds_tol:{max_diff:.6g}>{cf_tol_w:.6g}"
+    elif n_unresolved > 0:
+        cf_status = "unresolved"
+        cf_unresolved_reason = "stale_or_bad_inputs"
+    elif not has_sealed_windows:
+        cf_status = "no_windows"
+        cf_unresolved_reason = None
+    else:
+        cf_status = "unresolved"
+        cf_unresolved_reason = "no_exact_determined_contact_flow_windows"
+
+    return (
+        cf_status,
+        cf_unresolved_reason,
+        numeric_agreement_passed,
+        med_diff,
+        max_diff,
+        n_exceeding_tol,
+    )
+
+
 def _ensure_cvtl_import_paths() -> None:
     """Ensure repo root and `python/src` are importable for canonical CVTL adapters/analyzers."""
     for p in (str(_REPO_ROOT), str(_PYTHON_SRC)):
@@ -3930,34 +4003,22 @@ def run_journal_shadow_replay_objects(
         "exceeds_5e_4_pa": bool(pvac_vals and max(pvac_vals) > 5e-4),
     }
 
-    med_diff = float(np.median(abs_diffs_meas)) if abs_diffs_meas else None
-    max_diff = float(max(abs_diffs_meas)) if abs_diffs_meas else None
     cf_paired = bool(n_exact_paired > 0 and not inventory_unsupported_or_unconfirmed)
-    n_exceeding_tol = (
-        sum(1 for d in abs_diffs_meas if d > cf_tol_w) if cf_paired else 0
+    (
+        cf_status,
+        cf_unresolved_reason,
+        numeric_agreement_passed,
+        med_diff,
+        max_diff,
+        n_exceeding_tol,
+    ) = _summarize_contact_flow_agreement(
+        abs_diffs_meas,
+        cf_paired=cf_paired,
+        cf_tol_w=cf_tol_w,
+        inventory_unsupported_or_unconfirmed=inventory_unsupported_or_unconfirmed,
+        n_unresolved=n_unresolved,
+        has_sealed_windows=bool(retro_sealed_wins),
     )
-    numeric_agreement_passed: bool | None = (
-        bool(max_diff <= cf_tol_w) if (cf_paired and max_diff is not None) else None
-    )
-    if inventory_unsupported_or_unconfirmed:
-        cf_status = "unresolved"
-        cf_unresolved_reason: str | None = "unsupported_or_unconfirmed_inventory"
-    elif cf_paired:
-        if numeric_agreement_passed:
-            cf_status = "resolved"
-            cf_unresolved_reason = None
-        else:
-            cf_status = "numeric_mismatch"
-            cf_unresolved_reason = f"max_abs_diff_exceeds_tol:{max_diff:.6g}>{cf_tol_w:.6g}"
-    elif n_unresolved > 0:
-        cf_status = "unresolved"
-        cf_unresolved_reason = "stale_or_bad_inputs"
-    elif not retro_sealed_wins:
-        cf_status = "no_windows"
-        cf_unresolved_reason = None
-    else:
-        cf_status = "unresolved"
-        cf_unresolved_reason = "no_exact_determined_contact_flow_windows"
 
     cf_summary = {
         "status": cf_status,
