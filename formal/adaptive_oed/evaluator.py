@@ -6142,7 +6142,11 @@ def _execute_closed_loop_core(
 
     # STRICT ANTI-LEAKAGE BOUNDARY:
     # Truth is requested ONLY AFTER the closed-loop simulation has completely terminated.
-    truth = plant.truth_for_evaluator(t_grid_k=eval_grid)
+    truth = (
+        plant.truth_for_evaluator()
+        if t_grid_k is None
+        else plant.truth_for_evaluator(t_grid_k=eval_grid)
+    )
     final_belief = controller.belief()
     est_obj = getattr(controller, "estimator", getattr(controller, "_estimator", None))
     post_cov = getattr(est_obj, "posterior_cov", None) if est_obj is not None else None
