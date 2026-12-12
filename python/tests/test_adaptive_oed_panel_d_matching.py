@@ -6,9 +6,11 @@ Never touches sealed confirmation seeds (`810000+`, `820000+`, `20261001+`, or p
 
 from __future__ import annotations
 
+import copy
 import math
 import sys
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -19,6 +21,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from formal.adaptive_oed.contracts import (
     AssemblyPriorSpec,
+    BeliefSnapshot,
     BenchmarkScenario,
     ObservationLedger,
     PlantConfig,
@@ -27,6 +30,7 @@ from formal.adaptive_oed.contracts import (
 from formal.adaptive_oed.inference import (
     B2A_NAT17_MID_T_GRID_K,
     DEFAULT_T_GRID_K,
+    IDX_B0,
     IDX_BG_FIX_FRAC,
     IDX_CU_RRR,
     IDX_STAGE2_MASS,
@@ -48,6 +52,7 @@ from formal.adaptive_oed.sbc_coupled import (
     MatchedPriorPredictivePlant,
     PriorDrawRecord,
     PriorPredictivePlant,
+    _aggregate_stage,
     _evaluate_snapshot_sbc,
     _f_bg_trapezoidal_cdf,
     _f_bg_trapezoidal_cdf_and_z,
@@ -570,3 +575,470 @@ def test_f_bg_trapezoidal_cdf_analytic_tail_continuation() -> None:
     assert 0.99 < cdf_r1 < cdf_r2 < 1.0
     assert z_l2 < z_l1 < 0.0 < z_r1 < z_r2
     assert z_l2 == pytest.approx(-z_r2, abs=1e-9)
+
+
+def _build_analytic_28d_mixture_components(
+    prior_cov: np.ndarray,
+    prior_mean: np.ndarray,
+    *,
+    n_knots: int,
+    f_idx: int,
+    b0_idx: int,
+    bimodal: bool = True,
+) -> tuple[QuadratureMixtureComponents, np.ndarray, np.ndarray]:
+    """Construct an exact 1D-quadrature conditional-Gaussian mixture on 28-D (or 24-D)."""
+    dim = int(prior_mean.size)
+    eta_idx = np.array([k for k in range(dim) if k != f_idx], dtype=int)
+    b0_loc = int(np.flatnonzero(eta_idx == b0_idx)[0])
+    cov_sym = 0.5 * (prior_cov + prior_cov.T)
+    cov_eta = cov_sym[np.ix_(eta_idx, eta_idx)]
+    cov_eta_f = cov_sym[eta_idx, f_idx]
+    var_f = float(cov_sym[f_idx, f_idx])
+    cov_eta_cond = cov_eta - np.outer(cov_eta_f, cov_eta_f) / var_f
+    cov_eta_cond = 0.5 * (cov_eta_cond + cov_eta_cond.T)
+    slope = cov_eta_f / var_f
+    f_mean = float(prior_mean[f_idx])
+    f_sd = math.sqrt(var_f)
+
+    if bimodal:
+        f_nodes = np.linspace(f_mean - 6.0 * f_sd, f_mean + 6.0 * f_sd, 61, dtype=np.float64)
+        # Non-Gaussian two-lobe marginal in f_bg with analytic conditional Gaussian eta | f
+        l1 = -0.5 * ((f_nodes - (f_mean - 0.12)) / (0.65 * f_sd)) ** 2
+        l2 = -0.5 * ((f_nodes - (f_mean + 0.12)) / (0.65 * f_sd)) ** 2
+        log_dens = np.logaddexp(l1, l2)
+        ml = float(np.max(log_dens))
+        p_raw = np.exp(log_dens - ml)
+        dx = np.diff(f_nodes)
+        trap_w = np.zeros_like(f_nodes)
+        trap_w[:-1] += 0.5 * dx
+        trap_w[1:] += 0.5 * dx
+        w_raw = p_raw * trap_w
+        w_norm = w_raw / float(np.sum(w_raw))
+    else:
+        f_nodes = np.array([f_mean - f_sd, f_mean, f_mean + f_sd], dtype=np.float64)
+        log_dens = np.array([-0.5, 0.0, -0.5], dtype=np.float64)
+        w_norm = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+
+    n_q = int(f_nodes.size)
+    mu_mat = np.empty((dim, n_q), dtype=np.float64)
+    cov_eta_batch = np.empty((n_q, dim - 1, dim - 1), dtype=np.float64)
+    for q in range(n_q):
+        fv = float(f_nodes[q])
+        df = fv - f_mean
+        mu_eta_q = prior_mean[eta_idx] + slope * df
+        if bimodal:
+            # Weak quadratic coupling in B0 and Q2 so mixture differs genuinely from Gaussian
+            mu_eta_q = mu_eta_q.copy()
+            mu_eta_q[b0_loc] += 0.35 * (df * df - var_f)
+        mu_mat[eta_idx, q] = mu_eta_q
+        mu_mat[f_idx, q] = fv
+        cov_eta_batch[q] = cov_eta_cond
+
+    def _cond_eval(fv: float) -> tuple[np.ndarray, np.ndarray]:
+        df = float(fv) - f_mean
+        mu_eta_q = prior_mean[eta_idx] + slope * df
+        if bimodal:
+            mu_eta_q = mu_eta_q.copy()
+            mu_eta_q[b0_loc] += 0.35 * (df * df - var_f)
+        return (mu_eta_q, cov_eta_cond.copy())
+
+    mean_mix = mu_mat @ w_norm
+    diff_m = mu_mat - mean_mix[:, None]
+    cov_mix = (diff_m * w_norm[None, :]) @ diff_m.T
+    cov_mix[np.ix_(eta_idx, eta_idx)] += np.tensordot(w_norm, cov_eta_batch, axes=(0, 0))
+    cov_mix = 0.5 * (cov_mix + cov_mix.T)
+
+    comp = QuadratureMixtureComponents(
+        grid_profile="analytic_test",
+        f_nodes=f_nodes,
+        w_norm=w_norm,
+        log_dens_arr=log_dens,
+        mu_mat=mu_mat,
+        cov_eta_batch=cov_eta_batch,
+        eta_idx=eta_idx,
+        f_idx=f_idx,
+        b0_idx=b0_idx,
+        b0_loc=b0_loc,
+        ess_q=float(1.0 / max(float(np.sum(w_norm * w_norm)), 1e-30)),
+        includes_clip_knots=True,
+        _cond_eval_fn=_cond_eval,
+    )
+    return (comp, mean_mix, cov_mix)
+
+
+def _make_analytic_trial_record(
+    *,
+    trial_idx: int,
+    theta_true: np.ndarray,
+    prior: Any,
+    post_mean: np.ndarray,
+    post_cov: np.ndarray,
+    components: QuadratureMixtureComponents | None,
+    reached_checkpoint: bool = True,
+    n_rejected_draws: int = 0,
+    any_physical_clipped: bool = False,
+    bg_fix_frac_saturated: bool = False,
+) -> dict[str, Any]:
+    n = prior.n_knots
+    names = prior.param_names
+    q2_sd = tuple(float(math.sqrt(max(float(post_cov[i, i]), 1e-16))) for i in range(n))
+    belief = BeliefSnapshot(
+        now_s=2400.0,
+        unique_conversions=1200,
+        t_grid_k=prior.t_grid_k,
+        q2_mean_w=tuple(float(post_mean[i]) for i in range(n)),
+        q2_sd_w=q2_sd,
+        visited_mask=tuple(True for _ in range(n)),
+        qc_latest_mean_w=0.0,
+        qc_latest_sd_w=0.05,
+        net_latest_mean_w=0.0,
+        net_latest_sd_w=0.05,
+        background_mean_w=float(post_mean[n + IDX_B0]),
+        background_sd_w=float(math.sqrt(max(float(post_cov[n + IDX_B0, n + IDX_B0]), 1e-16))),
+        nis_chi2=1.0,
+        miscalibration_flag=False,
+        covariance_inflated=False,
+        relin_count=1,
+        last_map_relin_s=2400.0,
+    )
+    draw = PriorDrawRecord(
+        theta_true=theta_true.astype(np.float64),
+        param_names=names,
+        q2_knots_w=tuple(float(x) for x in theta_true[:n]),
+        background_b0_w=float(theta_true[n + IDX_B0]),
+        rad_eps_a_m2=0.008,
+        cu_cp_scale=1.0,
+        stage2_mass_cu_kg=0.65,
+        contact_g20_w_per_k=1.2,
+        contact_exp=0.5,
+        cu_k_scale=1.0,
+        cu_rrr=100.0,
+        heater_contact_w_per_k=0.85,
+        bg_fix_frac=float(np.clip(theta_true[n + IDX_BG_FIX_FRAC], 0.05, 0.95)),
+        power_gain=1.0,
+        b0_truncated=False,
+        any_physical_clipped=any_physical_clipped,
+        clipped_fields=("cu_cp_scale",) if any_physical_clipped else (),
+        n_rejected_draws=n_rejected_draws,
+        bg_fix_frac_saturated=bg_fix_frac_saturated,
+    )
+    snap = _evaluate_snapshot_sbc(
+        draw=draw,
+        belief=belief,
+        post_mean=post_mean,
+        post_cov=post_cov,
+        t_grid_k=prior.t_grid_k,
+        mixture_components=components,
+        hpd_seed=9000 + trial_idx,
+    )
+    return {
+        "trial_idx": trial_idx,
+        "seed": 20260801 + trial_idx,
+        "policy": "free",
+        "mode": "matched",
+        "param_names": list(names),
+        "t_grid_k": list(prior.t_grid_k),
+        "b0_truncated": False,
+        "any_physical_clipped": any_physical_clipped,
+        "clipped_fields": list(draw.clipped_fields),
+        "n_rejected_draws": n_rejected_draws,
+        "bg_fix_frac_saturated": bg_fix_frac_saturated,
+        "stop_status": "settled",
+        "stop_reason": "base_settled",
+        "total_time_s": 2400.0 if reached_checkpoint else 1800.0,
+        "heater_energy_j": 0.0,
+        "checkpoint_s": 2400.0,
+        "reached_checkpoint": reached_checkpoint,
+        "reached_2400s": reached_checkpoint,
+        "energy_ledger_max_uW": 0.05,
+        "n_windows": 120,
+        "n_taper_filtered_windows": 0,
+        "unique_conversions": 1200,
+        "wall_time_s": 0.1,
+        "checkpoint": copy.deepcopy(snap) if reached_checkpoint else None,
+        "stop": snap,
+        "final_at_stop": snap,
+    }
+
+
+def test_phase2_p1_right_tail_precision_and_hpd_mc_se() -> None:
+    """Phase 2 P1: standard normal [-12, 12] step 0.01 keeps |z_f - f| < 1e-3 on BOTH tails + HPD MC SE."""
+    f_nodes = np.linspace(-12.0, 12.0, 2401, dtype=np.float64)
+    log_dens = -0.5 * (f_nodes * f_nodes)
+
+    z_by_f: dict[float, float] = {}
+    for f_val in (-10.0, -9.0, -5.0, 0.0, 5.0, 9.0, 10.0):
+        cdf, z_f = _f_bg_trapezoidal_cdf_and_z(f_val, f_nodes, log_dens)
+        z_by_f[f_val] = z_f
+        assert abs(z_f - f_val) < 1e-3, f"At f={f_val}, got z_f={z_f} (err={abs(z_f - f_val):.3e})"
+        assert 0.0 <= cdf <= 1.0
+
+    # Exact left/right mirror symmetry (eliminating +9 -> +12 right-tail cancellation)
+    assert abs(z_by_f[9.0] + z_by_f[-9.0]) < 1e-9
+    assert abs(z_by_f[10.0] + z_by_f[-10.0]) < 1e-9
+    assert abs(z_by_f[5.0] + z_by_f[-5.0]) < 1e-9
+
+    # Explicit HPD Monte Carlo standard error near 0.90 (sqrt(0.9 * 0.1 / 1500) ~= 0.007746)
+    prior17 = build_prior_from_assembly(AssemblyPriorSpec(), t_grid_k=B2A_NAT17_MID_T_GRID_K)
+    n = prior17.n_knots
+    comp, _m, _c = _build_analytic_28d_mixture_components(
+        prior17.cov,
+        prior17.mean,
+        n_knots=n,
+        f_idx=n + IDX_BG_FIX_FRAC,
+        b0_idx=n + IDX_B0,
+        bimodal=True,
+    )
+    rng = np.random.default_rng(20260855)
+    theta_draw = rng.multivariate_normal(prior17.mean, prior17.cov)
+    draw = PriorDrawRecord(
+        theta_true=theta_draw,
+        param_names=prior17.param_names,
+        q2_knots_w=tuple(float(x) for x in theta_draw[:n]),
+        background_b0_w=float(theta_draw[n + IDX_B0]),
+        rad_eps_a_m2=0.008,
+        cu_cp_scale=1.0,
+        stage2_mass_cu_kg=0.65,
+        contact_g20_w_per_k=1.2,
+        contact_exp=0.5,
+        cu_k_scale=1.0,
+        cu_rrr=100.0,
+        heater_contact_w_per_k=0.85,
+        bg_fix_frac=float(np.clip(theta_draw[n + IDX_BG_FIX_FRAC], 0.05, 0.95)),
+        power_gain=1.0,
+        b0_truncated=False,
+        any_physical_clipped=False,
+        clipped_fields=(),
+    )
+    diag = evaluate_mixture_sbc_diagnostics(
+        draw=draw,
+        components=comp,
+        t_grid_k=prior17.t_grid_k,
+        hpd_seed=20260855,
+        hpd_draws=1500,
+    )
+    expected_se90 = math.sqrt(0.9 * 0.1 / 1500.0)
+    for prefix in ("q2_mix_hpd", "common13_mix_hpd", "extra4_given_13_mix_hpd"):
+        assert diag[f"{prefix}_n_mc"] == 1500
+        assert diag[f"{prefix}_mc_se_at_90"] == pytest.approx(expected_se90, rel=1e-12)
+        p_est = diag[f"{prefix}_rank"]
+        assert diag[f"{prefix}_mc_se"] == pytest.approx(
+            math.sqrt(p_est * (1.0 - p_est) / 1500.0), abs=1e-12
+        )
+
+
+def test_phase2_p0_mixture_aggregation_replaces_gaussian_and_zeroing_collapses_holm() -> None:
+    """Phase 2 P0 counterexample: zeroing all mixture PIT/hits collapses Holm p (<1e-10) & cov90 (0.0)."""
+    prior17 = build_prior_from_assembly(AssemblyPriorSpec(), t_grid_k=B2A_NAT17_MID_T_GRID_K)
+    n = prior17.n_knots
+    f_idx = n + IDX_BG_FIX_FRAC
+    comp, post_mean, post_cov = _build_analytic_28d_mixture_components(
+        prior17.cov, prior17.mean, n_knots=n, f_idx=f_idx, b0_idx=n + IDX_B0, bimodal=True
+    )
+
+    rng = np.random.default_rng(20260871)
+    trials: list[dict[str, Any]] = []
+    for r in range(16):
+        q_idx = int(rng.choice(comp.f_nodes.size, p=comp.w_norm))
+        f_val = float(comp.f_nodes[q_idx])
+        mu_eta, cov_eta = comp.conditional_eta(f_val)
+        theta = np.empty(prior17.dim, dtype=np.float64)
+        theta[comp.eta_idx] = rng.multivariate_normal(mu_eta, cov_eta)
+        theta[f_idx] = f_val
+        trials.append(
+            _make_analytic_trial_record(
+                trial_idx=r,
+                theta_true=theta,
+                prior=prior17,
+                post_mean=post_mean,
+                post_cov=post_cov,
+                components=comp,
+                reached_checkpoint=(r < 14),
+                n_rejected_draws=(1 if r == 2 else 0),
+                any_physical_clipped=(r == 3),
+                bg_fix_frac_saturated=(r in (4, 5)),
+            )
+        )
+
+    # Baseline 17-knot mixture aggregation
+    agg_base = _aggregate_stage(trials, "stop", prior17)
+    assert agg_base["scoring_source"] == "exact_mixture"
+    assert agg_base["n_knots"] == 17
+    assert "q2_13d" not in agg_base["multivariate_chi2"]
+    assert agg_base["multivariate_chi2"]["q2_17d"]["df"] == 17
+    assert agg_base["min_knot_ks_p_holm"] > 0.05
+    assert agg_base["q2_pooled_all_knots_cov90"] > 0.70
+
+    # Denominators & strict no-backfill on unreached checkpoint (14 reached, 2 missing)
+    # Even if stale checkpoint data is injected on unreached trials, it must be rejected
+    trials_stale = copy.deepcopy(trials)
+    trials_stale[14]["checkpoint"] = copy.deepcopy(trials_stale[14]["stop"])
+    trials_stale[15]["checkpoint"] = copy.deepcopy(trials_stale[15]["stop"])
+    agg_ckpt = _aggregate_stage(trials_stale, "checkpoint", prior17)
+    assert agg_ckpt["complete"] is False
+    assert agg_ckpt["incomplete_reason"] == "missing_trials_for_stage"
+    den = agg_ckpt["denominators"]
+    assert den["assigned"] == 16
+    assert den["reached"] == 14
+    assert den["missing"] == 2
+    assert den["rejected_draws"] == 1
+    assert den["clipped"] == 1
+    assert den["bg_fix_frac_saturated"] == 2
+    assert den["projected"] >= 2
+
+    # Phase 2 P0 attack: zero EVERY mixture PIT & hit while keeping Gaussian fields intact!
+    trials_zero = copy.deepcopy(trials)
+    for tr in trials_zero:
+        st = tr["stop"]
+        st["q2_rank_mix"] = [0.0] * n
+        st["q2_hit90_mix"] = [False] * n
+        st["asm_rank_mix"] = [0.0] * len(prior17.param_names)
+        st["asm_hit90_mix"] = [False] * len(prior17.param_names)
+
+    agg_zero = _aggregate_stage(trials_zero, "stop", prior17)
+    assert agg_zero["scoring_source"] == "exact_mixture"
+    assert agg_zero["min_knot_ks_p_holm"] < 1e-10
+    assert agg_zero["min_asm_ks_p_holm"] < 1e-10
+    assert agg_zero["min_marginal_ks_p_holm"] < 1e-10
+    assert agg_zero["q2_pooled_all_knots_cov90"] == 0.0
+    assert agg_zero["q2_pooled_visited_knots_cov90"] == 0.0
+    assert agg_zero["pooled_descriptive"]["q2_pooled_all"]["cov90"] == 0.0
+    # Gaussian moment-matched diagnostics remain explicitly separated & unaffected
+    assert agg_zero["gaussian_moment_matched_min_knot_ks_p_holm"] == pytest.approx(
+        agg_base["gaussian_moment_matched_min_knot_ks_p_holm"]
+    )
+    assert agg_zero["gaussian_moment_matched_q2_pooled_all_knots_cov90"] == pytest.approx(
+        agg_base["gaussian_moment_matched_q2_pooled_all_knots_cov90"]
+    )
+    assert agg_zero["gaussian_moment_matched_q2_pooled_all_knots_cov90"] > 0.50
+
+
+def test_phase2_five_blocks_analytic_multivariate_and_fail_closed_missing() -> None:
+    """Validate all 5 blocks on analytic 28-D Gaussian/mixture models + fail-closed missing-block checks."""
+    prior17 = build_prior_from_assembly(AssemblyPriorSpec(), t_grid_k=B2A_NAT17_MID_T_GRID_K)
+    n = prior17.n_knots
+    f_idx = n + IDX_BG_FIX_FRAC
+
+    # 1. Exact single-component Gaussian: analytical Schur parity & exact D^2_full == D^2_asm11 + D^2_{Q|A}
+    comp_g, _mean_g, _cov_g = _build_analytic_28d_mixture_components(
+        prior17.cov, prior17.mean, n_knots=n, f_idx=f_idx, b0_idx=n + IDX_B0, bimodal=False
+    )
+    rng_g = np.random.default_rng(20260881)
+    theta_g = rng_g.multivariate_normal(prior17.mean, prior17.cov)
+    tr_g = _make_analytic_trial_record(
+        trial_idx=0,
+        theta_true=theta_g,
+        prior=prior17,
+        post_mean=prior17.mean,
+        post_cov=prior17.cov,
+        components=comp_g,
+    )
+    st_g = tr_g["stop"]
+    # Exact algebraic Schur identity on BOTH mixture Rosenblatt and Gaussian blocks
+    assert st_g["maha_full_mix_d2"] == pytest.approx(
+        st_g["maha_asm11_mix_d2"] + st_g["q_given_assembly_mix_d2"], rel=1e-9, abs=1e-9
+    )
+    assert st_g["maha_full_d2"] == pytest.approx(
+        st_g["maha_asm11_d2"] + st_g["maha_q_given_asm_d2"], rel=1e-9, abs=1e-9
+    )
+    # Single-component HPD has zero MC error and exact chi^2 parity with Gaussian conditional blocks
+    assert st_g["common13_mix_hpd_mc_se"] == 0.0
+    assert st_g["extra4_given_13_mix_hpd_mc_se"] == 0.0
+    assert st_g["common13_mix_hpd_rank"] == pytest.approx(st_g["maha_common13_rank"], abs=1e-9)
+    assert st_g["extra4_given_13_mix_hpd_rank"] == pytest.approx(
+        st_g["maha_extra4_given_13_rank"], abs=1e-9
+    )
+    assert st_g["q_given_assembly_mix_df"] == 17
+    assert st_g["common13_mix_hpd_df"] == 13
+    assert st_g["extra4_given_13_mix_hpd_df"] == 4
+    assert st_g["maha_asm11_mix_df"] == 11
+    assert st_g["maha_full_mix_df"] == 28
+
+    # 2. Analytic 64-trial calibrated 28-D non-Gaussian mixture cohort covering all 5 blocks
+    comp_m, mean_m, cov_m = _build_analytic_28d_mixture_components(
+        prior17.cov, prior17.mean, n_knots=n, f_idx=f_idx, b0_idx=n + IDX_B0, bimodal=True
+    )
+    rng_m = np.random.default_rng(20260891)
+    trials_m: list[dict[str, Any]] = []
+    for r in range(64):
+        q_idx = int(rng_m.choice(comp_m.f_nodes.size, p=comp_m.w_norm))
+        f_val = float(comp_m.f_nodes[q_idx])
+        mu_eta, cov_eta = comp_m.conditional_eta(f_val)
+        th = np.empty(prior17.dim, dtype=np.float64)
+        th[comp_m.eta_idx] = rng_m.multivariate_normal(mu_eta, cov_eta)
+        th[f_idx] = f_val
+        trials_m.append(
+            _make_analytic_trial_record(
+                trial_idx=r,
+                theta_true=th,
+                prior=prior17,
+                post_mean=mean_m,
+                post_cov=cov_m,
+                components=comp_m,
+            )
+        )
+
+    agg = _aggregate_stage(trials_m, "stop", prior17, require_mixture=True)
+    assert agg["scoring_source"] == "exact_mixture"
+    assert agg["complete"] is True
+    assert "q2_13d" not in agg["multivariate_chi2"]
+    assert agg["multivariate_chi2"]["q2_17d"]["df"] == 17
+
+    expected_dfs = {
+        "full": 28,
+        "common13": 13,
+        "extra4_given_13": 4,
+        "assembly11": 11,
+        "q_given_assembly": 17,
+    }
+    for b_name, exp_df in expected_dfs.items():
+        blk = agg["blocks"][b_name]
+        assert blk is not None
+        assert blk["df"] == exp_df
+        assert blk["n_trials"] == 64
+        assert 0.75 <= blk["cov90"] <= 1.0
+        assert blk["rank"]["ks_pvalue"] > 0.01
+        g_blk = agg["gaussian_moment_matched_blocks"][b_name]
+        assert g_blk is not None and g_blk["df"] == exp_df
+
+    # HPD blocks expose MC SE explicitly at aggregate level
+    for hpd_key in ("q2_mix_hpd", "common13_mix_hpd", "extra4_given_13_mix_hpd"):
+        hb = agg["multivariate_chi2"][hpd_key]
+        assert hb["hpd_n_mc"] == 1500
+        assert hb["hpd_mc_se_at_90"] == pytest.approx(math.sqrt(0.09 / 1500.0), rel=1e-12)
+        assert hb["hpd_mean_mc_se"] is not None and hb["hpd_mean_mc_se"] > 0.0
+
+    # 3. Fail-closed checks on missing / non-finite / partial blocks
+    for drop_key in (
+        "extra4_given_13_mix_hpd_rank",
+        "q_given_assembly_mix_rank",
+        "common13_mix_hpd_rank",
+        "maha_full_mix_rank",
+        "maha_asm11_mix_rank",
+    ):
+        bad = copy.deepcopy(trials_m[:4])
+        del bad[2]["stop"][drop_key]
+        with pytest.raises(ValueError, match="Missing required SBC block|Incomplete mixture"):
+            _aggregate_stage(bad, "stop", prior17)
+
+    # Non-finite rank fails closed
+    bad_nan = copy.deepcopy(trials_m[:4])
+    bad_nan[1]["stop"]["q_given_assembly_mix_rank"] = float("nan")
+    with pytest.raises(ValueError, match="Non-finite SBC rank"):
+        _aggregate_stage(bad_nan, "stop", prior17)
+
+    # Mixing mixture and non-mixture trials fails closed
+    tr_nomix = _make_analytic_trial_record(
+        trial_idx=99,
+        theta_true=theta_g,
+        prior=prior17,
+        post_mean=mean_m,
+        post_cov=cov_m,
+        components=None,
+    )
+    with pytest.raises(ValueError, match="Incomplete mixture SBC blocks"):
+        _aggregate_stage([trials_m[0], tr_nomix], "stop", prior17)
+
+    # require_mixture=True fails closed on Gaussian-only trials
+    with pytest.raises(ValueError, match="Mixture SBC blocks required"):
+        _aggregate_stage([tr_nomix], "stop", prior17, require_mixture=True)
