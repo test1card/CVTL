@@ -110,6 +110,13 @@ def enforce_confirmation_lock(
     approved receipt, its SHA-256, and the detached signature. The signed
     receipt binds the panel, literal seed set, job configuration and clean HEAD.
     """
+    if not isinstance(panel, str):
+        raise ConfirmationLockError("panel must be a string")
+    if scenario_id is not None and not isinstance(scenario_id, str):
+        raise ConfirmationLockError("scenario_id must be a string when supplied")
+    if stage_review_receipt_sha256 is not None and not isinstance(stage_review_receipt_sha256, str):
+        raise ConfirmationLockError("stage_review_receipt_sha256 must be a string when supplied")
+
     selected = _canonical_panel(panel)
     if any(re.search(r"(?<![a-z0-9])c2(?![a-z0-9])", name) for name in (selected, (scenario_id or "").lower())):
         raise ConfirmationLockError("C2 is outside this research dispatcher")

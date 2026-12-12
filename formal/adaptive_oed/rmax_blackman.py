@@ -3,7 +3,7 @@
 The operator, harmonic envelope and simultaneous contrasts come from the
 audited Astra #38 prototype (SHA-256 prefix 7d818fff). Astra #45 fixes the
 default GM band at 0.95–1.35 Hz and requires real buffers at both endpoints
-in E1. E2 reports interior evidence and leaves the full verdict unresolved.
+in E1. E2 can establish a full-window failure from a certified interior rebound.
 The 100 mK test at alpha 0.05 concerns temperature rebound. It establishes
 no resolution bandwidth for Q.
 """
@@ -999,9 +999,10 @@ def evaluate_rmax_blackman_v2(
     """Evaluate the predeclared interval using Astra #45 protocol E1 or E2.
 
     E1 requires usable conversions extending 3.375 s beyond both endpoints.
-    E2 and a failed E1 coverage check leave the full result unresolved.
-    The separate interior result can still establish a rebound. Truth inputs
-    are optional post-estimation diagnostics and never affect either verdict.
+    A failed E1 coverage check leaves the full result unresolved. In E2, a
+    certified interior failure also fails the full interval. Otherwise the E2
+    full result is unresolved. Truth inputs are optional post-estimation
+    diagnostics and never affect either verdict.
     """
     if protocol not in ("E1", "E2"):
         raise ValueError(f"unsupported Blackman protocol: {protocol}")
@@ -1151,7 +1152,7 @@ def evaluate_rmax_blackman_v2(
     else:
         full_reason = None
     full_qualified = full_reason is None
-    verdict_full = verdict_int if full_qualified else "UNRESOLVED"
+    verdict_full = verdict_int if full_qualified or (protocol == "E2" and verdict_int == "FAIL") else "UNRESOLVED"
 
     # Truth is applied only once the measured result and its qualification are fixed.
     r_truth_raw: float | None = None

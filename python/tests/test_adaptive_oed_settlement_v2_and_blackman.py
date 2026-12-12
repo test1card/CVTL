@@ -247,13 +247,27 @@ def test_blackman_e1_endpoint_and_gm_band() -> None:
 def test_blackman_e2_reports_interior_without_promoting_full() -> None:
     result = _blackman(30.0, 0.0, 30.0, protocol="E2")
     assert result["verdict"] == result["verdict_full"] == "UNRESOLVED"
+    assert result["rmax_full_status"] == "UNRESOLVED"
     assert result["verdict_interior"] == "PASS"
+    assert result["full_qualified"] is False
     assert result["n_centers_interior"] > 0
     low_rate_t = np.arange(31.0)
     low_rate = rmax_blackman.evaluate_rmax_blackman_v2(
         low_rate_t, np.full_like(low_rate_t, 20.0), t_eval_start_s=3.375, t_eval_end_s=26.720,
     )
     assert low_rate["verdict"] == low_rate["verdict_full"] == "UNRESOLVED"
+
+
+def test_blackman_e2_preserves_certified_interior_failure() -> None:
+    # Independent oracle case 6: 350 mK rebound at 17 s with no buffers.
+    times = np.arange(0.0, 30.125, 0.125)
+    temperatures = 4.2 + 0.350 * (times >= 17.0)
+    result = rmax_blackman.evaluate_rmax_blackman_v2(times, temperatures, protocol="E2")
+    assert result["verdict"] == result["verdict_interior"] == result["verdict_full"] == "FAIL"
+    assert result["rmax_full_status"] == "FAIL"
+    assert result["interior_qualified"] is True
+    assert result["full_qualified"] is False
+    assert result["full_unqualified_reason"] == "e2_interior_only"
 
 
 @pytest.mark.parametrize("override", [
@@ -281,6 +295,14 @@ def test_dispatcher_locks_panel_selection_and_seed_namespaces(panel: str, seed: 
     if panel == "c2":
         with pytest.raises(dispatcher.ConfirmationLockError):
             dispatcher.enforce_confirmation_lock(panel="open", planned_seeds=(1001,), scenario_id="C2")
+
+
+@pytest.mark.parametrize("field", ["panel", "scenario_id", "stage_review_receipt_sha256"])
+@pytest.mark.parametrize("value", [True, False, b"open"])
+def test_dispatcher_rejects_nonstring_lock_arguments(field: str, value: bool | bytes) -> None:
+    arguments = {"panel": "open", field: value}
+    with pytest.raises(dispatcher.ConfirmationLockError, match=field):
+        dispatcher.enforce_confirmation_lock(planned_seeds=(1001,), **arguments)
 
 
 @pytest.mark.parametrize("with_fake_signature", [False, True])
