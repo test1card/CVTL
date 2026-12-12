@@ -190,7 +190,7 @@ def validate_t_grid_k(t_grid_k: Sequence[float]) -> tuple[float, ...]:
     for idx, item in enumerate(raw_items):
         if (
             isinstance(item, (bool, np.bool_))
-            or not isinstance(item, (int, float, np.number))
+            or not isinstance(item, (int, float, np.integer, np.floating))
             or not math.isfinite(float(item))
             or float(item) <= 0.0
         ):

@@ -21,9 +21,11 @@ Covers:
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import sys
+import warnings
 from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
@@ -54,7 +56,10 @@ from formal.adaptive_oed.contracts import (
 )
 from formal.adaptive_oed.evaluator import (
     DEFAULT_BASIS_KIND,
+    _align_belief_to_grid,
+    evaluate_belief_against_truth,
     evaluate_release_against_truth,
+    project_belief_to_diagnostic_grid,
     run_closed_loop,
     verify_release_by_replay,
 )
@@ -75,11 +80,18 @@ from formal.adaptive_oed.inference import (
 from formal.adaptive_oed.physics import (
     B2A_NAT17_MID_T_GRID_K,
     DEFAULT_T_GRID_K,
+    specific_heat_j_kg_k,
     validate_t_grid_k,
 )
 from formal.adaptive_oed.planner import B3FrozenPlanner, Oed2Planner, PlannerConfig
 from formal.adaptive_oed.plant import CoupledCryoPlant, make_benchmark_scenarios
-from formal.adaptive_oed.replay import replay_trace
+from formal.adaptive_oed.replay import (
+    load_trace_bundle,
+    replay_trace,
+    replay_trace_file,
+    run_journal_shadow_replay_objects,
+    save_trace_bundle,
+)
 
 
 def _has_lean_mathlib() -> bool:
@@ -205,7 +217,7 @@ def test_e1b_grid_geometry_w0_continuation_and_validation() -> None:
     fd_slope_290 = (q_hi - q_lo) / (2.0 * eps_t)
     assert abs(slope_290 - fd_slope_290) < 1e-8
 
-    # Strict validation fails closed on malformed grids
+    # Strict validation fails closed on malformed grids (including complex numbers with zero ComplexWarning!)
     for bad_grid in (
         (4.5,),
         (4.5, 4.5, 10.0),
@@ -216,10 +228,14 @@ def test_e1b_grid_geometry_w0_continuation_and_validation() -> None:
         (4.5, float("inf"), 20.0),
         (True, 10.0, 20.0),
         (4.5, np.bool_(True), 20.0),
+        (4.5, np.complex128(6.0 + 99.0j), 20.0),
+        (4.5, 6.0 + 99.0j, 20.0),
         "4.5,10.0",
     ):
-        with pytest.raises(ValueError):
-            validate_t_grid_k(bad_grid)  # type: ignore[arg-type]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with pytest.raises(ValueError):
+                validate_t_grid_k(bad_grid)  # type: ignore[arg-type]
 
     # Fail-closed conflict checks when both prior and t_grid_k are supplied
     prior13 = build_default_prior()
@@ -646,3 +662,412 @@ def test_e1b_17knot_trace_slice_certify_and_lean_fast_closed_loop() -> None:
         workers=2,
     )
     assert lean_chunked.passed is True, f"Lean FastClosedLoop chunked bridge rejected:\n{lean_chunked.stderr}"
+
+
+def test_e1b_800s_4000tick_replay_trace_file_roundtrip_and_tamper_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Astra Phase 2 Defect #1: exact 800 s / 4,000-tick 17-knot replay_trace_file roundtrip & tamper rejection."""
+    sc = _get_dev_scenario("dev_01_nominal", seed=1001)
+    cfg = PlantConfig(dt_control_s=0.2, max_horizon_s=800.0)
+    planner = Oed2Planner(t_grid_k=B2A_NAT17_MID_T_GRID_K, clock_fn=lambda: 0.0)
+
+    outcome, trace = run_closed_loop(
+        sc,
+        cfg,
+        planner,
+        record_trace=True,
+        t_grid_k=B2A_NAT17_MID_T_GRID_K,
+    )
+    assert len(trace) == 4000
+    assert outcome.extra["grid_match_vs_truth"] is True
+    assert trace[0]["trace_metadata"]["t_grid_k"] == list(B2A_NAT17_MID_T_GRID_K)
+    assert trace[0]["trace_metadata"]["basis_kind"] == DEFAULT_BASIS_KIND
+
+    # 1. Save WITHOUT passing explicit t_grid_k -> preserves 17-knot metadata automatically from trace
+    bundle_path = save_trace_bundle(
+        tmp_path / "nat17_800s_auto.json",
+        config=cfg,
+        trace=trace,
+        scenario_id=sc.scenario_id,
+        controller_name=planner.name,
+    )
+    loaded = load_trace_bundle(bundle_path)
+    assert loaded["t_grid_k"] == list(B2A_NAT17_MID_T_GRID_K)
+    assert loaded["basis_kind"] == DEFAULT_BASIS_KIND
+    assert loaded["noise_config"] is not None
+
+    # Exact bit-for-bit replay across ALL 4,000 ticks (including tick 1009, t=201.8 s!)
+    rep_file = replay_trace_file(bundle_path)
+    assert rep_file.passed is True, f"replay_trace_file diverged: {rep_file.mismatches[:3]}"
+    assert rep_file.total_ticks == 4000
+    assert rep_file.mismatches == ()
+    assert rep_file.unique_conversions == outcome.unique_conversions
+
+    # Explicit matching t_grid_k also passes identically
+    rep_explicit = replay_trace_file(bundle_path, t_grid_k=B2A_NAT17_MID_T_GRID_K)
+    assert rep_explicit.passed is True
+    assert rep_explicit.mismatches == ()
+
+    # 2. Fail-closed on conflicting explicit t_grid_k vs saved 17-knot bundle
+    with pytest.raises(ValueError, match="conflicting_t_grid_k"):
+        replay_trace_file(bundle_path, t_grid_k=DEFAULT_T_GRID_K)
+
+    # 3. Fail-closed on tampered top-level t_grid_k or basis_kind in file
+    raw_bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+    for bad_name, bad_patch in (
+        ("forged_knot_140", {"t_grid_k": [140.0 if t == 137.0 else t for t in B2A_NAT17_MID_T_GRID_K]}),
+        ("swapped_13knot", {"t_grid_k": list(DEFAULT_T_GRID_K)}),
+        ("null_grid", {"t_grid_k": None}),
+        ("non_monotonic", {"t_grid_k": [10.0, 5.0, 20.0]}),
+        ("bad_basis", {"basis_kind": "piecewise_linear_forged"}),
+    ):
+        tampered = dict(raw_bundle)
+        tampered.update(bad_patch)
+        p_bad = tmp_path / f"tampered_{bad_name}.json"
+        p_bad.write_text(json.dumps(tampered), encoding="utf-8")
+        with pytest.raises(ValueError):
+            replay_trace_file(p_bad)
+
+    # 4. If attacker strips trace_metadata AND rewrites top-level t_grid_k to 13 knots,
+    #    replaying the 4,000-tick 17-knot trace catches the tick-1009 divergence!
+    stripped_13 = json.loads(bundle_path.read_text(encoding="utf-8"))
+    stripped_13["t_grid_k"] = list(DEFAULT_T_GRID_K)
+    stripped_13["ticks"][0].pop("trace_metadata", None)
+    p_strip13 = tmp_path / "stripped_forced_13knot.json"
+    p_strip13.write_text(json.dumps(stripped_13), encoding="utf-8")
+    rep_wrong = replay_trace_file(p_strip13)
+    assert rep_wrong.passed is False
+    assert len(rep_wrong.mismatches) >= 1
+    assert rep_wrong.mismatches[0]["tick_index"] <= 1050
+
+    # 5. Backward compatibility: legacy 13-knot bundle without t_grid_k/basis_kind/trace_metadata passes
+    cfg_short = PlantConfig(dt_control_s=0.2, max_horizon_s=20.0)
+    p13 = Oed2Planner(clock_fn=lambda: 0.0)
+    _, trace13 = run_closed_loop(sc, cfg_short, p13, record_trace=True)
+    legacy_ticks = [dict(row) for row in trace13]
+    legacy_ticks[0].pop("trace_metadata", None)
+    legacy_bundle = {
+        "schema_version": "oed2_trace_v1",
+        "scenario_id": sc.scenario_id,
+        "controller_name": p13.name,
+        "config": json.loads(bundle_path.read_text(encoding="utf-8"))["config"],
+        "planner_config": None,
+        "ticks": legacy_ticks,
+    }
+    legacy_bundle["config"]["max_horizon_s"] = 20.0
+    p_legacy = tmp_path / "legacy_13knot.json"
+    p_legacy.write_text(json.dumps(legacy_bundle), encoding="utf-8")
+    rep_legacy = replay_trace_file(p_legacy)
+    assert rep_legacy.passed is True
+    assert rep_legacy.total_ticks == len(legacy_ticks)
+
+
+def test_e1b_certified_scoring_rejects_mismatched_grids_both_directions() -> None:
+    """Astra Phase 2 Defect #2: certified scoring fails closed on 13->17, 17->13, and mutated-knot mismatches."""
+    data = _collect_17knot_cooldown(n_ticks=260, t_init_k=75.0, stop_below_k=None)
+    sc = data["scenario"]
+    cfg: PlantConfig = data["config"]
+    nm: NoiseModelConfig = data["noise"]
+    ledger: ObservationLedger = data["ledger"]
+    applied_powers = data["applied_powers"]
+    truth_17 = data["truth_17"]
+    truth_13 = data["truth_13"]
+
+    est13 = SequentialBayesianEstimator(cfg, t_grid_k=DEFAULT_T_GRID_K, noise=nm)
+    est17 = SequentialBayesianEstimator(cfg, t_grid_k=B2A_NAT17_MID_T_GRID_K, noise=nm)
+    ld13 = ObservationLedger()
+    ld17 = ObservationLedger()
+    for st, evs in data["steps"]:
+        est13.update(st, ld13.ingest(evs, st.now_s), ld13)
+        est17.update(st, ld17.ingest(evs, st.now_s), ld17)
+    snap13 = est13.snapshot()
+    snap17 = est17.snapshot()
+
+    # 1. Direct certified evaluation: 13-knot belief vs 17-knot truth (13 -> 17) MUST fail closed
+    out_13_to_17 = evaluate_belief_against_truth(
+        scenario=sc,
+        config=cfg,
+        method="mismatch_13_to_17",
+        stopping_status="target_reached",
+        stopping_reason="test",
+        total_time_s=data["t_final_s"],
+        belief=snap13,
+        truth=truth_17,
+        ledger=ledger,
+        latencies_ms=[1.0],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.1,
+    )
+    assert out_13_to_17.succeeded is False
+    assert out_13_to_17.extra["external_certified"] is False
+    assert out_13_to_17.extra["grid_match_vs_truth"] is False
+    assert "t_grid_k_mismatch_vs_truth" in out_13_to_17.extra["certification_failures"]
+    assert math.isnan(out_13_to_17.rmse_q2_w)
+    assert math.isnan(out_13_to_17.max_sd_q2_w)
+
+    # 2. Direct certified evaluation: 17-knot belief vs 13-knot truth (17 -> 13) MUST fail closed
+    out_17_to_13 = evaluate_belief_against_truth(
+        scenario=sc,
+        config=cfg,
+        method="mismatch_17_to_13",
+        stopping_status="target_reached",
+        stopping_reason="test",
+        total_time_s=data["t_final_s"],
+        belief=snap17,
+        truth=truth_13,
+        ledger=ledger,
+        latencies_ms=[1.0],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.1,
+    )
+    assert out_17_to_13.succeeded is False
+    assert out_17_to_13.extra["external_certified"] is False
+    assert out_17_to_13.extra["grid_match_vs_truth"] is False
+    assert "t_grid_k_mismatch_vs_truth" in out_17_to_13.extra["certification_failures"]
+    assert math.isnan(out_17_to_13.rmse_q2_w)
+    assert math.isnan(out_17_to_13.max_sd_q2_w)
+
+    # 3. Single-knot mutation (137 -> 140 K) vs 17-knot truth MUST fail closed
+    mutated_grid = tuple(140.0 if t == 137.0 else t for t in B2A_NAT17_MID_T_GRID_K)
+    mutated_snap17 = replace(snap17, t_grid_k=mutated_grid)
+    out_mut = evaluate_belief_against_truth(
+        scenario=sc,
+        config=cfg,
+        method="mismatch_mutated_knot",
+        stopping_status="target_reached",
+        stopping_reason="test",
+        total_time_s=data["t_final_s"],
+        belief=mutated_snap17,
+        truth=truth_17,
+        ledger=ledger,
+        latencies_ms=[1.0],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.1,
+    )
+    assert out_mut.succeeded is False
+    assert out_mut.extra["grid_match_vs_truth"] is False
+    assert "t_grid_k_mismatch_vs_truth" in out_mut.extra["certification_failures"]
+    assert math.isnan(out_mut.rmse_q2_w)
+
+    # 4. Release evaluation with mismatched truth grid (17-knot belief/replay vs 13-knot truth)
+    #    MUST NOT certify and MUST mark t_grid_k_mismatch_vs_truth with NaN certified score
+    out_rel_mismatch = evaluate_release_against_truth(
+        scenario=sc,
+        config=cfg,
+        method="release_grid_mismatch",
+        stopping_status="target_reached",
+        stopping_reason="test",
+        total_time_s=data["t_final_s"],
+        belief=snap17,
+        truth=truth_13,
+        ledger=ledger,
+        latencies_ms=[1.0],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.1,
+        applied_powers=applied_powers,
+        expected_t_grid_k=B2A_NAT17_MID_T_GRID_K,
+        noise_config=nm,
+    )
+    assert out_rel_mismatch.succeeded is False
+    assert out_rel_mismatch.extra["external_certified"] is False
+    assert "t_grid_k_mismatch_vs_truth" in out_rel_mismatch.extra["certification_failures"]
+    assert math.isnan(out_rel_mismatch.rmse_q2_w)
+
+    # 5. Closed-loop run_closed_loop with mismatched controller vs evaluation grid fails closed (both directions)
+    cfg_short = PlantConfig(dt_control_s=0.2, max_horizon_s=20.0)
+    cl_13_to_17, _ = run_closed_loop(
+        sc,
+        cfg_short,
+        Oed2Planner(clock_fn=lambda: 0.0),
+        t_grid_k=B2A_NAT17_MID_T_GRID_K,
+    )
+    assert cl_13_to_17.succeeded is False
+    assert cl_13_to_17.extra["grid_match_vs_truth"] is False
+    assert "t_grid_k_mismatch_vs_truth" in cl_13_to_17.extra["certification_failures"]
+    assert math.isnan(cl_13_to_17.rmse_q2_w)
+
+    cl_17_to_13, _ = run_closed_loop(
+        sc,
+        cfg_short,
+        Oed2Planner(t_grid_k=B2A_NAT17_MID_T_GRID_K, clock_fn=lambda: 0.0),
+    )
+    assert cl_17_to_13.succeeded is False
+    assert cl_17_to_13.extra["grid_match_vs_truth"] is False
+    assert "t_grid_k_mismatch_vs_truth" in cl_17_to_13.extra["certification_failures"]
+    assert math.isnan(cl_17_to_13.rmse_q2_w)
+
+    # 6. Certified _align_belief_to_grid stays fail-closed NaN on mismatch, while explicit opt-in
+    #    diagnostic projection `project_belief_to_diagnostic_grid` remains available separately
+    m_cert, sd_cert, vis_cert = _align_belief_to_grid(snap17, DEFAULT_T_GRID_K)
+    assert np.all(np.isnan(m_cert))
+    assert np.all(np.isnan(sd_cert))
+    assert vis_cert == (False,) * len(DEFAULT_T_GRID_K)
+
+    m_diag, sd_diag, vis_diag = project_belief_to_diagnostic_grid(snap17, DEFAULT_T_GRID_K)
+    assert m_diag.shape == (13,) and np.all(np.isfinite(m_diag))
+    assert sd_diag.shape == (13,) and np.all(np.isfinite(sd_diag)) and np.all(sd_diag > 0.0)
+    assert len(vis_diag) == 13
+
+
+def test_e1b_shadow_replay_objects_accepts_17knot_grid_and_rejects_invalid_grid(
+    tmp_path: Path,
+) -> None:
+    """P2-2: `run_journal_shadow_replay_objects` runs natively on 17 knots and fails closed on invalid grids."""
+    t_dense = [float(x) for x in np.linspace(3.0, 315.0, 625)]
+    cu_cp = [float(specific_heat_j_kg_k("copper_ofhc", t)) for t in t_dense]
+    ss_cp = [float(specific_heat_j_kg_k("ss304", t)) for t in t_dense]
+    ch_meta: dict[str, Any] = {
+        ch: {
+            "unit": "K",
+            "location": ch,
+            "reconstruction": "linear",
+            "max_gap_s": 5.0,
+            "aperture_model": "point",
+        }
+        for ch in ("T2", "T1", "Tf_hot", "Tf_mid", "Tf_tail", "T_screen", "T_heater")
+    }
+    ch_meta["U_A"] = {
+        "unit": "V",
+        "location": "A",
+        "reconstruction": "previous",
+        "max_gap_s": 5.0,
+        "aperture_model": "point",
+    }
+    ch_meta["I_A"] = {
+        "unit": "A",
+        "location": "A",
+        "reconstruction": "previous",
+        "max_gap_s": 5.0,
+        "aperture_model": "point",
+    }
+    i_a = math.sqrt(4.0 / 50.0)
+    u_a = 50.0 * i_a
+    duration_s = 36.0
+    records: list[dict[str, Any]] = []
+    for k in range(int(duration_s) + 1):
+        tk = float(k)
+        vals = {
+            "T_heater": 45.0 - 0.8 * tk,
+            "Tf_hot": 34.0 - 0.20 * tk,
+            "Tf_mid": 30.0 - 0.10 * tk,
+            "Tf_tail": 27.0 - 0.06 * tk,
+            "T2": 22.0 - 0.06 * tk,
+            "T1": 75.0 - 0.05 * tk,
+            "T_screen": 85.0,
+            "U_A": u_a,
+            "I_A": i_a,
+        }
+        for ch, val in vals.items():
+            records.append(
+                {
+                    "channel": ch,
+                    "t_s": tk,
+                    "aperture_start_s": tk,
+                    "aperture_end_s": tk,
+                    "available_at_s": tk,
+                    "value": float(val),
+                    "quality": "good",
+                }
+            )
+    journal = {
+        "schema_version": 1,
+        "run_id": "e1b_nat17_shadow_test",
+        "assembly_id": "e1b_nat17_shadow_test",
+        "origin": {"kind": "test_only", "description": "E1b 17-knot shadow replay test"},
+        "snapshot": {
+            "assembly": "e1b_nat17_shadow_test",
+            "scheme": "synthetic",
+            "calibration": {"aperture": "point"},
+            "software": "pytest",
+            "clock": {"epoch": "0", "unit": "s", "monotonic": True},
+        },
+        "channels": ch_meta,
+        "records": records,
+        "commands": [],
+    }
+    passport = {
+        "schema_version": 1,
+        "assembly_id": "e1b_nat17_shadow_test",
+        "status": "test_only",
+        "boundary": "object_to_stage2",
+        "parts": [
+            {
+                "id": "htr_cu",
+                "mass_kg": 0.052,
+                "temperature_channel": "T_heater",
+                "model": {"kind": "cp_table", "T_K": t_dense, "cp_J_kg_K": cu_cp},
+                "source": "pytest",
+            },
+            {
+                "id": "cu_mid_zone",
+                "mass_kg": 0.920,
+                "temperature_channel": "Tf_mid",
+                "model": {"kind": "cp_table", "T_K": t_dense, "cp_J_kg_K": cu_cp},
+                "source": "pytest",
+            },
+            {
+                "id": "htr_ss",
+                "mass_kg": 0.020,
+                "temperature_channel": "T_heater",
+                "model": {"kind": "cp_table", "T_K": t_dense, "cp_J_kg_K": ss_cp},
+                "source": "pytest",
+            },
+        ],
+        "branches": [
+            {
+                "id": "A",
+                "voltage_channel": "U_A",
+                "current_channel": "I_A",
+                "current_sign": 1,
+                "physical_boundary": "heater_sense",
+            }
+        ],
+        "temperatures": {"Tf": "Tf_mid", "T2": "T2", "T1": "T1", "screens": ["T_screen"]},
+        "background": {"status": "unknown", "constant_W": None, "source": "pytest"},
+        "field_correction": {"status": "test_only", "constant_W": 0.0, "source": "pytest"},
+        "uncertainty": {"kind": "unknown", "parameters": []},
+        "window_lengths_s": [10],
+        "step_s": 10,
+        "start_s": 0,
+        "end_s": duration_s,
+    }
+
+    # 1. Valid 17-knot shadow replay succeeds and exports 17-knot online & retrospective curves
+    out_ok = tmp_path / "shadow_nat17"
+    summary = run_journal_shadow_replay_objects(
+        journal,
+        passport,
+        out_ok,
+        t_grid_k=B2A_NAT17_MID_T_GRID_K,
+    )
+    assert summary["windows_sealed"] >= 2
+    assert summary["online"]["t_grid_k"] == list(B2A_NAT17_MID_T_GRID_K)
+    assert summary["retrospective"]["t_grid_k"] == list(B2A_NAT17_MID_T_GRID_K)
+    assert len(summary["online"]["q2_mean_w"]) == 17
+    assert len(summary["retrospective"]["q2_mean_w"]) == 17
+    assert all(math.isfinite(x) for x in summary["retrospective"]["q2_mean_w"])
+    assert all(math.isfinite(x) and x > 0.0 for x in summary["retrospective"]["q2_sd_w"])
+
+    # 2. Invalid t_grid_k fails closed BEFORE creating any output artifacts
+    for bad_idx, bad_grid in enumerate(
+        (
+            (10.0, 5.0),
+            (4.5, np.complex128(6.0 + 1.0j), 20.0),
+        )
+    ):
+        out_bad = tmp_path / f"shadow_bad_{bad_idx}"
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with pytest.raises(ValueError, match="invalid_t_grid_k"):
+                run_journal_shadow_replay_objects(
+                    journal,
+                    passport,
+                    out_bad,
+                    t_grid_k=bad_grid,  # type: ignore[arg-type]
+                )
+        assert not out_bad.exists()

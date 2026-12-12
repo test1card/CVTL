@@ -300,8 +300,17 @@ def serialize_control_action(action: ControlAction) -> dict[str, Any]:
 def _align_belief_to_grid(
     belief: BeliefSnapshot,
     target_grid_k: tuple[float, ...],
+    *,
+    grid_tol_k: float = 1e-9,
+    allow_diagnostic_interpolation: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, tuple[bool, ...]]:
-    """Align belief Q2 mean, SD, and visited mask onto `target_grid_k` (log-T interpolation if needed)."""
+    """Extract belief Q2 mean, SD, and visited mask on `target_grid_k`.
+
+    Fail-closed by default (`allow_diagnostic_interpolation=False`): any grid mismatch
+    returns `(NaN, NaN, (False, ...))` rather than silently interpolating certified scores.
+    Use `project_belief_to_diagnostic_grid` when an explicit opt-in diagnostic projection
+    onto a common comparison grid is intended.
+    """
     t_grid = tuple(float(t) for t in target_grid_k)
     n_tgt = len(t_grid)
     b_grid_arr = _strict_float_array(belief.t_grid_k)
@@ -327,11 +336,18 @@ def _align_belief_to_grid(
         )
 
     b_grid = tuple(float(t) for t in b_grid_arr)
-    if len(b_grid) == n_tgt and all(abs(a - b) <= 1e-9 for a, b in zip(b_grid, t_grid)):
+    if len(b_grid) == n_tgt and all(abs(a - b) <= float(grid_tol_k) for a, b in zip(b_grid, t_grid)):
         vis = tuple(bool(v) for v in belief.visited_mask)
         if len(vis) != n_tgt:
             vis = tuple(False for _ in t_grid)
         return mean_arr.copy(), np.maximum(sd_arr, 1e-12), vis
+
+    if not allow_diagnostic_interpolation:
+        return (
+            np.full(n_tgt, float("nan"), dtype=np.float64),
+            np.full(n_tgt, float("nan"), dtype=np.float64),
+            tuple(False for _ in t_grid),
+        )
 
     log_src = np.log(b_grid_arr)
     log_dst = np.log(np.asarray(t_grid, dtype=np.float64))
@@ -344,6 +360,15 @@ def _align_belief_to_grid(
         idx = int(np.argmin(np.abs(log_src - lt)))
         vis_aligned.append(bool(b_vis[idx]) if idx < len(b_vis) else False)
     return mean_aligned, sd_aligned, tuple(vis_aligned)
+
+
+def project_belief_to_diagnostic_grid(
+    belief: BeliefSnapshot,
+    target_grid_k: Sequence[float],
+) -> tuple[np.ndarray, np.ndarray, tuple[bool, ...]]:
+    """Opt-in diagnostic-only log-T projection onto a common comparison grid (never for certification)."""
+    grid = validate_t_grid_k(target_grid_k)
+    return _align_belief_to_grid(belief, grid, allow_diagnostic_interpolation=True)
 
 
 def _merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
@@ -4925,8 +4950,22 @@ def evaluate_belief_against_truth(
         and np.all(raw_sd > 0.0)
     )
 
-    if raw_shape_ok:
-        q2_mean, q2_sd, belief_visited = _align_belief_to_grid(belief, t_grid)
+    raw_grid_matches_truth = bool(
+        raw_grid_ok
+        and raw_t_grid_arr is not None
+        and raw_t_grid_arr.size == len(t_grid)
+        and all(
+            abs(float(a) - float(b)) <= float(grid_tol_k)
+            for a, b in zip(raw_t_grid_arr, t_grid)
+        )
+    )
+    if raw_shape_ok and raw_grid_matches_truth:
+        q2_mean, q2_sd, belief_visited = _align_belief_to_grid(
+            belief,
+            t_grid,
+            grid_tol_k=float(grid_tol_k),
+            allow_diagnostic_interpolation=False,
+        )
     else:
         n_tgt = len(t_grid)
         q2_mean = np.full(n_tgt, float("nan"), dtype=np.float64)
@@ -5056,6 +5095,8 @@ def evaluate_belief_against_truth(
 
     # Single unified external certification rule across ALL methods
     cert_failures: list[str] = []
+    if raw_shape_ok and not raw_grid_matches_truth:
+        cert_failures.append("t_grid_k_mismatch_vs_truth")
     if not metrics_finite:
         cert_failures.append("nonfinite_or_invalid_belief")
     if int(belief.unique_conversions) > ledger.unique_count:
@@ -5665,6 +5706,13 @@ def evaluate_belief_against_truth(
         "truth_knot_visited_frac": truth_knot_visited_frac,
         "obs_knot_visited_frac": obs_knot_visited_frac,
         "belief_visited_frac": belief_visited_frac,
+        "grid_match_vs_truth": bool(raw_grid_matches_truth),
+        "evaluation_t_grid_k": [float(t) for t in t_grid],
+        "belief_t_grid_k": (
+            [float(t) for t in raw_t_grid_arr]
+            if raw_grid_ok and raw_t_grid_arr is not None
+            else None
+        ),
         "miscalibration_flag": bool(belief.miscalibration_flag),
         "covariance_inflated": bool(belief.covariance_inflated),
         "nis_chi2": float(belief.nis_chi2),
@@ -5890,6 +5938,25 @@ def _execute_closed_loop_core(
     ledger = ObservationLedger()
     controller.reset(config)
     _exec_pcfg = getattr(controller, "_planner_cfg", getattr(controller, "planner_cfg", None))
+    _trace_meta: dict[str, Any] | None = None
+    if record_trace:
+        _init_bel = controller.belief()
+        _est0 = getattr(controller, "estimator", getattr(controller, "_estimator", None))
+        _noise0 = getattr(_est0, "noise", None) if _est0 is not None else None
+        _trace_meta = {
+            "t_grid_k": [float(t) for t in _init_bel.t_grid_k],
+            "basis_kind": DEFAULT_BASIS_KIND,
+            "planner_config": (
+                _sanitized_dataclass_dict(_exec_pcfg)
+                if isinstance(_exec_pcfg, PlannerConfig)
+                else None
+            ),
+            "noise_config": (
+                _sanitized_dataclass_dict(_noise0)
+                if isinstance(_noise0, NoiseModelConfig)
+                else None
+            ),
+        }
     if deadline_ms is None:
         effective_deadline_ms = (
             float(getattr(_exec_pcfg, "deadline_ms", DEFAULT_DEADLINE_MS))
@@ -6012,6 +6079,8 @@ def _execute_closed_loop_core(
             }
             if raw_cw is not None:
                 trace_entry["clock_witness"] = raw_cw
+            if tick_index == 0 and _trace_meta is not None:
+                trace_entry["trace_metadata"] = copy.deepcopy(_trace_meta)
             trace.append(trace_entry)
 
         tick_index += 1
@@ -6454,6 +6523,7 @@ __all__ = [
     "evaluate_release_against_truth",
     "extract_assembly_parameter_summary",
     "outcome_to_flat_dict",
+    "project_belief_to_diagnostic_grid",
     "resolve_controller_protocol_profile",
     "run_closed_loop",
     "run_closed_loop_with_oracle_bound",
