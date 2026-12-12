@@ -5398,6 +5398,7 @@ class TraceCertificateCollector:
         self._prior_unique_count: int = 0
         self._history_ids: list[tuple[str, int]] = []
         self._min_observed_t2_k: float | None = None
+        self._settled_min_t2_k: float | None = None
 
     @property
     def certificates(self) -> tuple[StepCertificate, ...]:
@@ -5478,6 +5479,19 @@ class TraceCertificateCollector:
                 if self._min_observed_t2_k is None or v_t2 < self._min_observed_t2_k:
                     self._min_observed_t2_k = v_t2
 
+        eff_phase = (
+            lifecycle_phase
+            if lifecycle_phase is not None
+            else getattr(action, "lifecycle_phase", None)
+        )
+        if eff_phase == "BASE_SETTLED" and self._settled_min_t2_k is None:
+            self._settled_min_t2_k = self._min_observed_t2_k
+        witness_min_t2_k = (
+            self._settled_min_t2_k
+            if eff_phase == "RUN_COMPLETE" and self._settled_min_t2_k is not None
+            else self._min_observed_t2_k
+        )
+
         cert = build_step_certificate(
             state=state_before,
             config=self._config,
@@ -5506,7 +5520,7 @@ class TraceCertificateCollector:
             branch_a_off_confirmed=branch_a_off_confirmed,
             branch_b_off_confirmed=branch_b_off_confirmed,
             settlement_verified=settlement_verified,
-            observed_min_t2_k=self._min_observed_t2_k,
+            observed_min_t2_k=witness_min_t2_k,
             frozen_before_post_heat=frozen_before_post_heat,
             thermal=thermal,
             c_virt_j_per_k=c_virt,

@@ -732,20 +732,36 @@ class _TerminalZeroLoadSettleFSM:
         )
         branch_a_off = math.isfinite(state.power_a_w) and abs(float(state.power_a_w)) <= self._off_threshold_w
         branch_b_off = math.isfinite(state.power_b_w) and abs(float(state.power_b_w)) <= self._off_threshold_w
-        t_raw_min = self._t2_raw_min_k if math.isfinite(self._t2_raw_min_k) else state.t2_latest_k
+        t_now = float(state.now_s)
+        t_raw_min = float(self._t2_raw_min_k) if math.isfinite(self._t2_raw_min_k) else None
+        t1_sorted = sorted(
+            (
+                (float(ts), float(v))
+                for ts, v in self._zl_t1
+                if ts <= t_now + 1e-9 and math.isfinite(ts) and math.isfinite(v)
+            ),
+            key=lambda p: p[0],
+        )
+        tscr_sorted = sorted(
+            (
+                (float(ts), float(v))
+                for ts, v in self._zl_tscr
+                if ts <= t_now + 1e-9 and math.isfinite(ts) and math.isfinite(v)
+            ),
+            key=lambda p: p[0],
+        )
         t1_val = (
-            float(np.mean([v for _, v in self._zl_t1[-30:]]))
-            if self._zl_t1
+            float(np.mean([v for _, v in t1_sorted[-30:]]))
+            if t1_sorted
             else (float(state.t1_latest_k) if state.t1_latest_k is not None else None)
         )
         tscr_val = (
-            float(np.mean([v for _, v in self._zl_tscr[-30:]]))
-            if self._zl_tscr
+            float(np.mean([v for _, v in tscr_sorted[-30:]]))
+            if tscr_sorted
             else (float(state.t_screen_latest_k) if state.t_screen_latest_k is not None else None)
         )
 
         min_block_s = max(float(planner_cfg.settle_block_s), 60.0)
-        t_now = float(state.now_s)
         max_gap_s = max(2.0, 4.0 * float(config.ls218_poll_interval_s))
         env_stale_limit_s = 60.0
 

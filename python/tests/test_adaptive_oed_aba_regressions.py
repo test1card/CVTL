@@ -1830,3 +1830,203 @@ def test_astra11_missing_settlement_belief_rejected_under_tail_binding(
     assert val_with_belief is not None
     assert val_with_belief.t_min_initial_k == pytest.approx(witness.t_min_initial_k, abs=1e-12)
     assert val_with_belief.t_min_initial_sd_k == pytest.approx(witness.t_min_initial_sd_k, abs=1e-12)
+
+
+def test_collector_freezes_observed_min_t2_at_base_settled_on_lower_run_complete_tick() -> None:
+    """A slightly lower T2 on RUN_COMPLETE must not invalidate the witness frozen at BASE_SETTLED."""
+    from formal.adaptive_oed.certify_trace import (
+        TraceCertificateCollector,
+        check_step_certificate,
+    )
+    from formal.adaptive_oed.contracts import (
+        ControlAction,
+        InputEvent,
+        StoppingDecision,
+    )
+    from formal.adaptive_oed.inference import NoiseModelConfig
+
+    cfg = PlantConfig(t_init_k=10.0, dt_control_s=0.2, max_horizon_s=1000.0)
+    plant = CoupledCryoPlant()
+    scenario = make_benchmark_scenarios()[0]
+    st0 = plant.reset(scenario, cfg)
+    est = SequentialBayesianEstimator(cfg, noise=NoiseModelConfig())
+    raw_belief = est.snapshot()
+    belief = replace(
+        raw_belief,
+        q2_sd_w=tuple(0.05 for _ in raw_belief.q2_sd_w),
+        visited_mask=tuple(True for _ in raw_belief.visited_mask),
+    )
+    collector = TraceCertificateCollector(cfg, min_required_samples=1)
+
+    w_settled = SettlementWitness(
+        settled=True,
+        status="settled",
+        t_min_initial_k=3.02,
+        t_min_initial_sd_k=0.0015,
+        t_raw_min_k=3.0,
+        block_drift_k=0.0005,
+        block_drift_upper_95_k=0.0045,
+        env_displacement_upper_k=0.0002,
+        zero_load_duration_s=240.0,
+        branch_a_off_confirmed=True,
+        branch_b_off_confirmed=True,
+        t1_at_settle_k=40.0,
+        t_screen_at_settle_k=45.0,
+        reason="settled_test",
+    )
+
+    st_settled_before = replace(st0, now_s=300.0, last_applied_power_w=0.0, power_a_w=0.0, power_b_w=0.0, t2_latest_k=3.0)
+    st_settled_after = replace(st_settled_before, now_s=300.2)
+    ev_settled = [
+        InputEvent(
+            channel="T2",
+            value=3.0,
+            unit="K",
+            sample_time_s=300.0,
+            available_time_s=300.0,
+            aperture_s=0.1,
+            quality="good",
+            conversion_id=101,
+        )
+    ]
+    act_settled = ControlAction(
+        power_w=0.0,
+        mode="zero_load_settle",
+        reason="base_settled",
+        menu_id="base_settled",
+        actuator_mode="TRACK",
+        lifecycle_phase="BASE_SETTLED",
+        settlement_witness=w_settled,
+    )
+    cert_settled = collector.record_step(
+        state_before=st_settled_before,
+        applied_state=st_settled_after,
+        action=act_settled,
+        belief=belief,
+        accepted_events=ev_settled,
+        bad_events=(),
+        dt_s=0.2,
+    )
+    assert cert_settled.settlement_verified is True
+
+    # Next tick (RUN_COMPLETE) observes a slightly lower 2.9999 K T2 while reusing frozen w_settled
+    st_done_before = replace(st_settled_after, t2_latest_k=2.9999)
+    st_done_after = replace(st_done_before, now_s=300.4, done=True)
+    ev_done = [
+        InputEvent(
+            channel="T2",
+            value=2.9999,
+            unit="K",
+            sample_time_s=300.2,
+            available_time_s=300.2,
+            aperture_s=0.1,
+            quality="good",
+            conversion_id=102,
+        )
+    ]
+    act_done = ControlAction(
+        power_w=0.0,
+        mode="stop",
+        reason="run_complete",
+        menu_id="run_complete",
+        actuator_mode="TRACK",
+        lifecycle_phase="RUN_COMPLETE",
+        settlement_witness=w_settled,
+        stopping_decision=StoppingDecision(
+            status="target_reached",
+            reason="done",
+            achieved_max_sd_w=0.1,
+            achieved_rms_sd_w=0.05,
+            target_sd_w=0.15,
+            domain_coverage_frac=1.0,
+            marginal_gain_w_per_hr=0.0,
+        ),
+    )
+    cert_done = collector.record_step(
+        state_before=st_done_before,
+        applied_state=st_done_after,
+        action=act_done,
+        belief=belief,
+        accepted_events=ev_done,
+        bad_events=(),
+        dt_s=0.2,
+        frozen_before_post_heat=True,
+    )
+    assert cert_done.settlement_verified is True
+    step_res = check_step_certificate(cert_done)
+    assert step_res.passed is True, f"RUN_COMPLETE step cert failed: {step_res.failures}"
+
+
+def test_out_of_order_t1_and_t_screen_arrival_matches_reducer_chronology(
+    producer_settled_template: _ProducerSettledBundle,
+) -> None:
+    """Out-of-order causal T1/T_screen arrivals produce exact 0.0 parity between producers and reducer."""
+    from formal.adaptive_oed.benchmark import _TerminalZeroLoadSettleFSM
+
+    (
+        cfg,
+        pcfg,
+        raw_plant,
+        _ledger,
+        est,
+        _witness,
+        settle_belief,
+        _applied_powers,
+        _branch_powers,
+        _lifecycle_events,
+        _total_time_s,
+    ) = _clone_bundle(producer_settled_template)
+
+    # Construct 141 samples with T1(t)=40 - 1e-6*t and T_screen(t)=45 - 1e-6*t,
+    # delivering the t=80 s reading last (arrival out of sample-time order!)
+    t_now = 140.0
+    ordered_t1 = [(float(k), 40.0 - 1e-6 * float(k)) for k in range(141)]
+    ordered_tscr = [(float(k), 45.0 - 1e-6 * float(k)) for k in range(141)]
+    ooo_t1 = [p for p in ordered_t1 if p[0] != 80.0] + [(80.0, 40.0 - 80e-6)]
+    ooo_tscr = [p for p in ordered_tscr if p[0] != 80.0] + [(80.0, 45.0 - 80e-6)]
+
+    expected_t1_mean = float(np.mean([v for _, v in ordered_t1[-30:]]))
+    expected_tscr_mean = float(np.mean([v for _, v in ordered_tscr[-30:]]))
+
+    st = replace(
+        raw_plant.state(),
+        now_s=t_now,
+        power_a_w=0.0,
+        power_b_w=0.0,
+        last_applied_power_w=0.0,
+    )
+    t2_samples = [(float(k), 2.855) for k in range(141)]
+    tf_samples = [(float(k), 2.90) for k in range(80, 141)]
+
+    planner = Oed2Planner(clock_fn=lambda: 0.0, planner_config=pcfg)
+    planner.reset(cfg)
+    planner._zero_load_start_s = 0.0
+    planner._t2_raw_min_k = 2.855
+    planner._zl_t2 = list(t2_samples)
+    planner._zl_t1 = list(ooo_t1)
+    planner._zl_tscr = list(ooo_tscr)
+    planner._zl_tf_top = list(tf_samples)
+    w_planner = planner._evaluate_zero_load_settlement(state=st, live_belief=settle_belief)
+    assert w_planner.t1_at_settle_k is not None
+    assert w_planner.t_screen_at_settle_k is not None
+    assert abs(w_planner.t1_at_settle_k - expected_t1_mean) == 0.0
+    assert abs(w_planner.t_screen_at_settle_k - expected_tscr_mean) == 0.0
+
+    fsm = _TerminalZeroLoadSettleFSM()
+    fsm.zero_confirmed_at_s = 0.0
+    fsm._t2_raw_min_k = 2.855
+    fsm._zl_t2 = list(t2_samples)
+    fsm._zl_t1 = list(ooo_t1)
+    fsm._zl_tscr = list(ooo_tscr)
+    fsm._zl_tf_top = list(tf_samples)
+    w_fsm = fsm._evaluate_zero_load_settlement(
+        state=st,
+        live_belief=settle_belief,
+        config=cfg,
+        estimator=est,
+        planner_cfg=pcfg,
+    )
+    assert w_fsm.t1_at_settle_k is not None
+    assert w_fsm.t_screen_at_settle_k is not None
+    assert abs(w_fsm.t1_at_settle_k - expected_t1_mean) == 0.0
+    assert abs(w_fsm.t_screen_at_settle_k - expected_tscr_mean) == 0.0

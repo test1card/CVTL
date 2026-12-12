@@ -285,11 +285,11 @@ $$\texttt{PRE\_ENGAGE} \longrightarrow \texttt{ACTIVE\_CONTINUOUS\_HEATING} \lon
 | Модуль | SHA-256 (`650e25d`, исторический снимок) | SHA-256 (финальная рабочая ревизия) |
 |---|---|---|
 | [inference.py](inference.py) | `6d34be8efc381c341d9d020a3337e40ce14b8c2a734de340aab2518e7f22f814` | `0fbd6be611099a51e0f808d75fa5b8c33e0a6510abbf28029e939dde76e9cbc8` |
-| [planner.py](planner.py) | `0c60312c51edb81e66ffe5b5f0a9dff6ec413d14e20c764ec5ffad6f492a05fa` | `697aa364dec0fd2b67879abc2a7da06554c9fead5f4aab50dc35a673fa4d0a43` |
+| [planner.py](planner.py) | `0c60312c51edb81e66ffe5b5f0a9dff6ec413d14e20c764ec5ffad6f492a05fa` | `76e655571f738a4da449fbd78329f62c29fcb62c89f02ce69f66cc76edab4469` |
 | [evaluator.py](evaluator.py) | `313fd3247f44742772abf8bfed2f6323642d6f172c3562c4bfea93b609426d31` | `f76fb183f79e55eb57a60f1dc828c62d1d97c76e3b60d5a422e78fb0850aa367` |
-| [benchmark.py](benchmark.py) | `04b4698c26d41043f2cf5e2f35b29f7c4ca3bc620a02ddf53d66c947625eb952` | `9fcc949e40812c06417d5b7db26729092a69d6cbe099c23a4d977ab93dd4ad9c` |
+| [benchmark.py](benchmark.py) | `04b4698c26d41043f2cf5e2f35b29f7c4ca3bc620a02ddf53d66c947625eb952` | `8e8d6b4b55eba1a59ab127ace4669068f23258e000242a1e5afb6a59758d6add` |
 | [replay.py](replay.py) | `2f6612a187b91091b24e957b397477446e59cdc1f9f3684da26d135ee6845a3f` | `e226c72434ff2060b5c158ca0232a972d47a0f95ab38205ae151251bb3c955b3` |
-| [certify_trace.py](certify_trace.py) | `2ad87dce516c1a18fe98718371988ce71529924675ff648d9bd2bd341beeec2a` | `12e8da14d9a0c98fa16f8bc9e26e0f74b983b7456a911a9093e8186e34c25c5d` |
+| [certify_trace.py](certify_trace.py) | `2ad87dce516c1a18fe98718371988ce71529924675ff648d9bd2bd341beeec2a` | `6438b16226941ae2a4ca4d18d92f0041159c9da99ab40b5fc1eddd4b2458512b` |
 | [ClosedLoop.lean](ClosedLoop.lean) | `995264d5647042b53e8bbc3f5eb2f99dbcc837830610fb0ce545dc320d1e749b` | `35e20511d2449fd33d45c071fba5d4e4538889fe00f6680143828842e2180139` |
 | [contracts.py](contracts.py) | `871d10f9e6a814ab8207edd17f03b796f9eb84fc939f32b9729ef65398e7539a` | `871d10f9e6a814ab8207edd17f03b796f9eb84fc939f32b9729ef65398e7539a` |
 | [plant.py](plant.py) | `ff72016ae0305f0c8e0988e723f12311c2c0c92616e102a20a2c45b1d9174ab2` | `ff72016ae0305f0c8e0988e723f12311c2c0c92616e102a20a2c45b1d9174ab2` |
