@@ -23,6 +23,7 @@ import csv
 import hashlib
 import json
 import math
+import re
 import subprocess
 import sys
 import tempfile
@@ -873,45 +874,460 @@ def _parse_exclude_intervals(raw: str | list[list[float]] | list[tuple[float, fl
     return sorted(out)
 
 
-def _check_passport_forbids_tf_check(passport: dict[str, Any]) -> None:
-    """Refuse any passport that assigns reserved diagnostic channel `Tf_check` to estimation."""
-    bad_refs: list[str] = []
+_CANONICAL_ROLE_TOKENS: dict[str, str] = {
+    "tf_hot": "Tf_top",
+    "tf_top": "Tf_top",
+    "fixture_hot": "Tf_top",
+    "fixture_top": "Tf_top",
+    "hot": "Tf_top",
+    "tf_mid": "Tf_mid",
+    "tf": "Tf_mid",
+    "fixture_mid": "Tf_mid",
+    "mid": "Tf_mid",
+    "tf_tail": "Tf_bot",
+    "tf_bot": "Tf_bot",
+    "fixture_tail": "Tf_bot",
+    "fixture_bot": "Tf_bot",
+    "tail": "Tf_bot",
+    "bot": "Tf_bot",
+    "tf_check": "Tf_check",
+    "quarantined_check": "Tf_check",
+    "fixture_check": "Tf_check",
+    "check": "Tf_check",
+    "t2": "T2",
+    "t2_primary": "T2",
+    "stage2": "T2",
+    "t2_opp": "T2_opp",
+    "stage2_opp": "T2_opp",
+    "t1": "T1",
+    "stage1": "T1",
+    "t_screen": "T_screen",
+    "t_screen_1": "T_screen",
+    "screen": "T_screen",
+    "ln2_screen": "T_screen",
+    "t_heater": "T_heater",
+    "t_htr": "T_heater",
+    "heater": "T_heater",
+    "p_vac": "_NON_THERMAL",
+    "smua_u": "_NON_THERMAL",
+    "smua_i": "_NON_THERMAL",
+    "smub_u": "_NON_THERMAL",
+    "smub_i": "_NON_THERMAL",
+    "smua_p": "_NON_THERMAL",
+    "smub_p": "_NON_THERMAL",
+    "u_sense": "_NON_THERMAL",
+    "i_sense": "_NON_THERMAL",
+    "aux": "_NON_THERMAL",
+    "ignored": "_NON_THERMAL",
+}
 
-    def _is_tf_check(ch: Any) -> bool:
-        return isinstance(ch, str) and ch.strip().lower() == "tf_check"
+_JOURNAL_LOCATION_TO_ROLE: dict[str, str] = {
+    "fixture_hot": "Tf_top",
+    "fixture_top": "Tf_top",
+    "cu_top": "Tf_top",
+    "tf_hot": "Tf_top",
+    "tf_top": "Tf_top",
+    "fixture_mid": "Tf_mid",
+    "cu_mid": "Tf_mid",
+    "tf_mid": "Tf_mid",
+    "fixture_tail": "Tf_bot",
+    "fixture_bot": "Tf_bot",
+    "cu_bot": "Tf_bot",
+    "tf_tail": "Tf_bot",
+    "tf_bot": "Tf_bot",
+    "fixture_check": "Tf_check",
+    "tf_check": "Tf_check",
+    "quarantined_check": "Tf_check",
+    "check": "Tf_check",
+}
 
-    for part in passport.get("parts", []):
-        if _is_tf_check(part.get("temperature_channel")):
-            bad_refs.append(f"parts.{part.get('id')}.temperature_channel")
+_UNIQUE_THERMAL_ROLES: frozenset[str] = frozenset(
+    {"T2", "T1", "Tf_top", "Tf_mid", "Tf_bot", "T_screen", "T_heater"}
+)
+_ACTIVE_CMAP_ROLES: frozenset[str] = frozenset(
+    {"T2", "T1", "Tf_top", "Tf_mid", "Tf_bot", "T_screen", "T_heater"}
+)
+_FIXTURE_ZONE_ROLES: tuple[str, str, str] = ("Tf_top", "Tf_mid", "Tf_bot")
+_OED2_PASSPORT_ROLE_EXTENSION_TOP_KEYS: frozenset[str] = frozenset(
+    {
+        "channel_role_map",
+        "channel_roles",
+        "sensor_wiring",
+        "conduction",
+        "tf_check_channel",
+        "quarantined_channels",
+    }
+)
+_OED2_PASSPORT_ROLE_EXTENSION_TEMP_KEYS: frozenset[str] = frozenset(
+    {
+        "Tf_hot",
+        "Tf_top",
+        "Tf_mid",
+        "Tf_tail",
+        "Tf_bot",
+        "Tf_check",
+    }
+)
+
+
+def _project_canonical_passport_v1(passport: Any) -> Any:
+    """Return a non-mutating projection stripping ONLY known OED2 role-extension fields.
+
+    Preserves every unknown/unexpected key so `passport.schema.json`'s strict
+    `additionalProperties: false` still rejects any unrecognized fields.
+    """
+    if not isinstance(passport, Mapping):
+        return passport
+    projected: dict[str, Any] = {
+        k: v for k, v in passport.items() if k not in _OED2_PASSPORT_ROLE_EXTENSION_TOP_KEYS
+    }
+    raw_temps = projected.get("temperatures")
+    if isinstance(raw_temps, Mapping):
+        projected["temperatures"] = {
+            k: v
+            for k, v in raw_temps.items()
+            if k not in _OED2_PASSPORT_ROLE_EXTENSION_TEMP_KEYS
+        }
+    return projected
+
+
+def _normalize_role_token(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    key = raw.strip().lower()
+    if not key:
+        return None
+    return _CANONICAL_ROLE_TOKENS.get(key)
+
+
+def _infer_zone_from_part_id(part_id: str) -> str | None:
+    tokens = {tok for tok in re.split(r"[^a-z0-9]+", part_id.strip().lower()) if tok}
+    has_hot = bool(tokens & {"hot", "top"})
+    has_mid = "mid" in tokens
+    has_tail = bool(tokens & {"tail", "bot"})
+    if sum((has_hot, has_mid, has_tail)) != 1:
+        return None
+    if has_hot:
+        return "Tf_top"
+    if has_mid:
+        return "Tf_mid"
+    return "Tf_bot"
+
+
+def _parse_role_mapping(
+    mapping: Any,
+    *,
+    source_name: str,
+    default_orientation: str,
+) -> list[tuple[str, str, str]]:
+    """Parse a channel<->role mapping strictly, supporting raw->role or role->raw without ambiguity."""
+    if not hasattr(mapping, "items") or not isinstance(mapping, Mapping):
+        raise ValueError(
+            f"invalid_channel_role_mapping:{source_name}:expected mapping, got {type(mapping).__name__}"
+        )
+    seen_keys_low: dict[str, str] = {}
+    pairs: list[tuple[str, str, str | None, str | None]] = []
+    raw_to_role_votes = 0
+    role_to_raw_votes = 0
+
+    for raw_k, raw_v in mapping.items():
+        if not isinstance(raw_k, str) or not raw_k.strip():
+            raise ValueError(f"invalid_channel_role_mapping:{source_name}:invalid key {raw_k!r}")
+        if not isinstance(raw_v, str) or not raw_v.strip():
+            raise ValueError(
+                f"invalid_channel_role_mapping:{source_name}:invalid value for {raw_k!r}: {raw_v!r}"
+            )
+        k_clean = raw_k.strip()
+        v_clean = raw_v.strip()
+        k_low = k_clean.lower()
+        if k_low in seen_keys_low:
+            raise ValueError(
+                f"channel_role_collision:{source_name}:duplicate key differing only in case: "
+                f"{seen_keys_low[k_low]!r} vs {k_clean!r}"
+            )
+        seen_keys_low[k_low] = k_clean
+
+        k_role = _normalize_role_token(k_clean)
+        v_role = _normalize_role_token(v_clean)
+        if k_role is None and v_role is None:
+            raise ValueError(
+                f"unknown_channel_role:{source_name}:{k_clean!r}={v_clean!r}"
+            )
+        if k_role is None and v_role is not None:
+            raw_to_role_votes += 1
+        elif k_role is not None and v_role is None:
+            role_to_raw_votes += 1
+        pairs.append((k_clean, v_clean, k_role, v_role))
+
+    if raw_to_role_votes > 0 and role_to_raw_votes > 0:
+        raise ValueError(
+            f"ambiguous_channel_role_mapping:{source_name}:mixes raw->role and role->raw entries"
+        )
+    if raw_to_role_votes > 0:
+        orientation = "raw_to_role"
+    elif role_to_raw_votes > 0:
+        orientation = "role_to_raw"
+    else:
+        orientation = default_orientation
+
+    out: list[tuple[str, str, str]] = []
+    for k_clean, v_clean, k_role, v_role in pairs:
+        if orientation == "raw_to_role":
+            if v_role is None:
+                raise ValueError(
+                    f"unknown_channel_role:{source_name}:{k_clean!r}={v_clean!r}"
+                )
+            out.append((k_clean, v_role, f"{source_name}[{k_clean}]"))
+        else:
+            if k_role is None:
+                raise ValueError(
+                    f"unknown_channel_role:{source_name}:{k_clean!r}={v_clean!r}"
+                )
+            out.append((v_clean, k_role, f"{source_name}.{k_clean}"))
+    return out
+
+
+def _collect_declared_role_entries(
+    passport: dict[str, Any],
+    *,
+    journal: dict[str, Any] | None = None,
+    channel_role_map: Mapping[str, str] | None = None,
+) -> tuple[list[tuple[str, str, str]], bool]:
+    """Collect explicit channel->canonical_role declarations from argument, passport, and journal metadata.
+
+    Returns `(entries, has_explicit_role_declaration)` where each entry is
+    `(raw_channel, canonical_role, source_tag)`.
+    """
+    entries: list[tuple[str, str, str]] = []
+    has_explicit_role_source = False
+
+    if channel_role_map is not None:
+        has_explicit_role_source = True
+        entries.extend(
+            _parse_role_mapping(
+                channel_role_map,
+                source_name="channel_role_map",
+                default_orientation="raw_to_role",
+            )
+        )
+
+    for key, default_ori in (
+        ("channel_role_map", "raw_to_role"),
+        ("channel_roles", "raw_to_role"),
+        ("sensor_wiring", "role_to_raw"),
+    ):
+        if key in passport and passport[key] is not None:
+            has_explicit_role_source = True
+            entries.extend(
+                _parse_role_mapping(
+                    passport[key],
+                    source_name=f"passport.{key}",
+                    default_orientation=default_ori,
+                )
+            )
+
+    if "conduction" in passport and isinstance(passport["conduction"], Mapping):
+        has_explicit_role_source = True
+        entries.extend(
+            _parse_role_mapping(
+                passport["conduction"],
+                source_name="passport.conduction",
+                default_orientation="role_to_raw",
+            )
+        )
 
     temps = passport.get("temperatures", {}) or {}
-    for role in ("Tf", "T2", "T1"):
-        if _is_tf_check(temps.get(role)):
-            bad_refs.append(f"temperatures.{role}")
-    for scr in temps.get("screens", []) or []:
-        if _is_tf_check(scr):
-            bad_refs.append("temperatures.screens")
+    if isinstance(temps, Mapping):
+        for role_key, raw_ch in temps.items():
+            if role_key == "screens":
+                continue
+            if raw_ch is None or (isinstance(raw_ch, str) and not raw_ch.strip()):
+                continue
+            canon = _normalize_role_token(role_key)
+            if canon is None:
+                continue
+            if not isinstance(raw_ch, str) or not raw_ch.strip():
+                raise ValueError(
+                    f"invalid_passport_temperature_channel:temperatures.{role_key}={raw_ch!r}"
+                )
+            raw_clean = raw_ch.strip()
+            rk_low = str(role_key).strip().lower()
+            if rk_low == "tf":
+                raw_low = raw_clean.lower()
+                if raw_low in ("tf_hot", "tf_top"):
+                    canon_eff = "Tf_top"
+                elif raw_low in ("tf_tail", "tf_bot"):
+                    canon_eff = "Tf_bot"
+                else:
+                    canon_eff = "_TF_PRIMARY"
+                entries.append((raw_clean, canon_eff, f"passport.temperatures.{role_key}"))
+            else:
+                if canon in ("Tf_top", "Tf_bot", "Tf_check") or rk_low == "tf_mid":
+                    has_explicit_role_source = True
+                entries.append((raw_clean, canon, f"passport.temperatures.{role_key}"))
+
+    if journal is not None and isinstance(journal.get("channels"), Mapping):
+        for ch_name, ch_meta in journal["channels"].items():
+            if not isinstance(ch_meta, Mapping):
+                continue
+            raw_role = ch_meta.get("role")
+            if raw_role is not None:
+                canon_r = _normalize_role_token(raw_role)
+                if canon_r is None:
+                    raise ValueError(
+                        f"unknown_channel_role:journal.channels.{ch_name}.role={raw_role!r}"
+                    )
+                if canon_r in ("Tf_top", "Tf_mid", "Tf_bot", "Tf_check"):
+                    has_explicit_role_source = True
+                entries.append((str(ch_name).strip(), canon_r, f"journal.channels.{ch_name}.role"))
+            raw_loc = ch_meta.get("location")
+            if isinstance(raw_loc, str):
+                loc_role = _JOURNAL_LOCATION_TO_ROLE.get(raw_loc.strip().lower())
+                if loc_role is not None:
+                    has_explicit_role_source = True
+                    entries.append(
+                        (str(ch_name).strip(), loc_role, f"journal.channels.{ch_name}.location")
+                    )
+
+    return entries, has_explicit_role_source
+
+
+def _collect_quarantined_check_channels(
+    passport: dict[str, Any],
+    *,
+    journal: dict[str, Any] | None = None,
+    channel_role_map: Mapping[str, str] | None = None,
+) -> set[str]:
+    """Return lowercase normalized channel IDs quarantined as `Tf_check` (never hardcodes `T6`)."""
+    quarantined: set[str] = {"tf_check"}
+
+    if "tf_check_channel" in passport and passport["tf_check_channel"] is not None:
+        raw_tc = passport["tf_check_channel"]
+        if not isinstance(raw_tc, str) or not raw_tc.strip():
+            raise ValueError(
+                f"invalid_tf_check_channel: expected non-empty string, got {raw_tc!r}"
+            )
+        quarantined.add(raw_tc.strip().lower())
+
+    if "quarantined_channels" in passport and passport["quarantined_channels"] is not None:
+        raw_qc = passport["quarantined_channels"]
+        if isinstance(raw_qc, (str, bytes)) or not isinstance(raw_qc, (list, tuple, set, frozenset)):
+            raise ValueError(
+                f"invalid_quarantined_channels: expected sequence of strings, got {type(raw_qc).__name__}"
+            )
+        for item in raw_qc:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(
+                    f"invalid_quarantined_channels: expected non-empty string entry, got {item!r}"
+                )
+            quarantined.add(item.strip().lower())
+
+    entries, _ = _collect_declared_role_entries(
+        passport,
+        journal=journal,
+        channel_role_map=channel_role_map,
+    )
+    for raw_ch, canon_role, _ in entries:
+        if canon_role == "Tf_check":
+            quarantined.add(raw_ch.strip().lower())
+
+    return quarantined
+
+
+def _check_passport_forbids_tf_check(
+    passport: dict[str, Any],
+    *,
+    journal: dict[str, Any] | None = None,
+    channel_role_map: Mapping[str, str] | None = None,
+) -> set[str]:
+    """Refuse any passport that assigns reserved `Tf_check` (literal OR role-aliased) to estimation."""
+    quarantined = _collect_quarantined_check_channels(
+        passport,
+        journal=journal,
+        channel_role_map=channel_role_map,
+    )
+    bad_refs: list[str] = []
+
+    def _is_quarantined(ch: Any) -> bool:
+        return isinstance(ch, str) and ch.strip().lower() in quarantined
+
+    for part in passport.get("parts", []) or []:
+        if _is_quarantined(part.get("temperature_channel")):
+            bad_refs.append(
+                f"parts.{part.get('id')}.temperature_channel={part.get('temperature_channel')!r}"
+            )
+
+    temps = passport.get("temperatures", {}) or {}
+    if isinstance(temps, Mapping):
+        for role_key, ch_val in temps.items():
+            if role_key == "screens":
+                continue
+            if _normalize_role_token(role_key) == "Tf_check":
+                continue
+            if _is_quarantined(ch_val):
+                bad_refs.append(f"temperatures.{role_key}={ch_val!r}")
+        for scr in temps.get("screens", []) or []:
+            if _is_quarantined(scr):
+                bad_refs.append(f"temperatures.screens={scr!r}")
+
+    for br in passport.get("branches", []) or []:
+        for fld in ("voltage_channel", "current_channel"):
+            if _is_quarantined(br.get(fld)):
+                bad_refs.append(f"branches.{br.get('id')}.{fld}={br.get(fld)!r}")
 
     bg = passport.get("background", {}) or {}
     for idx, term in enumerate(bg.get("radiation", []) or []):
-        if _is_tf_check(term.get("screen")):
-            bad_refs.append(f"background.radiation[{idx}].screen")
+        if _is_quarantined(term.get("screen")):
+            bad_refs.append(f"background.radiation[{idx}].screen={term.get('screen')!r}")
     for idx, term in enumerate(bg.get("conduction", []) or []):
-        if _is_tf_check(term.get("warm_channel")):
-            bad_refs.append(f"background.conduction[{idx}].warm_channel")
+        if _is_quarantined(term.get("warm_channel")):
+            bad_refs.append(
+                f"background.conduction[{idx}].warm_channel={term.get('warm_channel')!r}"
+            )
+
+    top_cond = passport.get("conduction")
+    if isinstance(top_cond, list):
+        for idx, term in enumerate(top_cond):
+            if isinstance(term, Mapping):
+                for fld in ("warm_channel", "cold_channel", "channel"):
+                    if _is_quarantined(term.get(fld)):
+                        bad_refs.append(f"conduction[{idx}].{fld}={term.get(fld)!r}")
+    elif isinstance(top_cond, Mapping):
+        for k, v in top_cond.items():
+            if _normalize_role_token(k) != "Tf_check" and _is_quarantined(v):
+                bad_refs.append(f"conduction.{k}={v!r}")
 
     unc = passport.get("uncertainty", {}) or {}
     for par in unc.get("parameters", []) or []:
         targets = par.get("targets") or ([par["target"]] if "target" in par else [])
         for t in targets:
-            if isinstance(t, str) and "tf_check" in t.lower():
-                bad_refs.append(f"uncertainty.{par.get('name')}:{t}")
+            if isinstance(t, str):
+                t_low = t.strip().lower()
+                tokens = {tok for tok in re.split(r"[^a-z0-9_]+", t_low) if tok}
+                tokens.update(tok.strip() for tok in t_low.split(":") if tok.strip())
+                tokens.add(t_low)
+                if "tf_check" in t_low or any(tok in quarantined for tok in tokens):
+                    bad_refs.append(f"uncertainty.{par.get('name')}:{t}")
+
+    entries, _ = _collect_declared_role_entries(
+        passport,
+        journal=journal,
+        channel_role_map=channel_role_map,
+    )
+    for raw_ch, canon_role, src_tag in entries:
+        if (
+            canon_role != "Tf_check"
+            and _is_quarantined(raw_ch)
+            and not src_tag.startswith("passport.temperatures.")
+        ):
+            bad_refs.append(f"{src_tag}={raw_ch!r}(role={canon_role})")
 
     if bad_refs:
         raise ValueError(
             "Tf_check_forbidden_in_passport: reserved diagnostic channel referenced in "
             + ", ".join(bad_refs)
         )
+    return quarantined
 
 
 _DEFAULT_POWER_MAX_GAP_S = 15.0
@@ -1193,37 +1609,202 @@ def _reconstruct_branch_power_events(
     return events, bad_times
 
 
-def _build_channel_map(passport: dict[str, Any], journal: dict[str, Any]) -> dict[str, str]:
-    """Map public `journal v1` temperature channel names onto canonical OED2 channels."""
-    cmap: dict[str, str] = {}
+def _build_channel_map(
+    passport: dict[str, Any],
+    journal: dict[str, Any],
+    *,
+    channel_role_map: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Map public `journal v1` temperature channel names onto canonical OED2 channels.
+
+    Supports both legacy literal fixture names (`Tf_hot`/`Tf_mid`/`Tf_tail`, `Tf`) and
+    explicit role-mapped aliases (e.g. `cryodaq2` `T1..T6` via `channel_role_map`,
+    `passport.sensor_wiring`, `passport.channel_roles`, `passport.temperatures`,
+    `passport.conduction`, or `journal.channels[*].location/role`). Fails closed on
+    `Tf_check` alias leakage, case-insensitive channel/role collisions, partial 3-zone
+    loss, swapped zone wiring, or missing mapped channels in a non-empty journal.
+    """
+    quarantined = _check_passport_forbids_tf_check(
+        passport,
+        journal=journal,
+        channel_role_map=channel_role_map,
+    )
+    journal_channels = journal.get("channels", {}) or {}
+    jch_by_low: dict[str, str] = {}
+    for ch in journal_channels:
+        ch_str = str(ch)
+        low = ch_str.strip().lower()
+        if low in jch_by_low:
+            raise ValueError(
+                f"channel_case_collision_in_journal:{jch_by_low[low]!r}_vs_{ch_str!r}"
+            )
+        jch_by_low[low] = ch_str
+
+    def _canonical_journal_key(raw_ch: str) -> str:
+        clean = raw_ch.strip()
+        return jch_by_low.get(clean.lower(), clean)
+
+    entries, _ = _collect_declared_role_entries(
+        passport,
+        journal=journal,
+        channel_role_map=channel_role_map,
+    )
+
     temps = passport.get("temperatures", {}) or {}
-    if temps.get("T2"):
-        cmap[str(temps["T2"])] = "T2"
-    if temps.get("T1"):
-        cmap[str(temps["T1"])] = "T1"
     screens = temps.get("screens") or []
     if screens:
-        cmap[str(screens[0])] = "T_screen"
+        scr0 = str(screens[0]).strip()
+        if scr0:
+            entries.append((scr0, "T_screen", "passport.temperatures.screens[0]"))
 
-    # Fixture channels from passport parts & nominal Tf
-    tf_ref = temps.get("Tf")
-    for ch in journal.get("channels", {}):
-        low = ch.strip().lower()
-        if low == "tf_check":
+    raw_low_to_role: dict[str, tuple[str, str, str]] = {}
+    role_to_raw_low: dict[str, tuple[str, str]] = {}
+    explicit_required_in_journal: list[tuple[str, str, str]] = []
+    tf_primary_entries: list[tuple[str, str]] = []
+
+    for raw_ch, canon_role, src_tag in entries:
+        if canon_role in ("Tf_check", "_NON_THERMAL"):
             continue
-        if ch in cmap:
+        if canon_role == "_TF_PRIMARY":
+            tf_primary_entries.append((raw_ch, src_tag))
             continue
+        raw_low = raw_ch.strip().lower()
+        if raw_low in quarantined:
+            raise ValueError(
+                f"Tf_check_forbidden_in_passport: reserved diagnostic channel {raw_ch!r} "
+                f"referenced via {src_tag}"
+            )
+        if raw_low in raw_low_to_role:
+            prev_role, _prev_ch, prev_src = raw_low_to_role[raw_low]
+            if prev_role != canon_role:
+                raise ValueError(
+                    f"channel_role_collision:raw_channel={raw_ch!r}:roles={prev_role}({prev_src}),"
+                    f"{canon_role}({src_tag})"
+                )
+        else:
+            raw_low_to_role[raw_low] = (canon_role, raw_ch, src_tag)
+
+        if canon_role in _UNIQUE_THERMAL_ROLES:
+            if canon_role in role_to_raw_low:
+                prev_low, prev_src = role_to_raw_low[canon_role]
+                if prev_low != raw_low:
+                    raise ValueError(
+                        f"channel_role_conflict:role={canon_role}:channels="
+                        f"{raw_low_to_role[prev_low][1]!r}({prev_src}),{raw_ch!r}({src_tag})"
+                    )
+            else:
+                role_to_raw_low[canon_role] = (raw_low, src_tag)
+
+        if canon_role in _ACTIVE_CMAP_ROLES and not src_tag.startswith("journal.channels."):
+            explicit_required_in_journal.append((raw_ch, canon_role, src_tag))
+
+    # Resolve representative `passport.temperatures.Tf` after explicit zone bindings:
+    # - compatible if already bound to any fixture zone (`Tf_top`/`Tf_mid`/`Tf_bot`),
+    # - collision if bound to a non-fixture role (`T2`/`T1`/`T_screen`/`T_heater`),
+    # - defaults to `Tf_mid` if not yet bound (conflict if another channel owns `Tf_mid`).
+    for raw_ch, src_tag in tf_primary_entries:
+        raw_low = raw_ch.strip().lower()
+        if raw_low in quarantined:
+            raise ValueError(
+                f"Tf_check_forbidden_in_passport: reserved diagnostic channel {raw_ch!r} "
+                f"referenced via {src_tag}"
+            )
+        if raw_low in raw_low_to_role:
+            prev_role, _prev_ch, prev_src = raw_low_to_role[raw_low]
+            if prev_role not in _FIXTURE_ZONE_ROLES:
+                raise ValueError(
+                    f"channel_role_collision:raw_channel={raw_ch!r}:roles={prev_role}({prev_src}),"
+                    f"Tf_mid({src_tag})"
+                )
+            resolved_role = prev_role
+        else:
+            resolved_role = "Tf_mid"
+            if resolved_role in role_to_raw_low:
+                prev_low, prev_src = role_to_raw_low[resolved_role]
+                if prev_low != raw_low:
+                    raise ValueError(
+                        f"channel_role_conflict:role={resolved_role}:channels="
+                        f"{raw_low_to_role[prev_low][1]!r}({prev_src}),{raw_ch!r}({src_tag})"
+                    )
+            raw_low_to_role[raw_low] = (resolved_role, raw_ch, src_tag)
+            role_to_raw_low[resolved_role] = (raw_low, src_tag)
+        explicit_required_in_journal.append((raw_ch, resolved_role, src_tag))
+
+    # Build active cmap from explicit/declared entries
+    cmap: dict[str, str] = {}
+    for raw_low, (canon_role, raw_ch, _) in raw_low_to_role.items():
+        if canon_role in _ACTIVE_CMAP_ROLES:
+            cmap[_canonical_journal_key(raw_ch)] = canon_role
+
+    # Legacy literal journal channel name matching (only for roles not already bound explicitly)
+    mapped_lows = {k.strip().lower() for k in cmap}
+    mapped_roles = set(cmap.values())
+    for ch in journal_channels:
+        ch_str = str(ch)
+        low = ch_str.strip().lower()
+        if low in quarantined or low in mapped_lows:
+            continue
+        literal_role: str | None = None
         if low in ("tf_hot", "tf_top"):
-            cmap[ch] = "Tf_top"
+            literal_role = "Tf_top"
         elif low in ("tf_mid", "tf"):
-            cmap[ch] = "Tf_mid"
+            literal_role = "Tf_mid"
         elif low in ("tf_tail", "tf_bot"):
-            cmap[ch] = "Tf_bot"
-        elif low in ("t_screen", "screen", "t_screen_1") and "T_screen" not in cmap.values():
-            cmap[ch] = "T_screen"
+            literal_role = "Tf_bot"
+        elif low in ("t_screen", "screen", "t_screen_1"):
+            literal_role = "T_screen"
+        elif low in ("t_heater", "t_htr"):
+            literal_role = "T_heater"
+        if literal_role is not None and literal_role not in mapped_roles:
+            cmap[ch_str] = literal_role
+            mapped_lows.add(low)
+            mapped_roles.add(literal_role)
 
-    if tf_ref and str(tf_ref) not in cmap and str(tf_ref).strip().lower() != "tf_check":
-        cmap[str(tf_ref)] = "Tf_mid"
+    # Verify every explicitly role-mapped thermal channel exists in a non-empty journal
+    if journal_channels:
+        for raw_ch, canon_role, src_tag in explicit_required_in_journal:
+            if raw_ch.strip().lower() not in jch_by_low:
+                # Preserve backward compatibility for optional passport.temperatures.T1/T_screen
+                # in partial unit-test journals when not coming from an explicit role map.
+                if src_tag in (
+                    "passport.temperatures.T1",
+                    "passport.temperatures.screens[0]",
+                ):
+                    continue
+                raise ValueError(
+                    f"missing_mapped_channel_in_journal:role={canon_role}:channel={raw_ch!r}({src_tag})"
+                )
+
+    # Fail-closed 3-zone completeness: if hot or tail zone is present, all 3 zones must be mapped
+    present_zones = {role for role in cmap.values() if role in _FIXTURE_ZONE_ROLES}
+    if ("Tf_top" in present_zones or "Tf_bot" in present_zones) and len(present_zones) < 3:
+        missing_zones = [z for z in _FIXTURE_ZONE_ROLES if z not in present_zones]
+        raise ValueError(
+            f"missing_fixture_zone_roles:missing={','.join(missing_zones)}:present={sorted(present_zones)}"
+        )
+
+    # Fail-closed passport part zone consistency & silent zone-loss guard
+    cmap_by_low = {k.strip().lower(): v for k, v in cmap.items()}
+    for part in passport.get("parts", []) or []:
+        part_id = str(part.get("id", ""))
+        pch = str(part.get("temperature_channel", "")).strip()
+        if not pch:
+            continue
+        zone_hint = _infer_zone_from_part_id(part_id)
+        if zone_hint is None:
+            continue
+        pch_low = pch.lower()
+        if pch_low not in cmap_by_low:
+            raise ValueError(
+                f"unmapped_fixture_zone_channel:part={part_id!r}:expected_role={zone_hint}:channel={pch!r}"
+            )
+        mapped_role = cmap_by_low[pch_low]
+        if mapped_role != zone_hint:
+            raise ValueError(
+                f"channel_role_swap_mismatch:part={part_id!r}:expected_role={zone_hint}:"
+                f"mapped_role={mapped_role}:channel={pch!r}"
+            )
+
     return cmap
 
 
@@ -1402,11 +1983,14 @@ def _translate_passport_inventory(
     known_other_mass_kg = 0.0
     cu_mass_by_zone: dict[str, float] = {"Tf_top": 0.0, "Tf_mid": 0.0, "Tf_bot": 0.0}
 
+    cmap_by_low = {k.strip().lower(): v for k, v in channel_map.items()}
     for part in parts:
         pid = str(part.get("id", "<unnamed>"))
         mass_raw = part.get("mass_kg")
         temp_ch = str(part.get("temperature_channel", ""))
         mapped_ch = channel_map.get(temp_ch)
+        if mapped_ch is None and temp_ch:
+            mapped_ch = cmap_by_low.get(temp_ch.strip().lower())
         mat_class, mat_detail = _classify_passport_part_model(part)
         model_obj = part.get("model")
         model_kind = str(model_obj.get("kind")) if isinstance(model_obj, dict) else None
@@ -1715,8 +2299,11 @@ def _collect_consumed_thermal_channels(
     journal: dict[str, Any],
     passport: dict[str, Any],
     channel_map: dict[str, str],
+    *,
+    quarantined_channels: set[str] | frozenset[str] = frozenset({"tf_check"}),
 ) -> set[str]:
-    """Return every journal thermal channel consumed by replay/inference (excluding `Tf_check`)."""
+    """Return every journal thermal channel consumed by replay/inference (excluding quarantined checks)."""
+    qset = {str(ch).strip().lower() for ch in quarantined_channels} | {"tf_check"}
     consumed: set[str] = set()
     channels_meta = journal.get("channels", {}) or {}
 
@@ -1751,7 +2338,7 @@ def _collect_consumed_thermal_channels(
         if str(ch).strip().lower() == "t_heater":
             consumed.add(str(ch))
 
-    return {ch for ch in consumed if ch.strip().lower() != "tf_check"}
+    return {ch for ch in consumed if ch.strip().lower() not in qset}
 
 
 def validate_consumed_thermal_and_sense_channels(
@@ -1760,6 +2347,7 @@ def validate_consumed_thermal_and_sense_channels(
     channel_map: dict[str, str],
     filtered_records: Sequence[dict[str, Any]],
     *,
+    quarantined_channels: set[str] | frozenset[str] = frozenset({"tf_check"}),
     t_min_k: float = T_MIN_ADMISSIBLE_K,
     t_max_k: float = T_MAX_ADMISSIBLE_K,
 ) -> dict[str, Any]:
@@ -1769,8 +2357,14 @@ def validate_consumed_thermal_and_sense_channels(
     or inference, while any invalid unit or non-physical `quality == "good"` temperature
     on a consumed thermal channel immediately raises `ValueError`.
     """
+    qset = {str(ch).strip().lower() for ch in quarantined_channels} | {"tf_check"}
     channels_meta = journal.get("channels", {}) or {}
-    consumed_thermal = _collect_consumed_thermal_channels(journal, passport, channel_map)
+    consumed_thermal = _collect_consumed_thermal_channels(
+        journal,
+        passport,
+        channel_map,
+        quarantined_channels=qset,
+    )
 
     for ch in sorted(consumed_thermal):
         if ch in channels_meta:
@@ -1806,7 +2400,7 @@ def validate_consumed_thermal_and_sense_channels(
     checked_sense_records = 0
     for rec in filtered_records:
         ch = str(rec["channel"])
-        if ch.strip().lower() == "tf_check":
+        if ch.strip().lower() in qset:
             continue
         if rec.get("quality") != "good":
             continue
@@ -1936,16 +2530,18 @@ class JournalSupportValidator:
         exclude_intervals: Sequence[tuple[float, float]] = (),
         cooldown_end_s: float | None = None,
         strict_previous_trailing_bracket: bool = True,
+        quarantined_channels: set[str] | frozenset[str] = frozenset({"tf_check"}),
     ) -> None:
         self._exclude_intervals = _validate_exclude_intervals(exclude_intervals)
         self._cooldown_end_s = None if cooldown_end_s is None else float(cooldown_end_s)
         self._strict_prev_tail = bool(strict_previous_trailing_bracket)
+        qset = {str(ch).strip().lower() for ch in quarantined_channels} | {"tf_check"}
 
         channels_meta = journal.get("channels", {}) or {}
         by_ch: dict[str, list[dict[str, Any]]] = {}
         for rec in filtered_records:
             ch = str(rec["channel"])
-            if ch.strip().lower() == "tf_check":
+            if ch.strip().lower() in qset:
                 continue
             by_ch.setdefault(ch, []).append(rec)
         for recs_ch in by_ch.values():
@@ -1955,7 +2551,7 @@ class JournalSupportValidator:
         seen_req: set[str] = set()
 
         def _add_req(ch_name: str) -> None:
-            if ch_name not in seen_req and ch_name.strip().lower() != "tf_check":
+            if ch_name not in seen_req and ch_name.strip().lower() not in qset:
                 seen_req.add(ch_name)
                 required_channels.append(ch_name)
 
@@ -1976,7 +2572,7 @@ class JournalSupportValidator:
         self._required_channels: tuple[str, ...] = tuple(required_channels)
         tracked_channels: list[str] = list(required_channels)
         for orig_ch in channel_map:
-            if orig_ch not in seen_req and orig_ch.strip().lower() != "tf_check":
+            if orig_ch not in seen_req and orig_ch.strip().lower() not in qset:
                 tracked_channels.append(orig_ch)
 
         self._channel_segments: dict[str, list[tuple[float, float]]] = {}
@@ -2633,13 +3229,19 @@ def run_journal_shadow_replay_objects(
     target_window_s: float = 12.0,
     provisional_prior_masses: bool = False,
     t_grid_k: Sequence[float] | None = None,
+    channel_role_map: Mapping[str, str] | None = None,
     input_hashes: dict[str, str] | None = None,
     cli_command: str = "",
 ) -> dict[str, Any]:
     """Run strictly offline, write-once OED2 shadow-mode replay on validated `journal v1` + `passport v1`."""
     grid_eff = None if t_grid_k is None else validate_t_grid_k(t_grid_k)
     _ensure_cvtl_import_paths()
-    from cvtl_v2.contracts import validate_journal, validate_pair, validate_passport
+    from cvtl_v2.contracts import (
+        _check_json,
+        validate_journal,
+        validate_pair,
+        validate_passport,
+    )
 
     from tools.contact_flow.analyze import InputError as CfInputError
     from tools.contact_flow.analyze import analyze as cf_analyze
@@ -2652,12 +3254,22 @@ def run_journal_shadow_replay_objects(
 
     # 1. Canonical contract & recursive anti-leakage validation
     validate_journal(journal)
-    validate_passport(passport)
-    validate_pair(journal, passport)
-    _check_passport_forbids_tf_check(passport)
+    _check_json(passport, public=True)
+    canonical_passport = _project_canonical_passport_v1(passport)
+    validate_passport(canonical_passport)
+    validate_pair(journal, canonical_passport)
+    quarantined_channels = _check_passport_forbids_tf_check(
+        passport,
+        journal=journal,
+        channel_role_map=channel_role_map,
+    )
 
     # 2. Validate passport part masses, material models, and temperature channels explicitly
-    channel_map = _build_channel_map(passport, journal)
+    channel_map = _build_channel_map(
+        passport,
+        journal,
+        channel_role_map=channel_role_map,
+    )
     inventory_translation = _translate_passport_inventory(
         passport=passport,
         channel_map=channel_map,
@@ -2666,7 +3278,7 @@ def run_journal_shadow_replay_objects(
     provisional_stamp: str | None = inventory_translation["provisional_stamp"]
     m_fix_kg: float = float(inventory_translation["fixture_mass_cu_kg"])
 
-    # 3. Quarantine Tf_check & enforce cooldown / holdout exclusion intervals BEFORE ObservationLedger
+    # 3. Quarantine Tf_check (literal & role-aliased) & enforce exclusions BEFORE ObservationLedger
     excl_intervals = _parse_exclude_intervals(exclude_intervals)
     quarantined_tf_check = 0
     excluded_cooldown = 0
@@ -2675,7 +3287,7 @@ def run_journal_shadow_replay_objects(
 
     for rec in journal["records"]:
         ch = str(rec["channel"])
-        if ch.strip().lower() == "tf_check":
+        if ch.strip().lower() in quarantined_channels:
             quarantined_tf_check += 1
             continue
         t_s = float(rec["t_s"])
@@ -2707,6 +3319,7 @@ def run_journal_shadow_replay_objects(
         passport=passport,
         channel_map=channel_map,
         filtered_records=filtered_records,
+        quarantined_channels=quarantined_channels,
     )
 
     # 3c. Unified retrospective support validator (single source of truth for gaps/bads/endpoints/exclusions)
@@ -2718,6 +3331,7 @@ def run_journal_shadow_replay_objects(
         exclude_intervals=excl_intervals,
         cooldown_end_s=cooldown_end_s,
         strict_previous_trailing_bracket=True,
+        quarantined_channels=quarantined_channels,
     )
 
     # 4. Passport-driven electrical power reconstruction & canonical channel mapping
@@ -2785,7 +3399,8 @@ def run_journal_shadow_replay_objects(
             t1_vals.append(val)
         if orig_ch.strip().lower() == "p_vac" and qual == "good" and math.isfinite(val):
             pvac_vals.append(val)
-        if orig_ch.strip().lower() == "t_heater":
+        canon_ch = channel_map.get(orig_ch)
+        if orig_ch.strip().lower() == "t_heater" or canon_ch == "T_heater":
             ch_info = channels_meta.get(orig_ch)
             if ch_info is not None and ch_info.get("max_gap_s") is not None:
                 t_heater_max_gap_s = float(ch_info["max_gap_s"])
@@ -2794,8 +3409,7 @@ def run_journal_shadow_replay_objects(
             else:
                 t_heater_bad_times.append(t_s)
 
-        canon_ch = channel_map.get(orig_ch)
-        if canon_ch is None:
+        if canon_ch is None or canon_ch == "T_heater":
             continue
 
         # Enforce channel-specific max_gap_s BEFORE window sealing on required temperature channels:
@@ -3021,7 +3635,7 @@ def run_journal_shadow_replay_objects(
 
     # 6. Side-by-side read-only `tools.contact_flow.analyze` on filtered journal
     cf_journal = {**journal, "records": filtered_records}
-    cf_passport = dict(passport)
+    cf_passport = dict(canonical_passport)
     if cooldown_end_s is not None and float(cooldown_end_s) < float(cf_passport["end_s"]):
         cf_passport["end_s"] = max(float(cf_passport["start_s"]) + float(cf_passport["step_s"]), float(cooldown_end_s))
 
@@ -3292,6 +3906,8 @@ def run_journal_shadow_replay_objects(
         "warnings": list(inventory_translation["warnings"]),
         "hardware_enabled": False,
         "off_ab_status": _OFF_AB_STATUS,
+        "channel_map": dict(channel_map),
+        "quarantined_channels": sorted(quarantined_channels),
         "quarantined_tf_check_records": quarantined_tf_check,
         "cooldown_end_s": cooldown_end_s,
         "excluded_cooldown_records": excluded_cooldown,
@@ -3442,18 +4058,19 @@ def run_journal_shadow_replay(
     target_window_s: float = 12.0,
     provisional_prior_masses: bool = False,
     t_grid_k: Sequence[float] | None = None,
+    channel_role_map: Mapping[str, str] | None = None,
     cli_command: str = "",
 ) -> dict[str, Any]:
     """Load/adapt public CVTL `journal v1` + `passport v1` from disk and run offline shadow replay."""
     _ensure_cvtl_import_paths()
-    from cvtl_v2.contracts import load_passport
+    from cvtl_v2.contracts import _decode
 
     j_path = Path(journal_path)
     p_path = Path(passport_path)
     m_path = Path(mapping_path) if mapping_path is not None else None
 
     journal = _load_or_adapt_journal(j_path, input_format=input_format, mapping_path=m_path)
-    passport = load_passport(p_path)
+    passport = _decode(p_path.read_bytes(), p_path)
 
     hashes: dict[str, str] = {"passport": _sha256_file(p_path)}
     if j_path.is_file():
@@ -3470,6 +4087,7 @@ def run_journal_shadow_replay(
         target_window_s=target_window_s,
         provisional_prior_masses=provisional_prior_masses,
         t_grid_k=t_grid_k,
+        channel_role_map=channel_role_map,
         input_hashes=hashes,
         cli_command=cli_command,
     )
@@ -3536,6 +4154,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Explicitly allow provisional prior masses when passport has null mass_kg/model",
     )
     parser.add_argument(
+        "--channel-role-map",
+        type=str,
+        default=None,
+        help="Optional JSON object (or path to JSON file) mapping raw journal channels <-> OED2 thermal roles",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         default=None,
@@ -3552,6 +4176,27 @@ def main(argv: list[str] | None = None) -> int:
         if args.journal is None or args.passport is None or args.output is None:
             parser.error("--journal, --passport, and --output are all required in shadow-replay mode")
         cli_cmd = " ".join(["python -m formal.adaptive_oed.replay", *(argv or sys.argv[1:])])
+        cli_role_map: dict[str, str] | None = None
+        if args.channel_role_map is not None:
+            raw_crm = str(args.channel_role_map).strip()
+            try:
+                parsed_crm = json.loads(raw_crm)
+            except json.JSONDecodeError:
+                crm_path = Path(raw_crm)
+                try:
+                    is_crm_file = crm_path.is_file()
+                except OSError:
+                    is_crm_file = False
+                if not is_crm_file:
+                    raise ValueError(
+                        f"invalid_channel_role_map_cli: not valid JSON or readable file: {args.channel_role_map!r}"
+                    ) from None
+                parsed_crm = json.loads(crm_path.read_text(encoding="utf-8"))
+            if not hasattr(parsed_crm, "items") or not isinstance(parsed_crm, Mapping):
+                raise ValueError(
+                    f"invalid_channel_role_map_cli: expected JSON object, got {type(parsed_crm).__name__}"
+                )
+            cli_role_map = dict(parsed_crm)
         summary = run_journal_shadow_replay(
             args.journal,
             args.passport,
@@ -3562,6 +4207,7 @@ def main(argv: list[str] | None = None) -> int:
             exclude_intervals=args.exclude_intervals,
             target_window_s=args.target_window_s,
             provisional_prior_masses=bool(args.provisional_prior_masses),
+            channel_role_map=cli_role_map,
             cli_command=cli_cmd,
         )
         print(
