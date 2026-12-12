@@ -38,7 +38,10 @@ from formal.adaptive_oed.inference import (
 from formal.adaptive_oed.physics import specific_heat_j_kg_k
 from formal.adaptive_oed.replay import (
     JournalSupportValidator,
+    _rebuild_retrospective_from_supported_segments,
+    _subtract_exclusions,
     run_journal_shadow_replay_objects,
+    validate_consumed_thermal_and_sense_channels,
 )
 from test_adaptive_oed_pr25_regressions import (
     _build_4node_isothermal_journal_and_passport,
@@ -496,3 +499,557 @@ def test_b1_multisegment_solve_map_laplace_retains_1d_quadrature_and_spd_covaria
     f_idx = prior.n_knots + IDX_BG_FIX_FRAC
     assert res_multi.cov[b0_idx, b0_idx] > 0.0
     assert res_multi.cov[f_idx, f_idx] > 0.0
+
+
+# ---------------------------------------------------------------------------
+# Astra #23 & @codex review regressions (4 findings)
+# ---------------------------------------------------------------------------
+
+
+def test_b1_astra23_p1_zoh_hold_does_not_leak_across_exclude_intervals(tmp_path: Path) -> None:
+    """Astra #23 P1 #1: pre-exclusion U(2.0) must NEVER leak across [2.9, 3.1] into [4, 10]."""
+
+    def _run_case(u2_val: float, tag: str) -> tuple[dict[str, Any], list[dict[str, str]]]:
+        j, p = _nist_cu_case()
+        j["channels"]["U_sense"]["max_gap_s"] = 4.0
+        j["channels"]["I_sense"]["max_gap_s"] = 4.0
+        new_recs = []
+        for r in j["records"]:
+            t_s = float(r["t_s"])
+            if r["channel"] == "U_sense" and t_s in (4.0, 5.0):
+                continue
+            if r["channel"] == "U_sense" and abs(t_s - 2.0) <= 1e-9:
+                r["value"] = u2_val
+            if r["channel"] == "I_sense":
+                r["value"] = 1.0
+            new_recs.append(r)
+        j["records"] = new_recs
+        out = tmp_path / f"zoh_leak_{tag}"
+        s = run_journal_shadow_replay_objects(
+            j, p, out, target_window_s=6.0, exclude_intervals=[(2.9, 3.1)]
+        )
+        with (out / "window_residuals.csv").open(encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        return s, rows
+
+    s0, rows0 = _run_case(0.0, "u2_0v")
+    s10, rows10 = _run_case(10.0, "u2_10v")
+
+    # Post-exclusion supported segment must begin at >= 6.0 s (first fresh post-exclusion U_sense)
+    segs0 = s0["support_validation"]["supported_segments"]
+    post_segs0 = [seg for seg in segs0 if seg[1] > 3.1]
+    assert len(post_segs0) >= 1
+    assert post_segs0[0][0] >= 6.0 - 1e-9
+
+    # Neither retrospective nor online pass may seal [4, 10] (any online flag is only trailing I_sense > 37 s)
+    assert len(rows0) >= 3
+    for row in rows0:
+        assert float(row["t_start_s"]) >= 6.0 - 1e-9
+    for flagged in s0["support_validation"]["online_flagged_windows"]:
+        assert float(flagged["t_start_s"]) >= 30.0, f"Unexpected pre-trailing online window: {flagged}"
+
+    # Zero leakage: U(2.0)=0 V vs 10 V must produce bit-identical windows and posterior
+    assert len(rows0) == len(rows10)
+    for r0, r10 in zip(rows0, rows10):
+        assert float(r0["t_start_s"]) == float(r10["t_start_s"])
+        assert float(r0["t_end_s"]) == float(r10["t_end_s"])
+        assert abs(float(r0["power_avg_w"]) - float(r10["power_avg_w"])) == 0.0
+    q2_diff = max(
+        abs(a - b)
+        for a, b in zip(
+            s0["retrospective"]["q2_mean_w"],
+            s10["retrospective"]["q2_mean_w"],
+        )
+    )
+    assert q2_diff == 0.0
+
+
+def test_b1_astra23_p1_aperture_overlapping_exclude_interval_is_quarantined(
+    tmp_path: Path,
+) -> None:
+    """Astra #23 P1 #2: record at t_s=4.0 with aperture [3.8, 4.2] overlaps [2.9, 3.9] -> quarantined."""
+
+    def _run_case(u4_val: float, tag: str) -> tuple[dict[str, Any], list[dict[str, str]]]:
+        j, p = _nist_cu_case()
+        j["channels"]["U_sense"]["aperture_model"] = "effective_midpoint"
+        for r in j["records"]:
+            if r["channel"] == "U_sense" and abs(float(r["t_s"]) - 4.0) <= 1e-9:
+                r["aperture_start_s"] = 3.8
+                r["aperture_end_s"] = 4.2
+                r["available_at_s"] = 4.2
+                r["value"] = u4_val
+            if r["channel"] == "I_sense":
+                r["value"] = 1.0
+        out = tmp_path / f"ap_leak_{tag}"
+        s = run_journal_shadow_replay_objects(
+            j, p, out, target_window_s=6.0, exclude_intervals=[(2.9, 3.9)]
+        )
+        with (out / "window_residuals.csv").open(encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        return s, rows
+
+    s0, rows0 = _run_case(0.0, "u4_0v")
+    s10, rows10 = _run_case(10.0, "u4_10v")
+
+    # U_sense at t_s=4.0 (aperture [3.8, 4.2]) was quarantined -> post-exclusion segment starts at >= 5.0 s
+    post_segs = [seg for seg in s0["support_validation"]["supported_segments"] if seg[1] > 3.9]
+    assert len(post_segs) >= 1
+    assert post_segs[0][0] >= 5.0 - 1e-9
+    assert s0["excluded_interval_records"] >= 1
+    assert len(rows0) >= 3
+    for row in rows0:
+        assert float(row["t_start_s"]) >= 5.0 - 1e-9
+
+    # Zero leakage from quarantined record (0 V vs 10 V -> 0.0 W shift)
+    assert len(rows0) == len(rows10)
+    for r0, r10 in zip(rows0, rows10):
+        assert abs(float(r0["power_avg_w"]) - float(r10["power_avg_w"])) == 0.0
+    q2_diff = max(
+        abs(a - b)
+        for a, b in zip(
+            s0["retrospective"]["q2_mean_w"],
+            s10["retrospective"]["q2_mean_w"],
+        )
+    )
+    assert q2_diff == 0.0
+
+
+def test_b1_astra23_p2_codex_per_branch_max_gap_heterogeneous_cadences(tmp_path: Path) -> None:
+    """Astra #23 P2 + @codex P2: Branch A (1 s / max_gap=1.1 s) + Branch B (2 s / max_gap=2.1 s)."""
+    j, p = _build_4node_isothermal_journal_and_passport(
+        t_end_s=36,
+        dt_s=1.0,
+        rate_k_per_s=0.05,
+        include_t_heater=True,
+        max_gap_by_ch={"U_A": 1.1, "I_A": 1.1},
+    )
+    j["channels"]["U_B"] = {
+        "unit": "V",
+        "location": "branch_b",
+        "reconstruction": "previous",
+        "max_gap_s": 2.1,
+        "aperture_model": "point",
+    }
+    j["channels"]["I_B"] = {
+        "unit": "A",
+        "location": "branch_b",
+        "reconstruction": "previous",
+        "max_gap_s": 2.1,
+        "aperture_model": "point",
+    }
+    p["branches"].append(
+        {
+            **p["branches"][0],
+            "id": "branch_b",
+            "voltage_channel": "U_B",
+            "current_channel": "I_B",
+            "current_sign": 1,
+        }
+    )
+    for t in range(0, 37, 2):
+        tf = float(t)
+        j["records"].append(
+            {
+                "channel": "U_B",
+                "t_s": tf,
+                "aperture_start_s": tf,
+                "aperture_end_s": tf,
+                "available_at_s": tf,
+                "value": 2.0,
+                "quality": "good",
+            }
+        )
+        j["records"].append(
+            {
+                "channel": "I_B",
+                "t_s": tf,
+                "aperture_start_s": tf,
+                "aperture_end_s": tf,
+                "available_at_s": tf,
+                "value": 0.5,
+                "quality": "good",
+            }
+        )
+
+    out = tmp_path / "hetero_branches"
+    s = run_journal_shadow_replay_objects(j, p, out, target_window_s=6.0)
+    assert s["support_validation"]["supported_segments"] == [[0.0, 36.0]]
+    assert s["windows_sealed"] >= 4
+    assert s["support_validation"]["online_windows_sealed"] >= 4
+    assert s["support_validation"]["online_windows_flagged"] == 0
+    cf = s["contact_flow_comparison"]
+    assert cf["status"] == "resolved"
+    assert cf["n_exact_paired_windows"] >= 4
+    assert cf["max_abs_diff_measurable_comb_w"] is not None
+    assert cf["max_abs_diff_measurable_comb_w"] <= 1e-6
+
+
+def test_b1_codex_p2_staggered_thermal_preserves_valid_brackets_and_blocks_exclusion(
+    tmp_path: Path,
+) -> None:
+    """@codex P2: staggered Tf(0.1, 1.1, ...) vs T2(0.3, 1.3, ...) preserves valid brackets."""
+    j, p = _build_4node_isothermal_journal_and_passport(
+        t_end_s=37,
+        dt_s=1.0,
+        rate_k_per_s=0.15,
+        include_t_heater=True,
+        max_gap_by_ch={
+            "T2": 2.0,
+            "Tf_hot": 2.0,
+            "Tf_mid": 2.0,
+            "Tf_tail": 2.0,
+            "T_heater": 2.0,
+            "T1": 2.0,
+            "T_screen": 2.0,
+            "U_A": 2.0,
+            "I_A": 2.0,
+        },
+    )
+    # Shift thermal channels to staggered phases (T2 at k+0.3 up to 36.3; Tf/T_heater at k+0.1 up to 37.1)
+    staggered_recs: list[dict[str, Any]] = []
+    for r in j["records"]:
+        ch = str(r["channel"])
+        t0 = float(r["t_s"])
+        if ch == "T2":
+            if t0 > 36.0 + 1e-9:
+                continue
+            t_new = t0 + 0.3
+            r["t_s"] = t_new
+            r["aperture_start_s"] = t_new
+            r["aperture_end_s"] = t_new
+            r["available_at_s"] = t_new
+            r["value"] = 40.0 - 0.15 * t_new
+        elif ch in ("Tf_hot", "Tf_mid", "Tf_tail", "T_heater", "T1", "T_screen"):
+            t_new = t0 + 0.1
+            r["t_s"] = t_new
+            r["aperture_start_s"] = t_new
+            r["aperture_end_s"] = t_new
+            r["available_at_s"] = t_new
+            if ch not in ("T1", "T_screen"):
+                r["value"] = 40.0 - 0.15 * t_new
+        staggered_recs.append(r)
+    j["records"] = staggered_recs
+    p["start_s"] = 0.3
+    p["end_s"] = 36.3
+    p["window_lengths_s"] = [6.0]
+    p["step_s"] = 1.0
+
+    out = tmp_path / "staggered_valid"
+    s = run_journal_shadow_replay_objects(j, p, out, target_window_s=6.0)
+    assert s["support_validation"]["supported_segments"] == [[0.3, 36.3]]
+    assert s["windows_sealed"] >= 4
+    cf = s["contact_flow_comparison"]
+    assert cf["status"] == "resolved"
+    assert cf["n_exact_paired_windows"] >= 4
+    assert cf["max_abs_diff_measurable_comb_w"] is not None
+    # Exact linear bracketing via Tf(0.1) & Tf(37.1) matches contact_flow to <= 1 uW
+    assert cf["max_abs_diff_measurable_comb_w"] <= 1e-6
+
+    # Adversarial check: with exclusion [0.15, 0.25], perturbing Tf(0.1) by +50 K MUST NOT leak
+    j_excl_a = copy.deepcopy(j)
+    j_excl_b = copy.deepcopy(j)
+    for r in j_excl_b["records"]:
+        if r["channel"] in ("Tf_hot", "Tf_mid", "Tf_tail") and abs(float(r["t_s"]) - 0.1) <= 1e-9:
+            r["value"] = float(r["value"]) + 50.0
+    sa = run_journal_shadow_replay_objects(
+        j_excl_a, copy.deepcopy(p), tmp_path / "staggered_excl_a", target_window_s=6.0, exclude_intervals=[(0.15, 0.25)]
+    )
+    sb = run_journal_shadow_replay_objects(
+        j_excl_b, copy.deepcopy(p), tmp_path / "staggered_excl_b", target_window_s=6.0, exclude_intervals=[(0.15, 0.25)]
+    )
+    assert sa["support_validation"]["supported_segments"] == [[1.1, 36.3]]
+    assert sb["support_validation"]["supported_segments"] == [[1.1, 36.3]]
+    q2_diff = max(
+        abs(a - b)
+        for a, b in zip(
+            sa["retrospective"]["q2_mean_w"],
+            sb["retrospective"]["q2_mean_w"],
+        )
+    )
+    assert q2_diff == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Red-team audit regressions (P1-2, P2-1, P2-2, P2-3)
+# ---------------------------------------------------------------------------
+
+
+def test_b1_redteam_p1_2_empty_seg0_still_applies_restart_inflation_and_resets(
+    tmp_path: Path,
+) -> None:
+    """P1-2: when segment 0 is empty and all windows have segment_id >= 1, restart inflation applies."""
+    from formal.adaptive_oed.contracts import InputEvent
+    from formal.adaptive_oed.inference import _CausalWindowBuilder
+
+    # 1. Direct solve_map_laplace test: identical windows labeled segment_id=1 vs segment_id=0
+    ap = AssemblyPriorSpec(background_b0_w_mean=0.08, background_b0_w_sd=0.25)
+    cfg = PlantConfig(assembly_prior=ap)
+    prior = build_default_prior(assembly_prior=ap)
+    noise = NoiseModelConfig(power_reconstruction="zoh", min_window_s=6.0)
+    wb = _CausalWindowBuilder(cfg, noise, prior.t_grid_k, declared_power_channels=("power_a",))
+    cid = 0
+    for k in range(25):
+        t_s = 10.0 + float(k)
+        t_cur = 35.0 - 0.1 * k
+        for ch, val, unit in (
+            ("T2", t_cur, "K"),
+            ("Tf_top", t_cur + 0.8, "K"),
+            ("Tf_mid", t_cur + 0.4, "K"),
+            ("Tf_bot", t_cur + 0.1, "K"),
+            ("T_screen", 82.0, "K"),
+            ("P_a", 8.0, "W"),
+        ):
+            wb.ingest_event(
+                InputEvent(
+                    channel=ch,
+                    conversion_id=cid,
+                    sample_time_s=t_s,
+                    available_time_s=t_s,
+                    aperture_s=0.0,
+                    value=val,
+                    unit=unit,
+                    quality="good",
+                )
+            )
+            cid += 1
+    ws = wb.try_seal_windows(target_duration_s=10.0, flush_final=False)
+    assert len(ws) >= 2
+    w_seg0 = [replace(w, segment_id=0) for w in ws]
+    w_seg1 = [replace(w, segment_id=1) for w in ws]
+    t2_vals = [w.t2_mid_k for w in ws]
+
+    res0 = solve_map_laplace(w_seg0, prior, noise, t2_samples_k=t2_vals, now_s=40.0)
+    res1 = solve_map_laplace(w_seg1, prior, noise, t2_samples_k=t2_vals, now_s=40.0)
+    # segment_id=1 must inflate sigma_th0 vs segment_id=0 even though it is the first non-empty segment
+    assert not np.allclose(res0.cov, res1.cov, atol=1e-9)
+
+    # 2. End-to-end replay: short segment 0 [0, 2] seals 0 windows; segment 1 [4, 36] seals windows
+    j, p = _nist_cu_case()
+    s = run_journal_shadow_replay_objects(
+        j, p, tmp_path / "empty_seg0", target_window_s=6.0, exclude_intervals=[(2.9, 3.1)]
+    )
+    assert len(s["support_validation"]["supported_segments"]) == 2
+    assert s["support_validation"]["cartridge_state_resets"] == 1
+
+
+def test_b1_redteam_p2_1_touching_exclusion_boundary_agrees_across_validator_and_builder() -> None:
+    """P2-1: touching exclusion (10.5, 11.5) agrees between supported_segments, check_window, and builder."""
+    from formal.adaptive_oed.contracts import InputEvent
+    from formal.adaptive_oed.inference import _CausalWindowBuilder
+
+    j, p = _nist_cu_case()
+    # Shift all records to half-integers 0.5..23.5 and drop nothing strictly inside (10.5, 11.5)
+    shifted = []
+    for r in j["records"]:
+        t_new = float(r["t_s"]) + 0.5
+        if t_new > 23.5 + 1e-9:
+            continue
+        r2 = dict(r)
+        r2["t_s"] = t_new
+        r2["aperture_start_s"] = t_new
+        r2["aperture_end_s"] = t_new
+        r2["available_at_s"] = t_new
+        shifted.append(r2)
+    cmap = {"T2": "T2", "Tf": "Tf_mid", "screen": "T_screen", "T1": "T1"}
+    v = JournalSupportValidator(
+        journal=j,
+        passport=p,
+        channel_map=cmap,
+        filtered_records=shifted,
+        exclude_intervals=[(10.5, 11.5)],
+    )
+    assert v.supported_segments() == ((0.5, 10.5), (11.5, 23.5))
+    assert v.check_window(0.5, 10.5).supported is True
+    assert v.check_window(11.5, 21.5).supported is True
+    assert v.check_window(9.5, 12.5).supported is False
+
+    # Builder uses the exact same open-boundary semantics for positive-width exclusions
+    cfg = PlantConfig()
+    prior = build_default_prior()
+    noise = NoiseModelConfig(power_reconstruction="zoh", min_window_s=6.0)
+    wb = _CausalWindowBuilder(
+        cfg,
+        noise,
+        prior.t_grid_k,
+        declared_power_channels=("power_a",),
+        exclude_intervals=[(10.5, 11.5)],
+        power_max_gap_s=5.0,
+    )
+    cid = 0
+    for k in range(24):
+        t_s = 0.5 + float(k)
+        t_val = 200.0 - 0.05 * t_s
+        for ch, val, unit in (("T2", t_val, "K"), ("Tf_mid", t_val + 0.5, "K"), ("P_a", 1.0, "W")):
+            wb.ingest_event(
+                InputEvent(
+                    channel=ch,
+                    conversion_id=cid,
+                    sample_time_s=t_s,
+                    available_time_s=t_s,
+                    aperture_s=0.0,
+                    value=val,
+                    unit=unit,
+                    quality="good",
+                )
+            )
+            cid += 1
+    wins = wb.try_seal_windows(target_duration_s=10.0, flush_final=False)
+    # Raw slices [0.5..10.5] and [11.5..21.5] (11 samples each -> k_edge=2 effective endpoints [1.0, 10.0] and [12.0, 21.0])
+    # both seal cleanly right up to the touching exclusion (10.5, 11.5)
+    intervals = [(round(w.t_start_s, 3), round(w.t_end_s, 3)) for w in wins]
+    assert intervals == [(1.0, 10.0), (12.0, 21.0)]
+    assert all(w.n_t2 == 11 for w in wins)
+
+    # Point exclusion (10.5, 10.5) rejects touching windows consistently
+    v_pt = JournalSupportValidator(
+        journal=j,
+        passport=p,
+        channel_map=cmap,
+        filtered_records=shifted,
+        exclude_intervals=[(10.5, 10.5)],
+    )
+    assert v_pt.check_window(0.5, 10.5).supported is False
+    assert v_pt.check_window(10.5, 20.5).supported is False
+
+
+def test_b1_redteam_p2_2_rejects_inverted_and_nonfinite_exclude_intervals() -> None:
+    """P2-2: inverted (20, 10) or non-finite exclusions raise ValueError directly."""
+    from formal.adaptive_oed.inference import _CausalWindowBuilder
+
+    j, p = _nist_cu_case()
+    cmap = {"T2": "T2", "Tf": "Tf_mid", "screen": "T_screen", "T1": "T1"}
+    with pytest.raises(ValueError, match="exclude_interval_inverted"):
+        _subtract_exclusions([(0.0, 30.0)], [(20.0, 10.0)])
+    with pytest.raises(ValueError, match="exclude_interval_nonfinite"):
+        _subtract_exclusions([(0.0, 30.0)], [(float("nan"), 10.0)])
+    with pytest.raises(ValueError, match="exclude_interval_inverted"):
+        JournalSupportValidator(
+            journal=j,
+            passport=p,
+            channel_map=cmap,
+            filtered_records=j["records"],
+            exclude_intervals=[(20.0, 10.0)],
+        )
+    with pytest.raises(ValueError, match="exclude_interval_nonfinite"):
+        JournalSupportValidator(
+            journal=j,
+            passport=p,
+            channel_map=cmap,
+            filtered_records=j["records"],
+            exclude_intervals=[(1.0, float("inf"))],
+        )
+    cfg = PlantConfig()
+    prior = build_default_prior()
+    noise = NoiseModelConfig()
+    with pytest.raises(ValueError, match="exclude_interval_inverted"):
+        _CausalWindowBuilder(cfg, noise, prior.t_grid_k, exclude_intervals=[(20.0, 10.0)])
+
+
+def test_b1_redteam_p2_3_unique_window_idx_across_segments_and_sense_validation() -> None:
+    """P2-3: multi-segment retro_all has unique window_idx and sense validator rejects bool/NaN/missing."""
+    from formal.adaptive_oed.contracts import InputEvent
+
+    # 1. Unique window_idx in retro_all across two segments each with sealed + tail windows
+    j, p = _nist_cu_case()
+    j["channels"]["U_sense"]["max_gap_s"] = 2.0
+    j["channels"]["I_sense"]["max_gap_s"] = 2.0
+    # Stagger Tf slightly behind T2 (t - 0.1 s, like sequential LS218S polling) so segment 0's
+    # final window waits for flush_final=True and exercises the seg_tail_raw -> seg 1 counter transition.
+    filtered = [
+        r
+        for r in j["records"]
+        if not (r["channel"] in ("U_sense", "Tf") and 14.0 <= float(r["t_s"]) <= 18.0)
+    ]
+    cmap = {"T2": "T2", "Tf": "Tf_mid", "screen": "T_screen", "T1": "T1"}
+    v = JournalSupportValidator(
+        journal=j, passport=p, channel_map=cmap, filtered_records=filtered
+    )
+    assert len(v.supported_segments()) == 2
+    t_evs: list[InputEvent] = []
+    p_evs: list[InputEvent] = []
+    cid = 0
+    for r in filtered:
+        t_s = float(r["t_s"])
+        ch = str(r["channel"])
+        if ch in cmap:
+            # Drop Tf at the end of segment 0 (t=13) in t_evs so segment 0's second window
+            # waits on `_fixture_brackets_end` and is emitted via `seg_tail_raw` (`flush_final=True`).
+            if ch == "Tf" and abs(t_s - 13.0) <= 1e-9:
+                continue
+            t_evs.append(
+                InputEvent(
+                    channel=cmap[ch],
+                    conversion_id=cid,
+                    sample_time_s=t_s,
+                    available_time_s=t_s,
+                    aperture_s=0.0,
+                    value=float(r["value"]),
+                    unit="K",
+                    quality="good",
+                    calibration_id=f"journal:{ch}",
+                )
+            )
+            cid += 1
+        elif ch == "U_sense":
+            p_evs.append(
+                InputEvent(
+                    channel="P_a",
+                    conversion_id=cid,
+                    sample_time_s=t_s,
+                    available_time_s=t_s,
+                    aperture_s=0.0,
+                    value=float(r["value"]),
+                    unit="W",
+                    quality="good",
+                )
+            )
+            cid += 1
+    cfg = PlantConfig()
+    prior = build_default_prior()
+    noise = NoiseModelConfig(power_reconstruction="zoh", min_window_s=3.0)
+    _sealed, all_wins, _t2s = _rebuild_retrospective_from_supported_segments(
+        validator=v,
+        temp_events=t_evs,
+        power_events=p_evs,
+        config=cfg,
+        noise=noise,
+        prior=prior,
+        target_window_s=6.0,
+        declared_power_channels=("power_a",),
+        power_max_gap_s=2.0,
+    )
+    assert len(_sealed) >= 2
+    assert len(all_wins) > len(_sealed)
+    assert any(w.segment_id == 0 for w in all_wins) and any(w.segment_id == 1 for w in all_wins)
+    idxs = [w.window_idx for w in all_wins]
+    assert idxs == list(range(len(all_wins))), f"duplicate or non-monotonic window_idx: {idxs}"
+
+    # 2. Sense channel value & missing channel validation
+    for bad_val, match_str in (
+        (True, "not_numeric"),
+        (float("nan"), "nonfinite"),
+        (float("inf"), "nonfinite"),
+    ):
+        j_bad, p_bad = _nist_cu_case()
+        for r in j_bad["records"]:
+            if r["channel"] == "U_sense":
+                r["value"] = bad_val
+                break
+        with pytest.raises(ValueError, match=f"nonphysical_sense_value:U_sense.*{match_str}"):
+            validate_consumed_thermal_and_sense_channels(
+                journal=j_bad, passport=p_bad, channel_map=cmap, filtered_records=j_bad["records"]
+            )
+
+    j_miss, p_miss = _nist_cu_case()
+    del j_miss["channels"]["U_sense"]
+    with pytest.raises(ValueError, match="branch_missing_voltage_channel"):
+        validate_consumed_thermal_and_sense_channels(
+            journal=j_miss, passport=p_miss, channel_map=cmap, filtered_records=j_miss["records"]
+        )
+
+    j_miss_i, p_miss_i = _nist_cu_case()
+    del j_miss_i["channels"]["I_sense"]
+    with pytest.raises(ValueError, match="branch_missing_current_channel"):
+        validate_consumed_thermal_and_sense_channels(
+            journal=j_miss_i, passport=p_miss_i, channel_map=cmap, filtered_records=j_miss_i["records"]
+        )

@@ -27,7 +27,7 @@ import subprocess
 import sys
 import tempfile
 from bisect import bisect_left
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -54,7 +54,9 @@ from .inference import (
     SequentialBayesianEstimator,
     WindowSummary,
     _CausalWindowBuilder,
+    _interval_overlaps_exclusion,
     _normalize_channel,
+    _validate_exclude_intervals,
     build_default_prior,
     propagate_cartridge_trajectory,
     solve_map_laplace,
@@ -456,15 +458,19 @@ def _reconstruct_branch_power_events(
     journal: dict[str, Any],
     passport: dict[str, Any],
     filtered_records: list[dict[str, Any]],
+    exclude_intervals: Sequence[tuple[float, float]] = (),
 ) -> tuple[list[InputEvent], dict[str, list[float]]]:
     """Causally reconstruct `P_b = s_b * U_b * I_b` with `previous` hold, expiry, and `bad` propagation.
 
     Enforces `max_gap_s` freshness on BOTH sense operands (`U` and `I`) whenever a power sample is
     emitted: if either operand is expired (`|t_now - t_operand| > max_gap_s`), missing, or has
     `quality != "good"`, emits `quality="bad"` so stale/unknown heater power never enters clean
-    inference windows. Returns `(power_events, branch_bad_times_by_out_channel)`.
+    inference windows. Hard-resets held `U`/`I` ZOH operands across explicit `exclude_intervals`
+    so pre-exclusion voltage/current never leaks across a quarantined gap. Returns
+    `(power_events, branch_bad_times_by_out_channel)`.
     Rejects negative dissipative heater power (`P < -1e-6 W`).
     """
+    excl_intervals = _validate_exclude_intervals(exclude_intervals)
     channels_meta = journal["channels"]
     branches = passport["branches"]
     by_ch: dict[str, list[dict[str, Any]]] = {}
@@ -508,6 +514,26 @@ def _reconstruct_branch_power_events(
             t_u = float(u_recs[u_idx]["t_s"]) if u_idx < len(u_recs) else math.inf
             t_i = float(i_recs[i_idx]["t_s"]) if i_idx < len(i_recs) else math.inf
             t_now = min(t_u, t_i)
+            if excl_intervals:
+                crossed_u = cur_u is not None and _interval_overlaps_exclusion(
+                    float(cur_u["t_s"]), t_now, excl_intervals, _SUPPORT_TOL_S
+                )
+                crossed_i = cur_i is not None and _interval_overlaps_exclusion(
+                    float(cur_i["t_s"]), t_now, excl_intervals, _SUPPORT_TOL_S
+                )
+                crossed_last = last_good_t is not None and _interval_overlaps_exclusion(
+                    last_good_t, t_now, excl_intervals, _SUPPORT_TOL_S
+                )
+                if crossed_u:
+                    cur_u = None
+                if crossed_i:
+                    cur_i = None
+                if crossed_last or crossed_u or crossed_i:
+                    last_good_t = None
+                    last_good_avail = None
+                    had_bad_since_good = False
+                    if cur_u is None and cur_i is None:
+                        first_seen_t = t_now
             if first_seen_t is None:
                 first_seen_t = t_now
             if t_u <= t_now + 1e-12:
@@ -624,6 +650,14 @@ def _reconstruct_branch_power_events(
                 if cursors[i] < len(per_branch_series[i][2])
             )
             for i in range(len(per_branch_series)):
+                if (
+                    excl_intervals
+                    and cur_vals[i] is not None
+                    and _interval_overlaps_exclusion(
+                        cur_vals[i][0], next_t, excl_intervals, _SUPPORT_TOL_S
+                    )
+                ):
+                    cur_vals[i] = None
                 ser = per_branch_series[i][2]
                 if cursors[i] < len(ser) and ser[cursors[i]][0] <= next_t + 1e-12:
                     cur_vals[i] = ser[cursors[i]]
@@ -1179,55 +1213,83 @@ def validate_consumed_thermal_and_sense_channels(
                     f"consumed_thermal_channel_non_kelvin_unit:{ch}:expected='K':got={unit!r}"
                 )
 
+    consumed_sense: set[str] = set()
     for br in passport.get("branches", []) or []:
-        u_ch = str(br["voltage_channel"])
-        i_ch = str(br["current_channel"])
-        if u_ch in channels_meta:
-            u_unit = str(channels_meta[u_ch].get("unit", ""))
-            if u_unit != "V":
-                raise ValueError(
-                    f"branch_voltage_channel_wrong_unit:{u_ch}:expected='V':got={u_unit!r}"
-                )
-        if i_ch in channels_meta:
-            i_unit = str(channels_meta[i_ch].get("unit", ""))
-            if i_unit != "A":
-                raise ValueError(
-                    f"branch_current_channel_wrong_unit:{i_ch}:expected='A':got={i_unit!r}"
-                )
+        br_id = br.get("id", "unknown")
+        u_raw = br.get("voltage_channel")
+        i_raw = br.get("current_channel")
+        if not isinstance(u_raw, str) or not u_raw or u_raw not in channels_meta:
+            raise ValueError(f"branch_missing_voltage_channel:{br_id}:{u_raw!r}")
+        if not isinstance(i_raw, str) or not i_raw or i_raw not in channels_meta:
+            raise ValueError(f"branch_missing_current_channel:{br_id}:{i_raw!r}")
+        u_unit = str(channels_meta[u_raw].get("unit", ""))
+        if u_unit != "V":
+            raise ValueError(
+                f"branch_voltage_channel_wrong_unit:{u_raw}:expected='V':got={u_unit!r}"
+            )
+        i_unit = str(channels_meta[i_raw].get("unit", ""))
+        if i_unit != "A":
+            raise ValueError(
+                f"branch_current_channel_wrong_unit:{i_raw}:expected='A':got={i_unit!r}"
+            )
+        consumed_sense.add(u_raw)
+        consumed_sense.add(i_raw)
 
     checked_records = 0
+    checked_sense_records = 0
     for rec in filtered_records:
         ch = str(rec["channel"])
-        if ch.strip().lower() == "tf_check" or ch not in consumed_thermal:
+        if ch.strip().lower() == "tf_check":
             continue
         if rec.get("quality") != "good":
             continue
-        raw_val = rec.get("value")
-        t_s = float(rec["t_s"])
-        if raw_val is None or isinstance(raw_val, bool):
-            raise ValueError(
-                f"nonphysical_thermal_value:{ch}@{t_s:.3f}s:value={raw_val!r}:not_numeric"
-            )
-        try:
-            val = float(raw_val)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"nonphysical_thermal_value:{ch}@{t_s:.3f}s:value={raw_val!r}:not_float"
-            ) from exc
-        if not math.isfinite(val):
-            raise ValueError(
-                f"nonphysical_thermal_value:{ch}@{t_s:.3f}s:value={val!r}:nonfinite"
-            )
-        if val < t_min_k or val > t_max_k:
-            raise ValueError(
-                f"nonphysical_thermal_value:{ch}@{t_s:.3f}s:value={val:.6g}K:"
-                f"admissible=[{t_min_k:.3g},{t_max_k:.3g}]K"
-            )
-        checked_records += 1
+        if ch in consumed_thermal:
+            raw_val = rec.get("value")
+            t_s = float(rec["t_s"])
+            if raw_val is None or isinstance(raw_val, bool):
+                raise ValueError(
+                    f"nonphysical_thermal_value:{ch}@{t_s:.3f}s:value={raw_val!r}:not_numeric"
+                )
+            try:
+                val = float(raw_val)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"nonphysical_thermal_value:{ch}@{t_s:.3f}s:value={raw_val!r}:not_float"
+                ) from exc
+            if not math.isfinite(val):
+                raise ValueError(
+                    f"nonphysical_thermal_value:{ch}@{t_s:.3f}s:value={val!r}:nonfinite"
+                )
+            if val < t_min_k or val > t_max_k:
+                raise ValueError(
+                    f"nonphysical_thermal_value:{ch}@{t_s:.3f}s:value={val:.6g}K:"
+                    f"admissible=[{t_min_k:.3g},{t_max_k:.3g}]K"
+                )
+            checked_records += 1
+        elif ch in consumed_sense:
+            raw_val = rec.get("value")
+            t_s = float(rec["t_s"])
+            if raw_val is None or isinstance(raw_val, bool):
+                raise ValueError(
+                    f"nonphysical_sense_value:{ch}@{t_s:.3f}s:value={raw_val!r}:not_numeric"
+                )
+            try:
+                val = float(raw_val)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"nonphysical_sense_value:{ch}@{t_s:.3f}s:value={raw_val!r}:not_float"
+                ) from exc
+            if not math.isfinite(val):
+                raise ValueError(
+                    f"nonphysical_sense_value:{ch}@{t_s:.3f}s:value={val!r}:nonfinite"
+                )
+            checked_sense_records += 1
 
     return {
         "consumed_thermal_channels": sorted(consumed_thermal),
+        "consumed_sense_channels": sorted(consumed_sense),
         "checked_good_thermal_records": checked_records,
+        "checked_good_sense_records": checked_sense_records,
         "admissible_range_k": [float(t_min_k), float(t_max_k)],
     }
 
@@ -1266,11 +1328,17 @@ def _subtract_exclusions(
     exclusions: Sequence[tuple[float, float]],
     tol: float = _SUPPORT_TOL_S,
 ) -> list[tuple[float, float]]:
+    excl_clean = _validate_exclude_intervals(exclusions)
     cur = list(intervals)
-    for ex_lo, ex_hi in sorted(exclusions):
+    for ex_lo, ex_hi in excl_clean:
         nxt: list[tuple[float, float]] = []
+        is_point = ex_hi <= ex_lo + tol
         for lo, hi in cur:
-            if ex_hi < lo - tol or ex_lo > hi + tol:
+            if is_point:
+                if ex_lo < lo - tol or ex_lo > hi + tol:
+                    nxt.append((lo, hi))
+                    continue
+            elif ex_hi <= lo + tol or ex_lo >= hi - tol:
                 nxt.append((lo, hi))
                 continue
             if ex_lo > lo + tol:
@@ -1302,7 +1370,7 @@ class JournalSupportValidator:
         cooldown_end_s: float | None = None,
         strict_previous_trailing_bracket: bool = True,
     ) -> None:
-        self._exclude_intervals = sorted((float(a), float(b)) for a, b in exclude_intervals)
+        self._exclude_intervals = _validate_exclude_intervals(exclude_intervals)
         self._cooldown_end_s = None if cooldown_end_s is None else float(cooldown_end_s)
         self._strict_prev_tail = bool(strict_previous_trailing_bracket)
 
@@ -1339,12 +1407,17 @@ class JournalSupportValidator:
                 _add_req(sense_ch)
 
         self._required_channels: tuple[str, ...] = tuple(required_channels)
+        tracked_channels: list[str] = list(required_channels)
+        for orig_ch in channel_map:
+            if orig_ch not in seen_req and orig_ch.strip().lower() != "tf_check":
+                tracked_channels.append(orig_ch)
+
         self._channel_segments: dict[str, list[tuple[float, float]]] = {}
         self._channel_gaps: dict[str, list[tuple[float, float]]] = {}
         self._channel_bads: dict[str, list[float]] = {}
         self._channel_first_good: dict[str, float | None] = {}
 
-        for ch in self._required_channels:
+        for ch in tracked_channels:
             meta = channels_meta.get(ch)
             if meta is None:
                 self._channel_segments[ch] = []
@@ -1368,6 +1441,14 @@ class JournalSupportValidator:
 
             for rec in recs:
                 t_s = float(rec["t_s"])
+                if self._exclude_intervals and _interval_overlaps_exclusion(
+                    t_s, t_s, self._exclude_intervals, _SUPPORT_TOL_S
+                ):
+                    if seg_start is not None and prev_good_t is not None:
+                        segs.append((seg_start, prev_good_t))
+                    seg_start = None
+                    prev_good_t = None
+                    continue
                 is_good = (
                     rec.get("quality") == "good"
                     and rec.get("value") is not None
@@ -1390,8 +1471,15 @@ class JournalSupportValidator:
                     seg_start = t_s
                     prev_good_t = t_s
                 else:
-                    if (t_s - prev_good_t) > max_gap + _SUPPORT_TOL_S:
-                        gaps_ch.append((prev_good_t, t_s))
+                    crossed_excl = bool(
+                        self._exclude_intervals
+                        and _interval_overlaps_exclusion(
+                            prev_good_t, t_s, self._exclude_intervals, _SUPPORT_TOL_S
+                        )
+                    )
+                    if crossed_excl or (t_s - prev_good_t) > max_gap + _SUPPORT_TOL_S:
+                        if not crossed_excl:
+                            gaps_ch.append((prev_good_t, t_s))
                         assert seg_start is not None
                         segs.append((seg_start, prev_good_t))
                         seg_start = t_s
@@ -1443,6 +1531,17 @@ class JournalSupportValidator:
     def supported_segments(self) -> tuple[tuple[float, float], ...]:
         return self._supported_segments
 
+    def channel_segment_containing(
+        self, orig_ch: str, a: float, b: float
+    ) -> tuple[float, float] | None:
+        """Return the continuous valid segment `(lo, hi)` of `orig_ch` containing `[a, b]`."""
+        a_f = float(a)
+        b_f = float(b)
+        for lo, hi in self._channel_segments.get(orig_ch, ()):
+            if lo - _SUPPORT_TOL_S <= a_f and b_f <= hi + _SUPPORT_TOL_S:
+                return (lo, hi)
+        return None
+
     def check_window(self, a: float, b: float) -> SupportVerdict:
         """Return exact support verdict and reasons for candidate interval `[a, b]`."""
         a_f = float(a)
@@ -1456,7 +1555,7 @@ class JournalSupportValidator:
             reasons.append(f"exceeds_cooldown_end:{self._cooldown_end_s:.1f}")
 
         for ex_lo, ex_hi in self._exclude_intervals:
-            if ex_lo <= b_f + _SUPPORT_TOL_S and ex_hi >= a_f - _SUPPORT_TOL_S:
+            if _interval_overlaps_exclusion(a_f, b_f, ((ex_lo, ex_hi),), _SUPPORT_TOL_S):
                 reasons.append(f"excluded_interval:[{ex_lo:.3f},{ex_hi:.3f}]")
 
         for ch in self._required_channels:
@@ -1520,6 +1619,7 @@ def _rebuild_retrospective_from_supported_segments(
     target_window_s: float,
     declared_power_channels: Sequence[str],
     power_max_gap_s: float,
+    power_max_gap_by_channel: Mapping[str, float] | None = None,
 ) -> tuple[list[WindowSummary], list[WindowSummary], list[float]]:
     """Rebuild clean segmented windows strictly inside each validated supported segment.
 
@@ -1532,12 +1632,25 @@ def _rebuild_retrospective_from_supported_segments(
 
     good_temps = [ev for ev in temp_events if ev.quality == "good" and math.isfinite(ev.value)]
     good_powers = [ev for ev in power_events if ev.quality == "good" and math.isfinite(ev.value)]
+    bad_powers_by_ch: dict[str, list[float]] = {}
+    for ev in power_events:
+        if ev.quality != "good" or not math.isfinite(ev.value):
+            bad_powers_by_ch.setdefault(str(ev.channel), []).append(float(ev.sample_time_s))
     good_temps.sort(key=lambda e: (float(e.sample_time_s), str(e.channel), int(e.conversion_id)))
     good_powers.sort(key=lambda e: (float(e.sample_time_s), str(e.channel), int(e.conversion_id)))
+
+    temps_by_series: dict[tuple[str, str], list[InputEvent]] = {}
+    for ev in good_temps:
+        temps_by_series.setdefault((str(ev.channel), str(ev.calibration_id)), []).append(ev)
 
     powers_by_ch: dict[str, list[InputEvent]] = {}
     for ev in good_powers:
         powers_by_ch.setdefault(str(ev.channel), []).append(ev)
+
+    gap_by_canon: dict[str, float] = {
+        _normalize_channel(ch): float(g)
+        for ch, g in (power_max_gap_by_channel or {}).items()
+    }
 
     retro_sealed: list[WindowSummary] = []
     retro_all: list[WindowSummary] = []
@@ -1552,17 +1665,50 @@ def _rebuild_retrospective_from_supported_segments(
             declared_power_channels=declared_power_channels,
             exclude_intervals=validator.exclude_intervals,
             power_max_gap_s=power_max_gap_s,
+            power_max_gap_by_channel=power_max_gap_by_channel,
         )
 
         seg_events: list[InputEvent] = []
-        for ev in good_temps:
-            t_s = float(ev.sample_time_s)
-            if seg_a - _SUPPORT_TOL_S <= t_s <= seg_b + _SUPPORT_TOL_S:
-                seg_events.append(ev)
-                if _normalize_channel(ev.channel) == "t2":
-                    retro_t2_vals.append(float(ev.value))
+        for (canon_ch, cal_id), evs in temps_by_series.items():
+            is_t2 = _normalize_channel(canon_ch) == "t2"
+            has_at_start = False
+            has_at_end = False
+            last_before_t: InputEvent | None = None
+            first_after_t: InputEvent | None = None
+            for ev in evs:
+                t_s = float(ev.sample_time_s)
+                if t_s < seg_a - _SUPPORT_TOL_S:
+                    last_before_t = ev
+                elif t_s <= seg_b + _SUPPORT_TOL_S:
+                    if abs(t_s - seg_a) <= _SUPPORT_TOL_S:
+                        has_at_start = True
+                    if abs(t_s - seg_b) <= _SUPPORT_TOL_S:
+                        has_at_end = True
+                    seg_events.append(ev)
+                    if is_t2:
+                        retro_t2_vals.append(float(ev.value))
+                elif first_after_t is None:
+                    first_after_t = ev
 
-        for evs in powers_by_ch.values():
+            if not is_t2:
+                orig_ch = cal_id.removeprefix("journal:")
+                ch_seg = validator.channel_segment_containing(orig_ch, seg_a, seg_b)
+                if ch_seg is not None:
+                    ch_lo, ch_hi = ch_seg
+                    if not has_at_start and last_before_t is not None:
+                        t_lb = float(last_before_t.sample_time_s)
+                        if t_lb >= ch_lo - _SUPPORT_TOL_S and not _interval_overlaps_exclusion(
+                            t_lb, seg_a, validator.exclude_intervals, _SUPPORT_TOL_S
+                        ):
+                            seg_events.append(last_before_t)
+                    if not has_at_end and first_after_t is not None:
+                        t_fa = float(first_after_t.sample_time_s)
+                        if t_fa <= ch_hi + _SUPPORT_TOL_S and not _interval_overlaps_exclusion(
+                            seg_b, t_fa, validator.exclude_intervals, _SUPPORT_TOL_S
+                        ):
+                            seg_events.append(first_after_t)
+
+        for p_ch, evs in powers_by_ch.items():
             has_at_start = False
             last_before: InputEvent | None = None
             for ev in evs:
@@ -1573,12 +1719,21 @@ def _rebuild_retrospective_from_supported_segments(
                     if abs(t_s - seg_a) <= _SUPPORT_TOL_S:
                         has_at_start = True
                     seg_events.append(ev)
-            if (
-                not has_at_start
-                and last_before is not None
-                and (seg_a - float(last_before.sample_time_s)) <= power_max_gap_s + _SUPPORT_TOL_S
-            ):
-                seg_events.append(last_before)
+            ch_gap = gap_by_canon.get(_normalize_channel(p_ch), power_max_gap_s)
+            if not has_at_start and last_before is not None:
+                t_lb = float(last_before.sample_time_s)
+                has_bad_between = any(
+                    t_lb - _SUPPORT_TOL_S <= tb <= seg_a + _SUPPORT_TOL_S
+                    for tb in bad_powers_by_ch.get(p_ch, ())
+                )
+                if (
+                    (seg_a - t_lb) <= ch_gap + _SUPPORT_TOL_S
+                    and not has_bad_between
+                    and not _interval_overlaps_exclusion(
+                        t_lb, seg_a, validator.exclude_intervals, _SUPPORT_TOL_S
+                    )
+                ):
+                    seg_events.append(last_before)
 
         seg_events.sort(
             key=lambda e: (float(e.sample_time_s), str(e.channel), int(e.conversion_id))
@@ -1594,36 +1749,38 @@ def _rebuild_retrospective_from_supported_segments(
         )
 
         seg_sealed_count = 0
-        for idx_in_seg, w in enumerate(seg_sealed_raw):
+        for w in seg_sealed_raw:
             verdict = validator.check_window(w.t_start_s, w.t_end_s)
             if not verdict.supported:
                 continue
+            is_first_sealed = seg_sealed_count == 0
             w_clean = replace(
                 w,
                 window_idx=win_counter,
                 segment_id=seg_id,
-                gap_profile=None if idx_in_seg == 0 else w.gap_profile,
-                gap_power_w=None if idx_in_seg == 0 else w.gap_power_w,
+                gap_profile=None if is_first_sealed else w.gap_profile,
+                gap_power_w=None if is_first_sealed else w.gap_power_w,
             )
             win_counter += 1
             seg_sealed_count += 1
             retro_sealed.append(w_clean)
             retro_all.append(w_clean)
 
-        tail_counter = win_counter
-        for idx_tail, w in enumerate(seg_tail_raw):
+        seg_any_count = seg_sealed_count
+        for w in seg_tail_raw:
             verdict = validator.check_window(w.t_start_s, w.t_end_s)
             if not verdict.supported:
                 continue
-            is_first = seg_sealed_count == 0 and idx_tail == 0
+            is_first_tail = seg_any_count == 0
             w_clean = replace(
                 w,
-                window_idx=tail_counter,
+                window_idx=win_counter,
                 segment_id=seg_id,
-                gap_profile=None if is_first else w.gap_profile,
-                gap_power_w=None if is_first else w.gap_power_w,
+                gap_profile=None if is_first_tail else w.gap_profile,
+                gap_power_w=None if is_first_tail else w.gap_power_w,
             )
-            tail_counter += 1
+            win_counter += 1
+            seg_any_count += 1
             retro_all.append(w_clean)
 
     return retro_sealed, retro_all, retro_t2_vals
@@ -1856,10 +2013,22 @@ def run_journal_shadow_replay_objects(
             continue
         t_s = float(rec["t_s"])
         avail_s = float(rec["available_at_s"])
-        if cooldown_end_s is not None and (t_s > float(cooldown_end_s) + 1e-12 or avail_s > float(cooldown_end_s) + 1e-12):
+        ap_lo = min(float(rec["aperture_start_s"]), float(rec["aperture_end_s"]))
+        ap_hi = max(float(rec["aperture_start_s"]), float(rec["aperture_end_s"]))
+        if cooldown_end_s is not None and (
+            t_s > float(cooldown_end_s) + 1e-12
+            or avail_s > float(cooldown_end_s) + 1e-12
+            or ap_hi > float(cooldown_end_s) + 1e-12
+        ):
             excluded_cooldown += 1
             continue
-        if any((lo - 1e-12 <= t_s <= hi + 1e-12) or (lo - 1e-12 <= avail_s <= hi + 1e-12) for lo, hi in excl_intervals):
+        if excl_intervals and (
+            any(
+                (lo - 1e-12 <= t_s <= hi + 1e-12) or (lo - 1e-12 <= avail_s <= hi + 1e-12)
+                for lo, hi in excl_intervals
+            )
+            or _interval_overlaps_exclusion(ap_lo, ap_hi, excl_intervals, tol=1e-12)
+        ):
             excluded_interval += 1
             continue
         filtered_records.append(rec)
@@ -1889,6 +2058,7 @@ def run_journal_shadow_replay_objects(
         journal=journal,
         passport=passport,
         filtered_records=filtered_records,
+        exclude_intervals=excl_intervals,
     )
 
     # T1, P_vac, and optional measured T_heater diagnostics (without mutating theta)
@@ -1919,9 +2089,16 @@ def run_journal_shadow_replay_objects(
                 mg = float(ch_info["max_gap_s"])
                 channel_max_gap_s[sense_ch] = mg
                 br_gaps.append(mg)
-        if br_gaps:
-            branch_max_gaps.append(min(br_gaps))
+        branch_max_gaps.append(min(br_gaps) if br_gaps else _DEFAULT_POWER_MAX_GAP_S)
     power_max_gap_s = min(branch_max_gaps) if branch_max_gaps else _DEFAULT_POWER_MAX_GAP_S
+    power_max_gap_by_channel: dict[str, float] = {}
+    if len(branch_max_gaps) == 1:
+        power_max_gap_by_channel["power_a"] = branch_max_gaps[0]
+    elif len(branch_max_gaps) == 2:
+        power_max_gap_by_channel["power_a"] = branch_max_gaps[0]
+        power_max_gap_by_channel["power_b"] = branch_max_gaps[1]
+    elif len(branch_max_gaps) > 2:
+        power_max_gap_by_channel["power_total"] = power_max_gap_s
 
     # Per-channel tracking for causal pre-sealing gap-expiry markers on required temp channels
     last_good_temp: dict[str, tuple[float, float]] = {}
@@ -2069,6 +2246,7 @@ def run_journal_shadow_replay_objects(
         declared_power_channels=declared_p_chs,
         exclude_intervals=excl_intervals,
         power_max_gap_s=power_max_gap_s,
+        power_max_gap_by_channel=power_max_gap_by_channel,
     )
     ledger = ObservationLedger()
 
@@ -2144,6 +2322,7 @@ def run_journal_shadow_replay_objects(
         target_window_s=float(target_window_s),
         declared_power_channels=declared_p_chs,
         power_max_gap_s=power_max_gap_s,
+        power_max_gap_by_channel=power_max_gap_by_channel,
     )
     retro_res = solve_map_laplace(
         windows=retro_all_wins,
@@ -2158,9 +2337,8 @@ def run_journal_shadow_replay_objects(
     )
     retro_belief = retro_res.snapshot
     asm_summary = extract_assembly_parameter_summary(retro_belief, posterior_cov=retro_res.cov)
-    cartridge_resets = (
-        max(0, len({int(w.segment_id) for w in retro_all_wins}) - 1) if retro_all_wins else 0
-    )
+    seg_ids = {int(w.segment_id) for w in retro_all_wins}
+    cartridge_resets = max(0, len(seg_ids) - (1 if 0 in seg_ids else 0)) if seg_ids else 0
 
     # 6. Side-by-side read-only `tools.contact_flow.analyze` on filtered journal
     cf_journal = {**journal, "records": filtered_records}

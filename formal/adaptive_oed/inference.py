@@ -47,7 +47,7 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import Literal
@@ -1932,6 +1932,46 @@ def _interp_to_boundary(
     return val, [(t0, 1.0 - alpha), (t1, alpha)], 0.0
 
 
+def _validate_exclude_intervals(
+    exclusions: Sequence[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    """Validate finiteness and `lo <= hi` on explicit exclusion intervals."""
+    cleaned: list[tuple[float, float]] = []
+    for item in exclusions:
+        lo = float(item[0])
+        hi = float(item[1])
+        if not (math.isfinite(lo) and math.isfinite(hi)):
+            raise ValueError(f"exclude_interval_nonfinite:({lo!r},{hi!r})")
+        if lo > hi:
+            raise ValueError(f"exclude_interval_inverted:lo={lo}>hi={hi}")
+        cleaned.append((lo, hi))
+    cleaned.sort()
+    return cleaned
+
+
+def _interval_overlaps_exclusion(
+    a: float,
+    b: float,
+    exclusions: Sequence[tuple[float, float]],
+    tol: float = 1e-9,
+) -> bool:
+    """Return True if `[min(a, b), max(a, b)]` overlaps any exclusion interval.
+
+    Uses open-boundary overlap (`ex_lo < hi - tol and ex_hi > lo + tol`) for positive-width
+    exclusions (`ex_hi > ex_lo + tol`) so intervals touching only at an exact boundary agree
+    with segment subtraction, and closed point membership for zero-width point exclusions.
+    """
+    lo = min(float(a), float(b))
+    hi = max(float(a), float(b))
+    for ex_lo, ex_hi in exclusions:
+        if ex_hi > ex_lo + tol:
+            if ex_lo < hi - tol and ex_hi > lo + tol:
+                return True
+        elif lo - tol <= ex_lo <= hi + tol:
+            return True
+    return False
+
+
 class _CausalWindowBuilder:
     """Partitions unique causal events into strictly non-overlapping enthalpy windows."""
 
@@ -1944,6 +1984,7 @@ class _CausalWindowBuilder:
         declared_power_channels: Sequence[str] = (),
         exclude_intervals: Sequence[tuple[float, float]] = (),
         power_max_gap_s: float | None = None,
+        power_max_gap_by_channel: Mapping[str, float] | None = None,
     ) -> None:
         self._config = config
         self._noise = noise
@@ -1977,12 +2018,16 @@ class _CausalWindowBuilder:
         self._declared_power_channels: set[str] = {
             _normalize_channel(ch) for ch in declared_power_channels
         }
-        self._exclude_intervals: list[tuple[float, float]] = sorted(
-            (float(lo), float(hi)) for lo, hi in exclude_intervals
+        self._exclude_intervals: list[tuple[float, float]] = _validate_exclude_intervals(
+            exclude_intervals
         )
         self._power_max_gap_s: float | None = (
             None if power_max_gap_s is None else float(power_max_gap_s)
         )
+        self._power_max_gap_by_channel: dict[str, float] = {
+            _normalize_channel(ch): float(gap_s)
+            for ch, gap_s in (power_max_gap_by_channel or {}).items()
+        }
         self._state_power_times: list[float] = []
         self._state_power_vals: list[float] = []
         self._state_screen_last: float | None = None
@@ -2069,12 +2114,47 @@ class _CausalWindowBuilder:
             self._declared_power_channels.add("power_b")
             self._insert_chronological(self._p_b_times, self._p_b_vals, t, v)
 
-    def _window_power(self, t_start: float, t_end: float) -> PowerIntegralResult:
-        gap = (
-            float(self._power_max_gap_s)
-            if self._power_max_gap_s is not None
-            else max(5.0 * self._config.keithley_poll_interval_s, 3.0)
+    def _channel_power_max_gap_s(self, canon_ch: str) -> float:
+        key = _normalize_channel(canon_ch)
+        if key in self._power_max_gap_by_channel:
+            return float(self._power_max_gap_by_channel[key])
+        if self._power_max_gap_s is not None:
+            return float(self._power_max_gap_s)
+        return max(5.0 * self._config.keithley_poll_interval_s, 3.0)
+
+    def _exclusion_cutoff_before(self, t_start: float) -> tuple[float, bool] | None:
+        if not self._exclude_intervals:
+            return None
+        cut_hi: float | None = None
+        cut_is_point = False
+        for lo, hi in self._exclude_intervals:
+            is_point = hi <= lo + 1e-9
+            if hi < t_start + 1e-9 and (
+                cut_hi is None or hi > cut_hi + 1e-12 or (abs(hi - cut_hi) <= 1e-12 and is_point)
+            ):
+                cut_hi = hi
+                cut_is_point = is_point
+        if cut_hi is None:
+            return None
+        return cut_hi, cut_is_point
+
+    def _slice_after_exclusion(
+        self, times: list[float], vals: list[float], t_start: float
+    ) -> tuple[list[float], list[float]]:
+        cut_info = self._exclusion_cutoff_before(t_start)
+        if cut_info is None or not times:
+            return times, vals
+        cut_hi, cut_is_point = cut_info
+        i0 = (
+            bisect_right(times, cut_hi + 1e-9)
+            if cut_is_point
+            else bisect_left(times, cut_hi - 1e-9)
         )
+        if i0 <= 0:
+            return times, vals
+        return times[i0:], vals[i0:]
+
+    def _window_power(self, t_start: float, t_end: float) -> PowerIntegralResult:
         span = max(float(t_end) - float(t_start), 0.0)
         mode = self._noise.power_reconstruction
         if mode == "trapezoidal":
@@ -2089,44 +2169,49 @@ class _CausalWindowBuilder:
         has_a = bool(self._p_a_times) or ("power_a" in self._declared_power_channels)
         has_b = bool(self._p_b_times) or ("power_b" in self._declared_power_channels)
         if has_tot:
-            if self._p_tot_times:
+            p_tot_t, p_tot_v = self._slice_after_exclusion(
+                self._p_tot_times, self._p_tot_vals, t_start
+            )
+            if p_tot_t:
                 return integrator(
-                    self._p_tot_times,
-                    self._p_tot_vals,
+                    p_tot_t,
+                    p_tot_v,
                     t_start,
                     t_end,
                     power_noise_w=self._noise.power_noise_w,
                     power_rel_noise=self._noise.power_rel_noise,
-                    max_hold_gap_s=gap,
+                    max_hold_gap_s=self._channel_power_max_gap_s("power_total"),
                 )
             return PowerIntegralResult(0.0, self._noise.power_noise_w**2, 0.0, span, 0)
         if has_a or has_b:
-            if self._p_a_times:
+            p_a_t, p_a_v = self._slice_after_exclusion(self._p_a_times, self._p_a_vals, t_start)
+            if p_a_t:
                 res_a = integrator(
-                    self._p_a_times,
-                    self._p_a_vals,
+                    p_a_t,
+                    p_a_v,
                     t_start,
                     t_end,
                     power_noise_w=self._noise.power_noise_w * 0.7071,
                     power_rel_noise=self._noise.power_rel_noise,
-                    max_hold_gap_s=gap,
+                    max_hold_gap_s=self._channel_power_max_gap_s("power_a"),
                 )
-            elif "power_a" in self._declared_power_channels:
+            elif has_a:
                 res_a = PowerIntegralResult(0.0, self._noise.power_noise_w**2, 0.0, span, 0)
             else:
                 res_a = PowerIntegralResult(0.0, 0.0, 1.0, 0.0, 0)
 
-            if self._p_b_times:
+            p_b_t, p_b_v = self._slice_after_exclusion(self._p_b_times, self._p_b_vals, t_start)
+            if p_b_t:
                 res_b = integrator(
-                    self._p_b_times,
-                    self._p_b_vals,
+                    p_b_t,
+                    p_b_v,
                     t_start,
                     t_end,
                     power_noise_w=self._noise.power_noise_w * 0.7071,
                     power_rel_noise=self._noise.power_rel_noise,
-                    max_hold_gap_s=gap,
+                    max_hold_gap_s=self._channel_power_max_gap_s("power_b"),
                 )
-            elif "power_b" in self._declared_power_channels:
+            elif has_b:
                 res_b = PowerIntegralResult(0.0, self._noise.power_noise_w**2, 0.0, span, 0)
             else:
                 res_b = PowerIntegralResult(0.0, 0.0, 1.0, 0.0, 0)
@@ -2139,15 +2224,19 @@ class _CausalWindowBuilder:
                 n_segments=res_a.n_segments + res_b.n_segments,
             )
         if self._state_power_times:
-            return integrator(
-                self._state_power_times,
-                self._state_power_vals,
-                t_start,
-                t_end,
-                power_noise_w=self._noise.power_noise_w,
-                power_rel_noise=self._noise.power_rel_noise,
-                max_hold_gap_s=gap,
+            st_t, st_v = self._slice_after_exclusion(
+                self._state_power_times, self._state_power_vals, t_start
             )
+            if st_t:
+                return integrator(
+                    st_t,
+                    st_v,
+                    t_start,
+                    t_end,
+                    power_noise_w=self._noise.power_noise_w,
+                    power_rel_noise=self._noise.power_rel_noise,
+                    max_hold_gap_s=self._channel_power_max_gap_s("power_total"),
+                )
         return PowerIntegralResult(0.0, self._noise.power_noise_w**2, 1.0, 0.0, 1)
 
     @staticmethod
@@ -2296,7 +2385,6 @@ class _CausalWindowBuilder:
         n_steps = max(1, math.ceil(span / max(float(max_step_s), 1e-3) - 1e-7))
         knots = np.linspace(float(t_start), float(t_end), n_steps + 1, dtype=np.float64)
         dt = np.diff(knots)
-        gap = max(5.0 * self._config.keithley_poll_interval_s, 3.0)
         mode = self._noise.power_reconstruction
         if mode == "trapezoidal":
             chan_fn = self._integrate_power_channel_trap_affine
@@ -2308,15 +2396,27 @@ class _CausalWindowBuilder:
             )
 
         if self._p_tot_times:
-            p_avg, dp, y_sum = chan_fn(self._p_tot_times, self._p_tot_vals, knots, gap)
+            p_tot_t, p_tot_v = self._slice_after_exclusion(
+                self._p_tot_times, self._p_tot_vals, t_start
+            )
+            p_avg, dp, y_sum = chan_fn(
+                p_tot_t, p_tot_v, knots, self._channel_power_max_gap_s("power_total")
+            )
         elif self._p_a_times or self._p_b_times:
-            pa, da, ya = chan_fn(self._p_a_times, self._p_a_vals, knots, gap)
-            pb, db, yb = chan_fn(self._p_b_times, self._p_b_vals, knots, gap)
+            p_a_t, p_a_v = self._slice_after_exclusion(self._p_a_times, self._p_a_vals, t_start)
+            p_b_t, p_b_v = self._slice_after_exclusion(self._p_b_times, self._p_b_vals, t_start)
+            pa, da, ya = chan_fn(p_a_t, p_a_v, knots, self._channel_power_max_gap_s("power_a"))
+            pb, db, yb = chan_fn(p_b_t, p_b_v, knots, self._channel_power_max_gap_s("power_b"))
             p_avg = pa + pb
             dp = da + db
             y_sum = ya + yb
         elif self._state_power_times:
-            p_avg, dp, y_sum = chan_fn(self._state_power_times, self._state_power_vals, knots, gap)
+            st_t, st_v = self._slice_after_exclusion(
+                self._state_power_times, self._state_power_vals, t_start
+            )
+            p_avg, dp, y_sum = chan_fn(
+                st_t, st_v, knots, self._channel_power_max_gap_s("power_total")
+            )
         else:
             p_avg = np.zeros(n_steps, dtype=np.float64)
             dp = np.zeros(n_steps, dtype=np.float64)
@@ -2473,9 +2573,15 @@ class _CausalWindowBuilder:
 
         # 4. Explicit excluded intervals MUST break sealing even when narrower than max_gap_s
         for ex_lo, ex_hi in self._exclude_intervals:
-            if ex_lo <= t_b + 1e-9 and ex_hi >= t_a - 1e-9:
+            if _interval_overlaps_exclusion(t_a, t_b, ((ex_lo, ex_hi),)):
                 t_cut = max(t_a, ex_lo)
-                nxt = bisect_right(self._t2_times, ex_hi + 1e-9)
+                nxt = (
+                    bisect_left(self._t2_times, ex_hi - 1e-9)
+                    if ex_hi > ex_lo + 1e-9
+                    else bisect_right(self._t2_times, ex_hi + 1e-9)
+                )
+                if nxt <= start_idx:
+                    nxt = start_idx + 1
                 if earliest_t is None or t_cut < earliest_t:
                     earliest_t = t_cut
                     next_cursor = nxt
@@ -2484,33 +2590,34 @@ class _CausalWindowBuilder:
         if self._declared_power_channels:
             p_res = self._window_power(t_a, t_b)
             if p_res.covered_frac < 1.0 - 1e-9 or p_res.unknown_duration_s > 1e-9:
-                req_series: list[list[float]] = []
+                req_series: list[tuple[str, list[float]]] = []
                 if "power_total" in self._declared_power_channels:
-                    req_series.append(self._p_tot_times)
+                    ts_tot, _ = self._slice_after_exclusion(
+                        self._p_tot_times, self._p_tot_vals, t_a
+                    )
+                    req_series.append(("power_total", ts_tot))
                 else:
                     if "power_a" in self._declared_power_channels:
-                        req_series.append(self._p_a_times)
+                        ts_a, _ = self._slice_after_exclusion(self._p_a_times, self._p_a_vals, t_a)
+                        req_series.append(("power_a", ts_a))
                     if "power_b" in self._declared_power_channels:
-                        req_series.append(self._p_b_times)
-                if any(not ts for ts in req_series):
+                        ts_b, _ = self._slice_after_exclusion(self._p_b_times, self._p_b_vals, t_a)
+                        req_series.append(("power_b", ts_b))
+                if any(not ts for _p_ch, ts in req_series):
                     if earliest_t is None or t_a < earliest_t:
                         earliest_t = t_a
                         next_cursor = end_idx + 1
                 else:
-                    latest_first = max(float(ts[0]) for ts in req_series)
+                    latest_first = max(float(ts[0]) for _p_ch, ts in req_series)
                     if latest_first > t_a + 1e-9:
                         nxt = max(bisect_left(self._t2_times, latest_first - 1e-9), start_idx + 1)
                         if earliest_t is None or t_a < earliest_t:
                             earliest_t = t_a
                             next_cursor = nxt
                     else:
-                        gap_p = (
-                            float(self._power_max_gap_s)
-                            if self._power_max_gap_s is not None
-                            else max(5.0 * self._config.keithley_poll_interval_s, 3.0)
-                        )
                         found_break = False
-                        for ts in req_series:
+                        for p_ch, ts in req_series:
+                            gap_p = self._channel_power_max_gap_s(p_ch)
                             i0 = max(0, bisect_left(ts, t_a - 1e-9) - 1)
                             i1 = min(len(ts) - 1, bisect_right(ts, t_b + 1e-9))
                             for k in range(i0, i1):
@@ -2874,9 +2981,8 @@ class _CausalWindowBuilder:
             ):
                 self._cursor = advance_to
                 continue
-            if self._exclude_intervals and any(
-                lo <= t_b_eff + 1e-9 and hi >= t_a_eff - 1e-9
-                for lo, hi in self._exclude_intervals
+            if self._exclude_intervals and _interval_overlaps_exclusion(
+                t_a_eff, t_b_eff, self._exclude_intervals
             ):
                 self._cursor = advance_to
                 continue
@@ -4046,8 +4152,7 @@ def solve_map_laplace(
     sigma_th0_k = max(float(prior.assembly_prior.initial_heater_temp_sd_k), 0.0)
     gh_prior = max(float(prior.assembly_prior.heater_contact_w_per_k_mean), 0.1)
     seg_arr = np.array([int(w.segment_id) for w in windows], dtype=np.int64)
-    first_seg = int(seg_arr[0])
-    is_restart_seg_arr = seg_arr != first_seg
+    is_restart_seg_arr = seg_arr != 0
     seg_first_power: dict[int, float] = {}
     for w, sid in zip(windows, seg_arr.tolist()):
         if sid not in seg_first_power:
@@ -4055,7 +4160,7 @@ def solve_map_laplace(
     sigma_th0_arr = np.array(
         [
             sigma_th0_k
-            if sid == first_seg
+            if sid == 0
             else math.hypot(
                 sigma_th0_k,
                 max(2.0, abs(seg_first_power[sid]) / gh_prior + 2.0),
@@ -4798,6 +4903,7 @@ class SequentialBayesianEstimator:
         declared_power_channels: Sequence[str] = (),
         exclude_intervals: Sequence[tuple[float, float]] = (),
         power_max_gap_s: float | None = None,
+        power_max_gap_by_channel: Mapping[str, float] | None = None,
     ) -> None:
         self._explicit_prior = prior
         self._explicit_noise = noise
@@ -4807,11 +4913,15 @@ class SequentialBayesianEstimator:
         self._target_window_s = target_window_s
         self._declared_power_channels: tuple[str, ...] = tuple(declared_power_channels)
         self._exclude_intervals: tuple[tuple[float, float], ...] = tuple(
-            (float(lo), float(hi)) for lo, hi in exclude_intervals
+            _validate_exclude_intervals(exclude_intervals)
         )
         self._power_max_gap_s: float | None = (
             None if power_max_gap_s is None else float(power_max_gap_s)
         )
+        self._power_max_gap_by_channel: dict[str, float] = {
+            _normalize_channel(ch): float(gap_s)
+            for ch, gap_s in (power_max_gap_by_channel or {}).items()
+        }
         self.reset(self._config)
 
     def reset(self, config: PlantConfig | None = None) -> None:
@@ -4837,6 +4947,7 @@ class SequentialBayesianEstimator:
             declared_power_channels=self._declared_power_channels,
             exclude_intervals=self._exclude_intervals,
             power_max_gap_s=self._power_max_gap_s,
+            power_max_gap_by_channel=self._power_max_gap_by_channel,
         )
         self._windows: list[WindowSummary] = []
         self._whiteners: dict[str, _OuWhitenerState] = {
