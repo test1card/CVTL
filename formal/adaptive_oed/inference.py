@@ -3226,7 +3226,7 @@ class _CausalWindowBuilder:
         stale relative to `_latest_clock_s`.
         """
         n_raw = len(self._t2_times)
-        if n_raw < 2:
+        if n_raw == 0:
             return 0.0
 
         t_latest = float(self._t2_times[-1])
@@ -3236,6 +3236,8 @@ class _CausalWindowBuilder:
         stale_limit_s = max(6.0, 10.0 * float(self._config.ls218_poll_interval_s))
         if math.isfinite(self._latest_clock_s) and (self._latest_clock_s - t_latest) > stale_limit_s + 1e-9:
             return float("nan")
+        if n_raw < 2:
+            return 0.0
 
         min_span_s = 4.2
         rev_ts: list[float] = []

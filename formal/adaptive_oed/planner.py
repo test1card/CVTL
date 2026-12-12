@@ -309,6 +309,13 @@ def _warm_heater_safe_cap_w(state: PlantState, config: PlantConfig) -> tuple[flo
     return p_heater_safe, is_trip
 
 
+def _simulator_power_is_off(state: PlantState) -> bool:
+    return all(
+        math.isfinite(p) and abs(p) <= DEFAULT_SIM_ZERO_POWER_TOL_W
+        for p in (state.power_a_w, state.power_b_w, state.last_applied_power_w)
+    )
+
+
 def apply_physical_guards(
     raw_power_w: float,
     state: PlantState,
@@ -1892,6 +1899,7 @@ class Oed2Planner(ControllerProtocol):
         v_applied_prev = self._applied_power_rate_w_per_s(p_prev)
         next_cmd_power = self._cmd_power_w
         next_cmd_rate = v_applied_prev
+        curvature_infeasible_at_zero = False
 
         in_cold = t2_cur <= 22.0
         a_max = self._power_accel_limit(t2_cur)
@@ -1914,6 +1922,7 @@ class Oed2Planner(ControllerProtocol):
             p_target_ramp = min(max(0.0, float(target_power_w)), self._ramp_power_ceiling_w, p_prev)
             delta_v_r = a_max * dt_eff
             v_prev_r = min(0.0, v_applied_prev)
+            curvature_infeasible_at_zero = p_prev + (v_prev_r + delta_v_r) * dt_eff < -1e-12
             v_des_r = min(0.0, (p_target_ramp - p_prev) / dt_eff)
             v_brake_zero = -(-delta_v_r + math.sqrt(delta_v_r * delta_v_r + 2.0 * a_max * max(p_prev, 0.0)))
             v_des_r = max(v_des_r, v_brake_zero)
@@ -1979,6 +1988,13 @@ class Oed2Planner(ControllerProtocol):
             ignore_slew=(mode == "stop" and self._planner_cfg.max_slew_bypass_on_stop),
             latched_trip=self._tripped,
         )
+        if curvature_infeasible_at_zero:
+            guard = replace(guard, reason=f"{guard.reason}+curvature_infeasible_at_zero")
+        if (
+            (guard.no_reversal_capped or guard.heater_guard_capped or guard.envelope_capped)
+            and guard.power_w < p_cmd - 1e-12
+        ):
+            guard = replace(guard, reason=f"{guard.reason}+safety_cap_nominal_w={p_cmd:.17g}")
         if mutate:
             self._cmd_power_w = next_cmd_power
             self._cmd_rate_w_per_s = next_cmd_rate
@@ -2014,10 +2030,6 @@ class Oed2Planner(ControllerProtocol):
         inhibit/TRIP, or telemetry gaps as settled or `0.0 mK` environmental displacement).
         """
         zero_load_dur = max(0.0, float(state.now_s) - self._zero_load_start_s)
-        sim_applied_off = all(
-            math.isfinite(p) and abs(p) <= DEFAULT_SIM_ZERO_POWER_TOL_W
-            for p in (state.power_a_w, state.power_b_w, state.last_applied_power_w)
-        )
         branch_a_off = branch_b_off = False
         t_raw_min = float(self._t2_raw_min_k) if math.isfinite(self._t2_raw_min_k) else None
         t_now = float(state.now_s)
@@ -2084,7 +2096,7 @@ class Oed2Planner(ControllerProtocol):
         if self._tripped or self._external_status_inhibited or not ext_perm.nominal_completion_allowed:
             return _unresolved("external_actuator_inhibit_or_trip")
 
-        if not sim_applied_off:
+        if not _simulator_power_is_off(state):
             return _unresolved("branches_not_confirmed_off")
 
         b_eff = min(0.5 * zero_load_dur, 300.0)
@@ -2861,28 +2873,55 @@ class Oed2Planner(ControllerProtocol):
             state, belief, self._estimator.posterior_cov
         )
 
-        # 4. Phase: BASE_SETTLED -> emit RUN_COMPLETE and freeze run cleanly (O(1) deterministic
-        #    completion runs AHEAD of the computational deadline fallback so nominal completion
-        #    always occurs in strictly +1 tick `E = t_B + dt`, while unconditional TRIP and
-        #    external actuator inhibit above retain top priority!).
+        # 4. Bind the frozen settlement to continuous OFF through the completion tick.
+        #    This check precedes the deadline fallback, preserving E = t_B + dt.
         if self._lifecycle_phase == "BASE_SETTLED":
+            witness = self._settlement_witness
+            off_failure = None
+            if witness is None or not witness.settled:
+                off_failure = "missing_settlement_witness_at_completion"
+            elif not _simulator_power_is_off(state):
+                off_failure = "applied_power_not_off_at_completion"
+            else:
+                off = verify_dual_branch_off(
+                    ledger,
+                    t_off_s=self._zero_load_start_s,
+                    t_end_s=float(state.now_s),
+                    max_gap_s=max(2.0, 4.0 * float(self._config.keithley_poll_interval_s)),
+                )
+                if not off.confirmed:
+                    off_failure = f"dual_branch_off_unconfirmed_at_completion:{off.reason}"
+
             self._lifecycle_phase = "RUN_COMPLETE"
             self._stopped = True
             self._active_mode = "stop"
             self._active_menu_id = "run_complete"
             self._record_lifecycle_event(state.now_s, "RUN_COMPLETE")
-            stop_dec = evaluate_stopping_rule(
-                state=state,
-                belief=belief,
-                config=self._config,
-                planner_cfg=self._planner_cfg,
-                best_marginal_gain_w_per_hr=0.0,
-                has_improving_action=False,
-                observed_cooling_rate_k_per_s=obs_cool_rate,
-            )
+            if off_failure is not None:
+                self._frozen_descent_belief = None
+                if witness is not None:
+                    self._settlement_witness = replace(
+                        witness,
+                        settled=False,
+                        status="unresolved_settlement",
+                        branch_a_off_confirmed=False,
+                        branch_b_off_confirmed=False,
+                        reason=off_failure,
+                    )
+                stop_dec = self._build_incomplete_stopping(belief, off_failure)
+            else:
+                stop_dec = evaluate_stopping_rule(
+                    state=state,
+                    belief=belief,
+                    config=self._config,
+                    planner_cfg=self._planner_cfg,
+                    best_marginal_gain_w_per_hr=0.0,
+                    has_improving_action=False,
+                    observed_cooling_rate_k_per_s=obs_cool_rate,
+                )
             self._active_stopping = stop_dec
             self._active_reason = (
-                f"run_complete:{self._settlement_witness.status if self._settlement_witness else 'settled'}:"
+                f"run_complete:{off_failure or 'settled'}:"
                 f"{stop_dec.status}"
             )
             action = ControlAction(
@@ -3282,7 +3321,7 @@ class Oed2Planner(ControllerProtocol):
                 action = ControlAction(
                     power_w=ramp_guard.power_w,
                     mode="stop" if self._tripped else "terminal_ramp",
-                    reason=f"commit_terminal_ramp:R={r_opt:.0f}s:P0={self._ramp_start_power_w:.2f}W",
+                    reason=f"commit_terminal_ramp:R={r_opt:.0f}s:P0={self._ramp_start_power_w:.2f}W:{ramp_guard.reason}",
                     menu_id="trip" if self._tripped else self._active_menu_id,
                     no_reversal_capped=ramp_guard.no_reversal_capped,
                     fallback_used=False,

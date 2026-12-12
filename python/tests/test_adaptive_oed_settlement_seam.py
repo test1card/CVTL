@@ -39,6 +39,7 @@ from formal.adaptive_oed.contracts import (
     DEFAULT_SIM_ZERO_POWER_TOL_W,
     BeliefSnapshot,
     BenchmarkScenario,
+    ControlAction,
     ObservationLedger,
     PlantConfig,
     PlantState,
@@ -172,6 +173,44 @@ class _CountingPlantProxy:
         return self._inner.advance(power_cmd_w, dt_s=dt_s, **kwargs)
 
 
+def _assert_applied_curvature(
+    applied_powers: list[tuple[float, float]],
+    branch_powers: list[tuple[float, float, float]],
+    commands: list[tuple[ControlAction, float]],
+    dt_s: float,
+) -> None:
+    """Audit the applied trajectory, including causally attributable safety excursions."""
+    dt_squared = dt_s**2
+    recovering = False
+    for i in range(2, len(applied_powers)):
+        time_s, power = applied_powers[i]
+        _, previous = applied_powers[i - 1]
+        _, before = applied_powers[i - 2]
+        command, limit = commands[i - 1]
+        assert not command.fallback_used
+        assert power == pytest.approx(command.power_w, abs=1e-12)
+        delta = power - 2.0 * previous + before
+        bound = limit * dt_squared
+        if abs(delta) <= bound + 1e-12:
+            for branch, share in ((1, 2 / 3), (2, 1 / 3)):
+                a, b, c = (branch_powers[j][branch] for j in (i - 2, i - 1, i))
+                assert abs(c - 2.0 * b + a) <= share * bound + 1e-12
+            recovering = False
+        elif "+safety_cap_nominal_w=" in command.reason:
+            nominal_power = float(command.reason.rsplit("+safety_cap_nominal_w=", 1)[1])
+            # The cap must force a reduction and the uncapped command must have been feasible.
+            assert abs(nominal_power - 2.0 * previous + before) <= bound + 1e-12
+            assert delta < -bound and power < nominal_power
+            assert command.no_reversal_capped
+            recovering = True
+        else:
+            # An immediately preceding safety cut may leave even the highest
+            # curvature-feasible next power below zero, until the slope reaches zero.
+            assert recovering and "+curvature_infeasible_at_zero" in command.reason, (time_s, command)
+            assert 2.0 * previous - before + bound < 0.0
+            assert power == 0.0
+
+
 def _run_seed_41003(planner_config: PlannerConfig) -> dict[str, Any]:
     """Run the synthetic descent to completion and retain both sides of the settlement seam."""
     base_sc = next(s for s in make_benchmark_scenarios() if s.scenario_id == "dev_01_nominal")
@@ -197,6 +236,7 @@ def _run_seed_41003(planner_config: PlannerConfig) -> dict[str, Any]:
 
     applied_powers: list[tuple[float, float]] = []
     branch_powers: list[tuple[float, float, float]] = []
+    commands: list[tuple[ControlAction, float]] = []
     phases_seen: list[str] = []
     lc: dict[str, Any] = {
         "phases_seen": phases_seen,
@@ -220,6 +260,7 @@ def _run_seed_41003(planner_config: PlannerConfig) -> dict[str, Any]:
         now_t = float(st.now_s)
         applied_powers.append((now_t, float(st.last_applied_power_w)))
         branch_powers.append((now_t, float(st.power_a_w), float(st.power_b_w)))
+        commands.append((act, 0.15 if st.t2_latest_k is not None and st.t2_latest_k <= 22.0 else 0.05))
         ph = str(act.lifecycle_phase)
         if not phases_seen or phases_seen[-1] != ph:
             phases_seen.append(ph)
@@ -264,6 +305,7 @@ def _run_seed_41003(planner_config: PlannerConfig) -> dict[str, Any]:
     assert 0.0 < p_ramp <= p_join
     curvature = (p_ramp - 2.0 * p_join + p_before) / cfg.dt_control_s**2
     assert abs(curvature) <= 0.15 + 1e-12
+    _assert_applied_curvature(applied_powers, branch_powers, commands, cfg.dt_control_s)
     assert [p for _, p in applied_powers] == pytest.approx([pa + pb for _, pa, pb in branch_powers], abs=1e-12)
     zero_s = lc["zero_confirmed_s"]
     assert zero_s is not None

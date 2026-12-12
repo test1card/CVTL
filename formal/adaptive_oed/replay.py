@@ -250,11 +250,12 @@ _NOISE_ALLOWED_LITERALS: dict[str, tuple[str, ...]] = {
 
 
 def _is_strict_real_number(val: Any) -> bool:
-    return (
-        not isinstance(val, (bool, np.bool_))
-        and isinstance(val, (int, float, np.integer, np.floating))
-        and math.isfinite(float(val))
-    )
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
+        return False
+    try:
+        return math.isfinite(float(val))
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def _is_strict_int_number(val: Any) -> bool:
@@ -823,12 +824,7 @@ def replay_trace(
         )
 
         rec_power_raw = rec_act.get("power_w")
-        if (
-            isinstance(rec_power_raw, (bool, np.bool_))
-            or not isinstance(rec_power_raw, (int, float, np.number))
-            or not math.isfinite(float(rec_power_raw))
-            or float(rec_power_raw) < -1e-12
-        ):
+        if not _is_strict_real_number(rec_power_raw) or float(rec_power_raw) < -1e-12:
             diffs["power_w"] = {"reason": "invalid_recorded_power_w", "recorded": rec_power_raw}
             rec_power = float("nan")
         else:
@@ -836,11 +832,15 @@ def replay_trace(
 
         rec_menu = str(rec_act.get("menu_id", ""))
         rec_stop = str(rec_act.get("stopping_status", ""))
-        rec_win_dur = (
-            None
-            if rec_act.get("window_duration_s") is None
-            else float(rec_act["window_duration_s"])
-        )
+        raw_window_duration = rec_act.get("window_duration_s")
+        if raw_window_duration is None or _is_strict_real_number(raw_window_duration):
+            rec_win_dur = None if raw_window_duration is None else float(raw_window_duration)
+            if not _exact_float_eq(rep_win_dur, rec_win_dur):
+                diffs["window_duration_s"] = {"recorded": rec_win_dur, "replayed": rep_win_dur}
+        else:
+            diffs["window_duration_s"] = {
+                "reason": "invalid_recorded_window_duration_s", "recorded": raw_window_duration,
+            }
 
         if math.isfinite(rec_power) and not _exact_float_eq(rep_power, rec_power):
             diffs["power_w"] = {"recorded": rec_power, "replayed": rep_power}
@@ -848,8 +848,6 @@ def replay_trace(
             diffs["menu_id"] = {"recorded": rec_menu, "replayed": rep_menu}
         if rep_stop != rec_stop:
             diffs["stopping_status"] = {"recorded": rec_stop, "replayed": rep_stop}
-        if not _exact_float_eq(rep_win_dur, rec_win_dur):
-            diffs["window_duration_s"] = {"recorded": rec_win_dur, "replayed": rep_win_dur}
 
         if "mode" in rec_act and str(rec_act["mode"]) != rep_mode:
             diffs["mode"] = {"recorded": rec_act["mode"], "replayed": rep_mode}

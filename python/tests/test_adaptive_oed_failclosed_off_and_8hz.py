@@ -179,6 +179,33 @@ def test_external_status_invalidates_existing_settlement_at_completion(mode, tri
     assert action.settlement_witness is not None and not action.settlement_witness.settled
 
 
+@pytest.mark.parametrize(("fault", "reason"), [
+    ("applied", "applied_power_not_off_at_completion"),
+    ("readback", "dual_branch_off_unconfirmed_at_completion:branch_off_readback_exceeds_tol:P_b"),
+])
+def test_off_contradiction_after_base_settled_revokes_completion(fault, reason):
+    cfg, controller, state, ledger = _plateau(3.2)
+    settled = controller.step(state, [], ledger)
+    assert settled.lifecycle_phase == "BASE_SETTLED"
+    assert settled.settlement_witness is not None and settled.settlement_witness.settled
+    assert controller.settlement_belief is not None
+
+    now = state.now_s + cfg.dt_control_s
+    state = replace(state, now_s=now)
+    new_events = []
+    if fault == "applied":
+        state = replace(state, last_applied_power_w=0.020)
+    else:
+        new_events = ledger.ingest([InputEvent("P_b", 601, now, now, 0.0, 0.020, "W")], now)
+    action = controller.step(state, new_events, ledger)
+    assert action.power_w == 0.0
+    assert action.stopping_decision.status == "incomplete"
+    assert action.stopping_decision.reason == reason
+    assert action.settlement_witness is not None and not action.settlement_witness.settled
+    assert controller._frozen_descent_belief is None
+    assert controller.settlement_belief is None
+
+
 def test_replay_rejects_empty_broken_clock_and_contradictory_actions():
     cfg = PlantConfig()
     plant = CoupledCryoPlant(_nominal(), cfg)
@@ -214,6 +241,15 @@ def test_replay_rejects_empty_broken_clock_and_contradictory_actions():
         )
         assert not strict["passed"]
     assert "contradictory_settlement" in replay_trace(contradictory, cfg).mismatches[0]["diffs"]
+    for field, value, reason in (
+        ("power_w", 10**400, "invalid_recorded_power_w"),
+        ("window_duration_s", "invalid", "invalid_recorded_window_duration_s"),
+    ):
+        malformed = deepcopy(trace)
+        malformed[0]["action"][field] = value
+        report = replay_trace(malformed, cfg)
+        assert not report.passed
+        assert report.mismatches[0]["diffs"][field]["reason"] == reason
 
 
 def test_release_recomputes_net_contact_flux_and_assembly():
@@ -230,6 +266,15 @@ def test_release_recomputes_net_contact_flux_and_assembly():
     ):
         receipt = verify_release_by_replay(*args, replace(measured, **{field: value}))
         assert not receipt["passed"] and not receipt[flag]
+
+
+def test_single_t2_conversion_fails_closed_when_stale():
+    builder = _CausalWindowBuilder(PlantConfig(ls218_poll_interval_s=0.125), NoiseModelConfig())
+    builder.ingest_event(InputEvent("T2", 0, 0.0, 0.0, 0.0, 3.2, "K"))
+    builder.advance_clock_s(6.0)
+    assert builder.latest_cooling_rate_k_per_s() == 0.0
+    builder.advance_clock_s(6.125)
+    assert math.isnan(builder.latest_cooling_rate_k_per_s())
 
 
 def test_elapsed_window_suppresses_ripple_and_keeps_default_cadence_bit_exact():
