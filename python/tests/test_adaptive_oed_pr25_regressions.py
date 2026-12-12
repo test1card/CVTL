@@ -279,9 +279,11 @@ def test_pr25_f4_replay_contact_flow_matches_exact_windows_only(tmp_path: Path) 
     assert exact_hit is not None and exact_hit["window_id"] == "w_2_14"
 
     # End-to-end shadow replay where passport fixed grid (10 s) != OED2 target window (6 s),
-    # using a confirmed NIST copper_ofhc cp_table so the comparison is resolved (not provisional).
+    # using a confirmed NIST copper_ofhc cp_table truncated at 293.8 K so earlier windows pair
+    # identically while the warmest window [28, 34] (Tf(34)=294.15 K) is honestly unpaired
+    # (`temperature_outside_enthalpy_table`) without relying on unbracketed trailing power.
     journal, passport = analytic_case()
-    t_grid = [4.0, 10.0, 20.0, 50.0, 100.0, 200.0, 300.0]
+    t_grid = [4.0, 10.0, 20.0, 50.0, 100.0, 200.0, 293.8]
     cu_cp = [specific_heat_j_kg_k("copper_ofhc", t) for t in t_grid]
     p_mod = copy.deepcopy(passport)
     p_mod["parts"][0]["model"] = {"kind": "cp_table", "T_K": t_grid, "cp_J_kg_K": cu_cp}
