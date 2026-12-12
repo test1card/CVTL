@@ -4658,23 +4658,46 @@ class _OuWhitenerState:
         return z_white, g_white, s_var
 
 
+@dataclass(frozen=True)
+class _JointStepRecord:
+    """Compact per-window covariance record enabling exact Cholesky fallback on support overlap."""
+
+    m_obs: int
+    t_mid_s: float
+    load_t2: np.ndarray
+    load_tfb: np.ndarray
+    ou_sig: float
+    t2_t: np.ndarray
+    t2_w: np.ndarray
+    fb_t: np.ndarray
+    fb_w: np.ndarray
+    sq_corr: float
+    sig_diag: np.ndarray
+    z_w: np.ndarray
+    G_w: np.ndarray
+    g_w: np.ndarray
+
+
 class _Joint2x2OuWhitenerState:
     """Exact O(1) per-window 4-state boundary-anchored trapezoidal OU Kalman whitener for (fix, s2).
 
-    Latent unit-variance Markov state x_k in R^4 anchored at window right boundary t_end_k
-    (for temperature OU processes) and t_mid_k (for correlated model residuals):
-      x[0]: T2 contact OU process at t_end_k (timescale tau_ou)
-      x[1]: Tf_bot contact OU process at t_end_k (timescale tau_ou)
+    Latent unit-variance Markov state x_k in R^4 anchored at per-channel rightmost nonzero-weight
+    timestamps `t_anchor_t2`, `t_anchor_tfb` (for temperature OU processes) and `t_mid_k` (for
+    correlated model residuals):
+      x[0]: T2 contact OU process at t_anchor_t2 (timescale tau_ou)
+      x[1]: Tf_bot contact OU process at t_anchor_tfb (timescale tau_ou)
       x[2]: fixture correlated model residual at t_mid_k (timescale tau_corr)
       x[3]: stage-2 correlated model residual at t_mid_k (timescale tau_corr)
 
     Uses exact trapezoidal quadrature weights `(t2_t, t2_w)` and `(fb_t, fb_w)` with exact
-    process-observation cross-covariance `M_uv = Cov(u_k, v_k)` so sequential innovations
-    reproduce the exact batch trapezoidal OU covariance `w_i^T K w_j` to ~1e-6 (1e-14 when
-    window sample supports do not overlap), closing the midpoint-OU approximation gap.
+    process-observation cross-covariance `M_uv = Cov(u_k, v_k)` so non-overlapping windows
+    reproduce dense batch Cholesky to machine precision (~5e-16) in O(1) per window.
+    If sparse/dropped conversions ever cause genuinely overlapping sample supports (`t_min < prev_anchor`),
+    automatically switches to exact incremental block-Cholesky whitening over the exact pairwise
+    OU kernel `w_i^T K w_j` so online output STILL matches dense batch Cholesky to < 1e-12.
 
     Guarantees:
-      - Strictly SPD innovation covariance S_k = H_prev P_{k-1} H_prev^T + R_cond.
+      - Strictly SPD innovation covariance with fail-closed Schur pivot check (`schur < -1e-12`).
       - SPD-preserving Joseph-congruence covariance update for correlated (u_k, v_k).
       - Jointly whitens residuals r_k, Jacobians J_k, AND bilinear g_nl_k = [-1/s_cp; +1/kappa_s2].
       - Handles seamless 1D <-> 2D transitions when windows enter/leave `in_q2_domain`.
@@ -4690,6 +4713,12 @@ class _Joint2x2OuWhitenerState:
         self.last_t_anchor_tfb: float = 0.0
         self.last_t_mid_s: float = 0.0
         self.had_support_overlap: bool = False
+        self._exact_dense_mode: bool = False
+        self._step_history: list[_JointStepRecord] = []
+        self._L_dense: np.ndarray | None = None
+        self._z_dense: np.ndarray | None = None
+        self._G_dense: np.ndarray | None = None
+        self._g_dense: np.ndarray | None = None
 
     @staticmethod
     def _unit_ou_var(ts: np.ndarray, ws: np.ndarray, tau_ou: float) -> float:
@@ -4697,6 +4726,44 @@ class _Joint2x2OuWhitenerState:
             return 0.0
         k_mat = np.exp(-np.abs(ts[:, None] - ts[None, :]) / tau_ou)
         return max(float(ws @ (k_mat @ ws)), 0.0)
+
+    @staticmethod
+    def _unit_ou_cross(
+        ta: np.ndarray,
+        wa: np.ndarray,
+        tb: np.ndarray,
+        wb: np.ndarray,
+        tau_ou: float,
+    ) -> float:
+        if ta.size == 0 or tb.size == 0 or tau_ou <= 1e-9:
+            return 0.0
+        k_mat = np.exp(-np.abs(ta[:, None] - tb[None, :]) / tau_ou)
+        return float(wa @ (k_mat @ wb))
+
+    @classmethod
+    def _pair_cov_block(
+        cls,
+        a: _JointStepRecord,
+        b: _JointStepRecord,
+        tau_ou: float,
+        tau_corr: float,
+    ) -> np.ndarray:
+        blk = np.zeros((a.m_obs, b.m_obs), dtype=np.float64)
+        ou_prod = a.ou_sig * b.ou_sig
+        if ou_prod > 0.0 and tau_ou > 1e-9:
+            c2 = cls._unit_ou_cross(a.t2_t, a.t2_w, b.t2_t, b.t2_w, tau_ou)
+            cb = cls._unit_ou_cross(a.fb_t, a.fb_w, b.fb_t, b.fb_w, tau_ou)
+            if c2 != 0.0:
+                blk += np.outer(a.load_t2, b.load_t2) * (ou_prod * c2)
+            if cb != 0.0:
+                blk += np.outer(a.load_tfb, b.load_tfb) * (ou_prod * cb)
+        corr_prod = a.sq_corr * b.sq_corr
+        if corr_prod > 0.0 and tau_corr > 1e-9:
+            rho_c = math.exp(-abs(a.t_mid_s - b.t_mid_s) / tau_corr)
+            blk[0, 0] += 0.25 * corr_prod * rho_c
+            if a.m_obs == 2 and b.m_obs == 2:
+                blk[1, 1] += corr_prod * rho_c
+        return blk
 
     @staticmethod
     def _chol_and_solve_12(
@@ -4810,18 +4877,25 @@ class _Joint2x2OuWhitenerState:
         t_ref_k = float(t_end_s)
         t_anc_2 = float(np.max(t2_t)) if t2_t.size > 0 else t_ref_k
         t_anc_b = float(np.max(fb_t)) if fb_t.size > 0 else t_ref_k
-        if self.initialized:
-            if t2_t.size > 0 and float(np.min(t2_t)) < self.last_t_anchor_t2 - 1e-12:
-                self.had_support_overlap = True
-            if fb_t.size > 0 and float(np.min(fb_t)) < self.last_t_anchor_tfb - 1e-12:
-                self.had_support_overlap = True
-            t_anc_2 = max(t_anc_2, self.last_t_anchor_t2)
-            t_anc_b = max(t_anc_b, self.last_t_anchor_tfb)
-
         ou_sig = max(float(sigma_ou_k), 0.0)
         ou2 = ou_sig * ou_sig
         sq_corr = math.sqrt(max(float(v_corr), 0.0))
         v_corr_pos = max(float(v_corr), 0.0)
+        has_ou = ou_sig > 0.0 and tau_ou > 1e-9
+        if self.initialized:
+            ov_t2 = has_ou and t2_t.size > 0 and float(np.min(t2_t)) < self.last_t_anchor_t2 - 1e-12
+            ov_fb = has_ou and fb_t.size > 0 and float(np.min(fb_t)) < self.last_t_anchor_tfb - 1e-12
+            ov_mid = (
+                v_corr_pos > 0.0
+                and tau_corr > 1e-9
+                and float(t_mid_s) < self.last_t_mid_s - 1e-12
+            )
+            if ov_t2 or ov_fb or ov_mid:
+                self.had_support_overlap = True
+                self._exact_dense_mode = True
+            t_anc_2 = max(t_anc_2, self.last_t_anchor_t2)
+            t_anc_b = max(t_anc_b, self.last_t_anchor_tfb)
+
         if v_t2_ind is not None and v_tfb_ind is not None:
             vt2_i = max(float(v_t2_ind), 0.0)
             vfb_i = max(float(v_tfb_ind), 0.0)
@@ -4848,7 +4922,6 @@ class _Joint2x2OuWhitenerState:
             load_t2 = np.array([af], dtype=np.float64)
             R_ind = np.array([[vf_b + af * af * (v_fb_quad + vt2_i)]], dtype=np.float64)
 
-        has_ou = ou_sig > 0.0 and tau_ou > 1e-9
         if has_ou:
             inv_tau = 1.0 / tau_ou
             v_ou2 = self._unit_ou_var(t2_t, t2_w, tau_ou)
@@ -4862,19 +4935,19 @@ class _Joint2x2OuWhitenerState:
             c_2 = 0.0
             c_b = 0.0
 
-        if not self.initialized or self.x_J is None:
-            R_cond = (
-                R_ind
-                + np.outer(load_t2, load_t2) * (ou2 * v_ou2)
-                + np.outer(load_tfb, load_tfb) * (ou2 * v_oub)
-            )
-            R_cond[0, 0] += 0.25 * v_corr_pos
-            if has_s2:
-                R_cond[1, 1] += v_corr_pos
-            R_cond = 0.5 * (R_cond + R_cond.T)
-            R_cond[np.diag_indices(m_obs)] += 1e-10
-            S = R_cond
+        sig_diag = (
+            R_ind
+            + np.outer(load_t2, load_t2) * (ou2 * v_ou2)
+            + np.outer(load_tfb, load_tfb) * (ou2 * v_oub)
+        )
+        sig_diag[0, 0] += 0.25 * v_corr_pos
+        if has_s2:
+            sig_diag[1, 1] += v_corr_pos
+        sig_diag = 0.5 * (sig_diag + sig_diag.T)
+        sig_diag[np.diag_indices(m_obs)] += 1e-10
 
+        if not self.initialized or self.x_J is None:
+            S = sig_diag
             G_xy = np.zeros((4, m_obs), dtype=np.float64)
             if has_ou:
                 G_xy[0, :] = ou_sig * c_2 * load_t2
@@ -4893,6 +4966,110 @@ class _Joint2x2OuWhitenerState:
             self.last_t_anchor_tfb = t_anc_b
             self.last_t_mid_s = float(t_mid_s)
             self.initialized = True
+            self._step_history.append(
+                _JointStepRecord(
+                    m_obs=m_obs,
+                    t_mid_s=float(t_mid_s),
+                    load_t2=load_t2,
+                    load_tfb=load_tfb,
+                    ou_sig=ou_sig,
+                    t2_t=t2_t,
+                    t2_w=t2_w,
+                    fb_t=fb_t,
+                    fb_w=fb_w,
+                    sq_corr=sq_corr,
+                    sig_diag=sig_diag,
+                    z_w=z_w,
+                    G_w=G_w,
+                    g_w=g_w,
+                )
+            )
+            return z_w, G_w, g_w, S, L
+
+        if self._exact_dense_mode:
+            if self._L_dense is None:
+                recs = self._step_history
+                n_prev = sum(rec.m_obs for rec in recs)
+                S_prev = np.zeros((n_prev, n_prev), dtype=np.float64)
+                offs: list[int] = []
+                cur_o = 0
+                for rec in recs:
+                    offs.append(cur_o)
+                    S_prev[cur_o : cur_o + rec.m_obs, cur_o : cur_o + rec.m_obs] = rec.sig_diag
+                    cur_o += rec.m_obs
+                for i_rec, ra in enumerate(recs):
+                    oi = offs[i_rec]
+                    for j_rec in range(i_rec + 1, len(recs)):
+                        rb = recs[j_rec]
+                        oj = offs[j_rec]
+                        blk = self._pair_cov_block(ra, rb, tau_ou, tau_corr)
+                        S_prev[oi : oi + ra.m_obs, oj : oj + rb.m_obs] = blk
+                        S_prev[oj : oj + rb.m_obs, oi : oi + ra.m_obs] = blk.T
+                S_prev = 0.5 * (S_prev + S_prev.T)
+                self._L_dense = np.linalg.cholesky(S_prev)
+                self._z_dense = np.concatenate([rec.z_w for rec in recs])
+                self._G_dense = np.vstack([rec.G_w for rec in recs])
+                self._g_dense = np.concatenate([rec.g_w for rec in recs])
+
+            cur_stub = _JointStepRecord(
+                m_obs=m_obs,
+                t_mid_s=float(t_mid_s),
+                load_t2=load_t2,
+                load_tfb=load_tfb,
+                ou_sig=ou_sig,
+                t2_t=t2_t,
+                t2_w=t2_w,
+                fb_t=fb_t,
+                fb_w=fb_w,
+                sq_corr=sq_corr,
+                sig_diag=sig_diag,
+                z_w=np.zeros(0, dtype=np.float64),
+                G_w=np.zeros((0, 0), dtype=np.float64),
+                g_w=np.zeros(0, dtype=np.float64),
+            )
+            c_blocks = [
+                self._pair_cov_block(rec, cur_stub, tau_ou, tau_corr) for rec in self._step_history
+            ]
+            C_col = np.vstack(c_blocks)
+            V = solve_triangular(self._L_dense, C_col, lower=True)
+            S = sig_diag - V.T @ V
+            S = 0.5 * (S + S.T)
+            innov_r = r_vec - V.T @ self._z_dense
+            innov_J = J_mat - V.T @ self._G_dense
+            innov_g = g_nl_vec - V.T @ self._g_dense
+            L, z_w, G_w, g_w, _ = self._chol_and_solve_12(
+                S, innov_r, innov_J, innov_g, np.zeros((4, m_obs), dtype=np.float64)
+            )
+            n_prev = self._L_dense.shape[0]
+            L_new = np.zeros((n_prev + m_obs, n_prev + m_obs), dtype=np.float64)
+            L_new[:n_prev, :n_prev] = self._L_dense
+            L_new[n_prev:, :n_prev] = V.T
+            L_new[n_prev:, n_prev:] = L
+            self._L_dense = L_new
+            self._z_dense = np.concatenate([self._z_dense, z_w])
+            self._G_dense = np.vstack([self._G_dense, G_w])
+            self._g_dense = np.concatenate([self._g_dense, g_w])
+            self._step_history.append(
+                _JointStepRecord(
+                    m_obs=m_obs,
+                    t_mid_s=float(t_mid_s),
+                    load_t2=load_t2,
+                    load_tfb=load_tfb,
+                    ou_sig=ou_sig,
+                    t2_t=t2_t,
+                    t2_w=t2_w,
+                    fb_t=fb_t,
+                    fb_w=fb_w,
+                    sq_corr=sq_corr,
+                    sig_diag=sig_diag,
+                    z_w=z_w,
+                    G_w=G_w,
+                    g_w=g_w,
+                )
+            )
+            self.last_t_anchor_t2 = t_anc_2
+            self.last_t_anchor_tfb = t_anc_b
+            self.last_t_mid_s = max(float(t_mid_s), self.last_t_mid_s)
             return z_w, G_w, g_w, S, L
 
         dt_t2 = max(t_anc_2 - self.last_t_anchor_t2, 0.0)
@@ -4975,6 +5152,24 @@ class _Joint2x2OuWhitenerState:
         self.last_t_anchor_t2 = t_anc_2
         self.last_t_anchor_tfb = t_anc_b
         self.last_t_mid_s = float(t_mid_s)
+        self._step_history.append(
+            _JointStepRecord(
+                m_obs=m_obs,
+                t_mid_s=float(t_mid_s),
+                load_t2=load_t2,
+                load_tfb=load_tfb,
+                ou_sig=ou_sig,
+                t2_t=t2_t,
+                t2_w=t2_w,
+                fb_t=fb_t,
+                fb_w=fb_w,
+                sq_corr=sq_corr,
+                sig_diag=sig_diag,
+                z_w=z_w,
+                G_w=G_w,
+                g_w=g_w,
+            )
+        )
         return z_w, G_w, g_w, S, L
 
 
@@ -7548,6 +7743,8 @@ class SequentialBayesianEstimator:
         self._miscalibration_ever_triggered: bool = False
         self._max_rolling_predictive_nis: float = 0.0
         self._max_rolling_predictive_nis_window_idx: int | None = None
+        self._postfit_map_nis_chi2: float = 0.0
+        self._postfit_miscalibration_flag: bool = False
         self._nis_chi2: float = 0.0
         self._miscalibration_flag: bool = False
         self._covariance_inflated: bool = False
@@ -7582,6 +7779,35 @@ class SequentialBayesianEstimator:
         if not self._postfit_nis_history:
             return 0.0
         return float(np.mean(self._postfit_nis_history))
+
+    @property
+    def postfit_map_nis_chi2(self) -> float:
+        """Latest batch MAP post-fit NIS statistic, strictly separated from predictive alarm."""
+        return float(self._postfit_map_nis_chi2)
+
+    @property
+    def postfit_miscalibration_flag(self) -> bool:
+        """Latest batch MAP post-fit miscalibration flag, strictly separated from predictive alarm."""
+        return bool(self._postfit_miscalibration_flag)
+
+    def _evaluate_predictive_miscalibration(
+        self,
+    ) -> tuple[float, bool, bool, float, float]:
+        """Evaluate live miscalibration/inflation strictly from immutable predictive history."""
+        if not self._pred_nis_history:
+            return 0.0, False, False, 1.0, 0.0
+        recent_n = min(len(self._pred_nis_history), 16)
+        rolling_nis = float(np.mean(self._pred_nis_history[-recent_n:]))
+        nis_all = np.sqrt(np.asarray(self._pred_nis_history, dtype=np.float64))
+        raw_arr = np.asarray(self._pred_raw_resids, dtype=np.float64)
+        var_arr = np.asarray(self._pred_var_totals, dtype=np.float64)
+        return _evaluate_miscalibration(
+            nis_all,
+            raw_arr,
+            var_arr,
+            len(self._pred_nis_history),
+            rolling_nis,
+        )
 
     @property
     def miscalibration_ever_triggered(self) -> bool:
@@ -7833,6 +8059,7 @@ class SequentialBayesianEstimator:
         n_outer_var_iters: int | None = None,
         compute_mixture_summary: bool = False,
         t_screen_ref_k: float | None = None,
+        _from_online_update: bool = False,
     ) -> BeliefSnapshot:
         """Run exact prior-whitened LM MAP re-linearization without polluting `_R_lin`."""
         t_now = self._validate_causal_now_s(now_s, caller="relinearize")
@@ -7906,13 +8133,33 @@ class SequentialBayesianEstimator:
             self._latest_mixture_summary = res.mixture_summary
 
         self._visited_mask = res.visited_mask
-        self._nis_chi2 = res.nis_chi2
-        self._miscalibration_flag = res.miscalibration_flag
-        if res.miscalibration_flag:
+        self._now_s = max(self._now_s, t_now)
+        self._postfit_map_nis_chi2 = float(res.nis_chi2)
+        self._postfit_miscalibration_flag = bool(res.miscalibration_flag)
+        pred_nis, pred_miscal, pred_inflated, pred_infl_factor, pred_disc_sd = (
+            self._evaluate_predictive_miscalibration()
+        )
+        use_live_predictive_snapshot = bool(
+            self._pred_nis_history and (pred_miscal or _from_online_update)
+        )
+        if use_live_predictive_snapshot:
+            self._nis_chi2 = (
+                float(pred_nis)
+                if (_from_online_update and not res.miscalibration_flag)
+                else max(float(res.nis_chi2), float(pred_nis))
+            )
+            self._miscalibration_flag = bool(pred_miscal or res.miscalibration_flag)
+            self._covariance_inflated = bool(pred_inflated or res.covariance_inflated)
+            self._inflation_factor = max(float(pred_infl_factor), float(res.inflation_factor))
+            self._discrepancy_sd_w = max(float(pred_disc_sd), float(res.discrepancy_sd_w))
+        else:
+            self._nis_chi2 = res.nis_chi2
+            self._miscalibration_flag = res.miscalibration_flag
+            self._covariance_inflated = res.covariance_inflated
+            self._inflation_factor = res.inflation_factor
+            self._discrepancy_sd_w = res.discrepancy_sd_w
+        if self._miscalibration_flag:
             self._miscalibration_ever_triggered = True
-        self._covariance_inflated = res.covariance_inflated
-        self._inflation_factor = res.inflation_factor
-        self._discrepancy_sd_w = res.discrepancy_sd_w
         self._relin_count += 1
         self._last_relin_s = t_now
         self._t2_at_last_relin_k = float(self._windows[-1].t2_end_k)
@@ -8088,7 +8335,9 @@ class SequentialBayesianEstimator:
         self._last_fix_seg_id = last_fix_seg
         self._last_chan_seg_id = last_chan_seg
         self._seg_first_power = seg_first_power
-        self._cached_snapshot = res.snapshot
+        self._cached_snapshot = (
+            self._build_snapshot() if use_live_predictive_snapshot else res.snapshot
+        )
         return self._cached_snapshot
 
     def _apply_window_online(self, w: WindowSummary) -> None:
@@ -8457,29 +8706,18 @@ class SequentialBayesianEstimator:
         )
 
         # Online alarm strictly uses the immutable predictive NIS history (never post-fit residuals!)
-        recent_n = min(len(self._pred_nis_history), 16)
-        rolling_nis = float(np.mean(self._pred_nis_history[-recent_n:])) if recent_n > 0 else 0.0
-        nis_all = np.sqrt(np.asarray(self._pred_nis_history, dtype=np.float64))
-        raw_arr = np.asarray(self._pred_raw_resids, dtype=np.float64)
-        var_arr = np.asarray(self._pred_var_totals, dtype=np.float64)
         (
             self._nis_chi2,
             self._miscalibration_flag,
             self._covariance_inflated,
             self._inflation_factor,
             self._discrepancy_sd_w,
-        ) = _evaluate_miscalibration(
-            nis_all,
-            raw_arr,
-            var_arr,
-            len(self._pred_nis_history),
-            rolling_nis,
-        )
+        ) = self._evaluate_predictive_miscalibration()
         if self._miscalibration_flag:
             self._miscalibration_ever_triggered = True
 
         if need_relin or (self._miscalibration_flag and self._windows_since_relin >= 12):
-            return self.relinearize(now_s=self._now_s)
+            return self.relinearize(now_s=self._now_s, _from_online_update=True)
 
         self._cached_snapshot = self._build_snapshot()
         return self._cached_snapshot

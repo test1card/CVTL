@@ -1408,3 +1408,253 @@ def test_e1_window_exclude_intervals_noise_weights_and_real_update_cold_prefixes
     assert checked_cold_prefixes >= 5
     assert max_prefix_q2_err_mw < 15.0, f"Cold prefix max ΔQ2 = {max_prefix_q2_err_mw:.3f} mW >= 15 mW"
     assert max_tick_ms < 500.0, f"Unexpectedly slow tick latency {max_tick_ms:.1f} ms"
+
+
+def test_e1_window_codex_p2_1_predictive_alarm_survives_auto_relinearize_in_update() -> None:
+    """Codex P2-1: Live predictive alarm & covariance inflation MUST survive auto-relinearize in update()."""
+    _, _, steps, ledger, cfg, nm = _collect_cooldown(
+        n_ticks=700,
+        t_init_k=55.0,
+        power_fn=lambda tick, t2: 2.0 if t2 > 12.0 else 0.6,
+    )
+    prior = build_prior_from_assembly(cfg.assembly_prior)
+    est = SequentialBayesianEstimator(cfg, prior=prior, noise=nm, relin_every_windows=4)
+
+    # Stream cleanly until 3 windows are sealed (next window #4 triggers automatic relinearize!)
+    idx_stop = 0
+    for idx, (st, evs) in enumerate(steps):
+        est.update(st, evs, ledger)
+        if len(est.windows) == 3:
+            idx_stop = idx + 1
+            break
+    assert len(est.windows) == 3
+    relin_before = est._relin_count
+    assert est.snapshot().miscalibration_flag is False
+
+    # Inject a transient +1.5 K Tf_bot/Tf_mid/Tf_top spike starting mid-window #4 so the 4th window
+    # creates a sharp predictive innovation spike right on an auto-relinearize boundary while MAP
+    # post-fit can still absorb much of the shift via assembly/Q2 degrees of freedom.
+    est._windows_since_relin = est._relin_every - 1
+    snap_at_relin = None
+    for st, evs in steps[idx_stop:]:
+        perturbed: list[InputEvent] = []
+        for ev in evs:
+            if ev.channel in ("Tf_top", "Tf_mid", "Tf_bot"):
+                perturbed.append(replace(ev, value=float(ev.value) + 1.5))
+            else:
+                perturbed.append(ev)
+        snap = est.update(st, perturbed, ledger)
+        if len(est.windows) >= 4:
+            snap_at_relin = snap
+            break
+
+    assert snap_at_relin is not None
+    assert est._relin_count == relin_before + 1, "Expected automatic relinearization to fire on window #4"
+    assert snap_at_relin.miscalibration_flag is True
+    assert snap_at_relin.covariance_inflated is True
+    assert snap_at_relin.nis_chi2 > 2.2
+    assert est.miscalibration_ever_triggered is True
+    assert est.online_predictive_nis_chi2 > 2.2
+
+    # Explicitly test the exact absorption case where MAP post-fit drops below alarm threshold
+    # (postfit_miscalibration_flag == False, postfit_map_nis_chi2 < 2.2) while live predictive
+    # history still exceeds threshold: BOTH update()-triggered and direct relinearize() MUST
+    # preserve snap.miscalibration_flag=True & covariance_inflated=True!
+    wins_clean, _, _, _, cfg2, nm2 = _collect_cooldown(n_ticks=900, t_init_k=55.0)
+    assert len(wins_clean) >= 9
+    prior2 = build_prior_from_assembly(cfg2.assembly_prior)
+    est2 = SequentialBayesianEstimator(cfg2, prior=prior2, noise=nm2, relin_every_windows=999)
+    for w in wins_clean[:8]:
+        est2._apply_window_online(w)
+    # Inject a +1.2 W stage-2 / -0.18 W fixture jump absorbed by MAP (postfit ~0.75 < 2.2)
+    w_anom = replace(
+        wins_clean[8],
+        y_s2_w=wins_clean[8].y_s2_w + 1.2,
+        y_fix_w=wins_clean[8].y_fix_w - 0.18,
+    )
+    est2._apply_window_online(w_anom)
+    pred_nis_live, pred_miscal_live, _, _, _ = est2._evaluate_predictive_miscalibration()
+    assert pred_miscal_live is True and pred_nis_live > 2.2
+    snap_post_relin = est2.relinearize(now_s=w_anom.t_end_s, _from_online_update=True)
+    # Post-fit absorbed the jump (< 2.2, False), yet live snapshot preserves predictive alarm!
+    assert est2.postfit_miscalibration_flag is False
+    assert est2.postfit_map_nis_chi2 < 2.2
+    assert snap_post_relin.miscalibration_flag is True
+    assert snap_post_relin.covariance_inflated is True
+    assert snap_post_relin.nis_chi2 >= pred_nis_live - 1e-12
+    assert est2.snapshot().miscalibration_flag is True
+    # Direct relinearize() without _from_online_update MUST also refuse to silence active alarm!
+    snap_direct = est2.relinearize(now_s=w_anom.t_end_s)
+    assert snap_direct.miscalibration_flag is True
+    assert snap_direct.covariance_inflated is True
+    assert snap_direct.nis_chi2 >= pred_nis_live - 1e-12
+
+
+def test_e1_window_codex_p2_2_overlapping_supports_match_dense_cholesky_exact() -> None:
+    """Codex P2-2: Overlapping OU supports match dense batch Cholesky <1e-12 (incl. [-1, 10] 0.775888)."""
+    tau_ou = 20.0
+    tau_corr = 120.0
+    sigma_ou = 0.035
+    v_corr = 0.015**2
+    ou2 = sigma_ou * sigma_ou
+
+    # Case A: Exact Codex counterexample — sparse Tf_bot at [-1, 10], windows [0, 3] and [3.6, 6.6]
+    ts_fb = np.array([-1.0, 10.0], dtype=np.float64)
+    fb0_t, fb0_w = exact_trapezoidal_weights(ts_fb, 0.0, 3.0)
+    fb1_t, fb1_w = exact_trapezoidal_weights(ts_fb, 3.6, 6.6)
+    k_fb = np.exp(-np.abs(fb0_t[:, None] - fb1_t[None, :]) / tau_ou)
+    true_unit_cov = float(fb0_w @ (k_fb @ fb1_w))
+    assert abs(true_unit_cov - 0.775888) < 1e-5
+
+    t2_0_t, t2_0_w = np.array([0.0, 1.5, 3.0]), np.array([0.25, 0.5, 0.25])
+    t2_1_t, t2_1_w = np.array([3.6, 5.1, 6.6]), np.array([0.25, 0.5, 0.25])
+    specs_a = [
+        (3.0, 1.5, 1.4, 1.2, 1.6, (t2_0_t, t2_0_w), (fb0_t, fb0_w)),
+        (6.6, 5.1, 1.1, 0.9, 1.3, (t2_1_t, t2_1_w), (fb1_t, fb1_w)),
+    ]
+    rng = np.random.default_rng(22)
+    r_a = rng.standard_normal(4)
+    g_a = rng.standard_normal(4)
+    J_a = np.eye(4, dtype=np.float64)
+
+    S_a = np.zeros((4, 4), dtype=np.float64)
+    for i, (_, tmi, afi, asi, bsi, (t2i, w2i), (fbi, wbi)) in enumerate(specs_a):
+        for j, (_, tmj, afj, asj, bsj, (t2j, w2j), (fbj, wbj)) in enumerate(specs_a):
+            c2 = ou2 * float(w2i @ (np.exp(-np.abs(t2i[:, None] - t2j[None, :]) / tau_ou) @ w2j))
+            cb = ou2 * float(wbi @ (np.exp(-np.abs(fbi[:, None] - fbj[None, :]) / tau_ou) @ wbj))
+            rc = math.exp(-abs(tmi - tmj) / tau_corr)
+            l2i, lbi = np.array([afi, -bsi]), np.array([afi, -asi])
+            l2j, lbj = np.array([afj, -bsj]), np.array([afj, -asj])
+            blk = np.outer(l2i, l2j) * c2 + np.outer(lbi, lbj) * cb
+            blk[0, 0] += 0.25 * v_corr * rc
+            blk[1, 1] += v_corr * rc
+            if i == j:
+                blk += np.diag([2e-3, 1.5e-3]) + np.outer(l2i, l2i) * 5e-5 + np.outer(lbi, lbi) * 4e-5
+            S_a[2 * i : 2 * i + 2, 2 * j : 2 * j + 2] = blk
+    S_a = 0.5 * (S_a + S_a.T)
+    S_a[np.diag_indices(4)] += 1e-10
+    L_a = np.linalg.cholesky(S_a)
+    z_a_dense = solve_triangular(L_a, r_a, lower=True)
+    g_a_dense = solve_triangular(L_a, g_a, lower=True)
+    W_a_dense = solve_triangular(L_a, J_a, lower=True)
+
+    kf_a = _Joint2x2OuWhitenerState()
+    z_a_kf, g_a_kf, W_a_rows = [], [], []
+    for i, (tei, tmi, afi, asi, bsi, tw2i, twbi) in enumerate(specs_a):
+        zw, Gw, gw, _, _ = kf_a.step(
+            t_end_s=tei,
+            t_mid_s=tmi,
+            r_vec=r_a[2 * i : 2 * i + 2],
+            J_mat=J_a[2 * i : 2 * i + 2],
+            g_nl_vec=g_a[2 * i : 2 * i + 2],
+            a_f=afi,
+            a_s=asi,
+            b_s=bsi,
+            v_f_base=2e-3,
+            v_s_base=1.5e-3,
+            v_c_ind=9e-5,
+            v_t2_ind=5e-5,
+            v_tfb_ind=4e-5,
+            v_qc_quad=0.0,
+            t2_tw=tw2i,
+            fb_tw=twbi,
+            sigma_ou_k=sigma_ou,
+            v_corr=v_corr,
+            tau_ou=tau_ou,
+            tau_corr=tau_corr,
+        )
+        z_a_kf.extend(zw.tolist())
+        g_a_kf.extend(gw.tolist())
+        W_a_rows.append(Gw)
+    assert kf_a.had_support_overlap is True
+    assert float(np.max(np.abs(np.asarray(z_a_kf) - z_a_dense))) < 1e-12
+    assert float(np.max(np.abs(np.asarray(g_a_kf) - g_a_dense))) < 1e-12
+    assert float(np.max(np.abs(np.vstack(W_a_rows) - W_a_dense))) < 1e-12
+
+    # Case B: Series of 19 overlapping windows (0.8 s support overlap, mixing 2D & 1D windows)
+    n_win = 19
+    ts_grid = np.linspace(0.0, 90.0, 451)
+    win_specs = []
+    for k in range(n_win):
+        ta = 4.0 * k
+        tb = ta + 4.8  # 0.8 s overlap with previous window!
+        t2k, w2k = exact_trapezoidal_weights(ts_grid, ta, tb)
+        fbk, wbk = exact_trapezoidal_weights(ts_grid[::3], ta, tb)
+        has_s2 = k != 17  # include a 1D fix-only transition inside the overlapping sequence
+        win_specs.append(
+            (
+                tb,
+                0.5 * (ta + tb),
+                float(rng.uniform(0.6, 2.2)),
+                float(rng.uniform(0.5, 1.8)) if has_s2 else None,
+                float(rng.uniform(0.8, 3.0)) if has_s2 else None,
+                (t2k, w2k),
+                (fbk, wbk),
+            )
+        )
+    row_slices: list[tuple[int, int]] = []
+    n_tot = 0
+    for sp in win_specs:
+        mk = 2 if sp[3] is not None else 1
+        row_slices.append((n_tot, n_tot + mk))
+        n_tot += mk
+    S_b = np.zeros((n_tot, n_tot), dtype=np.float64)
+    for i, (_, tmi, afi, asi, bsi, (t2i, w2i), (fbi, wbi)) in enumerate(win_specs):
+        li = np.array([afi, -bsi]) if bsi is not None else np.array([afi])
+        lbi = np.array([afi, -asi]) if asi is not None else np.array([afi])
+        i0, i1 = row_slices[i]
+        for j, (_, tmj, afj, asj, bsj, (t2j, w2j), (fbj, wbj)) in enumerate(win_specs):
+            lj = np.array([afj, -bsj]) if bsj is not None else np.array([afj])
+            lbj = np.array([afj, -asj]) if asj is not None else np.array([afj])
+            j0, j1 = row_slices[j]
+            c2 = ou2 * float(w2i @ (np.exp(-np.abs(t2i[:, None] - t2j[None, :]) / tau_ou) @ w2j))
+            cb = ou2 * float(wbi @ (np.exp(-np.abs(fbi[:, None] - fbj[None, :]) / tau_ou) @ wbj))
+            rc = math.exp(-abs(tmi - tmj) / tau_corr)
+            blk = np.outer(li, lj) * c2 + np.outer(lbi, lbj) * cb
+            blk[0, 0] += 0.25 * v_corr * rc
+            if (i1 - i0) == 2 and (j1 - j0) == 2:
+                blk[1, 1] += v_corr * rc
+            if i == j:
+                diag_base = np.diag([2e-3, 1.5e-3]) if (i1 - i0) == 2 else np.array([[2e-3]])
+                blk += diag_base + np.outer(li, li) * 5e-5 + np.outer(lbi, lbi) * 4e-5
+            S_b[i0:i1, j0:j1] = blk
+    S_b = 0.5 * (S_b + S_b.T)
+    S_b[np.diag_indices(n_tot)] += 1e-10
+    L_b = np.linalg.cholesky(S_b)
+    W_b_dense = solve_triangular(L_b, np.eye(n_tot, dtype=np.float64), lower=True)
+
+    kf_b = _Joint2x2OuWhitenerState()
+    W_b_rows: list[np.ndarray] = []
+    for i, (tei, tmi, afi, asi, bsi, tw2i, twbi) in enumerate(win_specs):
+        i0, i1 = row_slices[i]
+        mk = i1 - i0
+        J_id = np.zeros((mk, n_tot), dtype=np.float64)
+        for c in range(mk):
+            J_id[c, i0 + c] = 1.0
+        _, Gw, _, _, _ = kf_b.step(
+            t_end_s=tei,
+            t_mid_s=tmi,
+            r_vec=np.zeros(mk, dtype=np.float64),
+            J_mat=J_id,
+            g_nl_vec=np.zeros(mk, dtype=np.float64),
+            a_f=afi,
+            a_s=asi,
+            b_s=bsi,
+            v_f_base=2e-3,
+            v_s_base=(1.5e-3 if mk == 2 else None),
+            v_c_ind=9e-5,
+            v_t2_ind=5e-5,
+            v_tfb_ind=4e-5,
+            v_qc_quad=0.0,
+            t2_tw=tw2i,
+            fb_tw=twbi,
+            sigma_ou_k=sigma_ou,
+            v_corr=v_corr,
+            tau_ou=tau_ou,
+            tau_corr=tau_corr,
+        )
+        W_b_rows.append(Gw)
+    W_b_kf = np.vstack(W_b_rows)
+    rel_err_19 = float(np.linalg.norm(W_b_kf - W_b_dense) / np.linalg.norm(W_b_dense))
+    assert kf_b.had_support_overlap is True
+    assert rel_err_19 < 1e-12, f"19-window overlap parity error {rel_err_19:.3e}"
