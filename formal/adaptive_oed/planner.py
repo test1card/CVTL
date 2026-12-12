@@ -806,6 +806,7 @@ class Oed2Planner(ControllerProtocol):
         self._t2_raw_min_k: float = math.inf
         self._pre_engage_t2: list[tuple[float, float]] = []
         self._last_t2_conv_id: int = -1
+        self._seen_t2_conv_ids: set[int] = set()
         self._engaged: bool = False
         self._engage_time_s: float = math.inf
         self._tripped: bool = False
@@ -1125,39 +1126,50 @@ class Oed2Planner(ControllerProtocol):
         state: PlantState,
         new_events: list[InputEvent],
     ) -> bool:
-        """Track fresh `T2` conversions and zero-load settlement channel buffers."""
+        """Track fresh causal `T2` conversions and zero-load settlement channel buffers.
+
+        `self._t2_raw_min_k` is updated STRICTLY from causal good `T2` ledger/event
+        conversions (never from non-ledger `PlantState` estimates) for exact binary64
+        parity with `validate_settlement_witness`.
+        """
         fresh_t2 = False
+        now_s = float(state.now_s)
+        collect_zl = self._lifecycle_phase in (
+            "TERMINAL_RAMP_DOWN",
+            "ZERO_LOAD_COOLDOWN_SETTLE",
+        )
         for ev in new_events:
+            if ev.quality != "good" or not math.isfinite(ev.value):
+                continue
+            if not math.isfinite(ev.sample_time_s) or not math.isfinite(ev.available_time_s):
+                continue
+            if float(ev.available_time_s) > now_s + 1e-12:
+                continue
             ch = ev.channel.strip().lower()
-            if ch in ("t2", "stage2", "stage2_k", "t_stage2", "t2_k") and ev.quality == "good":
-                if ev.conversion_id > self._last_t2_conv_id and math.isfinite(ev.value):
-                    self._last_t2_conv_id = ev.conversion_id
+            ts = float(ev.sample_time_s)
+            val = float(ev.value)
+            if ch in ("t2", "stage2", "stage2_k", "t_stage2", "t2_k"):
+                if ev.conversion_id not in self._seen_t2_conv_ids:
+                    self._seen_t2_conv_ids.add(ev.conversion_id)
+                    self._last_t2_conv_id = max(self._last_t2_conv_id, ev.conversion_id)
                     fresh_t2 = True
-                    val = float(ev.value)
-                    ts = float(ev.sample_time_s)
                     self._t2_raw_min_k = min(self._t2_raw_min_k, val)
                     if self._lifecycle_phase == "PRE_ENGAGE":
                         self._pre_engage_t2.append((ts, val))
-                    elif self._lifecycle_phase == "ZERO_LOAD_COOLDOWN_SETTLE":
+                    elif collect_zl:
                         self._zl_t2.append((ts, val))
-            elif self._lifecycle_phase == "ZERO_LOAD_COOLDOWN_SETTLE" and ev.quality == "good" and math.isfinite(ev.value):
-                ts = float(ev.sample_time_s)
-                val = float(ev.value)
+            elif collect_zl:
                 if ch in ("t1", "stage1", "stage1_k", "t_stage1", "t1_k"):
                     self._zl_t1.append((ts, val))
-                elif ch == "t_screen" or ch.startswith("t_screen_") or ch in ("screen", "screen_k", "t_shield"):
+                elif (
+                    ch == "t_screen"
+                    or ch.startswith("t_screen_")
+                    or ch in ("screen", "screen_k", "t_shield")
+                ):
                     self._zl_tscr.append((ts, val))
                 elif ch in ("tf_top", "tf_hot", "tf1"):
                     self._zl_tf_top.append((ts, val))
 
-        if (
-            self._lifecycle_phase == "ZERO_LOAD_COOLDOWN_SETTLE"
-            and not fresh_t2
-            and not self._zl_t2
-            and state.t2_latest_k is not None
-            and math.isfinite(state.t2_latest_k)
-        ):
-            self._t2_raw_min_k = min(self._t2_raw_min_k, float(state.t2_latest_k))
         return fresh_t2
 
     def _update_engagement_state(
@@ -1787,7 +1799,7 @@ class Oed2Planner(ControllerProtocol):
         zero_load_dur = max(0.0, float(state.now_s) - self._zero_load_start_s)
         branch_a_off = math.isfinite(state.power_a_w) and abs(state.power_a_w) <= 1e-6
         branch_b_off = math.isfinite(state.power_b_w) and abs(state.power_b_w) <= 1e-6
-        t_raw_min = self._t2_raw_min_k if math.isfinite(self._t2_raw_min_k) else state.t2_latest_k
+        t_raw_min = float(self._t2_raw_min_k) if math.isfinite(self._t2_raw_min_k) else None
         t1_val = (
             float(np.mean([v for _, v in self._zl_t1[-30:]]))
             if self._zl_t1
@@ -2585,11 +2597,14 @@ class Oed2Planner(ControllerProtocol):
             p_app_off = math.isfinite(state.last_applied_power_w) and abs(state.last_applied_power_w) <= 1e-6
             if p_hermite == 0.0 and branch_a_off and branch_b_off and p_app_off:
                 self._lifecycle_phase = "ZERO_LOAD_COOLDOWN_SETTLE"
-                self._zero_load_start_s = float(state.now_s)
-                self._zl_t2 = []
-                self._zl_t1 = []
-                self._zl_tscr = []
-                self._zl_tf_top = []
+                t0_zl = float(state.now_s)
+                self._zero_load_start_s = t0_zl
+                # Retain entry-tick causal conversions at sample_time_s >= zero_load_start_s
+                # (matching validate_settlement_witness causal boundary inclusion!).
+                self._zl_t2 = [(ts, v) for ts, v in self._zl_t2 if ts >= t0_zl - 1e-9]
+                self._zl_t1 = [(ts, v) for ts, v in self._zl_t1 if ts >= t0_zl - 1e-9]
+                self._zl_tscr = [(ts, v) for ts, v in self._zl_tscr if ts >= t0_zl - 1e-9]
+                self._zl_tf_top = [(ts, v) for ts, v in self._zl_tf_top if ts >= t0_zl - 1e-9]
                 self._record_lifecycle_event(state.now_s, "ZERO_LOAD_COOLDOWN_SETTLE")
                 self._last_safe_power_w = 0.0
                 entry_witness = self._evaluate_zero_load_settlement(state, belief)

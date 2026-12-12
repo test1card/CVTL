@@ -2307,6 +2307,25 @@ def _mk_t2_ev(cid: int, t_s: Fraction, temp_k: Fraction) -> RationalEvent:
     )
 
 
+def _mk_power_ev(
+    channel: str,
+    cid: int,
+    t_s: Fraction,
+    power_w: Fraction = Fraction(0),
+) -> RationalEvent:
+    return RationalEvent(
+        channel=channel,
+        conversion_id=cid,
+        sample_time_s=t_s,
+        available_time_s=t_s + Fraction(1, 5),
+        aperture_s=Fraction(1, 50),
+        value=power_w,
+        is_good=True,
+        unit="W",
+        source_id="keithley2604b",
+    )
+
+
 def test_astra5_settlement_evidence_7d2_and_588s_gap_python_and_lean(tmp_path: Path) -> None:
     """Astra Consultation #5 settlement evidence (`checkSettlementEvidence`) in Python AND Lean 4:
     1. Valid two-block zero-load `T2` settlement (`L=60 s`, bounded gaps, fresh `T2`, `1 mK <= 5 mK`)
@@ -2356,6 +2375,19 @@ def test_astra5_settlement_evidence_7d2_and_588s_gap_python_and_lean(tmp_path: P
             _mk_t2_ev(807, Fraction(170), Fraction(15)),
             _mk_t2_ev(808, Fraction(185), Fraction(14998, 1000)),
             _mk_t2_ev(809, Fraction(200), Fraction(15)),
+            *tuple(
+                ev
+                for cid, ts in (
+                    (903, Fraction(110)),
+                    (904, Fraction(125)),
+                    (905, Fraction(140)),
+                    (906, Fraction(155)),
+                    (907, Fraction(170)),
+                    (908, Fraction(185)),
+                    (909, Fraction(200)),
+                )
+                for ev in (_mk_power_ev("P_a", cid, ts), _mk_power_ev("P_b", cid, ts))
+            ),
         ),
         prior_unique_count=8,
         min_required_samples=16,
@@ -2364,8 +2396,12 @@ def test_astra5_settlement_evidence_7d2_and_588s_gap_python_and_lean(tmp_path: P
         b5,
         now=Fraction(220),
         interval_start=Fraction(210),
-        events=(_mk_t2_ev(810, Fraction(215), Fraction(14998, 1000)),),
-        prior_unique_count=15,
+        events=(
+            _mk_t2_ev(810, Fraction(215), Fraction(14998, 1000)),
+            _mk_power_ev("P_a", 910, Fraction(215)),
+            _mk_power_ev("P_b", 910, Fraction(215)),
+        ),
+        prior_unique_count=29,
         min_required_samples=16,
     )
     settled_chain = [s0, s1, s2, s3_ok, s4_ok, s5_ok]
@@ -2748,6 +2784,19 @@ def test_stage3_splice43_chunk_assembly_and_phase_gated_stops_python_and_lean() 
             _mk_t2_ev(807, Fraction(170), Fraction(15)),
             _mk_t2_ev(808, Fraction(185), Fraction(14998, 1000)),
             _mk_t2_ev(809, Fraction(200), Fraction(15)),
+            *tuple(
+                ev
+                for cid, ts in (
+                    (903, Fraction(110)),
+                    (904, Fraction(125)),
+                    (905, Fraction(140)),
+                    (906, Fraction(155)),
+                    (907, Fraction(170)),
+                    (908, Fraction(185)),
+                    (909, Fraction(200)),
+                )
+                for ev in (_mk_power_ev("P_a", cid, ts), _mk_power_ev("P_b", cid, ts))
+            ),
         ),
         prior_unique_count=8,
         min_required_samples=16,
@@ -2756,8 +2805,12 @@ def test_stage3_splice43_chunk_assembly_and_phase_gated_stops_python_and_lean() 
         b5,
         now=Fraction(220),
         interval_start=Fraction(210),
-        events=(_mk_t2_ev(810, Fraction(215), Fraction(14998, 1000)),),
-        prior_unique_count=15,
+        events=(
+            _mk_t2_ev(810, Fraction(215), Fraction(14998, 1000)),
+            _mk_power_ev("P_a", 910, Fraction(215)),
+            _mk_power_ev("P_b", 910, Fraction(215)),
+        ),
+        prior_unique_count=29,
         min_required_samples=16,
     )
     settled = [s0, s1, s2, s3, s4, s5]
@@ -3718,3 +3771,287 @@ def test_seam_s1_s3_s4_settlement_witness_negative_t2_and_midrun_trip_python_and
             ).passed
             is True
         )
+
+
+# ---------------------------------------------------------------------------
+# 17. Gap (a) non-vacuous zero-load P_a/P_b evidence & Gap (c) t_raw_min_k
+# ---------------------------------------------------------------------------
+
+
+def test_gap_a_zero_load_power_evidence_and_gap_c_t_raw_min_k_python_and_lean() -> None:
+    """Prove Gap (a) (missing P_a/P_b during settle) and Gap (c) (tampered t_raw_min_k) are rejected."""
+    use_lean = _has_lean_mathlib()
+    base = _make_valid_nominal_6phase_release_chain(core_bounds=False)
+    s0, s1, s2, b3, b4, b5 = base
+
+    # Build a valid settled chain WITH dense zero-load P_a/P_b readings across both blocks
+    s3 = replace(
+        b3,
+        now=Fraction(100),
+        interval_start=Fraction(18),
+        events=(
+            _mk_t2_ev(801, Fraction(40), Fraction(60)),
+            _mk_t2_ev(802, Fraction(80), Fraction(35)),
+        ),
+        prior_unique_count=6,
+        min_required_samples=16,
+    )
+    s4_t2 = (
+        _mk_t2_ev(803, Fraction(110), Fraction(15)),
+        _mk_t2_ev(804, Fraction(125), Fraction(15001, 1000)),
+        _mk_t2_ev(805, Fraction(140), Fraction(14999, 1000)),
+        _mk_t2_ev(806, Fraction(155), Fraction(15)),
+        _mk_t2_ev(807, Fraction(170), Fraction(15)),
+        _mk_t2_ev(808, Fraction(185), Fraction(14998, 1000)),
+        _mk_t2_ev(809, Fraction(200), Fraction(15)),
+    )
+    s4_pa = tuple(
+        _mk_power_ev("P_a", cid, Fraction(ts))
+        for cid, ts in ((903, 110), (904, 125), (905, 140), (906, 155), (907, 170), (908, 185), (909, 200))
+    )
+    s4_pb = tuple(
+        _mk_power_ev("P_b", cid, Fraction(ts))
+        for cid, ts in ((903, 110), (904, 125), (905, 140), (906, 155), (907, 170), (908, 185), (909, 200))
+    )
+    s4_ok = replace(
+        b4,
+        now=Fraction(210),
+        interval_start=Fraction(100),
+        events=(*s4_t2, *s4_pa, *s4_pb),
+        prior_unique_count=8,
+        min_required_samples=16,
+    )
+    s5_ok = replace(
+        b5,
+        now=Fraction(220),
+        interval_start=Fraction(210),
+        events=(
+            _mk_t2_ev(810, Fraction(215), Fraction(14998, 1000)),
+            _mk_power_ev("P_a", 910, Fraction(215)),
+            _mk_power_ev("P_b", 910, Fraction(215)),
+        ),
+        prior_unique_count=29,
+        min_required_samples=16,
+    )
+    valid_chain = [s0, s1, s2, s3, s4_ok, s5_ok]
+
+    # Positive control passes in Python & Lean
+    assert check_settlement_evidence(valid_chain, min_block_samples=4, max_gap_s=20) == (True, ())
+    assert check_terminal_release(
+        valid_chain,
+        t_cold_max_k=20.0,
+        t_warm_min_k=200.0,
+        max_allowed_temp_gap_k=30.0,
+        require_settlement_evidence=True,
+        settle_min_block_samples=4,
+        settle_max_gap_s=20.0,
+    ) == (True, ())
+
+    # Gap (a1): strip ALL P_a & P_b events from ZERO_SETTLE / BASE_SETTLED / RUN_COMPLETE
+    no_pow_chain = [
+        s0,
+        s1,
+        s2,
+        s3,
+        replace(s4_ok, events=s4_t2),
+        replace(s5_ok, events=(_mk_t2_ev(810, Fraction(215), Fraction(14998, 1000)),), prior_unique_count=15),
+    ]
+    ok_np, fails_np = check_settlement_evidence(no_pow_chain, min_block_samples=4, max_gap_s=20)
+    assert ok_np is False
+    assert any("missing_p_a_samples" in f for f in fails_np)
+    assert any("missing_p_b_samples" in f for f in fails_np)
+    assert (
+        check_terminal_release(
+            no_pow_chain,
+            t_cold_max_k=20.0,
+            t_warm_min_k=200.0,
+            max_allowed_temp_gap_k=30.0,
+            require_settlement_evidence=True,
+            settle_min_block_samples=4,
+            settle_max_gap_s=20.0,
+        )[0]
+        is False
+    )
+
+    # Gap (a2): strip ONLY P_b events (leaving P_a intact)
+    only_pa_chain = [
+        s0,
+        s1,
+        s2,
+        s3,
+        replace(s4_ok, events=(*s4_t2, *s4_pa)),
+        replace(
+            s5_ok,
+            events=(
+                _mk_t2_ev(810, Fraction(215), Fraction(14998, 1000)),
+                _mk_power_ev("P_a", 910, Fraction(215)),
+            ),
+            prior_unique_count=22,
+        ),
+    ]
+    ok_op, fails_op = check_settlement_evidence(only_pa_chain, min_block_samples=4, max_gap_s=20)
+    assert ok_op is False and any("missing_p_b_samples" in f for f in fails_op)
+
+    # Gap (a3): chunk assembly rejects stripped P_a/P_b identically
+    sums_np = [summarize_chunk(no_pow_chain[:2]), summarize_chunk(no_pow_chain[2:])]
+    assert (
+        check_chunk_assembly(
+            sums_np,
+            require_nominal_descent=True,
+            require_settlement_evidence=True,
+            t_cold_max_k=20.0,
+            t_warm_min_k=200.0,
+            max_allowed_temp_gap_k=30.0,
+            settle_min_block_samples=4,
+            settle_max_gap_s=20.0,
+        )[0]
+        is False
+    )
+
+    if use_lean:
+        assert (
+            verify_settlement_evidence_in_lean(
+                no_pow_chain, min_block_samples=4, max_gap_s=20, expected=False
+            ).passed
+            is True
+        )
+        assert (
+            verify_terminal_release_in_lean(
+                no_pow_chain,
+                t_cold_max_k=20.0,
+                t_warm_min_k=200.0,
+                max_allowed_temp_gap_k=30.0,
+                require_settlement_evidence=True,
+                settle_min_block_samples=4,
+                settle_max_gap_s=20.0,
+                expected=False,
+            ).passed
+            is True
+        )
+        assert (
+            verify_settlement_evidence_in_lean(
+                only_pa_chain, min_block_samples=4, max_gap_s=20, expected=False
+            ).passed
+            is True
+        )
+        assert (
+            verify_chunk_assembly_in_lean(
+                sums_np,
+                require_nominal_descent=True,
+                require_settlement_evidence=True,
+                t_cold_max_k=20.0,
+                t_warm_min_k=200.0,
+                max_allowed_temp_gap_k=30.0,
+                settle_min_block_samples=4,
+                settle_max_gap_s=20.0,
+                expected=False,
+            ).passed
+            is True
+        )
+
+    # Gap (c): `t_raw_min_k` validation (2.51 K ledger mismatch, -5.0 K, NaN, None, > t_min_initial_k)
+    cfg = PlantConfig()
+    plant_c = CoupledCryoPlant(make_benchmark_scenarios()[0], cfg)
+    est_c = SequentialBayesianEstimator(cfg)
+    st_c = plant_c.state()
+    bel_c = est_c.snapshot()
+    led_c = ObservationLedger()
+    led_c.ingest(
+        [
+            InputEvent(
+                channel="T2", conversion_id=1, sample_time_s=0.0, available_time_s=0.0,
+                aperture_s=0.0, value=12.0, unit="K", quality="good", source_id="ls218",
+            ),
+            InputEvent(
+                channel="T2", conversion_id=2, sample_time_s=0.0, available_time_s=0.0,
+                aperture_s=0.0, value=2.8190, unit="K", quality="good", source_id="ls218",
+            ),
+            InputEvent(
+                channel="T2", conversion_id=3, sample_time_s=0.0, available_time_s=0.0,
+                aperture_s=0.0, value=2.8556, unit="K", quality="good", source_id="ls218",
+            ),
+        ],
+        now_s=st_c.now_s,
+    )
+    good_sw = SettlementWitness(
+        settled=True,
+        status="settled",
+        t_min_initial_k=2.8556,
+        t_min_initial_sd_k=0.0014,
+        t_raw_min_k=2.8190,
+        block_drift_k=0.0004,
+        block_drift_upper_95_k=0.0049,
+        env_displacement_upper_k=0.0,
+        zero_load_duration_s=465.0,
+        branch_a_off_confirmed=True,
+        branch_b_off_confirmed=True,
+        t1_at_settle_k=31.4,
+        t_screen_at_settle_k=12.0,
+    )
+
+    def _cert_with_sw(sw_obj: SettlementWitness) -> StepCertificate:
+        return build_step_certificate(
+            state=st_c,
+            config=cfg,
+            action=ControlAction(
+                power_w=0.0,
+                mode="stop",
+                reason="run_complete",
+                menu_id="run_complete",
+                actuator_mode="TRACK",
+                lifecycle_phase="RUN_COMPLETE",
+                settlement_witness=sw_obj,
+            ),
+            belief=bel_c,
+            ledger=led_c,
+            events=(),
+            prior_ledger_valid=True,
+            prior_unique_count=3,
+            frozen_before_post_heat=True,
+        )
+
+    assert is_valid_settlement_witness(good_sw, config=cfg, observed_min_t2_k=2.8190) is True
+    assert _cert_with_sw(good_sw).settlement_verified is True
+
+    for bad_label, bad_raw in (
+        ("tampered_2.51K", 2.51),
+        ("negative_minus_5K", -5.0),
+        ("nan", float("nan")),
+        ("none", None),
+        ("above_t_min_initial", 2.90),
+        ("bool_true", True),
+    ):
+        sw_bad = replace(good_sw, t_raw_min_k=bad_raw)  # type: ignore[arg-type]
+        assert (
+            is_valid_settlement_witness(sw_bad, config=cfg, observed_min_t2_k=2.8190) is False
+        ), bad_label
+        bad_cert = _cert_with_sw(sw_bad)
+        assert bad_cert.settlement_verified is False, bad_label
+        # Verify downstream Lean rejection when settlement_verified becomes False on RUN_COMPLETE
+        tampered_chain = [*valid_chain[:-1], replace(s5_ok, settlement_verified=bad_cert.settlement_verified)]
+        assert (
+            check_terminal_release(
+                tampered_chain,
+                t_cold_max_k=20.0,
+                t_warm_min_k=200.0,
+                max_allowed_temp_gap_k=30.0,
+                require_settlement_evidence=True,
+                settle_min_block_samples=4,
+                settle_max_gap_s=20.0,
+            )[0]
+            is False
+        )
+        if use_lean and bad_label == "tampered_2.51K":
+            assert (
+                verify_terminal_release_in_lean(
+                    tampered_chain,
+                    t_cold_max_k=20.0,
+                    t_warm_min_k=200.0,
+                    max_allowed_temp_gap_k=30.0,
+                    require_settlement_evidence=True,
+                    settle_min_block_samples=4,
+                    settle_max_gap_s=20.0,
+                    expected=False,
+                ).passed
+                is True
+            )

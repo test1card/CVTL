@@ -1687,10 +1687,14 @@ def chainGoodT2Values (certs : List StepCertificate) : List ℚ :=
   ((certs.flatMap (·.events)).filter fun e => decide (e.id.channel = "T2") && e.isGood).map
     (·.value)
 
+/-- All good-quality `(sampleTime, value)` pairs for channel `ch` across the chain. -/
+def chainGoodChannelTimed (ch : String) (certs : List StepCertificate) : List (ℚ × ℚ) :=
+  ((certs.flatMap (·.events)).filter fun e => decide (e.id.channel = ch) && e.isGood).map
+    fun e => (e.sampleTime, e.value)
+
 /-- All good-quality `T2` `(sampleTime, value)` pairs across the chain. -/
 def chainGoodT2Timed (certs : List StepCertificate) : List (ℚ × ℚ) :=
-  ((certs.flatMap (·.events)).filter fun e => decide (e.id.channel = "T2") && e.isGood).map
-    fun e => (e.sampleTime, e.value)
+  chainGoodChannelTimed "T2" certs
 
 /-- Insert a rational into an ascending-sorted list. -/
 def insertRat (x : ℚ) : List ℚ → List ℚ
@@ -1875,17 +1879,76 @@ def dedupT2ByCid (seen : List ℕ) : List (InputEvent ℚ) → List (ℚ × ℚ)
       | true => dedupT2ByCid seen rest
       | false => (e.sampleTime, e.value) :: dedupT2ByCid (e.id.conversionId :: seen) rest
 
-/-- All unique good causal `T2` `(sampleTime, value)` pairs across the chain
+/-- All unique good causal `(sampleTime, value)` pairs for channel `ch` across the chain
     (filters per-step causality `0 ≤ aperture ∧ sampleTime ≤ availableTime ≤ now`
     and deduplicates by `conversionId` even if called standalone). -/
-def chainGoodUniqueCausalT2Timed (certs : List StepCertificate) : List (ℚ × ℚ) :=
+def chainGoodUniqueCausalChannelTimed (ch : String) (certs : List StepCertificate) : List (ℚ × ℚ) :=
   let raw := certs.flatMap fun c =>
     c.events.filter fun e =>
-      decide (e.id.channel = "T2") && e.isGood &&
+      decide (e.id.channel = ch) && e.isGood &&
       decide (0 ≤ e.aperture) &&
       decide (e.sampleTime ≤ e.availableTime) &&
       decide (e.availableTime ≤ c.now)
   dedupT2ByCid [] raw
+
+/-- All unique good causal `T2` `(sampleTime, value)` pairs across the chain
+    (filters per-step causality `0 ≤ aperture ∧ sampleTime ≤ availableTime ≤ now`
+    and deduplicates by `conversionId` even if called standalone). -/
+def chainGoodUniqueCausalT2Timed (certs : List StepCertificate) : List (ℚ × ℚ) :=
+  chainGoodUniqueCausalChannelTimed "T2" certs
+
+/-- Exact-rational check that a branch power channel (`"P_a"` or `"P_b"`) has dense, fresh,
+    zero-load readings (`|v| ≤ offPowerTol`, default `1 mW`) across BOTH trailing settlement
+    blocks `[b1Start, b1End)` and `[b1End, tEnd]` (closes Gap (a) vacuous `powerEventsConsistent`). -/
+def checkZeroLoadPowerChannel
+    (rawPts : List (ℚ × ℚ))
+    (b1Start b1End tEnd : ℚ)
+    (minBlockSamples : ℕ)
+    (maxGap offPowerTol : ℚ) : Bool :=
+  let pts := sortTimed rawPts
+  let b1 := pts.filter fun p => decide (b1Start ≤ p.1) && decide (p.1 < b1End)
+  let b2 := pts.filter fun p => decide (b1End ≤ p.1) && decide (p.1 ≤ tEnd)
+  decide (minBlockSamples ≤ b1.length) &&
+  decide (minBlockSamples ≤ b2.length) &&
+  b1.all (fun p => decide (-offPowerTol ≤ p.2) && decide (p.2 ≤ offPowerTol)) &&
+  b2.all (fun p => decide (-offPowerTol ≤ p.2) && decide (p.2 ≤ offPowerTol)) &&
+  consecutiveGapsBounded maxGap ([b1Start] ++ b1.map (·.1) ++ [b1End]) &&
+  consecutiveGapsBounded maxGap ([b1End] ++ b2.map (·.1) ++ [tEnd]) &&
+  (match lastOption? pts with
+   | none => false
+   | some (tLast, _) => decide (0 ≤ tEnd - tLast) && decide (tEnd - tLast ≤ maxGap))
+
+/-- Soundness of `checkZeroLoadPowerChannel`: unpacks non-vacuous sample counts `≥ minBlockSamples`,
+    bounded zero-load readings `|v| ≤ offPowerTol`, bounded gaps `≤ maxGap`, and fresh latest sample
+    in BOTH trailing settlement blocks `[b1Start, b1End)` and `[b1End, tEnd]`. -/
+theorem checkZeroLoadPowerChannel_sound
+    (rawPts : List (ℚ × ℚ)) (b1Start b1End tEnd : ℚ)
+    (minBlockSamples : ℕ) (maxGap offPowerTol : ℚ)
+    (hok : checkZeroLoadPowerChannel rawPts b1Start b1End tEnd minBlockSamples maxGap offPowerTol = true) :
+    let pts := sortTimed rawPts
+    let b1 := pts.filter fun p => decide (b1Start ≤ p.1) && decide (p.1 < b1End)
+    let b2 := pts.filter fun p => decide (b1End ≤ p.1) && decide (p.1 ≤ tEnd)
+    minBlockSamples ≤ b1.length ∧
+    minBlockSamples ≤ b2.length ∧
+    (∀ p ∈ b1, |p.2| ≤ offPowerTol) ∧
+    (∀ p ∈ b2, |p.2| ≤ offPowerTol) ∧
+    consecutiveGapsBounded maxGap ([b1Start] ++ b1.map (·.1) ++ [b1End]) = true ∧
+    consecutiveGapsBounded maxGap ([b1End] ++ b2.map (·.1) ++ [tEnd]) = true ∧
+    (∃ tLast vLast, pts.getLast? = some (tLast, vLast) ∧
+      0 ≤ tEnd - tLast ∧ tEnd - tLast ≤ maxGap) := by
+  unfold checkZeroLoadPowerChannel at hok
+  dsimp only at hok
+  rw [lastOption?_eq_getLast?] at hok
+  simp only [Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hok
+  obtain ⟨⟨⟨⟨⟨⟨hn1, hn2⟩, hb1⟩, hb2⟩, hg1⟩, hg2⟩, hfresh⟩ := hok
+  refine ⟨hn1, hn2, fun p hp => abs_le.mpr (hb1 p hp), fun p hp => abs_le.mpr (hb2 p hp),
+    hg1, hg2, ?_⟩
+  cases hgl : (sortTimed rawPts).getLast? with
+  | none => rw [hgl] at hfresh; exact Bool.noConfusion hfresh
+  | some p =>
+      rw [hgl] at hfresh
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hfresh
+      exact ⟨p.1, p.2, rfl, hfresh.1, hfresh.2⟩
 
 /-- Kernel-computable minimum on `ℚ` (`decide +kernel`-friendly, avoiding `ite` / `Classical`). -/
 def ratMin (a b : ℚ) : ℚ :=
@@ -1904,22 +1967,27 @@ def sumBlockValues : List (ℚ × ℚ) → ℚ
   | [] => 0
   | (_, v) :: rest => v + sumBlockValues rest
 
-/-- Factored exact-rational settlement-evidence verifier over explicit `(firstOff, tEnd, pts)`
-    used by BOTH `checkSettlementEvidence` AND compositional `checkChunkAssembly`. -/
+/-- Factored exact-rational settlement-evidence verifier over explicit
+    `(firstOff, tEnd, t2Pts, paPts, pbPts)` used by BOTH `checkSettlementEvidence`
+    AND compositional `checkChunkAssembly`. -/
 def checkSettlementEvidenceFrom
     (firstOff : Option ℚ)
     (tEnd : ℚ)
     (rawPts : List (ℚ × ℚ))
+    (rawPaPts : List (ℚ × ℚ))
+    (rawPbPts : List (ℚ × ℚ))
     (minBlockSamples : ℕ := 10)
     (maxGap : ℚ := 5)
     (driftTol : ℚ := mkRat 1 200)
     (minBlockDur : ℚ := 60)
-    (maxBlockDur : ℚ := 300) : Bool :=
+    (maxBlockDur : ℚ := 300)
+    (offPowerTol : ℚ := mkRat 1 1000) : Bool :=
   decide (1 ≤ minBlockSamples) &&
   decide (0 < maxGap) &&
   decide (0 ≤ driftTol) &&
   decide (0 < minBlockDur) &&
   decide (minBlockDur ≤ maxBlockDur) &&
+  decide (0 ≤ offPowerTol) &&
   match firstOff with
   | some tOff =>
       let blockL := ratMin ((tEnd - tOff) * mkRat 1 2) maxBlockDur
@@ -1947,30 +2015,34 @@ def checkSettlementEvidenceFrom
        | none => false
        | some (tLast, _) => decide (0 ≤ tEnd - tLast) && decide (tEnd - tLast ≤ maxGap)) &&
       decide (-bound ≤ diff) &&
-      decide (diff ≤ bound)
+      decide (diff ≤ bound) &&
+      checkZeroLoadPowerChannel rawPaPts b1Start b1End tEnd minBlockSamples maxGap offPowerTol &&
+      checkZeroLoadPowerChannel rawPbPts b1Start b1End tEnd minBlockSamples maxGap offPowerTol
   | none => false
 
-/-- Executable exact-rational settlement-evidence verifier over accumulated good unique causal `T2`
-    events (Astra Consultation #5 / closes Red-Team Attack `7d2` and the 588 s cluster-gap attack):
+/-- Executable exact-rational settlement-evidence verifier over accumulated good unique causal
+    `T2`, `P_a`, and `P_b` events (Astra Consultation #5 + Gap (a) non-vacuous zero-load power):
     1. Anchor `t_off` at the first `ZeroLoadCooldownSettle` step with both A/B OFF confirmed;
     2. Pin trailing block duration `L = min((t_end - t_off) / 2, maxBlockDur)` with `L ≥ minBlockDur`
        (production defaults: `minBlockDur = 60 s`, `maxBlockDur = 300 s`, so `t_end - t_off ≥ 120 s`);
     3. Split chronologically sorted unique good causal `T2` events into two disjoint trailing blocks:
        - Block 1: `[t_end - 2*L, t_end - L)` (count `n1`, sum `S1`),
        - Block 2: `[t_end - L, t_end]` (count `n2`, sum `S2`);
-    4. Require `n1 ≥ minBlockSamples` and `n2 ≥ minBlockSamples` (production default `10`);
-    5. Require bounded leading, interior, AND trailing timestamp gaps `≤ maxGap` inside BOTH blocks
-       (`[b1Start] ++ b1.times ++ [b1End]` and `[b1End] ++ b2.times ++ [tEnd]`) plus fresh latest `T2`
-       (`0 ≤ tEnd - last_t2 ≤ maxGap`);
-    6. Require exact division-free cross-multiplied block-mean drift
-       `|S2 * n1 - S1 * n2| ≤ driftTol * n1 * n2` (default `driftTol = 1/200 K = 5 mK`). -/
+    4. Require `n1 ≥ minBlockSamples`, `n2 ≥ minBlockSamples`, strictly positive `T2 > 0`, bounded
+       leading/interior/trailing gaps `≤ maxGap`, and fresh latest `T2` (`0 ≤ tEnd - last_t2 ≤ maxGap`);
+    5. Require exact division-free cross-multiplied block-mean drift
+       `|S2 * n1 - S1 * n2| ≤ driftTol * n1 * n2` (default `driftTol = 1/200 K = 5 mK`);
+    6. Require non-vacuous good causal `P_a` AND `P_b` events in BOTH trailing blocks
+       (`n_pa1, n_pa2, n_pb1, n_pb2 ≥ minBlockSamples`, bounded gaps `≤ maxGap`, fresh latest
+       reading, and `|v| ≤ offPowerTol`, default `1 mW`). -/
 def checkSettlementEvidence
     (certs : List StepCertificate)
     (minBlockSamples : ℕ := 10)
     (maxGap : ℚ := 5)
     (driftTol : ℚ := mkRat 1 200)
     (minBlockDur : ℚ := 60)
-    (maxBlockDur : ℚ := 300) : Bool :=
+    (maxBlockDur : ℚ := 300)
+    (offPowerTol : ℚ := mkRat 1 1000) : Bool :=
   match lastOption? certs with
   | none => false
   | some last =>
@@ -1978,20 +2050,23 @@ def checkSettlementEvidence
         (firstZeroLoadSettleTime? certs)
         last.now
         (chainGoodUniqueCausalT2Timed certs)
-        minBlockSamples maxGap driftTol minBlockDur maxBlockDur
+        (chainGoodUniqueCausalChannelTimed "P_a" certs)
+        (chainGoodUniqueCausalChannelTimed "P_b" certs)
+        minBlockSamples maxGap driftTol minBlockDur maxBlockDur offPowerTol
 
 /-- Soundness of `checkSettlementEvidence`: unpacks the anchored zero-load start `t_off`,
     pinned trailing block duration `L = min((t_end - t_off)/2, maxBlockDur) ≥ minBlockDur`,
     disjoint trailing blocks `[t_end - 2L, t_end - L)` and `[t_end - L, t_end]` with
-    `n1, n2 ≥ minBlockSamples ≥ 1`, bounded interior + endpoint gaps `≤ maxGap` in BOTH blocks,
-    fresh latest `T2` (`0 ≤ t_end - t_last ≤ maxGap`), AND both cross-multiplied and exact
-    block-mean drift `|S2 / n2 - S1 / n1| ≤ driftTol`. -/
+    `n1, n2 ≥ minBlockSamples ≥ 1`, strictly positive `T2 > 0`, bounded interior + endpoint gaps
+    `≤ maxGap` in BOTH blocks, fresh latest `T2` (`0 ≤ t_end - t_last ≤ maxGap`), exact block-mean
+    drift `|S2 / n2 - S1 / n1| ≤ driftTol`, AND non-vacuous zero-load `P_a`/`P_b` block evidence. -/
 theorem checkSettlementEvidence_sound
     (certs : List StepCertificate) (minBlockSamples : ℕ)
     (maxGap driftTol minBlockDur maxBlockDur : ℚ)
-    (hok : checkSettlementEvidence certs minBlockSamples maxGap driftTol minBlockDur maxBlockDur = true) :
+    (offPowerTol : ℚ := mkRat 1 1000)
+    (hok : checkSettlementEvidence certs minBlockSamples maxGap driftTol minBlockDur maxBlockDur offPowerTol = true) :
     1 ≤ minBlockSamples ∧ 0 < maxGap ∧ 0 ≤ driftTol ∧ 0 < minBlockDur ∧
-    minBlockDur ≤ maxBlockDur ∧
+    minBlockDur ≤ maxBlockDur ∧ 0 ≤ offPowerTol ∧
     ∃ tOff last,
       firstZeroLoadSettleTime? certs = some tOff ∧
       certs.getLast? = some last ∧
@@ -2017,7 +2092,11 @@ theorem checkSettlementEvidence_sound
       (∃ tLast vLast, pts.getLast? = some (tLast, vLast) ∧
         0 ≤ tEnd - tLast ∧ tEnd - tLast ≤ maxGap) ∧
       |s2 * (n1 : ℚ) - s1 * (n2 : ℚ)| ≤ driftTol * (n1 : ℚ) * (n2 : ℚ) ∧
-      |s2 / (n2 : ℚ) - s1 / (n1 : ℚ)| ≤ driftTol := by
+      |s2 / (n2 : ℚ) - s1 / (n1 : ℚ)| ≤ driftTol ∧
+      checkZeroLoadPowerChannel (chainGoodUniqueCausalChannelTimed "P_a" certs)
+        b1Start b1End tEnd minBlockSamples maxGap offPowerTol = true ∧
+      checkZeroLoadPowerChannel (chainGoodUniqueCausalChannelTimed "P_b" certs)
+        b1Start b1End tEnd minBlockSamples maxGap offPowerTol = true := by
   unfold checkSettlementEvidence at hok
   rw [lastOption?_eq_getLast?] at hok
   cases hLast : certs.getLast? with
@@ -2026,7 +2105,7 @@ theorem checkSettlementEvidence_sound
       rw [hLast] at hok
       unfold checkSettlementEvidenceFrom at hok
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
-      obtain ⟨⟨⟨⟨⟨hminS, hgapPos⟩, hdriftNN⟩, hminDPos⟩, hdurOrd⟩, hbody⟩ := hok
+      obtain ⟨⟨⟨⟨⟨⟨hminS, hgapPos⟩, hdriftNN⟩, hminDPos⟩, hdurOrd⟩, hoffNN⟩, hbody⟩ := hok
       cases hOff : firstZeroLoadSettleTime? certs with
       | none => rw [hOff] at hbody; exact Bool.noConfusion hbody
       | some tOff =>
@@ -2038,7 +2117,7 @@ theorem checkSettlementEvidence_sound
           dsimp only at hbody
           rw [ratMin_eq_min, hhalfEq, lastOption?_eq_getLast?] at hbody
           simp only [Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hbody
-          obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hL, hn1⟩, hn2⟩, hb1pos⟩, hb2pos⟩, hg1⟩, hg2⟩, hfresh⟩, hcrossLo⟩, hcrossHi⟩ := hbody
+          obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hL, hn1⟩, hn2⟩, hb1pos⟩, hb2pos⟩, hg1⟩, hg2⟩, hfresh⟩, hcrossLo⟩, hcrossHi⟩, hpa⟩, hpb⟩ := hbody
           set bL := min ((last.now - tOff) / 2) maxBlockDur
           set pts := sortTimed (chainGoodUniqueCausalT2Timed certs)
           set b1 := pts.filter fun p => decide (last.now - 2 * bL ≤ p.1) && decide (p.1 < last.now - bL)
@@ -2070,8 +2149,8 @@ theorem checkSettlementEvidence_sound
               ring
             rw [hcomm, hnum]
             exact hcross
-          refine ⟨hminS, hgapPos, hdriftNN, hminDPos, hdurOrd, tOff, last, rfl, rfl,
-            hL, hdur2, hn1, hn2, hb1pos, hb2pos, hg1, hg2, ?_, hcross, hmean⟩
+          refine ⟨hminS, hgapPos, hdriftNN, hminDPos, hdurOrd, hoffNN, tOff, last, rfl, rfl,
+            hL, hdur2, hn1, hn2, hb1pos, hb2pos, hg1, hg2, ?_, hcross, hmean, hpa, hpb⟩
           cases hgl : pts.getLast? with
           | none => rw [hgl] at hfresh; exact Bool.noConfusion hfresh
           | some p =>
@@ -2226,7 +2305,7 @@ theorem checkTerminalRelease_sound
       checkSettlementEvidence certs settleMinBlockSamples settleMaxGap settleDriftTol = true) := by
   unfold checkTerminalRelease hasColdWarmAndInteriorT2Support hasColdWarmAndInteriorT2SupportFrom at hok
   have hvalEq : (chainGoodT2Timed certs).map (·.2) = chainGoodT2Values certs := by
-    unfold chainGoodT2Timed chainGoodT2Values
+    unfold chainGoodT2Timed chainGoodChannelTimed chainGoodT2Values
     rw [List.map_map]
     rfl
   rw [hvalEq] at hok
@@ -2251,6 +2330,10 @@ theorem checkTerminalRelease_sound
 abbrev mkT2Sample (cid : ℕ) (tS tVal : ℚ) : InputEvent ℚ :=
   { id := ⟨"T2", cid⟩, sampleTime := tS, availableTime := tS + mkRat 1 5,
     aperture := mkRat 1 10, value := tVal, isGood := true }
+
+abbrev mkPowerSample (ch : String) (cid : ℕ) (tS pVal : ℚ) : InputEvent ℚ :=
+  { id := ⟨ch, cid⟩, sampleTime := tS, availableTime := tS + mkRat 1 5,
+    aperture := mkRat 1 50, value := pVal, isGood := true }
 
 abbrev sampleZeroMenuCert : MenuCertificate :=
   { options :=
@@ -2717,10 +2800,11 @@ theorem sampleBadFallbackWithDominatedMenu_rejected :
 
 /-! ### Astra Consultation #5 Kernel-Checked Settlement Evidence Theorems (`7d2` & 588 s gap) -/
 
-/-- Valid 6-phase chain with genuine two-block zero-load `T2` settlement (`t_off = 100`,
-    `t_end = 220`, `L = 60`, Block 1 = `[100, 160)`, Block 2 = `[160, 220]`, bounded gaps ≤ 20 s,
-    fresh latest `T2` at `215 s`, block-mean drift `1 mK ≤ 5 mK`) passes BOTH
-    `checkSettlementEvidence` and `checkTerminalRelease (... requireSettlementEvidence := true)`. -/
+/-- Valid 6-phase chain with genuine two-block zero-load `T2`, `P_a`, and `P_b` settlement
+    (`t_off = 100`, `t_end = 220`, `L = 60`, Block 1 = `[100, 160)`, Block 2 = `[160, 220]`,
+    bounded gaps ≤ 20 s, fresh latest readings at `215 s`, block-mean drift `1 mK ≤ 5 mK`,
+    and zero-load `P_a`/`P_b` = 0 W ≤ 1 mW) passes BOTH `checkSettlementEvidence` and
+    `checkTerminalRelease (... requireSettlementEvidence := true)`. -/
 theorem sampleValidSettledChain_passes :
     let s3 : StepCertificate :=
       { sampleNominalStep3ZeroSettle with
@@ -2742,15 +2826,25 @@ theorem sampleValidSettledChain_passes :
             mkT2Sample 806 155 15,
             mkT2Sample 807 170 15,
             mkT2Sample 808 185 (mkRat 14998 1000),
-            mkT2Sample 809 200 15 ]
+            mkT2Sample 809 200 15,
+            mkPowerSample "P_a" 903 110 0, mkPowerSample "P_b" 903 110 0,
+            mkPowerSample "P_a" 904 125 0, mkPowerSample "P_b" 904 125 0,
+            mkPowerSample "P_a" 905 140 0, mkPowerSample "P_b" 905 140 0,
+            mkPowerSample "P_a" 906 155 0, mkPowerSample "P_b" 906 155 0,
+            mkPowerSample "P_a" 907 170 0, mkPowerSample "P_b" 907 170 0,
+            mkPowerSample "P_a" 908 185 0, mkPowerSample "P_b" 908 185 0,
+            mkPowerSample "P_a" 909 200 0, mkPowerSample "P_b" 909 200 0 ]
         priorUniqueCount := 8
         minRequiredSamples := 16 }
     let s5 : StepCertificate :=
       { sampleNominalStep5RunComplete with
         now := 220
         intervalStart := 210
-        events := [mkT2Sample 810 215 (mkRat 14998 1000)]
-        priorUniqueCount := 15
+        events :=
+          [ mkT2Sample 810 215 (mkRat 14998 1000),
+            mkPowerSample "P_a" 910 215 0,
+            mkPowerSample "P_b" 910 215 0 ]
+        priorUniqueCount := 29
         minRequiredSamples := 16 }
     let settledChain : List StepCertificate :=
       [ sampleNominalStep0PreEngage,
@@ -2759,6 +2853,53 @@ theorem sampleValidSettledChain_passes :
         s3, s4, s5 ]
     checkSettlementEvidence settledChain 4 20 (mkRat 1 200) = true ∧
     checkTerminalRelease settledChain 20 200 30 true true 1 true 4 20 (mkRat 1 200) = true := by
+  decide +kernel
+
+/-- Gap (a) kernel regression (`decide +kernel`): stripping all `P_a`/`P_b` events (or stripping
+    only `P_b`) during `ZeroLoadCooldownSettle`/`BaseSettled`/`RunComplete` is STRICTLY REJECTED
+    by BOTH `checkSettlementEvidence` and `checkTerminalRelease (... requireSettlementEvidence := true)`,
+    eliminating vacuous `powerEventsConsistent` pass! -/
+theorem sampleMissingZeroLoadPowerEvents_rejected :
+    let s3 : StepCertificate :=
+      { sampleNominalStep3ZeroSettle with
+        now := 100, intervalStart := 18,
+        events := [mkT2Sample 801 40 60, mkT2Sample 802 80 35],
+        priorUniqueCount := 6, minRequiredSamples := 16 }
+    let s4NoPow : StepCertificate :=
+      { sampleNominalStep4BaseSettled with
+        now := 210, intervalStart := 100,
+        events :=
+          [ mkT2Sample 803 110 15, mkT2Sample 804 125 (mkRat 15001 1000),
+            mkT2Sample 805 140 (mkRat 14999 1000), mkT2Sample 806 155 15,
+            mkT2Sample 807 170 15, mkT2Sample 808 185 (mkRat 14998 1000),
+            mkT2Sample 809 200 15 ],
+        priorUniqueCount := 8, minRequiredSamples := 16 }
+    let s5NoPow : StepCertificate :=
+      { sampleNominalStep5RunComplete with
+        now := 220, intervalStart := 210,
+        events := [mkT2Sample 810 215 (mkRat 14998 1000)],
+        priorUniqueCount := 15, minRequiredSamples := 16 }
+    let noPowChain : List StepCertificate :=
+      [ sampleNominalStep0PreEngage, sampleNominalStep1Active, sampleNominalStep2RampDown,
+        s3, s4NoPow, s5NoPow ]
+    let s4OnlyPa : StepCertificate :=
+      { s4NoPow with
+        events := s4NoPow.events ++
+          [ mkPowerSample "P_a" 903 110 0, mkPowerSample "P_a" 904 125 0,
+            mkPowerSample "P_a" 905 140 0, mkPowerSample "P_a" 906 155 0,
+            mkPowerSample "P_a" 907 170 0, mkPowerSample "P_a" 908 185 0,
+            mkPowerSample "P_a" 909 200 0 ] }
+    let s5OnlyPa : StepCertificate :=
+      { s5NoPow with
+        events := s5NoPow.events ++ [mkPowerSample "P_a" 910 215 0],
+        priorUniqueCount := 22 }
+    let onlyPaChain : List StepCertificate :=
+      [ sampleNominalStep0PreEngage, sampleNominalStep1Active, sampleNominalStep2RampDown,
+        s3, s4OnlyPa, s5OnlyPa ]
+    checkSettlementEvidence noPowChain 4 20 (mkRat 1 200) = false ∧
+    checkTerminalRelease noPowChain 20 200 30 true true 1 true 4 20 (mkRat 1 200) = false ∧
+    checkSettlementEvidence onlyPaChain 4 20 (mkRat 1 200) = false ∧
+    checkTerminalRelease onlyPaChain 20 200 30 true true 1 true 4 20 (mkRat 1 200) = false := by
   decide +kernel
 
 /-- Red-Team Attack `7d2`: stale 500 s zero-load settlement dwell (`t_off = 100 → t_end = 605`)
@@ -2894,13 +3035,15 @@ theorem sampleDriftingSettlement_rejected :
 
 /-! ### Compositional Chunk Summary & Global Assembly (`ChunkSummary`, `checkChunkAssembly`, Astra #6B) -/
 
-/-- Minimal compositional summary of a single non-empty verified trace chunk (`Astra #6B`). -/
+/-- Minimal compositional summary of a single non-empty verified trace chunk (`Astra #6B` + Gap (a)). -/
 structure ChunkSummary where
   first : StepCertificate
   last : StepCertificate
   nSteps : ℕ
   eventIds : List EventId
   goodT2 : List (ℚ × ℚ)
+  goodPa : List (ℚ × ℚ) := []
+  goodPb : List (ℚ × ℚ) := []
   firstOff : Option ℚ
   deriving Repr
 
@@ -2914,6 +3057,8 @@ def summarizeChunk (certs : List StepCertificate) : Option ChunkSummary :=
           nSteps := certs.length
           eventIds := chainEventIds certs
           goodT2 := chainGoodT2Timed certs
+          goodPa := chainGoodChannelTimed "P_a" certs
+          goodPb := chainGoodChannelTimed "P_b" certs
           firstOff := firstZeroLoadSettleTime? certs }
   | _, _ => none
 
@@ -2988,6 +3133,8 @@ def checkChunkAssembly
         checkSettlementEvidenceFrom
           (summariesFirstOff summaries) sLast.last.now
           (summaries.flatMap (·.goodT2))
+          (summaries.flatMap (·.goodPa))
+          (summaries.flatMap (·.goodPb))
           settleMinBlockSamples settleMaxGap settleDriftTol)
   | _, _ => false
 
@@ -3014,15 +3161,15 @@ private lemma dedupT2ByCid_of_nodup :
       · exact hnd.1 ⟨e', he', heq⟩
       · exact hnot e' (List.mem_cons_of_mem _ he') hseen
 
-private lemma nodup_t2_cids_of_nodup_ids :
+private lemma nodup_channel_cids_of_nodup_ids (ch : String) :
     ∀ es : List (InputEvent ℚ),
       (es.map (·.id)).Nodup →
-      (∀ e ∈ es, e.id.channel = "T2") →
+      (∀ e ∈ es, e.id.channel = ch) →
       (es.map (·.id.conversionId)).Nodup
   | [], _, _ => List.nodup_nil
   | e :: rest, hnd, hch => by
       simp only [List.map_cons, List.nodup_cons, List.mem_map] at hnd ⊢
-      refine ⟨?_, nodup_t2_cids_of_nodup_ids rest hnd.2 (fun x hx => hch x (List.mem_cons_of_mem _ hx))⟩
+      refine ⟨?_, nodup_channel_cids_of_nodup_ids ch rest hnd.2 (fun x hx => hch x (List.mem_cons_of_mem _ hx))⟩
       rintro ⟨e', he', hcid⟩
       apply hnd.1
       refine ⟨e', he', ?_⟩
@@ -3038,20 +3185,20 @@ private lemma nodup_t2_cids_of_nodup_ids :
           subst hcid
           rw [h1, h2]
 
-private lemma chainGoodUniqueCausalT2Timed_eq_chainGoodT2Timed
-    (certs : List StepCertificate) (reqFresh : Bool)
+private lemma chainGoodUniqueCausalChannelTimed_eq_chainGoodChannelTimed
+    (ch : String) (certs : List StepCertificate) (reqFresh : Bool)
     (hok : checkTraceChain certs reqFresh = true) :
-    chainGoodUniqueCausalT2Timed certs = chainGoodT2Timed certs := by
+    chainGoodUniqueCausalChannelTimed ch certs = chainGoodChannelTimed ch certs := by
   have hsound := checkTraceChain_sound certs reqFresh hok
   obtain ⟨_, _, hall, _, hnodup⟩ := hsound
   have hfiltEq :
       (certs.flatMap fun c =>
         c.events.filter fun e =>
-          decide (e.id.channel = "T2") && e.isGood &&
+          decide (e.id.channel = ch) && e.isGood &&
           decide (0 ≤ e.aperture) &&
           decide (e.sampleTime ≤ e.availableTime) &&
           decide (e.availableTime ≤ c.now)) =
-      ((certs.flatMap (·.events)).filter fun e => decide (e.id.channel = "T2") && e.isGood) := by
+      ((certs.flatMap (·.events)).filter fun e => decide (e.id.channel = ch) && e.isGood) := by
     rw [List.filter_flatMap]
     apply List.flatMap_congr
     intro c hc
@@ -3062,9 +3209,9 @@ private lemma chainGoodUniqueCausalT2Timed_eq_chainGoodT2Timed
     have h1 : 0 ≤ e.aperture := hap e he
     have h2 : e.sampleTime ≤ e.availableTime ∧ e.availableTime ≤ c.now := hca e he
     simp [h1, h2.1, h2.2]
-  unfold chainGoodUniqueCausalT2Timed chainGoodT2Timed
+  unfold chainGoodUniqueCausalChannelTimed chainGoodChannelTimed
   rw [hfiltEq]
-  set raw := (certs.flatMap (·.events)).filter fun e => decide (e.id.channel = "T2") && e.isGood
+  set raw := (certs.flatMap (·.events)).filter fun e => decide (e.id.channel = ch) && e.isGood
   have hsub : raw.Sublist (certs.flatMap fun c => c.events ++ c.badEvents) := by
     have h1 : raw.Sublist (certs.flatMap (·.events)) := List.filter_sublist
     have h2 : (certs.flatMap (·.events)).Sublist (certs.flatMap fun c => c.events ++ c.badEvents) := by
@@ -3076,18 +3223,25 @@ private lemma chainGoodUniqueCausalT2Timed_eq_chainGoodT2Timed
           exact List.Sublist.append (List.sublist_append_left c.events c.badEvents) ih
     exact h1.trans h2
   have hndIds : (raw.map (·.id)).Nodup := hnodup.sublist (hsub.map (·.id))
-  have hchT2 : ∀ e ∈ raw, e.id.channel = "T2" := by
+  have hchEq : ∀ e ∈ raw, e.id.channel = ch := by
     intro e he
     have hf := (List.mem_filter.mp he).2
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hf
     exact hf.1
-  have hndCids : (raw.map (·.id.conversionId)).Nodup := nodup_t2_cids_of_nodup_ids raw hndIds hchT2
+  have hndCids : (raw.map (·.id.conversionId)).Nodup := nodup_channel_cids_of_nodup_ids ch raw hndIds hchEq
   exact dedupT2ByCid_of_nodup [] raw hndCids (fun _ _ h => by simp at h)
+
+private lemma chainGoodUniqueCausalT2Timed_eq_chainGoodT2Timed
+    (certs : List StepCertificate) (reqFresh : Bool)
+    (hok : checkTraceChain certs reqFresh = true) :
+    chainGoodUniqueCausalT2Timed certs = chainGoodT2Timed certs :=
+  chainGoodUniqueCausalChannelTimed_eq_chainGoodChannelTimed "T2" certs reqFresh hok
 
 private lemma summarizeChunk_head_last {ch : List StepCertificate} {s : ChunkSummary}
     (hs : summarizeChunk ch = some s) :
     ch.head? = some s.first ∧ ch.getLast? = some s.last ∧
     s.eventIds = chainEventIds ch ∧ s.goodT2 = chainGoodT2Timed ch ∧
+    s.goodPa = chainGoodChannelTimed "P_a" ch ∧ s.goodPb = chainGoodChannelTimed "P_b" ch ∧
     s.firstOff = firstZeroLoadSettleTime? ch ∧ ch ≠ [] := by
   unfold summarizeChunk at hs
   rw [lastOption?_eq_getLast?] at hs
@@ -3100,7 +3254,7 @@ private lemma summarizeChunk_head_last {ch : List StepCertificate} {s : ChunkSum
           rw [hgl] at hs
           simp only [Option.some.injEq] at hs
           subst hs
-          exact ⟨rfl, rfl, rfl, rfl, rfl, List.cons_ne_nil _ _⟩
+          exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, List.cons_ne_nil _ _⟩
 
 private lemma summarizeChunks_props (reqNom : Bool) :
     ∀ (chunks : List (List StepCertificate)) (summaries : List ChunkSummary),
@@ -3110,13 +3264,15 @@ private lemma summarizeChunks_props (reqNom : Bool) :
       checkSummarySeams reqNom summaries = true →
       summaries.flatMap (·.eventIds) = chainEventIds chunks.flatten ∧
       summaries.flatMap (·.goodT2) = chainGoodT2Timed chunks.flatten ∧
+      summaries.flatMap (·.goodPa) = chainGoodChannelTimed "P_a" chunks.flatten ∧
+      summaries.flatMap (·.goodPb) = chainGoodChannelTimed "P_b" chunks.flatten ∧
       summariesFirstOff summaries = firstZeroLoadSettleTime? chunks.flatten ∧
       checkChainLinks chunks.flatten = true ∧
       (reqNom = true → checkNominalPhaseLinks chunks.flatten = true) ∧
       (∀ s₀, summaries.head? = some s₀ → chunks.flatten.head? = some s₀.first) ∧
       (∀ sL, summaries.getLast? = some sL → chunks.flatten.getLast? = some sL.last)
   | [], [], _, _, _ => by
-      refine ⟨rfl, rfl, rfl, rfl, fun _ => rfl, ?_, ?_⟩ <;> intro s hs <;> simp at hs
+      refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, fun _ => rfl, ?_, ?_⟩ <;> intro s hs <;> simp at hs
   | [], _ :: _, hm, _, _ => by simp [summarizeChunks] at hm
   | ch :: rest, summaries, hm, hall, hseams => by
       unfold summarizeChunks at hm
@@ -3129,7 +3285,7 @@ private lemma summarizeChunks_props (reqNom : Bool) :
               rw [hs, hrestM] at hm
               simp only [Option.some.injEq] at hm
               subst hm
-              obtain ⟨hhead, hlast, hev, ht2, hoff, hne⟩ := summarizeChunk_head_last hs
+              obtain ⟨hhead, hlast, hev, ht2, hpa, hpb, hoff, hne⟩ := summarizeChunk_head_last hs
               have hchOk := hall ch (List.mem_cons_self ..)
               have hrestOk : ∀ c ∈ rest, checkChainLinks c = true ∧
                   (reqNom = true → checkNominalPhaseLinks c = true) :=
@@ -3140,7 +3296,7 @@ private lemma summarizeChunks_props (reqNom : Bool) :
                   subst hrestM
                   simp only [List.flatten_cons, List.flatten_nil, List.append_nil,
                     List.flatMap_cons, List.flatMap_nil, List.append_nil, summariesFirstOff]
-                  refine ⟨hev, ht2, ?_, hchOk.1, hchOk.2, ?_, ?_⟩
+                  refine ⟨hev, ht2, hpa, hpb, ?_, hchOk.1, hchOk.2, ?_, ?_⟩
                   · cases hfo : s.firstOff with
                     | none => rw [hoff] at hfo; exact hfo.symm
                     | some t => rw [hoff] at hfo; exact hfo.symm
@@ -3156,15 +3312,19 @@ private lemma summarizeChunks_props (reqNom : Bool) :
                       simp only [checkSummarySeams, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at hseams
                       obtain ⟨⟨hlink, hphase⟩, hseamsRest⟩ := hseams
                       have ih := summarizeChunks_props reqNom (ch₂ :: rest') (s₂ :: restS') hrestM hrestOk hseamsRest
-                      obtain ⟨ihEv, ihT2, ihOff, ihLinks, ihNom, ihHead, ihLast⟩ := ih
+                      obtain ⟨ihEv, ihT2, ihPa, ihPb, ihOff, ihLinks, ihNom, ihHead, ihLast⟩ := ih
                       have hhead2 : (ch₂ :: rest').flatten.head? = some s₂.first := ihHead s₂ rfl
                       have hneRest : (ch₂ :: rest').flatten ≠ [] := by
                         intro hemp; rw [hemp] at hhead2; simp at hhead2
-                      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+                      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
                       · rw [List.flatMap_cons, List.flatten_cons, hev, ihEv]
                         simp [chainEventIds]
                       · rw [List.flatMap_cons, List.flatten_cons, ht2, ihT2]
-                        simp [chainGoodT2Timed]
+                        simp [chainGoodT2Timed, chainGoodChannelTimed]
+                      · rw [List.flatMap_cons, List.flatten_cons, hpa, ihPa]
+                        simp [chainGoodChannelTimed]
+                      · rw [List.flatMap_cons, List.flatten_cons, hpb, ihPb]
+                        simp [chainGoodChannelTimed]
                       · rw [summariesFirstOff, List.flatten_cons, firstZeroLoadSettleTime?_append, hoff, ihOff]
                       · rw [List.flatten_cons]
                         apply checkChainLinks_append ch (ch₂ :: rest').flatten hchOk.1 ihLinks
@@ -3241,7 +3401,7 @@ theorem checkChunkAssembly_implies_global
             intro ch hc
             have h1 := hchunks ch hc
             exact ⟨(checkTraceChain_sound ch false h1.1).2.2.2.1, fun hr => (h1.2 hr).2⟩
-          obtain ⟨hEv, hT2, hOff, hLinks, hNomLinks, hHead, hLast⟩ :=
+          obtain ⟨hEv, hT2, hPa, hPb, hOff, hLinks, hNomLinks, hHead, hLast⟩ :=
             summarizeChunks_props requireNominalDescent chunks (s₀ :: restS) hmap hchLinks hseams
           have hHeadFlat : chunks.flatten.head? = some s₀.first := hHead s₀ rfl
           have hLastFlat : chunks.flatten.getLast? = some sLast.last := hLast sLast hglS
@@ -3296,7 +3456,9 @@ theorem checkChunkAssembly_implies_global
             · unfold checkSettlementEvidence
               rw [lastOption?_eq_getLast?, hLastFlat]
               rw [chainGoodUniqueCausalT2Timed_eq_chainGoodT2Timed chunks.flatten requireFreshStart hGlobalChain]
-              rw [← hOff, ← hT2]
+              rw [chainGoodUniqueCausalChannelTimed_eq_chainGoodChannelTimed "P_a" chunks.flatten requireFreshStart hGlobalChain]
+              rw [chainGoodUniqueCausalChannelTimed_eq_chainGoodChannelTimed "P_b" chunks.flatten requireFreshStart hGlobalChain]
+              rw [← hOff, ← hT2, ← hPa, ← hPb]
               exact hse
 
 /-! ### Stage 3 Kernel-Verified Regressions (`splice43.py` & Astra #6/#6B) -/
@@ -3360,13 +3522,23 @@ theorem sampleChunkAssembly_passes_and_rejects_splice43_attacks :
           [ mkT2Sample 803 110 15, mkT2Sample 804 125 (mkRat 15001 1000),
             mkT2Sample 805 140 (mkRat 14999 1000), mkT2Sample 806 155 15,
             mkT2Sample 807 170 15, mkT2Sample 808 185 (mkRat 14998 1000),
-            mkT2Sample 809 200 15 ],
+            mkT2Sample 809 200 15,
+            mkPowerSample "P_a" 903 110 0, mkPowerSample "P_b" 903 110 0,
+            mkPowerSample "P_a" 904 125 0, mkPowerSample "P_b" 904 125 0,
+            mkPowerSample "P_a" 905 140 0, mkPowerSample "P_b" 905 140 0,
+            mkPowerSample "P_a" 906 155 0, mkPowerSample "P_b" 906 155 0,
+            mkPowerSample "P_a" 907 170 0, mkPowerSample "P_b" 907 170 0,
+            mkPowerSample "P_a" 908 185 0, mkPowerSample "P_b" 908 185 0,
+            mkPowerSample "P_a" 909 200 0, mkPowerSample "P_b" 909 200 0 ],
         priorUniqueCount := 8, minRequiredSamples := 16 }
     let s5 : StepCertificate :=
       { sampleNominalStep5RunComplete with
         now := 220, intervalStart := 210,
-        events := [mkT2Sample 810 215 (mkRat 14998 1000)],
-        priorUniqueCount := 15, minRequiredSamples := 16 }
+        events :=
+          [ mkT2Sample 810 215 (mkRat 14998 1000),
+            mkPowerSample "P_a" 910 215 0,
+            mkPowerSample "P_b" 910 215 0 ],
+        priorUniqueCount := 29, minRequiredSamples := 16 }
     let left : List StepCertificate := [sampleNominalStep0PreEngage, sampleNominalStep1Active]
     let rightOk : List StepCertificate := [sampleNominalStep2RampDown, s3, s4, s5]
     let rightGap := rightOk.map (shiftCertTime 600)

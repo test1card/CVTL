@@ -544,6 +544,9 @@ def test_producer_settled_positive_control_passes_validator_shelves_and_evaluato
     assert pa["passed"] is True
     assert outcome.extra["settlement_status"] == "settled"
     assert outcome.extra["t_min_initial_k"] == pytest.approx(witness.t_min_initial_k)
+    assert outcome.extra["t_raw_min_k"] == pytest.approx(witness.t_raw_min_k)
+    assert outcome.extra["settlement_witness"] is not None
+    assert outcome.extra["unverified_witness_diagnostic"] is None
 
     # 3) Post-freeze matched-env A-B-A shelves (`shift=0.0` -> `equivalent`)
     proxy = _AbaPlantProxy(
@@ -788,7 +791,6 @@ def test_check_settle84_corruptions_and_tail_mismatch_fail_closed_identically(
         # Keep only last 40 s of zero-load applied_powers while witness claims ~448 s
         cutoff_s = total_time_s - 40.0
         mut_applied = [(t, p) for t, p in mut_applied if t >= cutoff_s]
-        mut_lc = None
 
     # Boundary A: `run_terminal_stationary_shelves_post_freeze` must apply ZERO heating
     proxy = _AbaPlantProxy(
@@ -1340,6 +1342,7 @@ def test_validate_settlement_witness_rejects_shifted_zero_power_tails(
         branch_powers=branch_powers,
         lifecycle_events=lifecycle_events,
         ledger=ledger,
+        belief=settle_belief,
         total_time_s=total_time_s,
         require_tail_binding=True,
     )
@@ -1358,6 +1361,7 @@ def test_validate_settlement_witness_rejects_shifted_zero_power_tails(
         branch_powers=shifted_fwd_branch,
         lifecycle_events=lifecycle_events,
         ledger=ledger,
+        belief=settle_belief,
         total_time_s=total_time_s,
         require_tail_binding=True,
     )
@@ -1377,6 +1381,7 @@ def test_validate_settlement_witness_rejects_shifted_zero_power_tails(
         branch_powers=spliced_branch,
         lifecycle_events=lifecycle_events,
         ledger=ledger,
+        belief=settle_belief,
         total_time_s=total_time_s,
         require_tail_binding=True,
     )
@@ -1479,3 +1484,349 @@ def test_oed2_planner_horizon_during_terminal_ramp_returns_incomplete_without_un
     assert action.settlement_witness is not None
     assert action.settlement_witness.settled is False
     assert action.settlement_witness.reason == "horizon_reached_during_terminal_ramp"
+
+
+# ===========================================================================
+# 6. Consultation #11 & `tail94.py` symmetric fail-closed regressions
+# ===========================================================================
+
+
+def _assert_symmetric_gate_rejection(
+    template: _ProducerSettledBundle,
+    *,
+    tag: str,
+    cfg: PlantConfig,
+    pcfg: PlannerConfig,
+    raw_plant: CoupledCryoPlant,
+    ledger: ObservationLedger,
+    est: SequentialBayesianEstimator,
+    witness: SettlementWitness,
+    settle_belief: BeliefSnapshot,
+    applied_powers: list[tuple[float, float]] | None,
+    branch_powers: list[tuple[float, float, float]] | None,
+    lifecycle_events: dict[str, Any] | None,
+    total_time_s: float,
+    expected_reason: str,
+) -> None:
+    """Assert 100% symmetric rejection across `evaluate_belief_against_truth` and post-freeze shelves."""
+    # Gate A: `evaluate_belief_against_truth`
+    truth = raw_plant.truth_for_evaluator()
+    eval_out = evaluate_belief_against_truth(
+        scenario=template.scenario,
+        config=cfg,
+        method="B2_preopt",
+        stopping_status="target_reached",
+        stopping_reason=f"tail94_sym_{tag}",
+        total_time_s=total_time_s,
+        belief=settle_belief,
+        truth=truth,
+        ledger=ledger,
+        latencies_ms=[0.5],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.1,
+        applied_powers=applied_powers,
+        branch_powers=branch_powers,
+        lifecycle_events=lifecycle_events,
+        settlement_witness=witness,
+        required_protocol_profile="comparator_with_terminal_settle",
+        planner_config=pcfg,
+        noise_config=est.noise,
+        settlement_belief=settle_belief,
+    )
+    pa = eval_out.extra["protocol_adherence"]
+    eval_reason = pa["settlement_failure_reason"]
+
+    assert pa["settlement_verified"] is False
+    assert eval_out.succeeded is False
+    assert eval_out.extra["t_min_initial_k"] is None
+    assert eval_out.extra["t_min_initial_sd_k"] is None
+    assert eval_out.extra["t_raw_min_k"] is None
+    assert eval_out.extra["settlement_witness"] is None
+    assert eval_out.extra["unverified_witness_diagnostic"] is not None
+    assert eval_reason == expected_reason
+
+    # Gate B: `run_terminal_stationary_shelves_post_freeze` (ZERO positive power!)
+    proxy = _AbaPlantProxy(
+        raw_plant,
+        shift_post_t2_k=0.0,
+        match_env_t1_k=40.0,
+        match_env_t_screen_k=45.0,
+    )
+    shelf_res = run_terminal_stationary_shelves_post_freeze(
+        proxy,  # type: ignore[arg-type]
+        ledger,
+        est,
+        cfg,
+        shelf_powers_w=(2.5,),
+        shelf_dwell_s=20.0,
+        max_shelf_s=180.0,
+        slope_limit_k_per_min=0.08,
+        tol_w=0.05,
+        settlement_witness=witness,
+        planner_config=pcfg,
+        applied_powers=applied_powers,
+        branch_powers=branch_powers,
+        lifecycle_events=lifecycle_events,
+    )
+    ctrl = shelf_res["terminal_stationary_controls"]
+    shelf_reason = ctrl["control_heating_blocked_reason"]
+
+    assert ctrl["control_heating_allowed"] is False
+    assert proxy._heated is False
+    assert ctrl["shelves"] == []
+    assert ctrl["aba_return_check"]["status"] == "unresolved"
+    assert shelf_res["t_min_initial_k"] is None
+    assert shelf_res["t_min_post_heat_k"] is None
+    assert shelf_reason == expected_reason
+    assert shelf_reason == eval_reason
+
+
+@pytest.mark.parametrize(
+    ("case_name", "expected_reason"),
+    [
+        ("lostAB", "insufficient_evidence:missing_branch_powers"),
+        ("lostBoth", "insufficient_evidence:missing_applied_powers"),
+        ("lostAll", "insufficient_evidence:missing_applied_powers"),
+        ("emptyAB", "insufficient_evidence:missing_branch_powers"),
+        ("emptyApplied", "insufficient_evidence:missing_applied_powers"),
+        ("singleBranch", "insufficient_zero_load_branch_power_tail"),
+    ],
+)
+def test_missing_or_empty_power_matrix_symmetric_at_both_gates(
+    producer_settled_template: _ProducerSettledBundle,
+    case_name: str,
+    expected_reason: str,
+) -> None:
+    """Missing/empty/single-sample power series fail identically at BOTH certification and shelf gates."""
+    (
+        cfg,
+        pcfg,
+        raw_plant,
+        ledger,
+        est,
+        witness,
+        settle_belief,
+        applied_powers,
+        branch_powers,
+        lifecycle_events,
+        total_time_s,
+    ) = _clone_bundle(producer_settled_template)
+
+    mut_app: list[tuple[float, float]] | None = applied_powers
+    mut_br: list[tuple[float, float, float]] | None = branch_powers
+    mut_lc: dict[str, Any] | None = lifecycle_events
+
+    if case_name == "lostAB":
+        mut_br = None
+    elif case_name == "lostBoth":
+        mut_app = None
+        mut_br = None
+    elif case_name == "lostAll":
+        mut_app = None
+        mut_br = None
+        mut_lc = None
+    elif case_name == "emptyAB":
+        mut_br = []
+    elif case_name == "emptyApplied":
+        mut_app = []
+    elif case_name == "singleBranch":
+        mut_br = [branch_powers[-1]]
+
+    _assert_symmetric_gate_rejection(
+        producer_settled_template,
+        tag=case_name,
+        cfg=cfg,
+        pcfg=pcfg,
+        raw_plant=raw_plant,
+        ledger=ledger,
+        est=est,
+        witness=witness,
+        settle_belief=settle_belief,
+        applied_powers=mut_app,
+        branch_powers=mut_br,
+        lifecycle_events=mut_lc,
+        total_time_s=total_time_s,
+        expected_reason=expected_reason,
+    )
+
+
+@pytest.mark.parametrize(
+    ("case_name", "expected_reason"),
+    [
+        ("sd_minus_0p95mk", "witness_t2_stats_mismatch_ledger_recomputation"),
+        ("t_raw_min_2p51", "witness_t_raw_min_mismatch_ledger_min"),
+        ("t1_plus_9mk", "witness_t1_mismatch_ledger"),
+    ],
+)
+def test_tail94_numerical_tampers_fail_closed_identically_at_both_gates(
+    producer_settled_template: _ProducerSettledBundle,
+    case_name: str,
+    expected_reason: str,
+) -> None:
+    """`tail94.py` sub-mK SD tamper, forged `t_raw_min_k=2.51 K`, and `+9 mK` T1 tamper fail identically."""
+    (
+        cfg,
+        pcfg,
+        raw_plant,
+        ledger,
+        est,
+        witness,
+        settle_belief,
+        applied_powers,
+        branch_powers,
+        lifecycle_events,
+        total_time_s,
+    ) = _clone_bundle(producer_settled_template)
+
+    if case_name == "sd_minus_0p95mk":
+        assert witness.t_min_initial_sd_k is not None
+        mut_witness = replace(witness, t_min_initial_sd_k=witness.t_min_initial_sd_k - 0.00095)
+    elif case_name == "t_raw_min_2p51":
+        mut_witness = replace(witness, t_raw_min_k=2.51)
+    else:
+        assert witness.t1_at_settle_k is not None
+        mut_witness = replace(witness, t1_at_settle_k=witness.t1_at_settle_k + 0.009)
+
+    _assert_symmetric_gate_rejection(
+        producer_settled_template,
+        tag=case_name,
+        cfg=cfg,
+        pcfg=pcfg,
+        raw_plant=raw_plant,
+        ledger=ledger,
+        est=est,
+        witness=mut_witness,
+        settle_belief=settle_belief,
+        applied_powers=applied_powers,
+        branch_powers=branch_powers,
+        lifecycle_events=lifecycle_events,
+        total_time_s=total_time_s,
+        expected_reason=expected_reason,
+    )
+
+
+@pytest.mark.parametrize(
+    ("case_name", "expected_reason"),
+    [
+        ("power_hole_4s", "reheating_or_gap_in_zero_load_applied_powers"),
+        ("duplicate_branch_timestamp", "nonfinite_or_nonmonotonic_branch_powers"),
+        ("missing_1_branch_tick", "reheating_or_gap_in_zero_load_branch_powers"),
+        ("branch_timestamp_offset_0p5ms", "branch_vs_applied_power_mismatch"),
+        ("power_ends_0p4s_early", "insufficient_zero_load_applied_power_tail"),
+        ("missing_lifecycle_anchors", "insufficient_evidence:missing_lifecycle_anchors"),
+    ],
+)
+def test_astra11_cadence_alignment_and_lifecycle_bypasses_fail_closed_identically(
+    producer_settled_template: _ProducerSettledBundle,
+    case_name: str,
+    expected_reason: str,
+) -> None:
+    """Astra #11 §4 cadence, 1-to-1 A/B alignment, early cutoff, and missing lifecycle anchors fail identically."""
+    (
+        cfg,
+        pcfg,
+        raw_plant,
+        ledger,
+        est,
+        witness,
+        settle_belief,
+        applied_powers,
+        branch_powers,
+        lifecycle_events,
+        total_time_s,
+    ) = _clone_bundle(producer_settled_template)
+
+    mut_app = list(applied_powers)
+    mut_br = list(branch_powers)
+    mut_lc: dict[str, Any] | None = lifecycle_events
+
+    if case_name == "power_hole_4s":
+        # Remove 20 ticks (4.0 s hole) in the interior of both power traces
+        del mut_app[500:520]
+        del mut_br[500:520]
+    elif case_name == "duplicate_branch_timestamp":
+        mut_br.insert(500, mut_br[500])
+    elif case_name == "missing_1_branch_tick":
+        del mut_br[500]
+    elif case_name == "branch_timestamp_offset_0p5ms":
+        # +0.5 ms offset stays inside dt_control_s + 1e-3 cadence, isolating 1-to-1 A/B timestamp check
+        t_b, pa_b, pb_b = mut_br[500]
+        mut_br[500] = (t_b + 0.0005, pa_b, pb_b)
+    elif case_name == "power_ends_0p4s_early":
+        mut_app = mut_app[:-2]
+        mut_br = mut_br[:-2]
+    elif case_name == "missing_lifecycle_anchors":
+        mut_lc = None
+
+    _assert_symmetric_gate_rejection(
+        producer_settled_template,
+        tag=case_name,
+        cfg=cfg,
+        pcfg=pcfg,
+        raw_plant=raw_plant,
+        ledger=ledger,
+        est=est,
+        witness=witness,
+        settle_belief=settle_belief,
+        applied_powers=mut_app,
+        branch_powers=mut_br,
+        lifecycle_events=mut_lc,
+        total_time_s=total_time_s,
+        expected_reason=expected_reason,
+    )
+
+
+def test_astra11_missing_settlement_belief_rejected_under_tail_binding(
+    producer_settled_template: _ProducerSettledBundle,
+) -> None:
+    """`validate_settlement_witness(..., require_tail_binding=True)` requires settlement-time belief."""
+    (
+        cfg,
+        pcfg,
+        _raw_plant,
+        ledger,
+        est,
+        witness,
+        settle_belief,
+        applied_powers,
+        branch_powers,
+        lifecycle_events,
+        total_time_s,
+    ) = _clone_bundle(producer_settled_template)
+
+    ok_no_belief, reason_no_belief, val_no_belief = validate_settlement_witness(
+        witness,
+        config=cfg,
+        planner_config=pcfg,
+        noise_config=est.noise,
+        ledger=ledger,
+        applied_powers=applied_powers,
+        branch_powers=branch_powers,
+        lifecycle_events=lifecycle_events,
+        belief=None,
+        total_time_s=total_time_s,
+        require_tail_binding=True,
+    )
+    assert ok_no_belief is False
+    assert reason_no_belief == "insufficient_evidence:missing_settlement_belief"
+    assert val_no_belief is None
+
+    ok_with_belief, reason_with_belief, val_with_belief = validate_settlement_witness(
+        witness,
+        config=cfg,
+        planner_config=pcfg,
+        noise_config=est.noise,
+        ledger=ledger,
+        applied_powers=applied_powers,
+        branch_powers=branch_powers,
+        lifecycle_events=lifecycle_events,
+        belief=settle_belief,
+        total_time_s=total_time_s,
+        require_tail_binding=True,
+    )
+    assert ok_with_belief is True
+    assert reason_with_belief is None
+    assert val_with_belief is not None
+    assert val_with_belief.t_min_initial_k == pytest.approx(witness.t_min_initial_k, abs=1e-12)
+    assert val_with_belief.t_min_initial_sd_k == pytest.approx(witness.t_min_initial_sd_k, abs=1e-12)

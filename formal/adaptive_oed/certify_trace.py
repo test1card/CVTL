@@ -140,6 +140,7 @@ DEFAULT_SETTLE_MAX_GAP_S: Fraction = Fraction(5, 1)
 DEFAULT_SETTLE_DRIFT_TOL_K: Fraction = Fraction(1, 200)  # 5 mK
 DEFAULT_SETTLE_MIN_BLOCK_DUR_S: Fraction = Fraction(60, 1)
 DEFAULT_SETTLE_MAX_BLOCK_DUR_S: Fraction = Fraction(300, 1)
+DEFAULT_SETTLE_OFF_POWER_TOL_W: Fraction = Fraction(1, 1000)  # 1 mW
 CORE_T_COLD_MAX_K: Fraction = Fraction(9, 2)  # 4.5 K
 CORE_T_WARM_MIN_K: Fraction = Fraction(280, 1)  # 280.0 K
 CORE_MAX_TEMP_GAP_K: Fraction = Fraction(5, 1)  # 5.0 K
@@ -1321,13 +1322,18 @@ def is_valid_settlement_witness(
     min_zero_load_duration_s: float = 120.0,
     drift_tol_k: float = 0.005,
     env_tol_k: float = 0.005,
+    observed_min_t2_k: float | None = None,
+    observed_t2_upper_bound_k: float | None = None,
 ) -> bool:
-    """Strict field-level validator for `SettlementWitness` (closes Seam S1 / `check_settle84.py`).
+    """Strict field-level validator for `SettlementWitness` (closes Seam S1 / `check_settle84` & Gap (c)).
 
     Never blindly trusts `bool(sw.settled)`! Requires:
     - `sw.settled is True` and `sw.status == "settled"`;
     - `sw.branch_a_off_confirmed is True` and `sw.branch_b_off_confirmed is True`;
     - finite non-bool `2.0 <= t_min_initial_k <= t_max_safe_k` and `t_min_initial_sd_k > 0`;
+    - finite non-bool `2.0 <= t_raw_min_k <= t_min_initial_k + 1e-9` (and when exact full-history
+      `observed_min_t2_k` is available from ledger/collector, `|t_raw_min_k - observed_min_t2_k| <= 1e-9`;
+      when only a single-step `observed_t2_upper_bound_k` is available, `t_raw_min_k <= bound + 1e-9`);
     - finite non-bool `zero_load_duration_s >= min_zero_load_duration_s` (`120.0 s` default);
     - finite non-bool `0 <= block_drift_k <= block_drift_upper_95_k <= drift_tol_k` (`5 mK`);
     - finite non-bool `0 <= env_displacement_upper_k <= env_tol_k` (`5 mK`);
@@ -1347,6 +1353,7 @@ def is_valid_settlement_witness(
     t_max_safe = float(config.t_max_safe_k) if config is not None else 325.0
     t_min = _is_finite_nonbool_float(getattr(sw, "t_min_initial_k", None))
     t_sd = _is_finite_nonbool_float(getattr(sw, "t_min_initial_sd_k", None))
+    t_raw = _is_finite_nonbool_float(getattr(sw, "t_raw_min_k", None))
     zl_dur = _is_finite_nonbool_float(getattr(sw, "zero_load_duration_s", None))
     b_drift = _is_finite_nonbool_float(getattr(sw, "block_drift_k", None))
     b_u95 = _is_finite_nonbool_float(getattr(sw, "block_drift_upper_95_k", None))
@@ -1358,6 +1365,16 @@ def is_valid_settlement_witness(
         return False
     if t_sd is None or not (t_sd > 0.0):
         return False
+    if t_raw is None or not (2.0 <= t_raw <= t_min + 1e-9):
+        return False
+    if observed_min_t2_k is not None:
+        obs_min = _is_finite_nonbool_float(observed_min_t2_k)
+        if obs_min is None or abs(t_raw - obs_min) > 1e-9:
+            return False
+    elif observed_t2_upper_bound_k is not None:
+        obs_ub = _is_finite_nonbool_float(observed_t2_upper_bound_k)
+        if obs_ub is None or t_raw > obs_ub + 1e-9:
+            return False
     if zl_dur is None or zl_dur < float(min_zero_load_duration_s) - 1e-9:
         return False
     if b_drift is None or b_u95 is None:
@@ -1401,6 +1418,7 @@ def build_step_certificate(
     branch_a_off_confirmed: bool | None = None,
     branch_b_off_confirmed: bool | None = None,
     settlement_verified: bool | None = None,
+    observed_min_t2_k: float | None = None,
     frozen_before_post_heat: bool = False,
     thermal: ThermalStepLedger | None = None,
     c_virt_j_per_k: float = 120.0,
@@ -1551,8 +1569,39 @@ def build_step_certificate(
         if branch_b_off_confirmed is None and sw is not None
         else bool(branch_b_off_confirmed)
     )
+    eff_obs_min_t2 = observed_min_t2_k
+    eff_obs_t2_ub: float | None = None
+    if eff_obs_min_t2 is None and ledger is not None:
+        causal_t2 = [
+            float(ev.value)
+            for ev in (*ledger.events, *events)
+            if ev.channel == "T2"
+            and ev.quality == "good"
+            and math.isfinite(ev.value)
+            and float(ev.aperture_s) >= 0.0
+            and float(ev.sample_time_s) <= float(ev.available_time_s) <= eff_now_s + 1e-9
+        ]
+        if causal_t2:
+            eff_obs_min_t2 = min(causal_t2)
+    elif eff_obs_min_t2 is None and events:
+        step_t2 = [
+            float(ev.value)
+            for ev in events
+            if ev.channel == "T2"
+            and ev.quality == "good"
+            and math.isfinite(ev.value)
+            and float(ev.aperture_s) >= 0.0
+            and float(ev.sample_time_s) <= float(ev.available_time_s) <= eff_now_s + 1e-9
+        ]
+        if step_t2:
+            eff_obs_t2_ub = min(step_t2)
     eff_settled = (
-        is_valid_settlement_witness(sw, config=config)
+        is_valid_settlement_witness(
+            sw,
+            config=config,
+            observed_min_t2_k=eff_obs_min_t2,
+            observed_t2_upper_bound_k=eff_obs_t2_ub,
+        )
         if settlement_verified is None and sw is not None
         else bool(settlement_verified)
     )
@@ -3687,84 +3736,116 @@ def has_cooling_direction(
 
 
 
-def check_settlement_evidence(
-    certs: Sequence[StepCertificate],
+def _check_zero_load_power_channel(
+    raw_pts: Sequence[tuple[Fraction, Fraction]],
     *,
+    channel: str,
+    b1_start: Fraction,
+    b1_end: Fraction,
+    t_end: Fraction,
+    min_block_samples: int,
+    max_gap_q: Fraction,
+    off_power_tol_q: Fraction,
+    prefix: str = "settlement",
+) -> tuple[bool, tuple[str, ...]]:
+    """Mirror of `ClosedLoop.checkZeroLoadPowerChannel` for `"P_a"` or `"P_b"` (closes Gap (a))."""
+    tag = channel.lower()
+    pts = sorted(raw_pts, key=lambda p: p[0])
+    b1 = [p for p in pts if b1_start <= p[0] < b1_end]
+    b2 = [p for p in pts if b1_end <= p[0] <= t_end]
+    failures: list[str] = []
+
+    if len(b1) < min_block_samples:
+        failures.append(
+            f"{prefix}.{tag}_block1_insufficient_samples:got={len(b1)}<min={min_block_samples}"
+        )
+    if len(b2) < min_block_samples:
+        failures.append(
+            f"{prefix}.{tag}_block2_insufficient_samples:got={len(b2)}<min={min_block_samples}"
+        )
+    if any(p[1] < -off_power_tol_q or p[1] > off_power_tol_q for p in b1):
+        failures.append(f"{prefix}.{tag}_block1_nonzero_power")
+    if any(p[1] < -off_power_tol_q or p[1] > off_power_tol_q for p in b2):
+        failures.append(f"{prefix}.{tag}_block2_nonzero_power")
+
+    g1 = [b1_start, *(p[0] for p in b1), b1_end]
+    max_g1 = max(g1[i + 1] - g1[i] for i in range(len(g1) - 1))
+    if max_g1 > max_gap_q:
+        failures.append(
+            f"{prefix}.{tag}_block1_gap_exceeded:max_gap={fraction_to_json(max_g1)}s>"
+            f"limit={fraction_to_json(max_gap_q)}s"
+        )
+
+    g2 = [b1_end, *(p[0] for p in b2), t_end]
+    max_g2 = max(g2[i + 1] - g2[i] for i in range(len(g2) - 1))
+    if max_g2 > max_gap_q:
+        failures.append(
+            f"{prefix}.{tag}_block2_gap_exceeded:max_gap={fraction_to_json(max_g2)}s>"
+            f"limit={fraction_to_json(max_gap_q)}s"
+        )
+
+    if not pts:
+        failures.append(f"{prefix}.missing_{tag}_samples")
+    else:
+        lag_last = t_end - pts[-1][0]
+        if lag_last < 0 or lag_last > max_gap_q:
+            failures.append(
+                f"{prefix}.stale_or_future_latest_{tag}:lag={fraction_to_json(lag_last)}s,"
+                f"limit={fraction_to_json(max_gap_q)}s"
+            )
+    return (len(failures) == 0), tuple(failures)
+
+
+def _check_settlement_evidence_from(
+    *,
+    first_off: Fraction | None,
+    t_end: Fraction,
+    raw_t2_pts: Sequence[tuple[Fraction, Fraction]],
+    raw_pa_pts: Sequence[tuple[Fraction, Fraction]],
+    raw_pb_pts: Sequence[tuple[Fraction, Fraction]],
     min_block_samples: int = DEFAULT_SETTLE_MIN_BLOCK_SAMPLES,
     max_gap_s: float | Fraction = DEFAULT_SETTLE_MAX_GAP_S,
     drift_tol_k: float | Fraction = DEFAULT_SETTLE_DRIFT_TOL_K,
     min_block_dur_s: float | Fraction = DEFAULT_SETTLE_MIN_BLOCK_DUR_S,
     max_block_dur_s: float | Fraction = DEFAULT_SETTLE_MAX_BLOCK_DUR_S,
+    off_power_tol_w: float | Fraction = DEFAULT_SETTLE_OFF_POWER_TOL_W,
+    prefix: str = "settlement",
 ) -> tuple[bool, tuple[str, ...]]:
-    """Mirror of `ClosedLoop.checkSettlementEvidence` over exact rational unique good causal `T2` events.
-
-    Closes Red-Team Attack `7d2` (500 s zero-event settle dwell) and Astra Consultation #5's
-    588 s two-cluster telemetry gap attack:
-    1. Anchor `t_off` at the first `ZERO_LOAD_COOLDOWN_SETTLE` step with both A/B OFF confirmed;
-    2. Pin trailing block duration `L = min((t_end - t_off) / 2, max_block_dur_s) >= min_block_dur_s`;
-    3. Partition chronologically sorted unique good causal `T2` events into disjoint blocks
-       `[t_end - 2*L, t_end - L)` (count `n1`, sum `S1`) and `[t_end - L, t_end]` (count `n2`, sum `S2`);
-    4. Require `n1 >= min_block_samples`, `n2 >= min_block_samples`, bounded leading/interior/trailing
-       gaps `<= max_gap_s` inside BOTH blocks, fresh latest `T2` (`0 <= t_end - last_t2 <= max_gap_s`),
-       and exact division-free cross-multiplied drift `|S2 * n1 - S1 * n2| <= drift_tol_k * n1 * n2`.
-    """
+    """Mirror of `ClosedLoop.checkSettlementEvidenceFrom` over `(T2, P_a, P_b)`."""
     max_gap_q = to_rational(max_gap_s)
     drift_tol_q = to_rational(drift_tol_k)
     min_dur_q = to_rational(min_block_dur_s)
     max_dur_q = to_rational(max_block_dur_s)
+    off_tol_q = to_rational(off_power_tol_w)
 
     failures: list[str] = []
     if min_block_samples < 1:
-        failures.append(f"settlement.invalid_min_block_samples:{min_block_samples}")
+        failures.append(f"{prefix}.invalid_min_block_samples:{min_block_samples}")
     if not (max_gap_q > 0):
-        failures.append("settlement.nonpositive_max_gap_s")
+        failures.append(f"{prefix}.nonpositive_max_gap_s")
     if drift_tol_q < 0:
-        failures.append("settlement.negative_drift_tol_k")
+        failures.append(f"{prefix}.negative_drift_tol_k")
     if not (min_dur_q > 0):
-        failures.append("settlement.nonpositive_min_block_dur_s")
+        failures.append(f"{prefix}.nonpositive_min_block_dur_s")
     if min_dur_q > max_dur_q:
-        failures.append("settlement.min_block_dur_exceeds_max_block_dur")
-    if not certs:
-        failures.append("settlement.empty_certificate_chain")
+        failures.append(f"{prefix}.min_block_dur_exceeds_max_block_dur")
+    if off_tol_q < 0:
+        failures.append(f"{prefix}.negative_off_power_tol_w")
     if failures:
         return False, tuple(failures)
 
-    t_off: Fraction | None = None
-    for cert in certs:
-        if (
-            cert.lifecycle_phase == "ZERO_LOAD_COOLDOWN_SETTLE"
-            and cert.branch_a_off_confirmed
-            and cert.branch_b_off_confirmed
-        ):
-            t_off = cert.now
-            break
-    if t_off is None:
-        return False, ("settlement.missing_zero_load_settle_step",)
+    if first_off is None:
+        return False, (f"{prefix}.missing_zero_load_settle_step",)
 
-    t_end = certs[-1].now
-    block_l = min((t_end - t_off) * Fraction(1, 2), max_dur_q)
+    block_l = min((t_end - first_off) * Fraction(1, 2), max_dur_q)
     if block_l < min_dur_q:
         msg = (
-            f"settlement.insufficient_zero_load_duration:"
+            f"{prefix}.insufficient_zero_load_duration:"
             f"L={fraction_to_json(block_l)}s<{fraction_to_json(min_dur_q)}s"
         )
         return False, (msg,)
 
-    seen_cids: set[int] = set()
-    raw_pts: list[tuple[Fraction, Fraction]] = []
-    for cert in certs:
-        for ev in cert.events:
-            if (
-                ev.channel == "T2"
-                and ev.is_good
-                and ev.aperture_s >= 0
-                and ev.sample_time_s <= ev.available_time_s <= cert.now
-                and ev.conversion_id not in seen_cids
-            ):
-                seen_cids.add(ev.conversion_id)
-                raw_pts.append((ev.sample_time_s, ev.value))
-
-    pts = sorted(raw_pts, key=lambda p: p[0])
+    pts = sorted(raw_t2_pts, key=lambda p: p[0])
     b1_start = t_end - 2 * block_l
     b1_end = t_end - block_l
     b1 = [p for p in pts if b1_start <= p[0] < b1_end]
@@ -3773,19 +3854,19 @@ def check_settlement_evidence(
     n1 = len(b1)
     n2 = len(b2)
     if n1 < min_block_samples:
-        failures.append(f"settlement.block1_insufficient_samples:got={n1}<min={min_block_samples}")
+        failures.append(f"{prefix}.block1_insufficient_samples:got={n1}<min={min_block_samples}")
     if n2 < min_block_samples:
-        failures.append(f"settlement.block2_insufficient_samples:got={n2}<min={min_block_samples}")
+        failures.append(f"{prefix}.block2_insufficient_samples:got={n2}<min={min_block_samples}")
     if any(p[1] <= 0 for p in b1):
-        failures.append("settlement.block1_nonpositive_t2")
+        failures.append(f"{prefix}.block1_nonpositive_t2")
     if any(p[1] <= 0 for p in b2):
-        failures.append("settlement.block2_nonpositive_t2")
+        failures.append(f"{prefix}.block2_nonpositive_t2")
 
     g1 = [b1_start, *(p[0] for p in b1), b1_end]
     max_g1 = max(g1[i + 1] - g1[i] for i in range(len(g1) - 1))
     if max_g1 > max_gap_q:
         failures.append(
-            f"settlement.block1_gap_exceeded:max_gap={fraction_to_json(max_g1)}s>"
+            f"{prefix}.block1_gap_exceeded:max_gap={fraction_to_json(max_g1)}s>"
             f"limit={fraction_to_json(max_gap_q)}s"
         )
 
@@ -3793,17 +3874,17 @@ def check_settlement_evidence(
     max_g2 = max(g2[i + 1] - g2[i] for i in range(len(g2) - 1))
     if max_g2 > max_gap_q:
         failures.append(
-            f"settlement.block2_gap_exceeded:max_gap={fraction_to_json(max_g2)}s>"
+            f"{prefix}.block2_gap_exceeded:max_gap={fraction_to_json(max_g2)}s>"
             f"limit={fraction_to_json(max_gap_q)}s"
         )
 
     if not pts:
-        failures.append("settlement.missing_t2_samples")
+        failures.append(f"{prefix}.missing_t2_samples")
     else:
         lag_last = t_end - pts[-1][0]
         if lag_last < 0 or lag_last > max_gap_q:
             failures.append(
-                f"settlement.stale_or_future_latest_t2:lag={fraction_to_json(lag_last)}s,"
+                f"{prefix}.stale_or_future_latest_t2:lag={fraction_to_json(lag_last)}s,"
                 f"limit={fraction_to_json(max_gap_q)}s"
             )
 
@@ -3815,11 +3896,108 @@ def check_settlement_evidence(
         if abs(diff) > bound:
             drift_val = abs(diff) / Fraction(n1 * n2)
             failures.append(
-                f"settlement.block_mean_drift_exceeded:"
+                f"{prefix}.block_mean_drift_exceeded:"
                 f"drift={fraction_to_json(drift_val)}K>tol={fraction_to_json(drift_tol_q)}K"
             )
 
+    ok_pa, pa_fails = _check_zero_load_power_channel(
+        raw_pa_pts,
+        channel="P_a",
+        b1_start=b1_start,
+        b1_end=b1_end,
+        t_end=t_end,
+        min_block_samples=min_block_samples,
+        max_gap_q=max_gap_q,
+        off_power_tol_q=off_tol_q,
+        prefix=prefix,
+    )
+    if not ok_pa:
+        failures.extend(pa_fails)
+
+    ok_pb, pb_fails = _check_zero_load_power_channel(
+        raw_pb_pts,
+        channel="P_b",
+        b1_start=b1_start,
+        b1_end=b1_end,
+        t_end=t_end,
+        min_block_samples=min_block_samples,
+        max_gap_q=max_gap_q,
+        off_power_tol_q=off_tol_q,
+        prefix=prefix,
+    )
+    if not ok_pb:
+        failures.extend(pb_fails)
+
     return (len(failures) == 0), tuple(failures)
+
+
+def check_settlement_evidence(
+    certs: Sequence[StepCertificate],
+    *,
+    min_block_samples: int = DEFAULT_SETTLE_MIN_BLOCK_SAMPLES,
+    max_gap_s: float | Fraction = DEFAULT_SETTLE_MAX_GAP_S,
+    drift_tol_k: float | Fraction = DEFAULT_SETTLE_DRIFT_TOL_K,
+    min_block_dur_s: float | Fraction = DEFAULT_SETTLE_MIN_BLOCK_DUR_S,
+    max_block_dur_s: float | Fraction = DEFAULT_SETTLE_MAX_BLOCK_DUR_S,
+    off_power_tol_w: float | Fraction = DEFAULT_SETTLE_OFF_POWER_TOL_W,
+) -> tuple[bool, tuple[str, ...]]:
+    """Mirror of `ClosedLoop.checkSettlementEvidence` over unique good causal `T2`, `P_a`, and `P_b` events.
+
+    Closes Red-Team Attack `7d2`, Astra Consultation #5's 588 s gap attack, and Gap (a) vacuous
+    `powerEventsConsistent`:
+    1. Anchor `t_off` at the first `ZERO_LOAD_COOLDOWN_SETTLE` step with both A/B OFF confirmed;
+    2. Pin trailing block duration `L = min((t_end - t_off) / 2, max_block_dur_s) >= min_block_dur_s`;
+    3. Partition chronologically sorted unique good causal `T2` events into disjoint blocks
+       `[t_end - 2*L, t_end - L)` (count `n1`, sum `S1`) and `[t_end - L, t_end]` (count `n2`, sum `S2`);
+    4. Require `n1 >= min_block_samples`, `n2 >= min_block_samples`, `T2 > 0`, bounded leading/interior/trailing
+       gaps `<= max_gap_s` inside BOTH blocks, fresh latest `T2`, and exact cross-multiplied drift
+       `|S2 * n1 - S1 * n2| <= drift_tol_k * n1 * n2`;
+    5. Require non-vacuous unique good causal `P_a` and `P_b` events in BOTH trailing blocks
+       (`>= min_block_samples` per block, max gap `<= max_gap_s`, fresh latest reading, `|v| <= off_power_tol_w`).
+    """
+    if not certs:
+        return False, ("settlement.empty_certificate_chain",)
+
+    t_off: Fraction | None = None
+    for cert in certs:
+        if (
+            cert.lifecycle_phase == "ZERO_LOAD_COOLDOWN_SETTLE"
+            and cert.branch_a_off_confirmed
+            and cert.branch_b_off_confirmed
+        ):
+            t_off = cert.now
+            break
+
+    def _collect_channel(ch: str) -> list[tuple[Fraction, Fraction]]:
+        seen: set[int] = set()
+        pts_out: list[tuple[Fraction, Fraction]] = []
+        for cert in certs:
+            for ev in cert.events:
+                if (
+                    ev.channel == ch
+                    and ev.is_good
+                    and ev.aperture_s >= 0
+                    and ev.sample_time_s <= ev.available_time_s <= cert.now
+                    and ev.conversion_id not in seen
+                ):
+                    seen.add(ev.conversion_id)
+                    pts_out.append((ev.sample_time_s, ev.value))
+        return pts_out
+
+    return _check_settlement_evidence_from(
+        first_off=t_off,
+        t_end=certs[-1].now,
+        raw_t2_pts=_collect_channel("T2"),
+        raw_pa_pts=_collect_channel("P_a"),
+        raw_pb_pts=_collect_channel("P_b"),
+        min_block_samples=min_block_samples,
+        max_gap_s=max_gap_s,
+        drift_tol_k=drift_tol_k,
+        min_block_dur_s=min_block_dur_s,
+        max_block_dur_s=max_block_dur_s,
+        off_power_tol_w=off_power_tol_w,
+        prefix="settlement",
+    )
 
 
 def generate_lean_settlement_evidence_witness_source(
@@ -4711,7 +4889,7 @@ def verify_physical_descent_completion_in_lean(
 
 @dataclass(frozen=True)
 class ChunkSummary:
-    """Compositional summary mirroring `ClosedLoop.ChunkSummary` (Astra Consultation #6B)."""
+    """Compositional summary mirroring `ClosedLoop.ChunkSummary` (Astra Consultation #6B + Gap (a))."""
 
     first: StepCertificate
     last: StepCertificate
@@ -4719,6 +4897,8 @@ class ChunkSummary:
     event_ids: tuple[tuple[str, int], ...]
     good_t2: tuple[tuple[Fraction, Fraction], ...]
     first_off: Fraction | None
+    good_pa: tuple[tuple[Fraction, Fraction], ...] = ()
+    good_pb: tuple[tuple[Fraction, Fraction], ...] = ()
 
     def to_lean(self) -> str:
         ev_ids_lit = (
@@ -4726,13 +4906,14 @@ class ChunkSummary:
             if self.event_ids
             else "[]"
         )
-        t2_lit = (
-            "["
-            + ", ".join(f"({rat_to_lean(t)}, {rat_to_lean(v)})" for t, v in self.good_t2)
-            + "]"
-            if self.good_t2
-            else "[]"
-        )
+
+        def _pts_lit(pts: Sequence[tuple[Fraction, Fraction]]) -> str:
+            return (
+                "[" + ", ".join(f"({rat_to_lean(t)}, {rat_to_lean(v)})" for t, v in pts) + "]"
+                if pts
+                else "[]"
+            )
+
         off_lit = "none" if self.first_off is None else f"some ({rat_to_lean(self.first_off)})"
         return (
             "{\n"
@@ -4740,7 +4921,9 @@ class ChunkSummary:
             f"    last := {self.last.to_lean()}\n"
             f"    nSteps := {self.n_steps}\n"
             f"    eventIds := {ev_ids_lit}\n"
-            f"    goodT2 := {t2_lit}\n"
+            f"    goodT2 := {_pts_lit(self.good_t2)}\n"
+            f"    goodPa := {_pts_lit(self.good_pa)}\n"
+            f"    goodPb := {_pts_lit(self.good_pb)}\n"
             f"    firstOff := {off_lit}\n"
             "  }"
         )
@@ -4761,6 +4944,18 @@ def summarize_chunk(certs: Sequence[StepCertificate]) -> ChunkSummary:
         for ev in c.events
         if ev.channel == "T2" and ev.is_good
     )
+    good_pa = tuple(
+        (ev.sample_time_s, ev.value)
+        for c in certs
+        for ev in c.events
+        if ev.channel == "P_a" and ev.is_good
+    )
+    good_pb = tuple(
+        (ev.sample_time_s, ev.value)
+        for c in certs
+        for ev in c.events
+        if ev.channel == "P_b" and ev.is_good
+    )
     first_off: Fraction | None = None
     for c in certs:
         if (
@@ -4776,6 +4971,8 @@ def summarize_chunk(certs: Sequence[StepCertificate]) -> ChunkSummary:
         n_steps=len(certs),
         event_ids=event_ids,
         good_t2=good_t2,
+        good_pa=good_pa,
+        good_pb=good_pb,
         first_off=first_off,
     )
 
@@ -4892,45 +5089,24 @@ def check_chunk_assembly(
 
     if require_settlement_evidence:
         first_off = next((s.first_off for s in summaries if s.first_off is not None), None)
-        t_end = s_last.last.now
-        max_gap_s_q = to_rational(settle_max_gap_s)
-        drift_q = to_rational(settle_drift_tol_k)
-        min_dur_q = DEFAULT_SETTLE_MIN_BLOCK_DUR_S
-        max_dur_q = DEFAULT_SETTLE_MAX_BLOCK_DUR_S
-        if first_off is None:
-            failures.append("assembly.settlement.missing_zero_load_settle_step")
-        else:
-            block_l = min((t_end - first_off) * Fraction(1, 2), max_dur_q)
-            if block_l < min_dur_q:
-                failures.append("assembly.settlement.insufficient_zero_load_duration")
-            else:
-                pts = sorted(all_good_t2, key=lambda p: p[0])
-                b1_start = t_end - 2 * block_l
-                b1_end = t_end - block_l
-                b1 = [p for p in pts if b1_start <= p[0] < b1_end]
-                b2 = [p for p in pts if b1_end <= p[0] <= t_end]
-                n1, n2 = len(b1), len(b2)
-                if n1 < settle_min_block_samples:
-                    failures.append("assembly.settlement.block1_insufficient_samples")
-                if n2 < settle_min_block_samples:
-                    failures.append("assembly.settlement.block2_insufficient_samples")
-                if any(p[1] <= 0 for p in b1):
-                    failures.append("assembly.settlement.block1_nonpositive_t2")
-                if any(p[1] <= 0 for p in b2):
-                    failures.append("assembly.settlement.block2_nonpositive_t2")
-                g1 = [b1_start, *(p[0] for p in b1), b1_end]
-                g2 = [b1_end, *(p[0] for p in b2), t_end]
-                if max(g1[i + 1] - g1[i] for i in range(len(g1) - 1)) > max_gap_s_q:
-                    failures.append("assembly.settlement.block1_gap_exceeded")
-                if max(g2[i + 1] - g2[i] for i in range(len(g2) - 1)) > max_gap_s_q:
-                    failures.append("assembly.settlement.block2_gap_exceeded")
-                if not pts or not (Fraction(0) <= t_end - pts[-1][0] <= max_gap_s_q):
-                    failures.append("assembly.settlement.stale_latest_t2")
-                if n1 >= 1 and n2 >= 1:
-                    s1_val = sum((p[1] for p in b1), Fraction(0))
-                    s2_val = sum((p[1] for p in b2), Fraction(0))
-                    if abs(s2_val * n1 - s1_val * n2) > drift_q * n1 * n2:
-                        failures.append("assembly.settlement.block_mean_drift_exceeded")
+        all_good_pa = [pt for s in summaries for pt in s.good_pa]
+        all_good_pb = [pt for s in summaries for pt in s.good_pb]
+        ok_se, se_fails = _check_settlement_evidence_from(
+            first_off=first_off,
+            t_end=s_last.last.now,
+            raw_t2_pts=all_good_t2,
+            raw_pa_pts=all_good_pa,
+            raw_pb_pts=all_good_pb,
+            min_block_samples=settle_min_block_samples,
+            max_gap_s=settle_max_gap_s,
+            drift_tol_k=settle_drift_tol_k,
+            min_block_dur_s=DEFAULT_SETTLE_MIN_BLOCK_DUR_S,
+            max_block_dur_s=DEFAULT_SETTLE_MAX_BLOCK_DUR_S,
+            off_power_tol_w=DEFAULT_SETTLE_OFF_POWER_TOL_W,
+            prefix="assembly.settlement",
+        )
+        if not ok_se:
+            failures.extend(se_fails)
 
     return (len(failures) == 0), tuple(failures)
 
@@ -5221,6 +5397,7 @@ class TraceCertificateCollector:
         self._prior_ledger_valid: bool = True
         self._prior_unique_count: int = 0
         self._history_ids: list[tuple[str, int]] = []
+        self._min_observed_t2_k: float | None = None
 
     @property
     def certificates(self) -> tuple[StepCertificate, ...]:
@@ -5288,6 +5465,19 @@ class TraceCertificateCollector:
         if prior_count == 0 and len(accepted_events) == 0:
             prior_valid = False
 
+        eff_now_for_t2 = float(applied_state.now_s) if applied_state is not None else float(state_before.now_s)
+        for ev in accepted_events:
+            if (
+                ev.channel == "T2"
+                and ev.quality == "good"
+                and math.isfinite(ev.value)
+                and float(ev.aperture_s) >= 0.0
+                and float(ev.sample_time_s) <= float(ev.available_time_s) <= eff_now_for_t2 + 1e-9
+            ):
+                v_t2 = float(ev.value)
+                if self._min_observed_t2_k is None or v_t2 < self._min_observed_t2_k:
+                    self._min_observed_t2_k = v_t2
+
         cert = build_step_certificate(
             state=state_before,
             config=self._config,
@@ -5316,6 +5506,7 @@ class TraceCertificateCollector:
             branch_a_off_confirmed=branch_a_off_confirmed,
             branch_b_off_confirmed=branch_b_off_confirmed,
             settlement_verified=settlement_verified,
+            observed_min_t2_k=self._min_observed_t2_k,
             frozen_before_post_heat=frozen_before_post_heat,
             thermal=thermal,
             c_virt_j_per_k=c_virt,
@@ -6077,6 +6268,7 @@ __all__ = [
     "DEFAULT_SETTLE_MAX_GAP_S",
     "DEFAULT_SETTLE_MIN_BLOCK_DUR_S",
     "DEFAULT_SETTLE_MIN_BLOCK_SAMPLES",
+    "DEFAULT_SETTLE_OFF_POWER_TOL_W",
     "LEAN_MODULES",
     "RATIONAL_SCALE",
     "ActuatorMode",

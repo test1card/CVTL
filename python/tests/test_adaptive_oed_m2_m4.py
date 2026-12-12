@@ -3211,3 +3211,157 @@ def test_settlement_requires_t1_evidence_even_when_t1_never_reported() -> None:
     assert w_fsm.status == "unresolved_settlement"
     assert w_fsm.env_displacement_upper_k is None
     assert "missing_environmental_settlement_evidence" in w_fsm.reason
+
+
+def test_settlement_entry_tick_retention_and_exact_validator_parity_astra_c11() -> None:
+    """Astra #11 §1 regression: retain entry-tick conversions & exact 0.0 parity with validate_settlement_witness."""
+    from formal.adaptive_oed.evaluator import validate_settlement_witness
+
+    cfg = PlantConfig(dt_control_s=0.6, ls218_poll_interval_s=0.6, max_horizon_s=9000.0)
+    pl = Oed2Planner(clock_fn=lambda: 0.0)
+    pl.reset(cfg)
+    ledger = ObservationLedger()
+
+    # Position planner at end of TERMINAL_RAMP_DOWN (t_entry = 220.0 s)
+    pl._engaged = True
+    pl._lifecycle_phase = "TERMINAL_RAMP_DOWN"
+    pl._ramp_start_s = 100.0
+    pl._ramp_start_power_w = 1.0
+    pl._ramp_duration_s = 120.0
+
+    # Pre-entry ramp conversion at t = 219.4 s (MUST be pruned when zero_load_start_s = 220.0 s)
+    pre_evs = ledger.ingest(
+        [
+            InputEvent("T2", 1, 219.4, 219.4, 0.05, 3.10, "K", "good", "c", "ls218"),
+            InputEvent("T1", 1, 219.4, 219.4, 0.05, 48.0, "K", "good", "c", "ls218"),
+            InputEvent("T_screen", 1, 219.4, 219.4, 0.05, 58.0, "K", "good", "c", "ls218"),
+            InputEvent("Tf_top", 1, 219.4, 219.4, 0.05, 3.15, "K", "good", "c", "ls218"),
+        ],
+        219.4,
+    )
+    st_pre = PlantState(
+        now_s=219.4,
+        last_applied_power_w=0.01,
+        power_a_w=0.007,
+        power_b_w=0.003,
+        t2_latest_k=3.10,
+        t1_latest_k=48.0,
+        tf_top_latest_k=3.15,
+        tf_mid_latest_k=3.12,
+        tf_bot_latest_k=3.11,
+        t_screen_latest_k=58.0,
+        heater_temp_est_k=3.16,
+    )
+    pl.step(st_pre, pre_evs, ledger)
+    assert pl.lifecycle_phase == "TERMINAL_RAMP_DOWN"
+
+    # Entry tick at t = 220.0 s (confirmed A/B OFF): delivers causal conversion AT sample_time_s = 220.0 s!
+    # Also supply an intentionally lower non-ledger state.t2_latest_k = 2.50 to verify _t2_raw_min_k ignores it.
+    t_entry = 220.0
+    entry_evs = ledger.ingest(
+        [
+            InputEvent("T2", 2, t_entry, t_entry, 0.05, 2.950, "K", "good", "c", "ls218"),
+            InputEvent("T1", 2, t_entry, t_entry, 0.05, 48.0, "K", "good", "c", "ls218"),
+            InputEvent("T_screen", 2, t_entry, t_entry, 0.05, 58.0, "K", "good", "c", "ls218"),
+            InputEvent("Tf_top", 2, t_entry, t_entry, 0.05, 3.00, "K", "good", "c", "ls218"),
+        ],
+        t_entry,
+    )
+    st_entry = PlantState(
+        now_s=t_entry,
+        last_applied_power_w=0.0,
+        power_a_w=0.0,
+        power_b_w=0.0,
+        t2_latest_k=2.50,  # non-ledger estimate must NOT pollute _t2_raw_min_k!
+        t1_latest_k=48.0,
+        tf_top_latest_k=3.00,
+        tf_mid_latest_k=2.99,
+        tf_bot_latest_k=2.97,
+        t_screen_latest_k=58.0,
+        heater_temp_est_k=3.00,
+    )
+    act_entry = pl.step(st_entry, entry_evs, ledger)
+    assert act_entry.lifecycle_phase == "ZERO_LOAD_COOLDOWN_SETTLE"
+    assert pl._zl_t2 == [(t_entry, 2.950)], f"Entry-tick T2 conversion dropped or pre-entry leaked: {pl._zl_t2}"
+    assert pl._zl_t1 == [(t_entry, 48.0)]
+    assert pl._zl_tscr == [(t_entry, 58.0)]
+    assert pl._zl_tf_top == [(t_entry, 3.00)]
+    assert pl._t2_raw_min_k == 2.950
+
+    # Continue dense 0.6 s steady zero-load conversions until BASE_SETTLED is reached with b_eff < 300 s
+    # (so b1_start == t_entry == 220.0 s exercises the exact entry-tick boundary!).
+    applied_powers: list[tuple[float, float]] = [(219.4, 0.01), (t_entry, 0.0)]
+    branch_powers: list[tuple[float, float, float]] = [(219.4, 0.007, 0.003), (t_entry, 0.0, 0.0)]
+    cid = 2
+    settled_t: float | None = None
+    settled_witness = None
+
+    for k in range(1, 900):
+        t_k = round(t_entry + 0.6 * k, 6)
+        cid += 1
+        # Slight steady cold value 2.948 K (with entry point 2.950 K strictly inside Block 1!)
+        evs_k = ledger.ingest(
+            [
+                InputEvent("T2", cid, t_k, t_k, 0.05, 2.948, "K", "good", "c", "ls218"),
+                InputEvent("T1", cid, t_k, t_k, 0.05, 48.0, "K", "good", "c", "ls218"),
+                InputEvent("T_screen", cid, t_k, t_k, 0.05, 58.0, "K", "good", "c", "ls218"),
+                InputEvent("Tf_top", cid, t_k, t_k, 0.05, 2.99, "K", "good", "c", "ls218"),
+            ],
+            t_k,
+        )
+        applied_powers.append((t_k, 0.0))
+        branch_powers.append((t_k, 0.0, 0.0))
+        st_k = PlantState(
+            now_s=t_k,
+            last_applied_power_w=0.0,
+            power_a_w=0.0,
+            power_b_w=0.0,
+            t2_latest_k=2.948,
+            t1_latest_k=48.0,
+            tf_top_latest_k=2.99,
+            tf_mid_latest_k=2.98,
+            tf_bot_latest_k=2.96,
+            t_screen_latest_k=58.0,
+            heater_temp_est_k=2.99,
+        )
+        act_k = pl.step(st_k, evs_k, ledger)
+        if act_k.lifecycle_phase == "BASE_SETTLED":
+            settled_t = t_k
+            settled_witness = act_k.settlement_witness
+            break
+
+    assert settled_t is not None and settled_witness is not None
+    assert settled_witness.settled is True
+    assert settled_t - t_entry < 600.0, (
+        f"Expected b_eff < 300 s reaching back to t_entry, got dur={settled_t - t_entry:.1f}s"
+    )
+
+    ok, err_reason, recomp = validate_settlement_witness(
+        settled_witness,
+        config=cfg,
+        planner_config=pl._planner_cfg,
+        noise_config=pl.estimator.noise,
+        ledger=ledger,
+        applied_powers=applied_powers,
+        branch_powers=branch_powers,
+        lifecycle_events={
+            "zero_confirmed_s": t_entry,
+            "base_settled_s": settled_t,
+        },
+        belief=pl.belief(),
+        total_time_s=settled_t,
+        require_tail_binding=True,
+    )
+    assert ok is True, f"validate_settlement_witness rejected planner witness: {err_reason}"
+    assert err_reason is None and recomp is not None
+    min_ledger_t2 = min(
+        ev.value for ev in ledger.events if ev.channel == "T2" and ev.quality == "good"
+    )
+    # Exact 0.0 binary64 parity on t_raw_min_k, t_min_initial_k, block_drift_k, drift_u95!
+    assert abs(float(settled_witness.t_raw_min_k) - float(min_ledger_t2)) == 0.0
+    assert abs(float(settled_witness.t_min_initial_k) - float(recomp.t_min_initial_k)) == 0.0
+    assert abs(float(settled_witness.block_drift_k) - float(recomp.block_drift_k)) == 0.0
+    assert (
+        abs(float(settled_witness.block_drift_upper_95_k) - float(recomp.block_drift_upper_95_k))
+        == 0.0
+    )

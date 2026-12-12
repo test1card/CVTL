@@ -3930,3 +3930,297 @@ def test_evaluate_release_against_truth_forwards_relin_every_windows(monkeypatch
     assert seen["relin_every_windows"] == 36
     assert seen["target_window_schedule"] == [(10.0, 12.0)]
     assert out.extra["provenance_replay"]["passed"] is True
+
+
+def test_tail94_symmetry_sd_raw_and_missing_branch_powers_at_both_gates() -> None:
+    """Astra #11 + tail94: symmetric rejection of SD -0.95 mK, raw=2.51 K, missing/empty A/B, & diagnostic separation."""
+    run = _build_producer_settled_six_phase_run()
+    sc = run["scenario"]
+    cfg = run["config"]
+    truth = run["plant"].truth_for_evaluator()
+    belief = run["settle_belief"]
+    good_w = run["witness"]
+    total_t = float(run["state"].now_s)
+
+    # Positive control: canonical witness returned, extra['settlement_witness'] set, diagnostic None
+    ok_pos, reason_pos, canon_w = validate_settlement_witness(
+        good_w,
+        config=cfg,
+        planner_config=run["planner_cfg"],
+        noise_config=run["estimator"].noise,
+        ledger=run["ledger"],
+        applied_powers=run["applied_powers"],
+        branch_powers=run["branch_powers"],
+        lifecycle_events=run["lifecycle_events"],
+        belief=belief,
+        total_time_s=total_t,
+        require_tail_binding=True,
+    )
+    assert ok_pos is True and reason_pos is None
+    assert canon_w is not None and canon_w is not good_w
+    assert canon_w.t_min_initial_k == pytest.approx(float(good_w.t_min_initial_k), abs=1e-12)
+    assert canon_w.t_min_initial_sd_k == pytest.approx(float(good_w.t_min_initial_sd_k), abs=1e-12)
+    assert canon_w.t_raw_min_k == pytest.approx(float(good_w.t_raw_min_k), abs=1e-12)
+
+    out_good = evaluate_belief_against_truth(
+        scenario=sc,
+        config=cfg,
+        method="B2_preopt",
+        stopping_status="target_reached",
+        stopping_reason="tail94_good",
+        total_time_s=total_t,
+        belief=belief,
+        truth=truth,
+        ledger=run["ledger"],
+        latencies_ms=[0.5],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.05,
+        applied_powers=run["applied_powers"],
+        branch_powers=run["branch_powers"],
+        lifecycle_events=run["lifecycle_events"],
+        settlement_witness=good_w,
+        required_protocol_profile="comparator_with_terminal_settle",
+        planner_config=run["planner_cfg"],
+        noise_config=run["estimator"].noise,
+        settlement_belief=belief,
+    )
+    assert out_good.extra["protocol_adherence"]["settlement_verified"] is True
+    assert out_good.extra["settlement_witness"] is not None
+    assert out_good.extra["unverified_witness_diagnostic"] is None
+    assert out_good.extra["t_raw_min_k"] == pytest.approx(float(good_w.t_raw_min_k), abs=1e-12)
+
+    cases: list[tuple[str, dict[str, Any], str]] = [
+        (
+            "sd_minus_0p95mK",
+            {"settlement_witness": replace(good_w, t_min_initial_sd_k=float(good_w.t_min_initial_sd_k) - 0.00095)},
+            "witness_t2_stats_mismatch_ledger_recomputation",
+        ),
+        (
+            "raw_2p51K",
+            {"settlement_witness": replace(good_w, t_raw_min_k=2.51)},
+            "witness_t_raw_min_mismatch_ledger_min",
+        ),
+        (
+            "missing_branch_powers",
+            {"branch_powers": None},
+            "insufficient_evidence:missing_branch_powers",
+        ),
+        (
+            "empty_branch_powers",
+            {"branch_powers": []},
+            "insufficient_evidence:missing_branch_powers",
+        ),
+        (
+            "missing_applied_powers",
+            {"applied_powers": None},
+            "insufficient_evidence:missing_applied_powers",
+        ),
+    ]
+    for label, overrides, expected_reason in cases:
+        kw = {
+            "applied_powers": run["applied_powers"],
+            "branch_powers": run["branch_powers"],
+            "lifecycle_events": run["lifecycle_events"],
+            "settlement_witness": good_w,
+            "planner_config": run["planner_cfg"],
+        }
+        kw.update(overrides)
+
+        out = evaluate_belief_against_truth(
+            scenario=sc,
+            config=cfg,
+            method="B2_preopt",
+            stopping_status="target_reached",
+            stopping_reason=f"tail94_{label}",
+            total_time_s=total_t,
+            belief=belief,
+            truth=truth,
+            ledger=run["ledger"],
+            latencies_ms=[0.5],
+            deadline_miss_count=0,
+            fallback_count=0,
+            wall_time_s=0.05,
+            required_protocol_profile="comparator_with_terminal_settle",
+            noise_config=run["estimator"].noise,
+            settlement_belief=belief,
+            **kw,
+        )
+        pa = out.extra["protocol_adherence"]
+        assert pa["settlement_verified"] is False, label
+        assert pa["settlement_failure_reason"] == expected_reason, label
+        assert out.extra["settlement_witness"] is None, label
+        assert out.extra["unverified_witness_diagnostic"] is not None, label
+        assert out.extra["t_min_initial_k"] is None, label
+        assert out.extra["t_min_initial_sd_k"] is None, label
+        assert out.extra["t_raw_min_k"] is None, label
+
+        run["plant"].advance_powers.clear()
+        res = run_terminal_stationary_shelves_post_freeze(
+            run["plant"],
+            run["ledger"],
+            run["estimator"],
+            cfg,
+            shelf_powers_w=(2.5,),
+            aba_return_check=True,
+            shelf_dwell_s=15.0,
+            max_shelf_s=180.0,
+            tol_w=0.05,
+            **kw,
+        )
+        ctrl = res["terminal_stationary_controls"]
+        assert ctrl["control_heating_allowed"] is False, label
+        assert ctrl["control_heating_blocked_reason"] == expected_reason, label
+        assert len(run["plant"].advance_powers) == 0, label
+        assert ctrl["aba_return_check"]["status"] == "unresolved", label
+        assert res["t_min_initial_k"] is None, label
+        assert res["t_min_initial_sd_k"] is None, label
+
+
+def test_astra11_strict_power_trace_cadence_alignment_and_exact_tolerances() -> None:
+    """Astra #11 §4: reject 4 s hole, duplicate timestamp, missing 1 tick, 0.4 s early end, +9 mK T1, missing anchors/belief."""
+    run = _build_producer_settled_six_phase_run()
+    cfg = run["config"]
+    pcfg = run["planner_cfg"]
+    noise_cfg = run["estimator"].noise
+    ledger = run["ledger"]
+    belief = run["settle_belief"]
+    good_w = run["witness"]
+    applied = list(run["applied_powers"])
+    branch = list(run["branch_powers"])
+    lc = dict(run["lifecycle_events"])
+    total_t = float(run["state"].now_s)
+    t0 = float(lc["zero_confirmed_s"])
+
+    # Locate an interior index strictly inside the zero-load interval
+    mid_idx = next(i for i, (t, _) in enumerate(applied) if t >= t0 + 60.0)
+
+    # 1. 4 s hole in BOTH applied & branch powers inside zero-load interval (drop 20 ticks = 4.0 s)
+    applied_hole = applied[:mid_idx] + applied[mid_idx + 20 :]
+    branch_hole = branch[:mid_idx] + branch[mid_idx + 20 :]
+    ok_hole, reason_hole, _ = validate_settlement_witness(
+        good_w,
+        config=cfg,
+        planner_config=pcfg,
+        noise_config=noise_cfg,
+        ledger=ledger,
+        applied_powers=applied_hole,
+        branch_powers=branch_hole,
+        lifecycle_events=lc,
+        belief=belief,
+        total_time_s=total_t,
+        require_tail_binding=True,
+    )
+    assert ok_hole is False
+    assert reason_hole == "reheating_or_gap_in_zero_load_applied_powers"
+
+    # 2. Duplicate branch timestamp -> strictly increasing timestamp check rejects!
+    branch_dup = list(branch)
+    branch_dup.insert(mid_idx, branch_dup[mid_idx])
+    ok_dup, reason_dup, _ = validate_settlement_witness(
+        good_w,
+        config=cfg,
+        planner_config=pcfg,
+        noise_config=noise_cfg,
+        ledger=ledger,
+        applied_powers=applied,
+        branch_powers=branch_dup,
+        lifecycle_events=lc,
+        belief=belief,
+        total_time_s=total_t,
+        require_tail_binding=True,
+    )
+    assert ok_dup is False
+    assert reason_dup == "nonfinite_or_nonmonotonic_branch_powers"
+
+    # 3. Missing 1 single 0.2 s branch tick in the middle -> rejected!
+    branch_miss1 = branch[:mid_idx] + branch[mid_idx + 1 :]
+    ok_m1, reason_m1, _ = validate_settlement_witness(
+        good_w,
+        config=cfg,
+        planner_config=pcfg,
+        noise_config=noise_cfg,
+        ledger=ledger,
+        applied_powers=applied,
+        branch_powers=branch_miss1,
+        lifecycle_events=lc,
+        belief=belief,
+        total_time_s=total_t,
+        require_tail_binding=True,
+    )
+    assert ok_m1 is False
+    assert reason_m1 in (
+        "reheating_or_gap_in_zero_load_branch_powers",
+        "branch_vs_applied_power_mismatch",
+    )
+
+    # 4. Ending 0.4 s (2 ticks) early on applied + branch -> rejected!
+    ok_early, reason_early, _ = validate_settlement_witness(
+        good_w,
+        config=cfg,
+        planner_config=pcfg,
+        noise_config=noise_cfg,
+        ledger=ledger,
+        applied_powers=applied[:-2],
+        branch_powers=branch[:-2],
+        lifecycle_events=lc,
+        belief=belief,
+        total_time_s=total_t,
+        require_tail_binding=True,
+    )
+    assert ok_early is False
+    assert reason_early in (
+        "zero_load_applied_power_clock_mismatch",
+        "insufficient_zero_load_applied_power_tail",
+    )
+
+    # 5. +9 mK T1 perturbation -> rejected at 1e-9 K tolerance!
+    ok_t1, reason_t1, _ = validate_settlement_witness(
+        replace(good_w, t1_at_settle_k=float(good_w.t1_at_settle_k) + 0.009),
+        config=cfg,
+        planner_config=pcfg,
+        noise_config=noise_cfg,
+        ledger=ledger,
+        applied_powers=applied,
+        branch_powers=branch,
+        lifecycle_events=lc,
+        belief=belief,
+        total_time_s=total_t,
+        require_tail_binding=True,
+    )
+    assert ok_t1 is False
+    assert reason_t1 == "witness_t1_mismatch_ledger"
+
+    # 6. Missing lifecycle anchors under require_tail_binding=True -> rejected!
+    ok_lc, reason_lc, _ = validate_settlement_witness(
+        good_w,
+        config=cfg,
+        planner_config=pcfg,
+        noise_config=noise_cfg,
+        ledger=ledger,
+        applied_powers=applied,
+        branch_powers=branch,
+        lifecycle_events=None,
+        belief=belief,
+        total_time_s=total_t,
+        require_tail_binding=True,
+    )
+    assert ok_lc is False
+    assert reason_lc == "insufficient_evidence:missing_lifecycle_anchors"
+
+    # 7. Missing settlement belief under require_tail_binding=True -> rejected!
+    ok_bel, reason_bel, _ = validate_settlement_witness(
+        good_w,
+        config=cfg,
+        planner_config=pcfg,
+        noise_config=noise_cfg,
+        ledger=ledger,
+        applied_powers=applied,
+        branch_powers=branch,
+        lifecycle_events=lc,
+        belief=None,
+        total_time_s=total_t,
+        require_tail_binding=True,
+    )
+    assert ok_bel is False
+    assert reason_bel == "insufficient_evidence:missing_settlement_belief"
