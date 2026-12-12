@@ -75,6 +75,7 @@ from .inference import (
     N_ASSEMBLY_PARAMS,
     NUISANCE_NAMES,
     NoiseModelConfig,
+    QuadratureGridProfile,
     SequentialBayesianEstimator,
     _weighted_temp_noise_var,
     batch_map_laplace,
@@ -86,6 +87,7 @@ from .inference import (
     ss304_cp_j_per_kg_k,
 )
 from .physics import (
+    DEFAULT_T_GRID_K,
     SIGMA_SB,
     T_MIN_K,
     specific_enthalpy_j_kg,
@@ -693,14 +695,70 @@ def _sha256_json(obj: Any) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+DEFAULT_BASIS_KIND: str = "cubic_spline_log_t"
+_VALID_QUADRATURE_GRID_PROFILES: frozenset[str] = frozenset(
+    {"stock_e0", "online", "freeze", "ref_1501", "ref_3001"}
+)
+
+
+def _validate_expected_t_grid_k(grid: Sequence[float]) -> tuple[float, ...]:
+    """Validate frozen replay temperature grid is >=2 finite positive strictly increasing knots."""
+    raw_items = list(grid)
+    if any(isinstance(x, bool) for x in raw_items):
+        raise ValueError("invalid_expected_t_grid_k: boolean knot values are not permitted")
+    try:
+        vals = tuple(float(x) for x in raw_items)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid_expected_t_grid_k: {exc}") from exc
+    if len(vals) < 2:
+        raise ValueError(f"invalid_expected_t_grid_k: expected >= 2 knots, got {len(vals)}")
+    arr = np.asarray(vals, dtype=np.float64)
+    if not (np.all(np.isfinite(arr)) and np.all(arr > 0.0) and np.all(np.diff(arr) > 0.0)):
+        raise ValueError(
+            "invalid_expected_t_grid_k: knots must be finite, strictly positive, and strictly increasing"
+        )
+    return vals
+
+
+def _resolve_release_mode(
+    *,
+    terminal_relinearize: bool,
+    retrospective_grid_profile: QuadratureGridProfile | None,
+) -> str:
+    """Validate and format the replay release mode fail-closed."""
+    if terminal_relinearize and retrospective_grid_profile is not None:
+        raise ValueError(
+            "terminal_relinearize and retrospective_grid_profile are mutually exclusive"
+        )
+    if retrospective_grid_profile is not None:
+        if str(retrospective_grid_profile) not in _VALID_QUADRATURE_GRID_PROFILES:
+            raise ValueError(
+                f"invalid_retrospective_grid_profile:{retrospective_grid_profile!r}; "
+                f"expected one of {sorted(_VALID_QUADRATURE_GRID_PROFILES)}"
+            )
+        return f"retrospective_map:{retrospective_grid_profile}"
+    if terminal_relinearize:
+        return "terminal_relinearize"
+    return "online_snapshot"
+
+
+def _sanitized_dataclass_dict(obj: Any) -> dict[str, Any]:
+    """Convert dataclass fields to RFC-8259 JSON-safe primitives."""
+    raw = asdict(obj)
+    return {k: (_json_float(v) if isinstance(v, float) else v) for k, v in raw.items()}
+
+
 def compute_provenance_digests(
     *,
     ledger: ObservationLedger,
     applied_powers: list[tuple[float, float]] | None,
     config: PlantConfig,
     belief: BeliefSnapshot,
+    basis_kind: str = DEFAULT_BASIS_KIND,
+    noise_config: NoiseModelConfig | None = None,
+    release_mode: str = "online_snapshot",
 ) -> dict[str, str]:
-    """Compute canonical SHA-256 provenance digests binding inputs, config, and published belief."""
+    """Compute canonical SHA-256 provenance digests binding inputs, config, grid/basis, and belief."""
     ledger_payload = [
         (
             ev.channel,
@@ -719,17 +777,29 @@ def compute_provenance_digests(
     ledger_digest = _sha256_json(ledger_payload)
     powers_digest = _sha256_json(powers_payload)
     config_digest = _sha256_json(asdict(config))
+    eff_noise = (
+        noise_config
+        if noise_config is not None
+        else NoiseModelConfig(target_window_span_k=config.target_resolution_k)
+    )
+    noise_digest = _sha256_json(_sanitized_dataclass_dict(eff_noise))
     belief_payload = {
+        "t_grid_k": [_json_float(x) for x in belief.t_grid_k],
+        "basis_kind": str(basis_kind),
         "q2_mean_w": [_json_float(x) for x in belief.q2_mean_w],
         "q2_sd_w": [_json_float(x) for x in belief.q2_sd_w],
         "visited_mask": [bool(v) for v in belief.visited_mask],
         "unique_conversions": int(belief.unique_conversions),
+        "background_mean_w": _json_float(belief.background_mean_w),
+        "background_sd_w": _json_float(belief.background_sd_w),
     }
     provenance_digest = _sha256_json(
         {
             "ledger_digest": ledger_digest,
             "applied_powers_digest": powers_digest,
             "config_digest": config_digest,
+            "noise_digest": noise_digest,
+            "release_mode": str(release_mode),
             "belief": belief_payload,
         }
     )
@@ -737,6 +807,7 @@ def compute_provenance_digests(
         "ledger_digest": ledger_digest,
         "applied_powers_digest": powers_digest,
         "config_digest": config_digest,
+        "noise_digest": noise_digest,
         "provenance_digest": provenance_digest,
     }
 
@@ -749,22 +820,77 @@ def verify_release_by_replay(
     *,
     target_window_schedule: Sequence[tuple[float, float | None]] | None = None,
     relin_every_windows: int | None = None,
+    expected_t_grid_k: Sequence[float] | None = None,
+    expected_basis_kind: str = DEFAULT_BASIS_KIND,
+    claimed_basis_kind: str | None = None,
+    noise_config: NoiseModelConfig | None = None,
+    terminal_relinearize: bool = False,
+    retrospective_grid_profile: QuadratureGridProfile | None = None,
+    online_grid_profile: QuadratureGridProfile | None = None,
+    reorder_hold_s: float = 0.0,
+    edge_period_s: float = 1.0,
+    symmetric_tf_edge: bool = True,
     tol_w: float = 1e-4,
     sd_rel_tol: float = 1e-3,
+    grid_tol_k: float = 1e-9,
 ) -> dict[str, Any]:
     """Independently replay `SequentialBayesianEstimator` from immutable `(ledger, applied_powers)`
-    BEFORE exposing hidden truth, and verify strict numerical parity of `claimed_belief`.
+    BEFORE exposing hidden truth, and verify strict numerical and grid/basis parity of `claimed_belief`.
 
-    When `target_window_schedule` (`Sequence[(time_s, target_window_s)]`) is supplied, forwards
-    each tick's recorded adaptive `target_window_s` into `est.update(..., target_window_s=...)`
-    so adaptive-window controllers (`B3_oed2`) replay bit-for-bit identically.
+    Fail-closed provenance binding:
+    - Replay prior is ALWAYS constructed from frozen `expected_t_grid_k` (default `DEFAULT_T_GRID_K`),
+      NEVER from `claimed_belief.t_grid_k`.
+    - Verifies finiteness, positivity, strict monotonicity, and exact coordinate agreement of
+      `claimed_belief.t_grid_k`, plus `basis_kind`, `q2_mean_w`, `q2_sd_w`, `visited_mask`,
+      `unique_conversions`, `background_mean_w`, and `background_sd_w`.
+    - Supports online `snapshot()` (default), `terminal_relinearize=True`, and
+      `retrospective_grid_profile=...` (mutually exclusive).
     """
+    if str(expected_basis_kind) != DEFAULT_BASIS_KIND:
+        raise ValueError(
+            f"unsupported_expected_basis_kind:{expected_basis_kind!r}; "
+            f"supported={(DEFAULT_BASIS_KIND,)}"
+        )
+    for tol_name, tol_val in (
+        ("tol_w", tol_w),
+        ("sd_rel_tol", sd_rel_tol),
+        ("grid_tol_k", grid_tol_k),
+    ):
+        if isinstance(tol_val, bool) or not math.isfinite(float(tol_val)) or float(tol_val) < 0.0:
+            raise ValueError(f"invalid_{tol_name}: expected finite non-negative float, got {tol_val!r}")
+    release_mode = _resolve_release_mode(
+        terminal_relinearize=bool(terminal_relinearize),
+        retrospective_grid_profile=retrospective_grid_profile,
+    )
+    if (
+        online_grid_profile is not None
+        and str(online_grid_profile) not in _VALID_QUADRATURE_GRID_PROFILES
+    ):
+        raise ValueError(
+            f"invalid_online_grid_profile:{online_grid_profile!r}; "
+            f"expected one of {sorted(_VALID_QUADRATURE_GRID_PROFILES)}"
+        )
+    replay_grid = (
+        _validate_expected_t_grid_k(expected_t_grid_k)
+        if expected_t_grid_k is not None
+        else DEFAULT_T_GRID_K
+    )
+    eff_noise = (
+        noise_config
+        if noise_config is not None
+        else NoiseModelConfig(target_window_span_k=config.target_resolution_k)
+    )
     est_kwargs: dict[str, Any] = {
-        "prior": build_prior_from_assembly(config.assembly_prior),
-        "noise": NoiseModelConfig(target_window_span_k=config.target_resolution_k),
+        "prior": build_prior_from_assembly(config.assembly_prior, t_grid_k=replay_grid),
+        "noise": eff_noise,
+        "reorder_hold_s": float(reorder_hold_s),
+        "edge_period_s": float(edge_period_s),
+        "symmetric_tf_edge": bool(symmetric_tf_edge),
     }
     if relin_every_windows is not None:
         est_kwargs["relin_every_windows"] = int(relin_every_windows)
+    if online_grid_profile is not None:
+        est_kwargs["online_grid_profile"] = online_grid_profile
     est = SequentialBayesianEstimator(config, **est_kwargs)
     replay_ledger = ObservationLedger()
     events = sorted(
@@ -787,9 +913,11 @@ def verify_release_by_replay(
     latest_vals: dict[str, float] = {}
     idx = 0
     n_ev = len(events)
+    last_step_t: float | None = None
 
     def _step_at(t_now: float, p_val: float | None) -> None:
-        nonlocal idx, w_idx, cur_win_s
+        nonlocal idx, w_idx, cur_win_s, last_step_t
+        last_step_t = float(t_now)
         batch: list[InputEvent] = []
         while idx < n_ev and float(events[idx].available_time_s) <= t_now + 1e-12:
             ev = events[idx]
@@ -833,8 +961,56 @@ def verify_release_by_replay(
             t_avail = float(events[idx].available_time_s)
             _step_at(t_avail, None)
 
-    replayed = est.snapshot()
+    if retrospective_grid_profile is not None:
+        replayed = est.retrospective_map(
+            now_s=last_step_t,
+            grid_profile=retrospective_grid_profile,
+        ).snapshot
+    elif terminal_relinearize:
+        replayed = est.relinearize(now_s=last_step_t)
+    else:
+        replayed = est.snapshot()
+
     reasons: list[str] = []
+    r_grid = np.asarray(replayed.t_grid_k, dtype=np.float64)
+    t_grid_k_match = False
+    max_t_grid_diff_k: float | None = None
+    try:
+        raw_grid_items = list(claimed_belief.t_grid_k)
+        if any(isinstance(x, bool) for x in raw_grid_items):
+            c_grid = np.asarray([], dtype=np.float64)
+        else:
+            c_grid = np.asarray(raw_grid_items, dtype=np.float64)
+    except (TypeError, ValueError):
+        c_grid = np.asarray([], dtype=np.float64)
+    if (
+        c_grid.ndim != 1
+        or c_grid.size < 2
+        or not (
+            np.all(np.isfinite(c_grid))
+            and np.all(c_grid > 0.0)
+            and np.all(np.diff(c_grid) > 0.0)
+        )
+    ):
+        reasons.append("nonfinite_or_nonmonotonic_t_grid_k")
+    elif c_grid.shape != r_grid.shape:
+        reasons.append("t_grid_k_shape_mismatch")
+    else:
+        max_t_grid_diff_k = float(np.max(np.abs(c_grid - r_grid)))
+        t_grid_k_match = bool(max_t_grid_diff_k <= float(grid_tol_k))
+        if not t_grid_k_match:
+            reasons.append(
+                f"t_grid_k_mismatch_vs_replay:{max_t_grid_diff_k:.9f}K>{float(grid_tol_k):.9f}K"
+            )
+
+    basis_kind_match = (claimed_basis_kind is None) or (
+        str(claimed_basis_kind) == str(expected_basis_kind)
+    )
+    if not basis_kind_match:
+        reasons.append(
+            f"basis_kind_mismatch_vs_replay:{claimed_basis_kind}!={expected_basis_kind}"
+        )
+
     c_mean = np.asarray(claimed_belief.q2_mean_w, dtype=np.float64)
     c_sd = np.asarray(claimed_belief.q2_sd_w, dtype=np.float64)
     r_mean = np.asarray(replayed.q2_mean_w, dtype=np.float64)
@@ -843,24 +1019,40 @@ def verify_release_by_replay(
     if c_mean.shape != r_mean.shape or c_sd.shape != r_sd.shape:
         return {
             "passed": False,
-            "reasons": ["shape_mismatch"],
+            "reasons": ["shape_mismatch", *reasons],
             "max_mean_diff_w": None,
             "min_sd_ratio": None,
             "max_sd_ratio": None,
             "min_sd_ratio_vs_replay": None,
             "max_sd_ratio_vs_replay": None,
             "visited_mask_match": False,
+            "t_grid_k_match": t_grid_k_match,
+            "max_t_grid_diff_k": max_t_grid_diff_k,
+            "basis_kind": str(expected_basis_kind),
+            "basis_kind_match": basis_kind_match,
+            "unique_conversions_match": False,
+            "background_match": False,
+            "release_mode": release_mode,
+            "replayed_windows": len(est.windows),
         }
     if not (np.all(np.isfinite(c_mean)) and np.all(np.isfinite(c_sd)) and np.all(c_sd > 0.0)):
         return {
             "passed": False,
-            "reasons": ["nonfinite_or_nonpositive_claimed_belief"],
+            "reasons": ["nonfinite_or_nonpositive_claimed_belief", *reasons],
             "max_mean_diff_w": None,
             "min_sd_ratio": None,
             "max_sd_ratio": None,
             "min_sd_ratio_vs_replay": None,
             "max_sd_ratio_vs_replay": None,
             "visited_mask_match": False,
+            "t_grid_k_match": t_grid_k_match,
+            "max_t_grid_diff_k": max_t_grid_diff_k,
+            "basis_kind": str(expected_basis_kind),
+            "basis_kind_match": basis_kind_match,
+            "unique_conversions_match": False,
+            "background_match": False,
+            "release_mode": release_mode,
+            "replayed_windows": len(est.windows),
         }
 
     max_mean_diff = float(np.max(np.abs(c_mean - r_mean)))
@@ -892,6 +1084,44 @@ def verify_release_by_replay(
         ]
         reasons.append(f"visited_mask_mismatch_vs_replay:{diff_idxs}")
 
+    unique_conversions_match = int(claimed_belief.unique_conversions) == int(
+        replayed.unique_conversions
+    )
+    if not unique_conversions_match:
+        reasons.append(
+            f"unique_conversions_mismatch_vs_replay:"
+            f"{int(claimed_belief.unique_conversions)}!={int(replayed.unique_conversions)}"
+        )
+
+    c_bg_mean = float(claimed_belief.background_mean_w)
+    c_bg_sd = float(claimed_belief.background_sd_w)
+    r_bg_mean = float(replayed.background_mean_w)
+    r_bg_sd = float(replayed.background_sd_w)
+    background_match = True
+    if not (math.isfinite(c_bg_mean) and math.isfinite(c_bg_sd) and c_bg_sd > 0.0):
+        background_match = False
+        reasons.append("nonfinite_or_nonpositive_claimed_background")
+    else:
+        bg_mean_diff = abs(c_bg_mean - r_bg_mean)
+        bg_sd_ratio = c_bg_sd / max(r_bg_sd, 1e-12)
+        if bg_mean_diff > float(tol_w):
+            background_match = False
+            reasons.append(
+                f"background_mean_diverges_from_replay:{bg_mean_diff:.6f}W>{float(tol_w):.6f}W"
+            )
+        if bg_sd_ratio < 1.0 - float(sd_rel_tol):
+            background_match = False
+            reasons.append(
+                f"background_sd_understated_vs_replay:"
+                f"ratio={bg_sd_ratio:.6f}<{1.0 - float(sd_rel_tol):.6f}"
+            )
+        if bg_sd_ratio > 1.0 + float(sd_rel_tol):
+            background_match = False
+            reasons.append(
+                f"background_sd_inflated_vs_replay:"
+                f"ratio={bg_sd_ratio:.6f}>{1.0 + float(sd_rel_tol):.6f}"
+            )
+
     return {
         "passed": len(reasons) == 0,
         "reasons": reasons,
@@ -901,6 +1131,13 @@ def verify_release_by_replay(
         "min_sd_ratio_vs_replay": min_sd_ratio,
         "max_sd_ratio_vs_replay": max_sd_ratio,
         "visited_mask_match": visited_mask_match,
+        "t_grid_k_match": t_grid_k_match,
+        "max_t_grid_diff_k": max_t_grid_diff_k,
+        "basis_kind": str(expected_basis_kind),
+        "basis_kind_match": basis_kind_match,
+        "unique_conversions_match": unique_conversions_match,
+        "background_match": background_match,
+        "release_mode": release_mode,
         "replayed_windows": len(est.windows),
     }
 
@@ -913,8 +1150,19 @@ def verify_belief_provenance(
     applied_powers: list[tuple[float, float]] | None = None,
     target_window_schedule: Sequence[tuple[float, float | None]] | None = None,
     relin_every_windows: int | None = None,
+    expected_t_grid_k: Sequence[float] | None = None,
+    expected_basis_kind: str = DEFAULT_BASIS_KIND,
+    claimed_basis_kind: str | None = None,
+    noise_config: NoiseModelConfig | None = None,
+    terminal_relinearize: bool = False,
+    retrospective_grid_profile: QuadratureGridProfile | None = None,
+    online_grid_profile: QuadratureGridProfile | None = None,
+    reorder_hold_s: float = 0.0,
+    edge_period_s: float = 1.0,
+    symmetric_tf_edge: bool = True,
     tol_w: float = 1e-4,
     sd_rel_tol: float = 1e-3,
+    grid_tol_k: float = 1e-9,
 ) -> dict[str, Any]:
     """Alias wrapper verifying strict numerical belief parity against immutable ledger via replay."""
     return verify_release_by_replay(
@@ -924,8 +1172,19 @@ def verify_belief_provenance(
         claimed_belief=belief,
         target_window_schedule=target_window_schedule,
         relin_every_windows=relin_every_windows,
+        expected_t_grid_k=expected_t_grid_k,
+        expected_basis_kind=expected_basis_kind,
+        claimed_basis_kind=claimed_basis_kind,
+        noise_config=noise_config,
+        terminal_relinearize=terminal_relinearize,
+        retrospective_grid_profile=retrospective_grid_profile,
+        online_grid_profile=online_grid_profile,
+        reorder_hold_s=reorder_hold_s,
+        edge_period_s=edge_period_s,
+        symmetric_tf_edge=symmetric_tf_edge,
         tol_w=tol_w,
         sd_rel_tol=sd_rel_tol,
+        grid_tol_k=grid_tol_k,
     )
 
 
@@ -4519,6 +4778,20 @@ def evaluate_belief_against_truth(
     planner_config: Any | None = None,
     noise_config: NoiseModelConfig | None = None,
     settlement_belief: BeliefSnapshot | None = None,
+    target_window_schedule: Sequence[tuple[float, float | None]] | None = None,
+    relin_every_windows: int | None = None,
+    expected_t_grid_k: Sequence[float] | None = None,
+    expected_basis_kind: str = DEFAULT_BASIS_KIND,
+    claimed_basis_kind: str | None = None,
+    terminal_relinearize: bool = False,
+    retrospective_grid_profile: QuadratureGridProfile | None = None,
+    online_grid_profile: QuadratureGridProfile | None = None,
+    reorder_hold_s: float = 0.0,
+    edge_period_s: float = 1.0,
+    symmetric_tf_edge: bool = True,
+    tol_w: float = 1e-4,
+    sd_rel_tol: float = 1e-3,
+    grid_tol_k: float = 1e-9,
 ) -> BenchmarkOutcome:
     """Compute standardized `BenchmarkOutcome` with ONE identical external certification rule.
 
@@ -4772,6 +5045,21 @@ def evaluate_belief_against_truth(
             applied_powers=applied_powers,
             config=config,
             claimed_belief=belief,
+            target_window_schedule=target_window_schedule,
+            relin_every_windows=relin_every_windows,
+            expected_t_grid_k=expected_t_grid_k,
+            expected_basis_kind=expected_basis_kind,
+            claimed_basis_kind=claimed_basis_kind,
+            noise_config=noise_config,
+            terminal_relinearize=terminal_relinearize,
+            retrospective_grid_profile=retrospective_grid_profile,
+            online_grid_profile=online_grid_profile,
+            reorder_hold_s=reorder_hold_s,
+            edge_period_s=edge_period_s,
+            symmetric_tf_edge=symmetric_tf_edge,
+            tol_w=tol_w,
+            sd_rel_tol=sd_rel_tol,
+            grid_tol_k=grid_tol_k,
         )
         if not provenance_replay_res["passed"]:
             cert_failures.append("provenance_replay_mismatch")
@@ -5313,6 +5601,14 @@ def evaluate_belief_against_truth(
             applied_powers=applied_powers,
             config=config,
             belief=belief,
+            basis_kind=(
+                claimed_basis_kind if claimed_basis_kind is not None else expected_basis_kind
+            ),
+            noise_config=noise_config,
+            release_mode=_resolve_release_mode(
+                terminal_relinearize=bool(terminal_relinearize),
+                retrospective_grid_profile=retrospective_grid_profile,
+            ),
         ),
         "provenance_replay": provenance_replay_res,
         "prior_vs_posterior_assembly": extract_assembly_parameter_summary(
@@ -5379,8 +5675,18 @@ def evaluate_release_against_truth(
     settlement_witness: SettlementWitness | None = None,
     target_window_schedule: Sequence[tuple[float, float | None]] | None = None,
     relin_every_windows: int | None = None,
+    expected_t_grid_k: Sequence[float] | None = None,
+    expected_basis_kind: str = DEFAULT_BASIS_KIND,
+    claimed_basis_kind: str | None = None,
+    terminal_relinearize: bool = False,
+    retrospective_grid_profile: QuadratureGridProfile | None = None,
+    online_grid_profile: QuadratureGridProfile | None = None,
+    reorder_hold_s: float = 0.0,
+    edge_period_s: float = 1.0,
+    symmetric_tf_edge: bool = True,
     tol_w: float = 1e-4,
     sd_rel_tol: float = 1e-3,
+    grid_tol_k: float = 1e-9,
     required_protocol_profile: str | None = None,
     planner_config: Any | None = None,
     noise_config: NoiseModelConfig | None = None,
@@ -5394,8 +5700,19 @@ def evaluate_release_against_truth(
         claimed_belief=belief,
         target_window_schedule=target_window_schedule,
         relin_every_windows=relin_every_windows,
+        expected_t_grid_k=expected_t_grid_k,
+        expected_basis_kind=expected_basis_kind,
+        claimed_basis_kind=claimed_basis_kind,
+        noise_config=noise_config,
+        terminal_relinearize=terminal_relinearize,
+        retrospective_grid_profile=retrospective_grid_profile,
+        online_grid_profile=online_grid_profile,
+        reorder_hold_s=reorder_hold_s,
+        edge_period_s=edge_period_s,
+        symmetric_tf_edge=symmetric_tf_edge,
         tol_w=tol_w,
         sd_rel_tol=sd_rel_tol,
+        grid_tol_k=grid_tol_k,
     )
     outcome = evaluate_belief_against_truth(
         scenario=scenario,
@@ -5425,6 +5742,20 @@ def evaluate_release_against_truth(
         planner_config=planner_config,
         noise_config=noise_config,
         settlement_belief=settlement_belief,
+        target_window_schedule=target_window_schedule,
+        relin_every_windows=relin_every_windows,
+        expected_t_grid_k=expected_t_grid_k,
+        expected_basis_kind=expected_basis_kind,
+        claimed_basis_kind=claimed_basis_kind,
+        terminal_relinearize=terminal_relinearize,
+        retrospective_grid_profile=retrospective_grid_profile,
+        online_grid_profile=online_grid_profile,
+        reorder_hold_s=reorder_hold_s,
+        edge_period_s=edge_period_s,
+        symmetric_tf_edge=symmetric_tf_edge,
+        tol_w=tol_w,
+        sd_rel_tol=sd_rel_tol,
+        grid_tol_k=grid_tol_k,
     )
     outcome.extra["provenance_replay"] = replay_check
     return outcome
@@ -5987,6 +6318,7 @@ def outcome_to_flat_dict(outcome: BenchmarkOutcome) -> dict[str, Any]:
 __all__ = [
     "ACHIEVABILITY_BANDS_K",
     "CONTINUOUS_PROTOCOL_PROFILES",
+    "DEFAULT_BASIS_KIND",
     "DEFAULT_DEADLINE_MS",
     "ERROR_VS_TIME_STRIDE_S",
     "EXT_CERT_MAX_RMSE_MULT",
