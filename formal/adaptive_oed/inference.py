@@ -1278,6 +1278,9 @@ class NoiseModelConfig:
     grad_model_floor_k: float = 0.001
     grad_rel_floor: float = 0.0
     ss304_fixture_kg: float = _HEATER_SS_KG
+    ss304_tf_top_kg: float = 0.0
+    ss304_tf_mid_kg: float = 0.0
+    ss304_tf_bot_kg: float = 0.0
     ss304_stage2_kg: float = _STAGE2_SS_KG
     min_window_samples: int = 4
     min_window_s: float = 3.0
@@ -1292,6 +1295,26 @@ class NoiseModelConfig:
                 f"Unsupported power_reconstruction={self.power_reconstruction!r}; "
                 "expected 'trapezoidal' or 'zoh'"
             )
+        for fname in (
+            "ss304_fixture_kg",
+            "ss304_tf_top_kg",
+            "ss304_tf_mid_kg",
+            "ss304_tf_bot_kg",
+            "ss304_stage2_kg",
+        ):
+            val = getattr(self, fname)
+            if (
+                isinstance(val, (bool, np.bool_))
+                or not isinstance(val, (int, float, np.number))
+                or not math.isfinite(float(val))
+                or float(val) < 0.0
+            ):
+                raise ValueError(f"{fname} must be a non-negative finite number, got {val!r}")
+
+    @property
+    def ss304_fixture_body_kg(self) -> float:
+        """Total SS304 mass attached to fixture body zones (Tf_top + Tf_mid + Tf_bot)."""
+        return float(self.ss304_tf_top_kg + self.ss304_tf_mid_kg + self.ss304_tf_bot_kg)
 
 
 @dataclass(frozen=True)
@@ -2547,10 +2570,14 @@ class _CausalWindowBuilder:
         self._fixture = C1FixtureMasses.scaled_to_cu_mass(
             config.assembly_prior.fixture_mass_cu_kg_mean,
             ss304_kg=noise.ss304_fixture_kg,
+            ss304_mid_kg=noise.ss304_fixture_body_kg,
         )
         fix_scale = max(config.assembly_prior.fixture_mass_cu_kg_mean, 1e-6) / 0.972
         self._m_cu_htr: float = _HEATER_CU_KG * fix_scale
         self._m_ss_htr: float = self._fixture.ss304_fasteners_kg
+        self._m_ss_top: float = float(noise.ss304_tf_top_kg)
+        self._m_ss_mid: float = float(noise.ss304_tf_mid_kg)
+        self._m_ss_bot: float = float(noise.ss304_tf_bot_kg)
         self._m_cu_top_node: float = max(self._fixture.cu_hot_kg - self._m_cu_htr, 1e-6)
         self._t2_times: list[float] = []
         self._t2_vals: list[float] = []
@@ -3491,9 +3518,9 @@ class _CausalWindowBuilder:
         # preserves legacy single-boundary interpolation bit-for-bit when k_edge <= 3.
         if self._symmetric_tf_edge and k_edge > 3:
             zone_specs = (
-                ("tf_top", self._m_cu_top_node, 0.0, 0.20),
-                ("tf_mid", self._fixture.cu_mid_kg, 0.0, 0.35),
-                ("tf_bot", self._fixture.cu_tail_kg, 0.0, 0.60),
+                ("tf_top", self._m_cu_top_node, self._m_ss_top, 0.20),
+                ("tf_mid", self._fixture.cu_mid_kg, self._m_ss_mid, 0.35),
+                ("tf_bot", self._fixture.cu_tail_kg, self._m_ss_bot, 0.60),
             )
             zone_mids = {}
             zone_bounds = {}
@@ -3619,12 +3646,12 @@ class _CausalWindowBuilder:
                 zone_dh_vars["tf_bot"] if has_grad else 0.0,
             )
 
-        # Strictly measured 3-zone copper body nodes (0.120, 0.620, 0.180 kg Cu; 0 SS304)
-        # Unmeasured Node 0 (0.052 kg Cu + 0.020 kg SS304) is propagated in the forward model!
+        # Strictly measured 3-zone fixture body nodes (Cu + channel-attached body SS304).
+        # Unmeasured Node 0 (heater Cu + Node-0 SS304 sheath) is propagated in the forward model!
         zone_specs = (
-            ("tf_top", self._m_cu_top_node, 0.0, 0.20),
-            ("tf_mid", self._fixture.cu_mid_kg, 0.0, 0.35),
-            ("tf_bot", self._fixture.cu_tail_kg, 0.0, 0.60),
+            ("tf_top", self._m_cu_top_node, self._m_ss_top, 0.20),
+            ("tf_mid", self._fixture.cu_mid_kg, self._m_ss_mid, 0.35),
+            ("tf_bot", self._fixture.cu_tail_kg, self._m_ss_bot, 0.60),
         )
         zone_mids: dict[str, float] = {}
         zone_bounds: dict[str, tuple[float, float]] = {}
@@ -4035,9 +4062,15 @@ class _CausalWindowBuilder:
 
             # Local deterministic heat capacities
             if has_fix:
-                c_top_123 = self._m_cu_top_node * copper_cp_j_per_kg_k(tf_top_m)
-                c_mid_123 = self._fixture.cu_mid_kg * copper_cp_j_per_kg_k(tf_mid_m)
-                c_bot_123 = self._fixture.cu_tail_kg * copper_cp_j_per_kg_k(tf_bot_m)
+                c_top_123 = self._m_cu_top_node * copper_cp_j_per_kg_k(tf_top_m) + (
+                    self._m_ss_top * ss304_cp_j_per_kg_k(tf_top_m) if self._m_ss_top > 0.0 else 0.0
+                )
+                c_mid_123 = self._fixture.cu_mid_kg * copper_cp_j_per_kg_k(tf_mid_m) + (
+                    self._m_ss_mid * ss304_cp_j_per_kg_k(tf_mid_m) if self._m_ss_mid > 0.0 else 0.0
+                )
+                c_bot_123 = self._fixture.cu_tail_kg * copper_cp_j_per_kg_k(tf_bot_m) + (
+                    self._m_ss_bot * ss304_cp_j_per_kg_k(tf_bot_m) if self._m_ss_bot > 0.0 else 0.0
+                )
                 c_123 = max(c_top_123 + c_mid_123 + c_bot_123, 1e-6)
                 c_heater_nom = (
                     self._m_cu_htr * copper_cp_j_per_kg_k(tf_top_m)
@@ -4049,10 +4082,15 @@ class _CausalWindowBuilder:
             else:
                 c_top_nom = (
                     self._fixture.cu_hot_kg * copper_cp_j_per_kg_k(tf_top_m)
-                    + self._fixture.ss304_fasteners_kg * ss304_cp_j_per_kg_k(tf_top_m)
+                    + (self._fixture.ss304_fasteners_kg + self._m_ss_top)
+                    * ss304_cp_j_per_kg_k(tf_top_m)
                 )
-                c_mid_nom = self._fixture.cu_mid_kg * copper_cp_j_per_kg_k(tf_mid_m)
-                c_bot_nom = self._fixture.cu_tail_kg * copper_cp_j_per_kg_k(tf_bot_m)
+                c_mid_nom = self._fixture.cu_mid_kg * copper_cp_j_per_kg_k(tf_mid_m) + (
+                    self._m_ss_mid * ss304_cp_j_per_kg_k(tf_mid_m) if self._m_ss_mid > 0.0 else 0.0
+                )
+                c_bot_nom = self._fixture.cu_tail_kg * copper_cp_j_per_kg_k(tf_bot_m) + (
+                    self._m_ss_bot * ss304_cp_j_per_kg_k(tf_bot_m) if self._m_ss_bot > 0.0 else 0.0
+                )
                 c_fix_nom = max(c_top_nom + c_mid_nom + c_bot_nom, 1e-6)
                 w_top_cap = c_top_nom / c_fix_nom
                 w_bot_cap = c_bot_nom / c_fix_nom
@@ -8812,6 +8850,7 @@ def predict_information_gain(
     fixture = C1FixtureMasses.scaled_to_cu_mass(
         cfg.assembly_prior.fixture_mass_cu_kg_mean,
         ss304_kg=nm.ss304_fixture_kg,
+        ss304_mid_kg=nm.ss304_fixture_body_kg,
     )
     fix_scale = max(float(cfg.assembly_prior.fixture_mass_cu_kg_mean), 1e-6) / 0.972
     node0_table = _get_node0_table(_HEATER_CU_KG * fix_scale, nm.ss304_fixture_kg)
@@ -8900,7 +8939,8 @@ def predict_information_gain(
     def _total_h_and_c(temp_k: float, *, exclude_node0: bool) -> tuple[float, float]:
         t = min(max(float(temp_k), 2.0), cfg.t_max_safe_k)
         m_cu_fix = m_cu_body_tot if exclude_node0 else m_cu_all_tot
-        m_ss_fix = 0.0 if exclude_node0 else nm.ss304_fixture_kg
+        m_ss_body = nm.ss304_fixture_body_kg
+        m_ss_fix = m_ss_body if exclude_node0 else (nm.ss304_fixture_kg + m_ss_body)
         h_cu = copper_enthalpy_j_per_kg(t)
         c_cu = copper_cp_j_per_kg_k(t)
         h_ss = ss304_enthalpy_j_per_kg(t)

@@ -859,6 +859,35 @@ def _classify_passport_part_model(part: dict[str, Any]) -> tuple[str, str]:
     return "unsupported", f"unsupported model kind {kind!r}"
 
 
+def _resolve_ss304_attachment(temp_ch: str, mapped_ch: str | None) -> str | None:
+    """Resolve an SS304 passport part's temperature channel onto Node0 or (Tf_top, Tf_mid, Tf_bot).
+
+    Explicit `mapped_ch` from `channel_map` takes precedence over raw `temp_ch`.
+    Returns `"Node0"`, `"Tf_top"`, `"Tf_mid"`, `"Tf_bot"`, or `None` if unmapped.
+    """
+    cand_mapped = (mapped_ch or "").strip().lower()
+    if cand_mapped:
+        if cand_mapped in ("t_heater", "heater", "t_htr", "node0"):
+            return "Node0"
+        if cand_mapped in ("tf_top", "tf_hot"):
+            return "Tf_top"
+        if cand_mapped in ("tf_mid", "tf"):
+            return "Tf_mid"
+        if cand_mapped in ("tf_bot", "tf_tail"):
+            return "Tf_bot"
+        return None
+    cand_raw = temp_ch.strip().lower()
+    if cand_raw in ("t_heater", "heater", "t_htr", "node0"):
+        return "Node0"
+    if cand_raw in ("tf_top", "tf_hot"):
+        return "Tf_top"
+    if cand_raw in ("tf_mid", "tf"):
+        return "Tf_mid"
+    if cand_raw in ("tf_bot", "tf_tail"):
+        return "Tf_bot"
+    return None
+
+
 def _translate_passport_inventory(
     *,
     passport: dict[str, Any],
@@ -870,11 +899,14 @@ def _translate_passport_inventory(
     missing_mass_parts: list[str] = []
     missing_model_parts: list[str] = []
     unsupported_parts: list[dict[str, Any]] = []
+    unmapped_ss304_parts: list[dict[str, Any]] = []
     part_translations: list[dict[str, Any]] = []
     warnings: list[str] = []
 
     cu_mass_kg = 0.0
     ss304_mass_kg = 0.0
+    ss304_node0_kg = 0.0
+    ss304_mass_by_zone: dict[str, float] = {"Tf_top": 0.0, "Tf_mid": 0.0, "Tf_bot": 0.0}
     known_other_mass_kg = 0.0
     cu_mass_by_zone: dict[str, float] = {"Tf_top": 0.0, "Tf_mid": 0.0, "Tf_bot": 0.0}
 
@@ -900,9 +932,23 @@ def _translate_passport_inventory(
                 if mapped_ch in cu_mass_by_zone:
                     cu_mass_by_zone[mapped_ch] += mass_val
         elif mat_class == "ss304":
-            mapped_role = f"fixture_ss304:{mapped_ch or temp_ch or 'unmapped'}"
+            ss_target = _resolve_ss304_attachment(temp_ch, mapped_ch)
+            mapped_role = f"fixture_ss304:{ss_target or mapped_ch or temp_ch or 'unmapped'}"
             if mass_val is not None:
                 ss304_mass_kg += mass_val
+                if ss_target == "Node0":
+                    ss304_node0_kg += mass_val
+                elif ss_target in ss304_mass_by_zone:
+                    ss304_mass_by_zone[ss_target] += mass_val
+                elif mass_val > 0.0:
+                    unmapped_ss304_parts.append(
+                        {
+                            "id": pid,
+                            "temperature_channel": temp_ch,
+                            "mapped_channel": mapped_ch,
+                            "mass_kg": mass_val,
+                        }
+                    )
         elif mat_class == "unsupported":
             mapped_role = "unsupported_material_provisional"
             unsupported_parts.append(
@@ -949,6 +995,17 @@ def _translate_passport_inventory(
             "Supply NIST Cu/SS304 passport models or pass --provisional-prior-masses explicitly."
         )
 
+    if unmapped_ss304_parts and not provisional_prior_masses:
+        desc = ", ".join(
+            f"{u['id']}(channel={u['temperature_channel']!r}, mass_kg={u['mass_kg']:.4f})"
+            for u in unmapped_ss304_parts
+        )
+        raise ValueError(
+            "unmapped_ss304_temperature_channel: confirmed ss304 part(s) attached to unmapped "
+            f"temperature channel outside (T_heater, Tf_top/Tf_hot, Tf_mid/Tf, Tf_bot/Tf_tail): "
+            f"{desc}. Map to a supported fixture channel or pass --provisional-prior-masses explicitly."
+        )
+
     stamps: list[str] = []
     if missing_mass_parts or missing_model_parts:
         stamps.append("PROVISIONAL_UNCONFIRMED_MASSES")
@@ -957,6 +1014,15 @@ def _translate_passport_inventory(
         warnings.append(
             "Unsupported material model(s) provisionally overridden via --provisional-prior-masses: "
             + ", ".join(f"{u['id']} ({u['detail']})" for u in unsupported_parts)
+        )
+    if unmapped_ss304_parts:
+        stamps.append("PROVISIONAL_UNMAPPED_SS304_CHANNEL")
+        warnings.append(
+            "Unmapped ss304 part(s) provisionally overridden via --provisional-prior-masses: "
+            + ", ".join(
+                f"{u['id']} (channel={u['temperature_channel']!r}, mass_kg={u['mass_kg']:.4f})"
+                for u in unmapped_ss304_parts
+            )
         )
     provisional_stamp = "+".join(stamps) if stamps else None
 
@@ -1006,6 +1072,9 @@ def _translate_passport_inventory(
         "fixture_mass_cu_kg": float(m_fix_cu_kg),
         "confirmed_cu_mass_kg": float(cu_mass_kg),
         "fixture_mass_ss304_kg": float(ss304_mass_kg),
+        "ss304_node0_kg": float(ss304_node0_kg),
+        "ss304_mass_by_zone": {k: float(v) for k, v in ss304_mass_by_zone.items()},
+        "unmapped_ss304_parts": unmapped_ss304_parts,
         "default_oed2_ss304_kg": _DEFAULT_OED2_SS304_MASS_KG,
         "missing_mass_parts": missing_mass_parts,
         "missing_model_parts": missing_model_parts,
@@ -2327,18 +2396,28 @@ def run_journal_shadow_replay_objects(
         if req_temp_max_gaps
         else float(default_noise_cfg.max_gap_s)
     )
-    ss304_cfg_kg = (
-        float(inventory_translation["fixture_mass_ss304_kg"])
-        if provisional_stamp is None
-        else float(default_noise_cfg.ss304_fixture_kg)
-    )
+    inv_ss_node0_kg = float(inventory_translation["ss304_node0_kg"])
+    inv_ss_zones = {
+        z: float(inventory_translation["ss304_mass_by_zone"].get(z, 0.0))
+        for z in ("Tf_top", "Tf_mid", "Tf_bot")
+    }
+    has_confirmed_mapped_ss304 = (inv_ss_node0_kg > 0.0) or (sum(inv_ss_zones.values()) > 0.0)
+    if provisional_stamp is None or has_confirmed_mapped_ss304:
+        ss304_node0_cfg_kg = inv_ss_node0_kg
+        ss304_zone_cfg = inv_ss_zones
+    else:
+        ss304_node0_cfg_kg = float(default_noise_cfg.ss304_fixture_kg)
+        ss304_zone_cfg = {"Tf_top": 0.0, "Tf_mid": 0.0, "Tf_bot": 0.0}
     # `_reconstruct_branch_power_events` requires both U and I sense channels to use
     # `reconstruction == "previous"`, so the estimator MUST integrate right-held ZOH power
     # to match `journal v1` and `tools/contact_flow/analyze.py`.
     noise = NoiseModelConfig(
         target_window_span_k=config.target_resolution_k,
         max_gap_s=effective_temp_max_gap_s,
-        ss304_fixture_kg=ss304_cfg_kg,
+        ss304_fixture_kg=ss304_node0_cfg_kg,
+        ss304_tf_top_kg=ss304_zone_cfg["Tf_top"],
+        ss304_tf_mid_kg=ss304_zone_cfg["Tf_mid"],
+        ss304_tf_bot_kg=ss304_zone_cfg["Tf_bot"],
         power_reconstruction="zoh",
     )
     declared_p_chs = _declared_power_channels_for_passport(passport)
@@ -2709,6 +2788,10 @@ def run_journal_shadow_replay_objects(
         "fixture_mass_used_kg": m_fix_kg,
         "fixture_mass_cu_kg": float(inventory_translation["fixture_mass_cu_kg"]),
         "fixture_mass_ss304_kg": float(inventory_translation["fixture_mass_ss304_kg"]),
+        "ss304_node0_kg": float(inventory_translation["ss304_node0_kg"]),
+        "ss304_mass_by_zone": dict(inventory_translation["ss304_mass_by_zone"]),
+        "effective_ss304_node0_kg": float(ss304_node0_cfg_kg),
+        "effective_ss304_mass_by_zone": dict(ss304_zone_cfg),
         "effective_max_gap_s": float(effective_temp_max_gap_s),
         "channel_max_gap_s": channel_max_gap_s,
         "inventory_translation": inventory_translation,
