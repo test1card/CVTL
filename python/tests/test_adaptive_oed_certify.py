@@ -25,6 +25,8 @@ from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 
+import pytest
+
 # Local repo-root bootstrap so pytest runs cleanly from `python/` without manual PYTHONPATH.
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
@@ -42,6 +44,7 @@ from formal.adaptive_oed.certify_trace import (
     assemble_chunked_certificates,
     audit_certificates,
     build_menu_certificate,
+    build_menu_certificate_from_decision_record,
     build_prior_chain_witness,
     build_step_certificate,
     build_window_certificate,
@@ -3031,4 +3034,107 @@ def test_stage3_splice43_chunk_assembly_and_phase_gated_stops_python_and_lean() 
                 expected=True,
             ).passed
             is True
+        )
+
+
+def test_replay54_missing_costs_and_power_fail_closed() -> None:
+    """Regression for `replay54.py` Case (b): deleting `cost_lo`/`cost_hi`/`objective_j`,
+    half-interval costs, non-finite costs, empty `menu_id`, or missing `executed_power_w`/`power_w`
+    from `evaluated_candidates` MUST fail closed with `ValueError` (zero silent zero-fill!).
+    """
+    common_kw = {
+        "chosen_mode_id": "nominal_smooth",
+        "chosen_power_w": 0.05,
+        "p_env_w": 38.0,
+        "p_prev_w": 0.0,
+        "slew_up_w": 0.5,
+        "slew_down_w": 0.5,
+        "p_no_rev_w": 10.0,
+    }
+    valid_cands = [
+        {
+            "menu_id": "nominal_smooth",
+            "executed_power_w": 0.05,
+            "objective_j": 12.0,
+            "cost_lo": 11.9,
+            "cost_hi": 12.1,
+        },
+        {
+            "menu_id": "fast_smooth",
+            "executed_power_w": 0.05,
+            "objective_j": 14.0,
+            "cost_lo": 13.9,
+            "cost_hi": 14.1,
+        },
+    ]
+    # Baseline valid explicit interval & valid objective_j-only symmetric interval both pass
+    mc_full = build_menu_certificate_from_decision_record(
+        {"evaluated_candidates": valid_cands}, **common_kw
+    )
+    assert mc_full is not None and len(mc_full.options) == 2
+
+    obj_only_cands = [
+        {"menu_id": "nominal_smooth", "executed_power_w": 0.05, "objective_j": 12.0},
+        {"menu_id": "fast_smooth", "power_w": 0.05, "objective_j": 14.0, "cost_tol": 0.05},
+    ]
+    mc_obj = build_menu_certificate_from_decision_record(
+        {"evaluated_candidates": obj_only_cands}, **common_kw
+    )
+    assert mc_obj is not None
+    assert mc_obj.options[0].cost_lo == Fraction(12, 1)
+    assert mc_obj.options[0].cost_hi == Fraction(12, 1)
+    assert mc_obj.options[1].cost_lo == Fraction(1395, 100)
+    assert mc_obj.options[1].cost_hi == Fraction(1405, 100)
+
+    # 1. `replay54.py` Case (b): deleting cost_lo, cost_hi, AND objective_j -> ValueError
+    missing_costs = [
+        {"menu_id": "nominal_smooth", "executed_power_w": 0.05},
+        {"menu_id": "fast_smooth", "executed_power_w": 0.05},
+    ]
+    with pytest.raises(ValueError, match="missing_or_incomplete_menu_candidate_costs"):
+        build_menu_certificate_from_decision_record(
+            {"evaluated_candidates": missing_costs}, **common_kw
+        )
+
+    # 2. Only one half of (cost_lo, cost_hi) present -> ValueError
+    half_cost = [
+        {"menu_id": "nominal_smooth", "executed_power_w": 0.05, "cost_lo": 11.9, "objective_j": 12.0},
+        valid_cands[1],
+    ]
+    with pytest.raises(ValueError, match="missing_or_incomplete_menu_candidate_costs"):
+        build_menu_certificate_from_decision_record(
+            {"evaluated_candidates": half_cost}, **common_kw
+        )
+
+    # 3. None / NaN / inverted cost interval -> ValueError
+    for bad_cost_entry in (
+        {"menu_id": "nominal_smooth", "executed_power_w": 0.05, "cost_lo": None, "cost_hi": 12.1},
+        {"menu_id": "nominal_smooth", "executed_power_w": 0.05, "objective_j": float("nan")},
+        {"menu_id": "nominal_smooth", "executed_power_w": 0.05, "cost_lo": 13.0, "cost_hi": 12.0},
+    ):
+        with pytest.raises(ValueError, match="missing_or_incomplete_menu_candidate_costs"):
+            build_menu_certificate_from_decision_record(
+                {"evaluated_candidates": [bad_cost_entry, valid_cands[1]]}, **common_kw
+            )
+
+    # 4. Missing or None / NaN executed_power_w & power_w (even if target_power_w is set!) -> ValueError
+    for bad_power_entry in (
+        {"menu_id": "nominal_smooth", "target_power_w": 5.0, "cost_lo": 11.9, "cost_hi": 12.1},
+        {"menu_id": "nominal_smooth", "executed_power_w": None, "cost_lo": 11.9, "cost_hi": 12.1},
+        {"menu_id": "nominal_smooth", "power_w": float("inf"), "cost_lo": 11.9, "cost_hi": 12.1},
+    ):
+        with pytest.raises(ValueError, match="missing_or_invalid_menu_candidate_power"):
+            build_menu_certificate_from_decision_record(
+                {"evaluated_candidates": [bad_power_entry, valid_cands[1]]}, **common_kw
+            )
+
+    # 5. Missing or empty menu_id -> ValueError
+    with pytest.raises(ValueError, match="missing_or_empty_menu_candidate_id"):
+        build_menu_certificate_from_decision_record(
+            {
+                "evaluated_candidates": [
+                    {"menu_id": "   ", "executed_power_w": 0.05, "cost_lo": 11.9, "cost_hi": 12.1}
+                ]
+            },
+            **common_kw,
         )

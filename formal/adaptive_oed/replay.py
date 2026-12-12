@@ -1287,10 +1287,10 @@ def run_journal_shadow_replay_objects(
 ) -> dict[str, Any]:
     """Run strictly offline, write-once OED2 shadow-mode replay on validated `journal v1` + `passport v1`."""
     _ensure_cvtl_import_paths()
+    from cvtl_v2.contracts import validate_journal, validate_pair, validate_passport
+
     from tools.contact_flow.analyze import InputError as CfInputError
     from tools.contact_flow.analyze import analyze as cf_analyze
-
-    from cvtl_v2.contracts import validate_journal, validate_pair, validate_passport
 
     out = Path(output_dir)
     if out.exists() and any(out.iterdir()):

@@ -65,7 +65,7 @@ from .inference import (
     estimate_local_cold_tail,
     q2_basis_weights,
 )
-from .physics import specific_enthalpy_j_kg, true_q2_curve_w
+from .physics import SIGMA_SB, specific_enthalpy_j_kg, true_q2_curve_w
 from .plant import CoupledCryoPlant
 
 # Standard normal z-scores for pointwise 68.27% (1-sigma) and 90% central credible intervals
@@ -1047,7 +1047,8 @@ def verify_closed_loop_decisions_by_replay(
                 }
             )
 
-        # 3. Decision-record parity (catches 5a2 relabeled replan->hold, 2c candidate costs, 3c window)
+        # 3. Decision-record parity (catches 5a2 relabeled replan->hold, 2c candidate costs,
+        # 3c window, and replay54 tampered executed_power_w or omitted candidate fields)
         if decision_records is not None and idx < len(decision_records):
             rec_dr = decision_records[idx]
             rep_dr = getattr(controller, "last_decision_record", None)
@@ -1061,51 +1062,125 @@ def verify_closed_loop_decisions_by_replay(
                     }
                 )
                 continue
+            if not isinstance(rec_dr, dict):
+                mismatches.append(
+                    {
+                        "tick_index": tick_idx,
+                        "now_s": now_s,
+                        "field": "decision_record",
+                        "reason": "invalid_recorded_decision_record",
+                    }
+                )
+                continue
 
-            rec_kind = str(rec_dr.get("decision_kind", "")).strip().lower()
-            rep_kind = str(rep_dr.get("decision_kind", "")).strip().lower()
-            if rec_kind != rep_kind:
+            if "decision_kind" not in rec_dr:
                 mismatches.append(
                     {
                         "tick_index": tick_idx,
                         "now_s": now_s,
                         "field": "decision_kind",
-                        "recorded": rec_dr.get("decision_kind"),
+                        "reason": "missing_decision_record_field:decision_kind",
+                        "recorded": None,
                         "replayed": rep_dr.get("decision_kind"),
                     }
                 )
-            if "replanned" in rec_dr and bool(rec_dr["replanned"]) != bool(rep_dr.get("replanned")):
+            else:
+                rec_kind = str(rec_dr.get("decision_kind", "")).strip().lower()
+                rep_kind = str(rep_dr.get("decision_kind", "")).strip().lower()
+                if rec_kind != rep_kind:
+                    mismatches.append(
+                        {
+                            "tick_index": tick_idx,
+                            "now_s": now_s,
+                            "field": "decision_kind",
+                            "recorded": rec_dr.get("decision_kind"),
+                            "replayed": rep_dr.get("decision_kind"),
+                        }
+                    )
+
+            if "replanned" in rep_dr:
+                if "replanned" not in rec_dr:
+                    mismatches.append(
+                        {
+                            "tick_index": tick_idx,
+                            "now_s": now_s,
+                            "field": "replanned",
+                            "reason": "missing_decision_record_field:replanned",
+                            "recorded": None,
+                            "replayed": rep_dr.get("replanned"),
+                        }
+                    )
+                elif bool(rec_dr["replanned"]) != bool(rep_dr.get("replanned")):
+                    mismatches.append(
+                        {
+                            "tick_index": tick_idx,
+                            "now_s": now_s,
+                            "field": "replanned",
+                            "recorded": rec_dr["replanned"],
+                            "replayed": rep_dr.get("replanned"),
+                        }
+                    )
+
+            if "window_duration_s" in rep_dr:
+                if "window_duration_s" not in rec_dr:
+                    mismatches.append(
+                        {
+                            "tick_index": tick_idx,
+                            "now_s": now_s,
+                            "field": "decision_record.window_duration_s",
+                            "reason": "missing_decision_record_field:window_duration_s",
+                            "recorded": None,
+                            "replayed": rep_dr.get("window_duration_s"),
+                        }
+                    )
+                elif not _opt_float_close(
+                    rep_dr.get("window_duration_s"), rec_dr.get("window_duration_s"), window_tol_s
+                ):
+                    mismatches.append(
+                        {
+                            "tick_index": tick_idx,
+                            "now_s": now_s,
+                            "field": "decision_record.window_duration_s",
+                            "recorded": rec_dr.get("window_duration_s"),
+                            "replayed": rep_dr.get("window_duration_s"),
+                        }
+                    )
+
+            if "window_status" in rep_dr:
+                if "window_status" not in rec_dr:
+                    mismatches.append(
+                        {
+                            "tick_index": tick_idx,
+                            "now_s": now_s,
+                            "field": "decision_record.window_status",
+                            "reason": "missing_decision_record_field:window_status",
+                            "recorded": None,
+                            "replayed": rep_dr.get("window_status"),
+                        }
+                    )
+                elif rec_dr.get("window_status") != rep_dr.get("window_status"):
+                    mismatches.append(
+                        {
+                            "tick_index": tick_idx,
+                            "now_s": now_s,
+                            "field": "decision_record.window_status",
+                            "recorded": rec_dr.get("window_status"),
+                            "replayed": rep_dr.get("window_status"),
+                        }
+                    )
+
+            if "evaluated_candidates" in rep_dr and "evaluated_candidates" not in rec_dr:
                 mismatches.append(
                     {
                         "tick_index": tick_idx,
                         "now_s": now_s,
-                        "field": "replanned",
-                        "recorded": rec_dr["replanned"],
-                        "replayed": rep_dr.get("replanned"),
+                        "field": "evaluated_candidates",
+                        "reason": "missing_decision_record_field:evaluated_candidates",
+                        "recorded": None,
+                        "replayed": len(rep_dr.get("evaluated_candidates") or ()),
                     }
                 )
-            if "window_duration_s" in rec_dr and not _opt_float_close(
-                rep_dr.get("window_duration_s"), rec_dr.get("window_duration_s"), window_tol_s
-            ):
-                mismatches.append(
-                    {
-                        "tick_index": tick_idx,
-                        "now_s": now_s,
-                        "field": "decision_record.window_duration_s",
-                        "recorded": rec_dr.get("window_duration_s"),
-                        "replayed": rep_dr.get("window_duration_s"),
-                    }
-                )
-            if "window_status" in rec_dr and rec_dr.get("window_status") != rep_dr.get("window_status"):
-                mismatches.append(
-                    {
-                        "tick_index": tick_idx,
-                        "now_s": now_s,
-                        "field": "decision_record.window_status",
-                        "recorded": rec_dr.get("window_status"),
-                        "replayed": rep_dr.get("window_status"),
-                    }
-                )
+                continue
 
             rec_cands = list(rec_dr.get("evaluated_candidates") or ())
             rep_cands = list(rep_dr.get("evaluated_candidates") or ())
@@ -1121,46 +1196,130 @@ def verify_closed_loop_decisions_by_replay(
                 )
             else:
                 for c_idx, (rc, pc) in enumerate(zip(rec_cands, rep_cands)):
-                    if str(rc.get("menu_id")) != str(pc.get("menu_id")):
+                    if not isinstance(rc, dict) or not isinstance(pc, dict):
                         mismatches.append(
                             {
                                 "tick_index": tick_idx,
                                 "now_s": now_s,
-                                "field": f"evaluated_candidates[{c_idx}].menu_id",
-                                "recorded": rc.get("menu_id"),
-                                "replayed": pc.get("menu_id"),
+                                "field": f"evaluated_candidates[{c_idx}]",
+                                "reason": "invalid_candidate_entry",
                             }
                         )
-                    for cost_key in ("cost_lo", "cost_hi", "objective_j"):
-                        if cost_key in rc and not _opt_float_close(
-                            rc.get(cost_key), pc.get(cost_key), cost_tol
-                        ):
+                        continue
+
+                    # Exact required discrete/categorical candidate fields whenever present in replay
+                    for str_key in ("menu_id", "mode", "guard_reason", "window_status"):
+                        if str_key in pc:
+                            if str_key not in rc or (pc[str_key] is not None and rc[str_key] is None):
+                                mismatches.append(
+                                    {
+                                        "tick_index": tick_idx,
+                                        "now_s": now_s,
+                                        "field": f"evaluated_candidates[{c_idx}].{str_key}",
+                                        "reason": f"missing_candidate_field:{str_key}",
+                                        "recorded": rc.get(str_key),
+                                        "replayed": pc.get(str_key),
+                                    }
+                                )
+                            elif (pc[str_key] is None) != (rc[str_key] is None) or (
+                                pc[str_key] is not None and str(rc[str_key]) != str(pc[str_key])
+                            ):
+                                mismatches.append(
+                                    {
+                                        "tick_index": tick_idx,
+                                        "now_s": now_s,
+                                        "field": f"evaluated_candidates[{c_idx}].{str_key}",
+                                        "recorded": rc.get(str_key),
+                                        "replayed": pc.get(str_key),
+                                    }
+                                )
+
+                    if "admissible" in pc:
+                        if "admissible" not in rc or rc["admissible"] is None:
                             mismatches.append(
                                 {
                                     "tick_index": tick_idx,
                                     "now_s": now_s,
-                                    "field": f"evaluated_candidates[{c_idx}].{cost_key}",
-                                    "recorded": rc.get(cost_key),
-                                    "replayed": pc.get(cost_key),
+                                    "field": f"evaluated_candidates[{c_idx}].admissible",
+                                    "reason": "missing_candidate_field:admissible",
+                                    "recorded": rc.get("admissible"),
+                                    "replayed": pc.get("admissible"),
                                 }
                             )
-                    if "window_duration_s" in rc and "window_duration_s" in pc and not _opt_float_close(
-                        rc.get("window_duration_s"), pc.get("window_duration_s"), window_tol_s
-                    ):
-                        mismatches.append(
-                            {
-                                "tick_index": tick_idx,
-                                "now_s": now_s,
-                                "field": f"evaluated_candidates[{c_idx}].window_duration_s",
-                                "recorded": rc.get("window_duration_s"),
-                                "replayed": pc.get("window_duration_s"),
-                            }
-                        )
+                        elif bool(rc["admissible"]) != bool(pc["admissible"]):
+                            mismatches.append(
+                                {
+                                    "tick_index": tick_idx,
+                                    "now_s": now_s,
+                                    "field": f"evaluated_candidates[{c_idx}].admissible",
+                                    "recorded": rc.get("admissible"),
+                                    "replayed": pc.get("admissible"),
+                                }
+                            )
 
-    passed = len(mismatches) == 0
+                    # Strict required finite numeric candidate fields (power, costs, window)
+                    numeric_specs = (
+                        ("executed_power_w", power_tol_w),
+                        ("power_w", power_tol_w),
+                        ("target_power_w", power_tol_w),
+                        ("cost_lo", cost_tol),
+                        ("cost_hi", cost_tol),
+                        ("objective_j", cost_tol),
+                        ("window_duration_s", window_tol_s),
+                    )
+                    for num_key, tol in numeric_specs:
+                        in_pc = num_key in pc
+                        in_rc = num_key in rc
+                        if not in_pc and not in_rc:
+                            continue
+                        if in_pc and not in_rc:
+                            mismatches.append(
+                                {
+                                    "tick_index": tick_idx,
+                                    "now_s": now_s,
+                                    "field": f"evaluated_candidates[{c_idx}].{num_key}",
+                                    "reason": f"missing_candidate_field:{num_key}",
+                                    "recorded": None,
+                                    "replayed": pc.get(num_key),
+                                }
+                            )
+                            continue
+                        if in_rc and not in_pc:
+                            mismatches.append(
+                                {
+                                    "tick_index": tick_idx,
+                                    "now_s": now_s,
+                                    "field": f"evaluated_candidates[{c_idx}].{num_key}",
+                                    "reason": f"unexpected_candidate_field:{num_key}",
+                                    "recorded": rc.get(num_key),
+                                    "replayed": None,
+                                }
+                            )
+                            continue
+                        if not _opt_float_close(rc.get(num_key), pc.get(num_key), tol):
+                            mismatches.append(
+                                {
+                                    "tick_index": tick_idx,
+                                    "now_s": now_s,
+                                    "field": f"evaluated_candidates[{c_idx}].{num_key}",
+                                    "recorded": rc.get(num_key),
+                                    "replayed": pc.get(num_key),
+                                }
+                            )
+
+    no_mismatches = len(mismatches) == 0
+    if not no_mismatches:
+        status = "mismatch"
+    elif decision_records is None:
+        status = "actions_only_unverified"
+    else:
+        status = "verified"
+    decision_records_verified = bool(no_mismatches and decision_records is not None)
     return {
-        "decision_provenance_status": "verified" if passed else "mismatch",
-        "passed": passed,
+        "decision_provenance_status": status,
+        "passed": decision_records_verified,
+        "actions_matched": no_mismatches,
+        "decision_records_verified": decision_records_verified,
         "ticks_replayed": ticks_replayed,
         "mismatches": mismatches,
     }
@@ -1446,7 +1605,7 @@ def compute_achievability_map(
 
     cold_tail_dict: dict[str, Any] | None = None
     if windows is not None:
-        ct = estimate_local_cold_tail(windows, belief)
+        ct = estimate_local_cold_tail(windows, belief, config=config)
         cold_tail_dict = asdict(ct)
 
     return {
@@ -1614,7 +1773,9 @@ def run_terminal_stationary_shelves_post_freeze(
         sigma_d = float(math.hypot(n_desc_sd_w, n_stat_sd_w))
         u95_d = 1.96 * sigma_d
 
-        if abs(contrast_d) + u95_d <= tol_w:
+        if not settled:
+            verdict = "unresolved"
+        elif abs(contrast_d) + u95_d <= tol_w:
             verdict = "equivalent"
         elif abs(contrast_d) - u95_d > tol_w:
             verdict = "excluded"
@@ -1645,17 +1806,26 @@ def run_terminal_stationary_shelves_post_freeze(
     if aba_return_check and len(shelf_records) >= 2:
         pre = shelf_records[0]
         post = shelf_records[-1]
+        both_settled = bool(pre["settled"]) and bool(post["settled"])
+        delta_n = float(post["n_stationary_w"] - pre["n_stationary_w"])
+        ret_ok: bool | None = (abs(delta_n) <= tol_w) if both_settled else None
         aba_summary = {
             "pre_label": pre["label"],
             "post_label": post["label"],
+            "pre_settled": bool(pre["settled"]),
+            "post_settled": bool(post["settled"]),
+            "both_settled": both_settled,
             "delta_t2_k": (
                 float(post["t2_settled_k"] - pre["t2_settled_k"])
                 if pre["t2_settled_k"] is not None and post["t2_settled_k"] is not None
                 else None
             ),
-            "delta_n_stationary_w": float(post["n_stationary_w"] - pre["n_stationary_w"]),
-            "return_consistent": bool(
-                abs(float(post["n_stationary_w"] - pre["n_stationary_w"])) <= tol_w
+            "delta_n_stationary_w": delta_n,
+            "return_consistent": ret_ok,
+            "status": (
+                "unresolved"
+                if ret_ok is None
+                else ("consistent" if ret_ok else "inconsistent")
             ),
         }
 
@@ -1665,6 +1835,7 @@ def run_terminal_stationary_shelves_post_freeze(
         aba_return_check
         and shelf_records
         and shelf_records[-1]["label"] == "0_post"
+        and bool(shelf_records[-1]["settled"])
         and shelf_records[-1]["t2_settled_k"] is not None
     ):
         t_min_post_heat_k = float(shelf_records[-1]["t2_settled_k"])
@@ -2216,14 +2387,17 @@ def evaluate_belief_against_truth(
         asdict(settlement_witness) if settlement_witness is not None else None
     )
     q2_at_3k = float(true_q2_curve_w(3.0, scenario))
-    bg_cold_true = (
-        float(truth.history_background_w[-1])
-        if truth.history_background_w and math.isfinite(float(truth.history_background_w[-1]))
-        else float(truth.background_true_w)
-    )
-    # Physical base temperature exceeds 3.0 K if net cooling at 3.0 K is negative (Q2(3K) < B_cold)
-    # OR if zero-load settled T_min_initial > 3.0 K (e.g. B0=0.18 W, T_screen=165 K -> ~3.098 K)
-    physical_base_above_3k = bool(q2_at_3k < bg_cold_true - 1e-6)
+    # Equilibrium zero-load background at 3.0 K (using scenario equilibrium screen_final_k and
+    # warm radiation leak, NEVER transient warm-screen `truth.history_background_w[-1]`!)
+    t_scr_eq = float(getattr(scenario, "screen_final_k", 82.0))
+    eps_rad_tot = 4.0e-3  # sum(_RAD_EPS_A_M2) in CoupledCryoPlant
+    eps_leak = max(0.0, float(getattr(scenario, "warm_rad_leak_eps_a_m2", 0.0)))
+    q_rad_eq_3k = eps_rad_tot * SIGMA_SB * max(t_scr_eq**4 - 3.0**4, 0.0)
+    q_leak_eq_3k = eps_leak * SIGMA_SB * max(300.0**4 - 3.0**4, 0.0)
+    bg_cold_eq_w = float(scenario.background_b0_w) + q_rad_eq_3k + q_leak_eq_3k
+    # Physical base temperature exceeds 3.0 K if zero-load equilibrium net cooling at 3.0 K is negative
+    # (Q2(3 K) < B_cold_eq) OR if verified zero-load settled T_min_initial > 3.0 K
+    physical_base_above_3k = bool(q2_at_3k < bg_cold_eq_w - 1e-6)
     settled_above_3k = bool(
         settlement_witness is not None
         and settlement_witness.settled
@@ -2234,7 +2408,8 @@ def evaluate_belief_against_truth(
     higher_base_censoring_note = (
         f"Physical zero-load equilibrium base exceeds 3.0 K "
         f"(t_min_initial={t_min_initial_k if t_min_initial_k is not None else 'unsettled'}, "
-        f"Q2(3.0 K)={q2_at_3k:.4f} W vs B_cold={bg_cold_true:.4f} W); sub-base cold tail is physically censored."
+        f"Q2(3.0 K)={q2_at_3k:.4f} W vs B_cold_eq={bg_cold_eq_w:.4f} W at T_scr_eq={t_scr_eq:.1f} K); "
+        f"sub-base cold tail is physically censored."
         if higher_base_censored
         else None
     )
@@ -2278,6 +2453,7 @@ def evaluate_belief_against_truth(
         "t_min_initial_sd_k": t_min_initial_sd_k,
         "settlement_status": settlement_status,
         "settlement_witness": settlement_witness_dict,
+        "bg_cold_equilibrium_3k_w": bg_cold_eq_w,
         "higher_base_censored": higher_base_censored,
         "higher_base_censoring_note": higher_base_censoring_note,
         "obs_t2_sample_count": len(obs_t2_list),
@@ -2421,6 +2597,11 @@ def evaluate_release_against_truth(
     decision_period_s: float | None = None,
     belief_checkpoints: list[tuple[float, BeliefSnapshot]] | None = None,
     posterior_cov: np.ndarray | None = None,
+    windows: Sequence[Any] | None = None,
+    branch_powers: list[tuple[float, float, float]] | None = None,
+    lifecycle_events: dict[str, Any] | None = None,
+    settlement_witness: SettlementWitness | None = None,
+    target_window_schedule: Sequence[tuple[float, float | None]] | None = None,
     tol_w: float = 1e-4,
     sd_rel_tol: float = 1e-3,
     required_protocol_profile: str | None = None,
@@ -2431,6 +2612,7 @@ def evaluate_release_against_truth(
         applied_powers=applied_powers,
         config=config,
         claimed_belief=belief,
+        target_window_schedule=target_window_schedule,
         tol_w=tol_w,
         sd_rel_tol=sd_rel_tol,
     )
@@ -2454,6 +2636,10 @@ def evaluate_release_against_truth(
         require_provenance_replay=False,
         provenance_verified=bool(replay_check["passed"]),
         applied_powers=applied_powers,
+        windows=windows,
+        branch_powers=branch_powers,
+        lifecycle_events=lifecycle_events,
+        settlement_witness=settlement_witness,
         required_protocol_profile=required_protocol_profile,
     )
     outcome.extra["provenance_replay"] = replay_check

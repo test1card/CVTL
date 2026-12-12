@@ -891,31 +891,82 @@ def build_menu_certificate_from_decision_record(
 ) -> MenuCertificate | None:
     """Build a `MenuCertificate` directly from a planner's decision-time `evaluated_candidates`.
 
-    Accepts candidate dicts (`menu_id`/`mode_id`, `executed_power_w`/`power_w`/`target_power_w`,
-    `cost_lo`/`cost_hi` or scalar `objective_j`/`cost`) or 4-tuples `(mode_id, power_w, lo, hi)`.
+    Fails closed (never zero-fills missing powers or costs): every candidate entry must supply a
+    non-empty `menu_id` (`mode_id`), finite `executed_power_w` or `power_w`, and either explicit
+    finite `(cost_lo, cost_hi)` with `cost_lo <= cost_hi` or explicit finite `objective_j` (from
+    which the symmetric interval `[objective_j - tol, objective_j + tol]` is derived).
     Never recomputes costs post-hoc.
     """
     raw_cands = decision_record.get("evaluated_candidates")
     if not raw_cands:
         return None
+
+    def _require_finite_float(value: Any, err_msg: str) -> float:
+        if value is None or isinstance(value, bool):
+            raise ValueError(err_msg)
+        try:
+            out = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(err_msg) from exc
+        if not math.isfinite(out):
+            raise ValueError(err_msg)
+        return out
+
     candidates: list[tuple[str, float, float, float]] = []
     for item in raw_cands:
         if isinstance(item, dict):
-            mid = str(item.get("menu_id", item.get("mode_id", "")))
-            p_raw = item.get(
-                "executed_power_w",
-                item.get("power_w", item.get("target_power_w", 0.0)),
-            )
-            if "cost_lo" in item and "cost_hi" in item:
-                c_lo = float(item["cost_lo"])
-                c_hi = float(item["cost_hi"])
+            raw_mid = item.get("menu_id") if "menu_id" in item else item.get("mode_id")
+            if not isinstance(raw_mid, str) or not raw_mid.strip():
+                raise ValueError("missing_or_empty_menu_candidate_id")
+            mid = raw_mid.strip()
+
+            if "executed_power_w" in item:
+                p_val = _require_finite_float(
+                    item["executed_power_w"], "missing_or_invalid_menu_candidate_power"
+                )
+            elif "power_w" in item:
+                p_val = _require_finite_float(
+                    item["power_w"], "missing_or_invalid_menu_candidate_power"
+                )
             else:
-                obj = float(item.get("objective_j", item.get("cost", 0.0)))
-                c_lo = obj
-                c_hi = obj
-            candidates.append((mid, float(p_raw), c_lo, c_hi))
+                raise ValueError("missing_or_invalid_menu_candidate_power")
+
+            has_lo = "cost_lo" in item
+            has_hi = "cost_hi" in item
+            if has_lo and has_hi:
+                c_lo = _require_finite_float(
+                    item["cost_lo"], "missing_or_incomplete_menu_candidate_costs"
+                )
+                c_hi = _require_finite_float(
+                    item["cost_hi"], "missing_or_incomplete_menu_candidate_costs"
+                )
+                if c_lo > c_hi:
+                    raise ValueError("missing_or_incomplete_menu_candidate_costs")
+            elif has_lo or has_hi:
+                raise ValueError("missing_or_incomplete_menu_candidate_costs")
+            elif "objective_j" in item:
+                obj = _require_finite_float(
+                    item["objective_j"], "missing_or_incomplete_menu_candidate_costs"
+                )
+                raw_tol = item.get("cost_tol", decision_record.get("cost_tol", 0.0))
+                tol = _require_finite_float(raw_tol, "missing_or_incomplete_menu_candidate_costs")
+                if tol < 0.0:
+                    raise ValueError("missing_or_incomplete_menu_candidate_costs")
+                c_lo = obj - tol
+                c_hi = obj + tol
+            else:
+                raise ValueError("missing_or_incomplete_menu_candidate_costs")
+
+            candidates.append((mid, p_val, c_lo, c_hi))
         elif isinstance(item, (list, tuple)) and len(item) == 4:
-            candidates.append((str(item[0]), float(item[1]), float(item[2]), float(item[3])))
+            if not isinstance(item[0], str) or not item[0].strip():
+                raise ValueError("missing_or_empty_menu_candidate_id")
+            p_val = _require_finite_float(item[1], "missing_or_invalid_menu_candidate_power")
+            c_lo = _require_finite_float(item[2], "missing_or_incomplete_menu_candidate_costs")
+            c_hi = _require_finite_float(item[3], "missing_or_incomplete_menu_candidate_costs")
+            if c_lo > c_hi:
+                raise ValueError("missing_or_incomplete_menu_candidate_costs")
+            candidates.append((item[0].strip(), p_val, c_lo, c_hi))
         else:
             raise TypeError(f"unsupported evaluated_candidates entry: {item!r}")
 
@@ -923,7 +974,14 @@ def build_menu_certificate_from_decision_record(
         decision_record.get("chosen_mode_id", decision_record.get("menu_id", chosen_mode_id))
         or chosen_mode_id
     )
-    rec_chosen_p = float(decision_record.get("chosen_power_w", chosen_power_w))
+    if "chosen_power_w" in decision_record:
+        rec_chosen_p = _require_finite_float(
+            decision_record["chosen_power_w"], "missing_or_invalid_menu_candidate_power"
+        )
+    else:
+        rec_chosen_p = _require_finite_float(
+            chosen_power_w, "missing_or_invalid_menu_candidate_power"
+        )
     tie_rule = str(
         decision_record.get("tie_break_rule", "deterministic_first_argmin_on_nominal_cost")
     )

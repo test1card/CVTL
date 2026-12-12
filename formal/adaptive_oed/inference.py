@@ -50,6 +50,7 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
+from typing import Literal
 
 import numpy as np
 from scipy.interpolate import CubicSpline, PchipInterpolator
@@ -1190,6 +1191,14 @@ class NoiseModelConfig:
     max_window_s: float = 45.0
     target_window_span_k: float = 5.0
     max_gap_s: float = 15.0
+    power_reconstruction: Literal["trapezoidal", "zoh"] = "trapezoidal"
+
+    def __post_init__(self) -> None:
+        if self.power_reconstruction not in ("trapezoidal", "zoh"):
+            raise ValueError(
+                f"Unsupported power_reconstruction={self.power_reconstruction!r}; "
+                "expected 'trapezoidal' or 'zoh'"
+            )
 
 
 @dataclass(frozen=True)
@@ -1658,6 +1667,147 @@ def integrate_power_zoh(
     )
 
 
+def integrate_power_trapezoidal(
+    times: Sequence[float],
+    vals: Sequence[float],
+    t_start: float,
+    t_end: float,
+    *,
+    power_noise_w: float = 0.008,
+    power_rel_noise: float = 0.002,
+    max_hold_gap_s: float = 5.0,
+    unknown_power_scale_w: float | None = None,
+) -> PowerIntegralResult:
+    """Honest causal piecewise-linear trapezoidal power integral over `[t_start, t_end]`.
+
+    Rules:
+    - ZERO backward extrapolation before `times[0]` (strictly `0.0 W` & unknown before first sample).
+    - Piecewise-linear interpolation between consecutive samples when `t_{i+1} - t_i <= max_hold_gap_s`.
+    - Right-holds `v_i` across dropout gaps (`t_{i+1} - t_i > max_hold_gap_s`) and past `times[-1]`,
+      recording `unknown_duration_s` and inflating variance past `max_hold_gap_s` identically to
+      `integrate_power_zoh`.
+    - Propagates exact per-sample quadrature weight variance `sum_i (w_i / L)^2 * sigma_i^2`.
+    """
+    duration = float(t_end - t_start)
+    if duration <= 1e-12:
+        return PowerIntegralResult(0.0, 0.0, 0.0, 0.0, 0)
+
+    n = len(times)
+    if n == 0:
+        scale = 1.0 if unknown_power_scale_w is None else max(float(unknown_power_scale_w), 0.1)
+        return PowerIntegralResult(0.0, scale * scale, 0.0, duration, 0)
+
+    # Locate starting sample via exact binary search (`times[i] <= t_start`)
+    i_after_start = bisect_right(times, float(t_start))
+    last_before = i_after_start - 1
+
+    energy = 0.0
+    covered = 0.0
+    unknown = 0.0
+    n_seg = 0
+    max_p_seen = 0.0
+    sample_weights: dict[int, float] = {}
+
+    if last_before < 0:
+        first_t = float(times[0])
+        if first_t >= float(t_end) - 1e-12:
+            scale = (
+                max(abs(float(vals[0])), 1.0)
+                if unknown_power_scale_w is None
+                else max(float(unknown_power_scale_w), 0.1)
+            )
+            return PowerIntegralResult(0.0, scale * scale, 0.0, duration, 0)
+        unknown += first_t - float(t_start)
+        cur_t = first_t
+        idx = 0
+    else:
+        cur_t = float(t_start)
+        idx = last_before
+
+    def _add_hold_segment(seg_lo: float, seg_hi: float, sample_idx: int) -> None:
+        nonlocal energy, covered, unknown, n_seg, max_p_seen
+        dt = seg_hi - seg_lo
+        if dt <= 1e-12:
+            return
+        p_val = float(vals[sample_idx])
+        t_samp = float(times[sample_idx])
+        max_p_seen = max(max_p_seen, abs(p_val))
+        hold_limit = t_samp + max_hold_gap_s
+        if max_hold_gap_s > 0.0 and seg_hi > hold_limit + 1e-9:
+            cov_hi = max(seg_lo, min(seg_hi, hold_limit))
+            dt_cov = cov_hi - seg_lo
+            dt_unk = seg_hi - cov_hi
+            if dt_cov > 1e-12:
+                energy += p_val * dt_cov
+                sample_weights[sample_idx] = sample_weights.get(sample_idx, 0.0) + dt_cov
+                covered += dt_cov
+                n_seg += 1
+            if dt_unk > 1e-12:
+                energy += p_val * dt_unk
+                unknown += dt_unk
+        else:
+            energy += p_val * dt
+            sample_weights[sample_idx] = sample_weights.get(sample_idx, 0.0) + dt
+            covered += dt
+            n_seg += 1
+
+    t_end_f = float(t_end)
+    while idx < n - 1 and cur_t < t_end_f - 1e-12:
+        t0 = float(times[idx])
+        t1 = float(times[idx + 1])
+        seg_lo = max(cur_t, t0)
+        seg_hi = min(t_end_f, t1)
+        dt = seg_hi - seg_lo
+        if dt > 1e-12:
+            dt_pair = t1 - t0
+            if max_hold_gap_s > 0.0 and dt_pair > max_hold_gap_s + 1e-9:
+                _add_hold_segment(seg_lo, seg_hi, idx)
+            else:
+                v0 = float(vals[idx])
+                v1 = float(vals[idx + 1])
+                max_p_seen = max(max_p_seen, abs(v0), abs(v1))
+                inv_pair = 1.0 / max(dt_pair, 1e-15)
+                s0 = (seg_lo - t0) * inv_pair
+                s1 = (seg_hi - t0) * inv_pair
+                w1 = 0.5 * dt * (s0 + s1)
+                w0 = dt - w1
+                energy += w0 * v0 + w1 * v1
+                sample_weights[idx] = sample_weights.get(idx, 0.0) + w0
+                sample_weights[idx + 1] = sample_weights.get(idx + 1, 0.0) + w1
+                covered += dt
+                n_seg += 1
+            cur_t = seg_hi
+        if t1 >= t_end_f - 1e-12:
+            break
+        idx += 1
+
+    # Trailing right-hold past times[-1]
+    if t_end_f > cur_t + 1e-12:
+        _add_hold_segment(cur_t, t_end_f, n - 1)
+
+    var_w2 = 0.0
+    inv_dur = 1.0 / duration
+    for s_idx, w_s in sample_weights.items():
+        sig = power_noise_w + power_rel_noise * abs(float(vals[s_idx]))
+        var_w2 += (w_s * inv_dur * sig) ** 2
+
+    if unknown > 1e-12:
+        scale = (
+            max(max_p_seen, 1.0)
+            if unknown_power_scale_w is None
+            else max(float(unknown_power_scale_w), 0.1)
+        )
+        var_w2 += ((unknown * inv_dur) * scale) ** 2
+
+    return PowerIntegralResult(
+        power_avg_w=float(energy * inv_dur),
+        var_w2=float(max(var_w2, 1e-12)),
+        covered_frac=float(min(max(covered * inv_dur, 0.0), 1.0)),
+        unknown_duration_s=float(unknown),
+        n_segments=int(n_seg),
+    )
+
+
 def _weighted_temp_noise_components(
     times: np.ndarray,
     weights: np.ndarray,
@@ -1879,8 +2029,17 @@ class _CausalWindowBuilder:
 
     def _window_power(self, t_start: float, t_end: float) -> PowerIntegralResult:
         gap = max(5.0 * self._config.keithley_poll_interval_s, 3.0)
+        mode = self._noise.power_reconstruction
+        if mode == "trapezoidal":
+            integrator = integrate_power_trapezoidal
+        elif mode == "zoh":
+            integrator = integrate_power_zoh
+        else:
+            raise ValueError(
+                f"Unsupported power_reconstruction={mode!r}; expected 'trapezoidal' or 'zoh'"
+            )
         if self._p_tot_times:
-            return integrate_power_zoh(
+            return integrator(
                 self._p_tot_times,
                 self._p_tot_vals,
                 t_start,
@@ -1891,7 +2050,7 @@ class _CausalWindowBuilder:
             )
         if self._p_a_times or self._p_b_times:
             res_a = (
-                integrate_power_zoh(
+                integrator(
                     self._p_a_times,
                     self._p_a_vals,
                     t_start,
@@ -1904,7 +2063,7 @@ class _CausalWindowBuilder:
                 else PowerIntegralResult(0.0, 0.0, 1.0, 0.0, 0)
             )
             res_b = (
-                integrate_power_zoh(
+                integrator(
                     self._p_b_times,
                     self._p_b_vals,
                     t_start,
@@ -1924,7 +2083,7 @@ class _CausalWindowBuilder:
                 n_segments=res_a.n_segments + res_b.n_segments,
             )
         if self._state_power_times:
-            return integrate_power_zoh(
+            return integrator(
                 self._state_power_times,
                 self._state_power_vals,
                 t_start,
@@ -1936,18 +2095,21 @@ class _CausalWindowBuilder:
         return PowerIntegralResult(0.0, self._noise.power_noise_w**2, 1.0, 0.0, 1)
 
     @staticmethod
-    def _integrate_power_channel_affine(
+    def _integrate_power_channel_zoh_affine(
         times: list[float],
         vals: list[float],
         knots: np.ndarray,
+        max_hold_gap_s: float = 0.0,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Exact trapezoidal bin averages and endpoint diffs on `knots` using local causal slices."""
+        """Exact right-held ZOH bin averages (matching `integrate_power_zoh`) + endpoint diffs."""
+        _ = max_hold_gap_s
         n_bins = knots.size - 1
         if not times:
             z = np.zeros(n_bins, dtype=np.float64)
             return z, z, np.zeros(knots.size, dtype=np.float64)
-        i0 = max(0, bisect_left(times, float(knots[0])) - 1)
-        i1 = min(len(times), bisect_right(times, float(knots[-1])) + 1)
+        t_first = float(times[0])
+        i0 = max(0, bisect_left(times, float(knots[0]) - 1e-9) - 1)
+        i1 = min(len(times), bisect_right(times, float(knots[-1]) + 1e-9) + 1)
         t_loc = np.asarray(times[i0:i1], dtype=np.float64)
         v_loc = np.asarray(vals[i0:i1], dtype=np.float64)
         if t_loc.size == 0:
@@ -1955,22 +2117,105 @@ class _CausalWindowBuilder:
             return z, z, np.zeros(knots.size, dtype=np.float64)
         if t_loc.size == 1:
             c0 = float(v_loc[0])
-            return (
-                np.full(n_bins, c0, dtype=np.float64),
-                np.zeros(n_bins, dtype=np.float64),
-                np.full(knots.size, c0, dtype=np.float64),
+            f_vals = np.where(
+                knots <= t_first,
+                0.0,
+                c0 * np.maximum(knots - t_first, 0.0),
             )
+            dt = np.diff(knots)
+            y = np.where(knots < t_first, 0.0, c0)
+            return np.diff(f_vals) / dt, np.diff(y), y
+
         cum = np.empty(t_loc.size, dtype=np.float64)
         cum[0] = 0.0
-        cum[1:] = np.cumsum(0.5 * (v_loc[:-1] + v_loc[1:]) * np.diff(t_loc))
-        y = np.interp(knots, t_loc, v_loc)
+        cum[1:] = np.cumsum(v_loc[:-1] * np.diff(t_loc))
         idx = np.searchsorted(t_loc, knots, side="right") - 1
         idx_safe = np.clip(idx, 0, t_loc.size - 1)
         f_vals = np.where(
             idx < 0,
-            v_loc[0] * (knots - t_loc[0]),
-            cum[idx_safe] + 0.5 * (v_loc[idx_safe] + y) * (knots - t_loc[idx_safe]),
+            0.0,
+            cum[idx_safe] + v_loc[idx_safe] * np.maximum(knots - t_loc[idx_safe], 0.0),
         )
+        dt = np.diff(knots)
+        y = np.interp(knots, t_loc, v_loc)
+        if i0 == 0:
+            y = np.where(knots < t_first, 0.0, y)
+        return np.diff(f_vals) / dt, np.diff(y), y
+
+    @staticmethod
+    def _integrate_power_channel_trap_affine(
+        times: list[float],
+        vals: list[float],
+        knots: np.ndarray,
+        max_hold_gap_s: float,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Exact causal piecewise-linear trapezoidal bin averages (matching `integrate_power_trapezoidal`)."""
+        n_bins = knots.size - 1
+        if not times:
+            z = np.zeros(n_bins, dtype=np.float64)
+            return z, z, np.zeros(knots.size, dtype=np.float64)
+        t_first = float(times[0])
+        i0 = max(0, bisect_left(times, float(knots[0]) - 1e-9) - 1)
+        i1 = min(len(times), bisect_right(times, float(knots[-1]) + 1e-9) + 1)
+        t_loc = np.asarray(times[i0:i1], dtype=np.float64)
+        v_loc = np.asarray(vals[i0:i1], dtype=np.float64)
+        if t_loc.size == 0:
+            z = np.zeros(n_bins, dtype=np.float64)
+            return z, z, np.zeros(knots.size, dtype=np.float64)
+        if t_loc.size == 1:
+            c0 = float(v_loc[0])
+            f_vals = np.where(
+                knots <= t_first + 1e-9,
+                0.0,
+                c0 * np.maximum(knots - t_first, 0.0),
+            )
+            dt = np.diff(knots)
+            y = np.where(knots < t_first - 1e-9, 0.0, c0)
+            return np.diff(f_vals) / dt, np.diff(y), y
+
+        dt_loc = np.diff(t_loc)
+        is_gap = (
+            dt_loc > max_hold_gap_s + 1e-9
+            if max_hold_gap_s > 0.0
+            else np.zeros(dt_loc.size, dtype=bool)
+        )
+        seg_e = np.where(
+            is_gap,
+            v_loc[:-1] * dt_loc,
+            0.5 * (v_loc[:-1] + v_loc[1:]) * dt_loc,
+        )
+        cum = np.empty(t_loc.size, dtype=np.float64)
+        cum[0] = 0.0
+        cum[1:] = np.cumsum(seg_e)
+
+        idx = np.searchsorted(t_loc, knots, side="right") - 1
+        n_loc = t_loc.size
+        f_vals = np.empty(knots.size, dtype=np.float64)
+        y = np.empty(knots.size, dtype=np.float64)
+        for k in range(knots.size):
+            ik = int(idx[k])
+            uk = float(knots[k])
+            if ik < 0:
+                f_vals[k] = 0.0
+                y[k] = 0.0
+            elif ik >= n_loc - 1:
+                du = max(uk - float(t_loc[-1]), 0.0)
+                v_end = float(v_loc[-1])
+                f_vals[k] = float(cum[-1]) + v_end * du
+                y[k] = v_end
+            else:
+                du = max(uk - float(t_loc[ik]), 0.0)
+                v0 = float(v_loc[ik])
+                if bool(is_gap[ik]):
+                    f_vals[k] = float(cum[ik]) + v0 * du
+                    y[k] = v0
+                else:
+                    v1 = float(v_loc[ik + 1])
+                    frac = du / max(float(dt_loc[ik]), 1e-15)
+                    yk = v0 + (v1 - v0) * frac
+                    f_vals[k] = float(cum[ik]) + 0.5 * (v0 + yk) * du
+                    y[k] = yk
+
         dt = np.diff(knots)
         return np.diff(f_vals) / dt, np.diff(y), y
 
@@ -1984,9 +2229,10 @@ class _CausalWindowBuilder:
     ) -> tuple[tuple[CartridgeSubstep, ...], float, float]:
         """Build causal energy-preserving limited affine SDIRK2 profile on `[t_start, t_end]`.
 
-        Returns `(profile, p_excursion_w, max_slew_w_per_s)` where `p_excursion_w = max_p - min_p`
-        across bins and knot evaluations (detecting symmetric excursions with equal half-means)
-        and `max_slew_w_per_s = max(|dp| / dt)` detects rapid power ramps or kinks.
+        Each substep bin preserves the EXACT causal piecewise-linear trapezoidal electrical
+        integral matching `_window_power` (`sum(dt_k * ((1-gamma)*p1_k + gamma*p2_k)) / span
+        == power_avg_w` to machine precision, zero ZOH phase lag).
+        Returns `(profile, p_excursion_w, max_slew_w_per_s)`.
         """
         span = float(t_end) - float(t_start)
         if span <= 1e-12:
@@ -1994,32 +2240,34 @@ class _CausalWindowBuilder:
         n_steps = max(1, math.ceil(span / max(float(max_step_s), 1e-3) - 1e-7))
         knots = np.linspace(float(t_start), float(t_end), n_steps + 1, dtype=np.float64)
         dt = np.diff(knots)
+        gap = max(5.0 * self._config.keithley_poll_interval_s, 3.0)
+        mode = self._noise.power_reconstruction
+        if mode == "trapezoidal":
+            chan_fn = self._integrate_power_channel_trap_affine
+        elif mode == "zoh":
+            chan_fn = self._integrate_power_channel_zoh_affine
+        else:
+            raise ValueError(
+                f"Unsupported power_reconstruction={mode!r}; expected 'trapezoidal' or 'zoh'"
+            )
 
         if self._p_tot_times:
-            p_avg, dp, y_sum = self._integrate_power_channel_affine(
-                self._p_tot_times, self._p_tot_vals, knots
-            )
+            p_avg, dp, y_sum = chan_fn(self._p_tot_times, self._p_tot_vals, knots, gap)
         elif self._p_a_times or self._p_b_times:
-            pa, da, ya = self._integrate_power_channel_affine(
-                self._p_a_times, self._p_a_vals, knots
-            )
-            pb, db, yb = self._integrate_power_channel_affine(
-                self._p_b_times, self._p_b_vals, knots
-            )
+            pa, da, ya = chan_fn(self._p_a_times, self._p_a_vals, knots, gap)
+            pb, db, yb = chan_fn(self._p_b_times, self._p_b_vals, knots, gap)
             p_avg = pa + pb
             dp = da + db
             y_sum = ya + yb
         elif self._state_power_times:
-            p_avg, dp, y_sum = self._integrate_power_channel_affine(
-                self._state_power_times, self._state_power_vals, knots
-            )
+            p_avg, dp, y_sum = chan_fn(self._state_power_times, self._state_power_vals, knots, gap)
         else:
             p_avg = np.zeros(n_steps, dtype=np.float64)
             dp = np.zeros(n_steps, dtype=np.float64)
             y_sum = np.zeros(n_steps + 1, dtype=np.float64)
 
-        p_avg = np.maximum(p_avg, 0.0)
-        dp = np.clip(dp, -2.0 * p_avg, 2.0 * p_avg)
+        p_pos = np.maximum(p_avg, 0.0)
+        dp = np.clip(dp, -2.0 * p_pos, 2.0 * p_pos)
         p1 = p_avg + (_SDIRK2_GAMMA - 0.5) * dp
         p2 = p_avg + 0.5 * dp
 
@@ -4104,10 +4352,37 @@ def solve_map_laplace(
 
             f_pr_mu = float(prior.mean[f_idx])
             f_pr_sd = math.sqrt(max(float(prior.cov[f_idx, f_idx]), 1e-12))
-            f_lo = min(f_pr_mu - 4.0 * f_pr_sd, f_hat_raw - 3.0 * f_pr_sd)
-            f_hi = max(f_pr_mu + 4.0 * f_pr_sd, f_hat_raw + 3.0 * f_pr_sd)
-            n_q = 35
-            f_nodes = np.linspace(f_lo, f_hi, n_q, dtype=np.float64)
+            f_lap_var = max(float(cov_raw[f_idx, f_idx]), 1e-18)
+            f_lap_sd = math.sqrt(f_lap_var)
+            f_lo = min(f_pr_mu - 4.0 * f_pr_sd, f_hat_raw - 3.0 * f_pr_sd, f_hat_raw - 5.0 * f_lap_sd)
+            f_hi = max(f_pr_mu + 4.0 * f_pr_sd, f_hat_raw + 3.0 * f_pr_sd, f_hat_raw + 5.0 * f_lap_sd)
+
+            # Adaptive non-uniform grid: broad prior support + dense local mesh around Laplace mode
+            grid_prior = np.linspace(f_lo, f_hi, 35, dtype=np.float64)
+            loc_lo = max(f_lo, f_hat_raw - 5.0 * f_lap_sd)
+            loc_hi = min(f_hi, f_hat_raw + 5.0 * f_lap_sd)
+            if loc_hi > loc_lo + 1e-15:
+                grid_local = np.linspace(loc_lo, loc_hi, 25, dtype=np.float64)
+            else:
+                grid_local = np.array([min(max(f_hat_raw, f_lo), f_hi)], dtype=np.float64)
+            raw_nodes = np.sort(np.concatenate([grid_prior, grid_local]))
+            tol_dedup = max(1e-12, 1e-4 * min(f_lap_sd, f_pr_sd))
+            dedup_nodes: list[float] = [float(raw_nodes[0])]
+            for x_nd in raw_nodes[1:]:
+                xf = float(x_nd)
+                if xf - dedup_nodes[-1] > tol_dedup:
+                    dedup_nodes.append(xf)
+            if float(raw_nodes[-1]) - dedup_nodes[-1] > 1e-15:
+                dedup_nodes.append(float(raw_nodes[-1]))
+            f_nodes = np.asarray(dedup_nodes, dtype=np.float64)
+            n_q = int(f_nodes.size)
+            if n_q >= 3:
+                trapz_w = np.empty(n_q, dtype=np.float64)
+                trapz_w[0] = 0.5 * (f_nodes[1] - f_nodes[0])
+                trapz_w[1:-1] = 0.5 * (f_nodes[2:] - f_nodes[:-2])
+                trapz_w[-1] = 0.5 * (f_nodes[-1] - f_nodes[-2])
+            else:
+                trapz_w = np.ones(n_q, dtype=np.float64)
 
             log_w_arr = np.full(n_q, -np.inf, dtype=np.float64)
             mu_mat = np.zeros((dim, n_q), dtype=np.float64)
@@ -4149,7 +4424,11 @@ def solve_map_laplace(
 
                 quad_k = max(r_norm2 - float(np.dot(bk, d_eta_k)), 0.0)
                 logdet_k = 2.0 * float(np.sum(np.log(np.maximum(np.diag(c_k[0]), 1e-30))))
-                log_w_arr[q_i] = -0.5 * quad_k - 0.5 * logdet_k
+                log_w_arr[q_i] = (
+                    -0.5 * quad_k
+                    - 0.5 * logdet_k
+                    + math.log(max(float(trapz_w[q_i]), 1e-300))
+                )
 
                 mu_k = theta.copy()
                 mu_k[eta_idx] += d_eta_k
@@ -4163,30 +4442,36 @@ def solve_map_laplace(
                 w_sum = float(np.sum(w_norm))
                 if w_sum > 1e-30 and math.isfinite(w_sum):
                     w_norm /= w_sum
-                    theta_marg = mu_mat @ w_norm
-                    diff_m = mu_mat - theta_marg[:, None]
-                    cov_between = (diff_m * w_norm[None, :]) @ diff_m.T
-                    cov_within_eta = np.zeros((n_eta, n_eta), dtype=np.float64)
-                    for q_i in range(n_q):
-                        wk = float(w_norm[q_i])
-                        ck = cov_eta_list[q_i]
-                        if wk > 1e-15 and ck is not None:
-                            cov_within_eta += wk * ck
-                    cov_marg = cov_between.copy()
-                    cov_marg[np.ix_(eta_idx, eta_idx)] += cov_within_eta
-                    cov_marg = 0.5 * (cov_marg + cov_marg.T)
+                    ess_q = 1.0 / max(float(np.dot(w_norm, w_norm)), 1e-30)
+                    f_marg_mean = float(np.dot(w_norm, f_nodes))
+                    f_marg_var = float(np.dot(w_norm, (f_nodes - f_marg_mean) ** 2))
+                    if ess_q >= 3.0 and f_marg_var >= 0.25 * f_lap_var:
+                        theta_marg = mu_mat @ w_norm
+                        diff_m = mu_mat - theta_marg[:, None]
+                        cov_between = (diff_m * w_norm[None, :]) @ diff_m.T
+                        cov_within_eta = np.zeros((n_eta, n_eta), dtype=np.float64)
+                        for q_i in range(n_q):
+                            wk = float(w_norm[q_i])
+                            ck = cov_eta_list[q_i]
+                            if wk > 1e-15 and ck is not None:
+                                cov_within_eta += wk * ck
+                        cov_marg = cov_between.copy()
+                        cov_marg[np.ix_(eta_idx, eta_idx)] += cov_within_eta
+                        cov_marg = 0.5 * (cov_marg + cov_marg.T)
 
-                    try:
-                        c_m = cho_factor(cov_marg + 1e-12 * np.eye(dim), lower=True)
-                        inv_l_m = solve_triangular(c_m[0], np.eye(dim, dtype=np.float64), lower=True)
-                        _, r_m = np.linalg.qr(inv_l_m, mode="reduced")
-                        s_m = np.where(np.diag(r_m) >= 0.0, 1.0, -1.0)
-                        R_final = s_m[:, None] * r_m
-                        cov_raw = cov_marg
-                        theta = theta_marg
-                        _clip_physical_theta(theta, n_knots)
-                    except np.linalg.LinAlgError:
-                        pass
+                        try:
+                            c_m = cho_factor(cov_marg + 1e-12 * np.eye(dim), lower=True)
+                            inv_l_m = solve_triangular(
+                                c_m[0], np.eye(dim, dtype=np.float64), lower=True
+                            )
+                            _, r_m = np.linalg.qr(inv_l_m, mode="reduced")
+                            s_m = np.where(np.diag(r_m) >= 0.0, 1.0, -1.0)
+                            R_final = s_m[:, None] * r_m
+                            cov_raw = cov_marg
+                            theta = theta_marg
+                            _clip_physical_theta(theta, n_knots)
+                        except np.linalg.LinAlgError:
+                            pass
 
     nis_chi2, miscal, inflated, infl_factor, disc_sd = _evaluate_miscalibration(
         nis_z,
@@ -5482,6 +5767,7 @@ __all__ = [
     "estimate_local_cold_tail",
     "eval_q2_smooth_and_slope",
     "forward_window_model_and_jac",
+    "integrate_power_trapezoidal",
     "integrate_power_zoh",
     "predict_information_gain",
     "propagate_cartridge_trajectory",

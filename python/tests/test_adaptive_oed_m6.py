@@ -2346,3 +2346,349 @@ def test_regime_split_uses_exact_natural_log_t_cubic_spline_representation() -> 
     assert reg_spline["interpolation_basis"] == "natural_log_t_cubic_spline"
     assert reg_spline["rmse_vs_path_q2_w"] < 1e-12
     assert abs(reg_spline["bias_vs_path_q2_w"]) < 1e-12
+
+
+# ---------------------------------------------------------------------------
+# Codex Review P2 Regression Tests (4 items in evaluator.py)
+# ---------------------------------------------------------------------------
+
+
+def test_compute_achievability_map_forwards_config_to_cold_tail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`compute_achievability_map` forwards `config=config` into `estimate_local_cold_tail`."""
+    import formal.adaptive_oed.evaluator as ev_mod
+
+    sc = make_benchmark_scenarios()[0]
+    cfg_heavy = PlantConfig(
+        nominal_fixture_mass_cu_kg=1.944,
+        assembly_prior=AssemblyPriorSpec(fixture_mass_cu_kg_mean=1.944),
+    )
+    truth, _ledger = _make_full_truth_and_ledger(sc, t_min_reached_k=4.5, t_max_reached_k=280.0)
+    est = SequentialBayesianEstimator(cfg_heavy)
+    belief = est.snapshot()
+
+    seen_configs: list[PlantConfig | None] = []
+    orig_fn = ev_mod.estimate_local_cold_tail
+
+    def _spy(windows: object, b: BeliefSnapshot, **kwargs: object) -> object:
+        seen_configs.append(kwargs.get("config"))  # type: ignore[arg-type]
+        return orig_fn(windows, b, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ev_mod, "estimate_local_cold_tail", _spy)
+    amap = compute_achievability_map(belief, truth, cfg_heavy, windows=())
+    assert amap["cold_tail"] is not None
+    assert len(seen_configs) == 1
+    assert seen_configs[0] is cfg_heavy
+    assert seen_configs[0] is not None
+    assert seen_configs[0].nominal_fixture_mass_cu_kg == pytest.approx(1.944)
+
+
+def test_terminal_stationary_shelves_unsettled_forces_unresolved_verdict_and_aba() -> None:
+    """Unsettled shelves preserve diagnostics yet force `verdict == 'unresolved'` and unsettled A-B-A."""
+    sc = make_benchmark_scenarios()[0]
+    cfg = PlantConfig(t_init_k=8.0, dt_control_s=0.2, max_horizon_s=600.0)
+    plant = CoupledCryoPlant()
+    st = plant.reset(sc, cfg)
+    ledger = ObservationLedger()
+    est = SequentialBayesianEstimator(cfg)
+    for _ in range(30):
+        new_evs = ledger.ingest(plant.observe(), st.now_s)
+        est.update(st, new_evs, ledger)
+        st = plant.advance(0.0, dt_s=cfg.dt_control_s)
+
+    # Impossible dwell requirement (shelf_dwell_s=60s > max_shelf_s=4s) guarantees settled=False
+    res = run_terminal_stationary_shelves_post_freeze(
+        plant=plant,
+        ledger=ledger,
+        estimator=est,
+        config=cfg,
+        shelf_powers_w=(1.2,),
+        aba_return_check=True,
+        max_shelf_s=4.0,
+        shelf_dwell_s=60.0,
+        tol_w=0.05,
+    )
+    shelves = res["terminal_stationary_controls"]["shelves"]
+    assert len(shelves) == 3  # 0_pre, 1.2 W, 0_post
+    for sh in shelves:
+        assert sh["settled"] is False
+        assert sh["verdict"] == "unresolved"
+        assert sh["n_stationary_w"] is not None
+        assert sh["contrast_d_w"] is not None
+
+    aba = res["terminal_stationary_controls"]["aba_return_check"]
+    assert aba is not None
+    assert aba["both_settled"] is False
+    assert aba["return_consistent"] is None
+    assert aba["status"] == "unresolved"
+
+
+def test_higher_base_censored_uses_equilibrium_background_not_transient_warm_screen() -> None:
+    """`higher_base_censored` uses 3 K equilibrium background, not warm transient `history_background_w[-1]`."""
+    sc_nom = make_benchmark_scenarios()[0]  # dev_01_nominal: B0=0.070 W, screen_final_k=82 K
+    cfg = PlantConfig(target_sd_w=0.15)
+    truth_nom, ledger_nom = _make_full_truth_and_ledger(
+        sc_nom, t_min_reached_k=4.5, t_max_reached_k=280.0
+    )
+    # Inject warm transient background (0.42 -> 0.40 W as if run stopped early at T_screen=200 K)
+    truth_warm_transient = replace(
+        truth_nom,
+        history_background_w=(0.42, 0.41, 0.40),
+    )
+    est = SequentialBayesianEstimator(cfg)
+    belief = replace(
+        est.snapshot(),
+        q2_mean_w=tuple(float(v) for v in truth_nom.q2_true_w),
+        q2_sd_w=(0.08,) * len(DEFAULT_T_GRID_K),
+        unique_conversions=ledger_nom.unique_count,
+        visited_mask=(True,) * len(DEFAULT_T_GRID_K),
+    )
+    out_nom = evaluate_belief_against_truth(
+        scenario=sc_nom,
+        config=cfg,
+        method="B1_free_with_m2_bayes",
+        stopping_status="incomplete",
+        stopping_reason="horizon_reached",
+        total_time_s=600.0,
+        belief=belief,
+        truth=truth_warm_transient,
+        ledger=ledger_nom,
+        latencies_ms=[1.0],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.01,
+    )
+    assert out_nom.extra["bg_cold_equilibrium_3k_w"] < 0.12
+    assert out_nom.extra["higher_base_censored"] is False
+
+    # True higher-base scenario (B0=0.18 W, T_screen_final=165 K -> eq bg ~0.348 W > Q2(3 K))
+    sc_high = replace(
+        sc_nom,
+        scenario_id="high_base_eq_test",
+        background_b0_w=0.18,
+        screen_final_k=165.0,
+    )
+    truth_high = replace(truth_nom, background_true_w=0.18, history_background_w=(0.05,))
+    out_high = evaluate_belief_against_truth(
+        scenario=sc_high,
+        config=cfg,
+        method="B1_free_with_m2_bayes",
+        stopping_status="incomplete",
+        stopping_reason="horizon_reached",
+        total_time_s=600.0,
+        belief=belief,
+        truth=truth_high,
+        ledger=ledger_nom,
+        latencies_ms=[1.0],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.01,
+    )
+    assert out_high.extra["bg_cold_equilibrium_3k_w"] > 0.30
+    assert out_high.extra["higher_base_censored"] is True
+
+
+def test_evaluate_release_against_truth_forwards_terminal_evidence_for_six_phase_certification() -> None:
+    """`evaluate_release_against_truth` forwards settlement_witness, lifecycle_events, and branch_powers."""
+    sc = make_benchmark_scenarios()[0]
+    cfg = PlantConfig(t_init_k=30.0, dt_control_s=0.2, max_horizon_s=40.0, target_sd_w=0.20)
+    plant = CoupledCryoPlant()
+    st = plant.reset(sc, cfg)
+    ledger = ObservationLedger()
+    est = SequentialBayesianEstimator(cfg)
+    applied_powers: list[tuple[float, float]] = []
+    branch_powers: list[tuple[float, float, float]] = []
+
+    for i in range(100):
+        new_evs = ledger.ingest(plant.observe(), st.now_s)
+        est.update(st, new_evs, ledger)
+        applied_powers.append((float(st.now_s), float(st.last_applied_power_w)))
+        branch_powers.append((float(st.now_s), float(st.power_a_w), float(st.power_b_w)))
+        p_cmd = 0.8 if i < 70 else max(0.0, 0.8 - 0.04 * (i - 70))
+        st = plant.advance(p_cmd, dt_s=cfg.dt_control_s)
+
+    truth = plant.truth_for_evaluator()
+    belief = est.snapshot()
+    lifecycle_events = {
+        "phases_seen": [
+            "PRE_ENGAGE",
+            "ACTIVE_CONTINUOUS_HEATING",
+            "TERMINAL_RAMP_DOWN",
+            "ZERO_LOAD_COOLDOWN_SETTLE",
+            "BASE_SETTLED",
+            "RUN_COMPLETE",
+        ],
+        "engage_time_s": 0.2,
+        "ramp_begin_s": 14.0,
+        "zero_confirmed_s": 18.0,
+        "base_settled_s": 19.8,
+        "trip_time_s": None,
+        "stop_time_s": float(st.now_s),
+        "trip_count": 0,
+        "uses_6phase_lifecycle": True,
+    }
+    witness = SettlementWitness(
+        settled=True,
+        status="settled",
+        t_min_initial_k=2.890,
+        t_min_initial_sd_k=0.0012,
+        t_raw_min_k=2.875,
+        block_drift_k=0.0008,
+        block_drift_upper_95_k=0.0031,
+        env_displacement_upper_k=0.0014,
+        zero_load_duration_s=240.0,
+        branch_a_off_confirmed=True,
+        branch_b_off_confirmed=True,
+        t1_at_settle_k=45.0,
+        t_screen_at_settle_k=85.0,
+        reason="settled_within_bounds",
+    )
+
+    out_without = evaluate_release_against_truth(
+        scenario=sc,
+        config=cfg,
+        method="Arm_Release_Test",
+        stopping_status="target_reached",
+        stopping_reason="claimed",
+        total_time_s=float(st.now_s),
+        belief=belief,
+        truth=truth,
+        ledger=ledger,
+        latencies_ms=[1.0],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.05,
+        applied_powers=applied_powers,
+        required_protocol_profile="continuous_six_phase",
+    )
+    assert out_without.extra["provenance_replay"]["passed"] is True
+    assert out_without.extra["protocol_adherence"]["settlement_verified"] is False
+    assert "incomplete_terminal_zero_load_settle" in out_without.extra["protocol_adherence"]["violations"]
+
+    out_with = evaluate_release_against_truth(
+        scenario=sc,
+        config=cfg,
+        method="Arm_Release_Test",
+        stopping_status="target_reached",
+        stopping_reason="claimed",
+        total_time_s=float(st.now_s),
+        belief=belief,
+        truth=truth,
+        ledger=ledger,
+        latencies_ms=[1.0],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.05,
+        applied_powers=applied_powers,
+        branch_powers=branch_powers,
+        lifecycle_events=lifecycle_events,
+        settlement_witness=witness,
+        required_protocol_profile="continuous_six_phase",
+    )
+    assert out_with.extra["provenance_replay"]["passed"] is True
+    assert out_with.extra["settlement_status"] == "settled"
+    assert out_with.extra["t_min_initial_k"] == pytest.approx(2.890)
+    assert out_with.extra["protocol_adherence"]["settlement_verified"] is True
+    assert "incomplete_terminal_zero_load_settle" not in out_with.extra["protocol_adherence"]["violations"]
+    assert "protocol_adherence_failed" not in out_with.extra["certification_failures"]
+
+
+def test_verify_closed_loop_decisions_by_replay_closes_replay54_power_missing_and_none() -> None:
+    """Closes all three `replay54.py` bypasses: tampered executed_power_w, omitted costs, and decision_records=None."""
+    cfg = PlantConfig(dt_control_s=0.2, max_horizon_s=25.0, t_init_k=140.0, target_sd_w=0.25)
+
+    def _factory(c: PlantConfig) -> Oed2Planner:
+        _ = c
+        return Oed2Planner(clock_fn=lambda: 0.0)
+
+    planner = _factory(cfg)
+    planner.reset(cfg)
+    plant = CoupledCryoPlant()
+    st = plant.reset(make_benchmark_scenarios()[0], cfg)
+    ledger = ObservationLedger()
+
+    trace: list[dict[str, object]] = []
+    decision_records: list[dict[str, object]] = []
+    for idx in range(125):
+        raw_evs = plant.observe()
+        new_evs = ledger.ingest(raw_evs, st.now_s)
+        act = planner.step(st, new_evs, ledger)
+        rec = copy.deepcopy(planner.last_decision_record)
+        trace.append(
+            {
+                "tick_index": idx,
+                "now_s": float(st.now_s),
+                "state": serialize_plant_state(st),
+                "raw_events": [serialize_input_event(e) for e in raw_evs],
+                "action": serialize_control_action(act),
+            }
+        )
+        decision_records.append(rec)
+        st = plant.advance(act.power_w, dt_s=cfg.dt_control_s, actuator_mode=act.actuator_mode)
+        if (
+            str(rec.get("decision_kind", "")).lower() == "replan"
+            and act.power_w > 0.0
+            and len(rec.get("evaluated_candidates") or ()) > 1
+            and idx > 10
+        ):
+            break
+
+    last_rec = decision_records[-1]
+    cands = last_rec["evaluated_candidates"]
+    assert isinstance(cands, (list, tuple)) and len(cands) > 1
+    chosen_id = trace[-1]["action"]["menu_id"]  # type: ignore[index]
+    alt_idx = next(i for i, c in enumerate(cands) if c["menu_id"] != chosen_id)
+
+    # 0. Original untouched trace + decision_records -> verified
+    res_orig = verify_closed_loop_decisions_by_replay(
+        trace, cfg, _factory, decision_records=decision_records
+    )
+    assert res_orig["passed"] is True
+    assert res_orig["decision_provenance_status"] == "verified"
+    assert res_orig["decision_records_verified"] is True
+    assert res_orig["actions_matched"] is True
+
+    # 1. Case (a): tamper executed_power_w on a non-chosen alternative candidate (0.05 -> 0.0)
+    dr_power = copy.deepcopy(decision_records)
+    dr_power[-1]["evaluated_candidates"][alt_idx]["executed_power_w"] = 0.0  # type: ignore[index]
+    res_power = verify_closed_loop_decisions_by_replay(
+        trace, cfg, _factory, decision_records=dr_power
+    )
+    assert res_power["passed"] is False
+    assert res_power["decision_provenance_status"] == "mismatch"
+    assert any("executed_power_w" in str(m["field"]) for m in res_power["mismatches"])
+
+    # 2. Case (b): delete cost_lo / cost_hi / objective_j from candidates -> MUST NOT silently skip!
+    dr_missing = copy.deepcopy(decision_records)
+    for item in dr_missing[-1]["evaluated_candidates"]:  # type: ignore[union-attr]
+        for key in ("cost_hi", "cost_lo", "objective_j"):
+            del item[key]
+    res_missing = verify_closed_loop_decisions_by_replay(
+        trace, cfg, _factory, decision_records=dr_missing
+    )
+    assert res_missing["passed"] is False
+    assert res_missing["decision_provenance_status"] == "mismatch"
+    reasons = {str(m.get("reason", "")) for m in res_missing["mismatches"]}
+    assert "missing_candidate_field:cost_lo" in reasons
+    assert "missing_candidate_field:cost_hi" in reasons
+    assert "missing_candidate_field:objective_j" in reasons
+
+    # 2b. Non-finite cost_lo -> also rejected
+    dr_nan = copy.deepcopy(decision_records)
+    dr_nan[-1]["evaluated_candidates"][alt_idx]["cost_lo"] = float("nan")  # type: ignore[index]
+    res_nan = verify_closed_loop_decisions_by_replay(
+        trace, cfg, _factory, decision_records=dr_nan
+    )
+    assert res_nan["passed"] is False
+    assert res_nan["decision_provenance_status"] == "mismatch"
+
+    # 3. Case (c): decision_records=None -> actions_only_unverified (NEVER "verified"!)
+    res_none = verify_closed_loop_decisions_by_replay(
+        trace, cfg, _factory, decision_records=None
+    )
+    assert res_none["passed"] is False
+    assert res_none["decision_provenance_status"] == "actions_only_unverified"
+    assert res_none["actions_matched"] is True
+    assert res_none["decision_records_verified"] is False
+    assert res_none["mismatches"] == []

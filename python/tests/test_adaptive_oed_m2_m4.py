@@ -586,6 +586,8 @@ def test_matched_model_sbc_free_and_heated_calibration() -> None:
         corr_residual_tau_s=20.0,
         ss304_fixture_kg=0.020,
         ss304_stage2_kg=0.080,
+        # _simulate_single_node_cooldown holds p_h constant forward over each 2.0 s step (ZOH)
+        power_reconstruction="zoh",
     )
     chol = np.linalg.cholesky(prior.cov)
     n_knots = len(DEFAULT_T_GRID_K)
@@ -1325,7 +1327,7 @@ def test_exact_deterministic_replay_and_5hz_latency() -> None:
     m_total = config.nominal_fixture_mass_cu_kg + config.nominal_stage2_mass_cu_kg
 
     def run_stream() -> tuple[Oed2Planner, list[float]]:
-        planner = Oed2Planner(prior=prior, noise_config=noise)
+        planner = Oed2Planner(prior=prior, noise_config=noise, clock_fn=lambda: 0.0)
         planner.reset(config)
         ledger = ObservationLedger()
         t2 = 65.0
@@ -1442,7 +1444,7 @@ def test_e2e_oed2_and_baselines_with_m2_estimator_on_coupled_plant() -> None:
         plant = CoupledCryoPlant(sc, cfg)
         st = plant.state()
         ledger = ObservationLedger()
-        planner = Oed2Planner()
+        planner = Oed2Planner(clock_fn=lambda: 0.0)
         planner.reset(cfg)
         lats_ms: list[float] = []
 
@@ -1802,7 +1804,7 @@ def test_stage2b_strictly_continuous_heating_cold_4p5k_and_scale_breaking() -> N
     plant = CoupledCryoPlant(sc, cfg)
     st = plant.state()
     led = ObservationLedger()
-    planner = Oed2Planner()
+    planner = Oed2Planner(clock_fn=lambda: 0.0)
     planner.reset(cfg)
 
     applied: list[tuple[float, float]] = [(st.now_s, st.last_applied_power_w)]
@@ -1854,7 +1856,7 @@ def test_stage2b_b3_frozen_ablation_parity_and_posterior_freeze() -> None:
         plant = CoupledCryoPlant(sc, cfg)
         st = plant.state()
         led = ObservationLedger()
-        ctrl = ctrl_cls()
+        ctrl = ctrl_cls(clock_fn=lambda: 0.0)
         ctrl.reset(cfg)
         applied = [(st.now_s, st.last_applied_power_w)]
         branches = [(st.now_s, st.power_a_w, st.power_b_w)]
@@ -2078,7 +2080,7 @@ def test_stage2b_exact_cov_interpolation_cold_no_reversal_and_trip_latching() ->
     assert g_rev.power_w < cold_st.last_applied_power_w
 
     # 3. Unconditional heater thermal TRIP & latching inside Oed2Planner until reset()
-    planner = Oed2Planner()
+    planner = Oed2Planner(clock_fn=lambda: 0.0)
     planner.reset(cfg)
     led = ObservationLedger()
     hot_st = PlantState(
@@ -2193,7 +2195,7 @@ def test_stage2c_full_6phase_lifecycle_at_5hz_with_settlement_witness() -> None:
     plant = CoupledCryoPlant(sc, cfg)
     st = plant.state()
     led = ObservationLedger()
-    planner = Oed2Planner()
+    planner = Oed2Planner(clock_fn=lambda: 0.0)
     planner.reset(cfg)
 
     applied: list[tuple[float, float]] = [(st.now_s, st.last_applied_power_w)]
@@ -2263,7 +2265,10 @@ def test_stage2c_full_6phase_lifecycle_at_5hz_with_settlement_witness() -> None:
 def test_stage2c_b3_frozen_zero_posterior_leakage_invariance() -> None:
     """Mutating live posterior on B3FrozenPlanner MUST leave ALL heating design outputs bit-identical."""
     cfg = PlantConfig(dt_control_s=0.2)
-    frz = B3FrozenPlanner(planner_config=PlannerConfig(use_continuous_alpha=False))
+    frz = B3FrozenPlanner(
+        planner_config=PlannerConfig(use_continuous_alpha=False),
+        clock_fn=lambda: 0.0,
+    )
     frz.reset(cfg)
     frz._engaged = True
     frz._engage_time_s = 10.0
@@ -2310,7 +2315,10 @@ def test_stage2c_b3_frozen_zero_posterior_leakage_invariance() -> None:
     assert ramp1 == ramp2
 
     # Also smoke-check continuous alpha mode builds alpha_* candidates cleanly
-    p_alpha = Oed2Planner(planner_config=PlannerConfig(use_continuous_alpha=True))
+    p_alpha = Oed2Planner(
+        planner_config=PlannerConfig(use_continuous_alpha=True),
+        clock_fn=lambda: 0.0,
+    )
     p_alpha.reset(cfg)
     p_alpha._engaged = True
     p_alpha._lifecycle_phase = "ACTIVE_CONTINUOUS_HEATING"
@@ -2325,7 +2333,7 @@ def test_stage2c_decision_record_candidates_and_applied_interval() -> None:
     sc = make_benchmark_scenarios()[0]
     cfg = PlantConfig(dt_control_s=0.2, max_horizon_s=200.0)
     plant = CoupledCryoPlant(sc, cfg)
-    planner = Oed2Planner()
+    planner = Oed2Planner(clock_fn=lambda: 0.0)
     planner.reset(cfg)
     ledger = ObservationLedger()
     state = plant.state()
@@ -2407,7 +2415,7 @@ def test_stage2c_decision_record_candidates_and_applied_interval() -> None:
     assert p_fb.last_decision_record["decision_kind"] == "fallback"
 
     # Terminal ramp -> zero_load_settle -> trip
-    p_lc = Oed2Planner()
+    p_lc = Oed2Planner(clock_fn=lambda: 0.0)
     p_lc.reset(cfg)
     p_lc._engaged = True
     p_lc._lifecycle_phase = "TERMINAL_RAMP_DOWN"
@@ -2471,7 +2479,7 @@ def test_settlement_rejects_588s_gap_and_missing_environment_astra_c5() -> None:
     from dataclasses import replace
 
     cfg = PlantConfig(dt_control_s=0.2, ls218_poll_interval_s=0.6)
-    planner = Oed2Planner()
+    planner = Oed2Planner(clock_fn=lambda: 0.0)
     planner.reset(cfg)
     bel = planner.belief()
 
@@ -2760,3 +2768,239 @@ def test_deadline_fallback_all_phases_empty_corridor_and_protective_zero() -> No
         assert rec_zl["decision_kind"] == "fallback"
         assert rec_zl["evaluated_candidates"] == ()
         assert rec_zl["window_choice"] is None
+
+
+def test_b3_frozen_active_refinement_does_not_terminate_run_closed_loop_early() -> None:
+    """@codex [P1]: active refinement diagnostics MUST NOT stop B3FrozenPlanner before RUN_COMPLETE."""
+    from dataclasses import replace
+
+    from formal.adaptive_oed.evaluator import run_closed_loop
+
+    # 1. Direct active-phase replan check: live belief already meets target_reached,
+    #    yet action.stopping_decision MUST remain None (stopping_status == 'continue').
+    cfg_u = PlantConfig(dt_control_s=0.2, target_sd_w=50.0)
+    for cls in (B3FrozenPlanner, Oed2Planner):
+        pl = cls(
+            planner_config=PlannerConfig(
+                require_warm_end=False,
+                require_cold_end=False,
+                target_coverage_frac=0.05,
+            ),
+            clock_fn=lambda: 0.0,
+        )
+        pl.reset(cfg_u)
+        pl._engaged = True
+        pl._engage_time_s = 10.0
+        pl._lifecycle_phase = "ACTIVE_CONTINUOUS_HEATING"
+        pl.estimator._visited_mask = tuple(True for _ in DEFAULT_T_GRID_K)
+        pl.estimator._unique_count = 50
+        pl.estimator._cached_snapshot = pl.estimator._build_snapshot()
+        st = PlantState(
+            now_s=100.0,
+            last_applied_power_w=4.0,
+            power_a_w=2.67,
+            power_b_w=1.33,
+            t2_latest_k=80.0,
+            t1_latest_k=110.0,
+            tf_top_latest_k=84.0,
+            tf_mid_latest_k=82.5,
+            tf_bot_latest_k=81.0,
+            t_screen_latest_k=120.0,
+            heater_temp_est_k=90.0,
+        )
+        act = pl.step(st, [], ObservationLedger())
+        assert pl.refinement_diagnostic is not None
+        assert pl.refinement_diagnostic.status == "target_reached"
+        assert act.stopping_decision is None
+        assert pl.last_decision_record["stopping_status"] == "continue"
+        assert pl.last_decision_record["refinement_status"] == "target_reached"
+
+    # 2. Full closed-loop run_closed_loop with B3FrozenPlanner where live refinement reaches
+    #    target_reached mid-descent: MUST NOT terminate early, MUST complete ramp + settlement!
+    sc = replace(make_benchmark_scenarios()[0], screen_init_k=52.0, screen_final_k=50.0)
+    cfg = PlantConfig(
+        dt_control_s=1.0,
+        t_init_k=28.0,
+        target_sd_w=25.0,
+        max_horizon_s=1800.0,
+    )
+    pcfg = PlannerConfig(
+        engage_min_time_s=2.0,
+        engage_drop_k=0.2,
+        require_warm_end=False,
+        require_cold_end=False,
+        target_coverage_frac=0.05,
+        diminishing_coverage_frac=0.05,
+    )
+    frz = B3FrozenPlanner(planner_config=pcfg, clock_fn=lambda: 0.0)
+    outcome, eval_trace = run_closed_loop(sc, cfg, frz, record_trace=True)
+
+    phases = [row["action"]["lifecycle_phase"] for row in eval_trace]
+    assert "ACTIVE_CONTINUOUS_HEATING" in phases
+    assert "TERMINAL_RAMP_DOWN" in phases
+    assert "ZERO_LOAD_COOLDOWN_SETTLE" in phases
+    assert "BASE_SETTLED" in phases
+    assert phases[-1] == "RUN_COMPLETE"
+    # Verify refinement hit target_reached during active descent yet stopping_status stayed continue!
+    active_ref_hits = [
+        r for r in frz.trace
+        if r["lifecycle_phase"] == "ACTIVE_CONTINUOUS_HEATING"
+        and r["refinement_status"] == "target_reached"
+    ]
+    assert len(active_ref_hits) >= 1
+    assert all(r["stopping_status"] == "continue" for r in active_ref_hits)
+    assert outcome.extra.get("settlement_status") == "settled"
+
+
+def test_sdirk2_cartridge_profile_matches_window_zoh_electrical_integral() -> None:
+    """On a 0.5 W/s 1 Hz ramp, SDIRK2 profile electrical energy matches window.power_avg_w * dur_eff < 1e-9."""
+    cfg = PlantConfig(dt_control_s=0.2, ls218_poll_interval_s=0.6, keithley_poll_interval_s=1.0)
+    est = SequentialBayesianEstimator(cfg)
+    ledger = ObservationLedger()
+    gamma = 1.0 - 1.0 / math.sqrt(2.0)
+
+    cid = 0
+    for k in range(1, 31):
+        t_s = float(k)
+        p_tot = 1.0 + 0.5 * t_s  # 0.5 W/s 1 Hz ramp
+        p_a = (2.0 / 3.0) * p_tot
+        p_b = (1.0 / 3.0) * p_tot
+        t2 = 120.0 - 0.08 * t_s
+        evs = [
+            InputEvent("P_a", k, t_s, t_s, 0.02, p_a, "W", "good", "k", "k"),
+            InputEvent("P_b", k, t_s, t_s, 0.02, p_b, "W", "good", "k", "k"),
+        ]
+        for sub in (0.0, 0.5):
+            ts = t_s - 0.5 + sub
+            if ts <= 0.0:
+                continue
+            cid += 1
+            t_cur = 120.0 - 0.08 * ts
+            evs.extend(
+                [
+                    InputEvent("T2", cid, ts, t_s, 0.05, t_cur, "K", "good", "c", "ls218"),
+                    InputEvent("Tf_top", cid, ts, t_s, 0.05, t_cur + 3.0, "K", "good", "c", "ls218"),
+                    InputEvent("Tf_mid", cid, ts, t_s, 0.05, t_cur + 2.0, "K", "good", "c", "ls218"),
+                    InputEvent("Tf_bot", cid, ts, t_s, 0.05, t_cur + 1.0, "K", "good", "c", "ls218"),
+                    InputEvent("T_screen", cid, ts, t_s, 0.05, 160.0, "K", "good", "c", "ls218"),
+                ]
+            )
+        accepted = ledger.ingest(evs, t_s)
+        st = PlantState(
+            now_s=t_s,
+            last_applied_power_w=p_tot,
+            power_a_w=p_a,
+            power_b_w=p_b,
+            t2_latest_k=t2,
+            t1_latest_k=140.0,
+            tf_top_latest_k=t2 + 3.0,
+            tf_mid_latest_k=t2 + 2.0,
+            tf_bot_latest_k=t2 + 1.0,
+            t_screen_latest_k=160.0,
+            heater_temp_est_k=t2 + 6.0,
+        )
+        est.update(st, accepted, ledger, target_window_s=6.0)
+
+    profiled = [w for w in est.windows if w.substep_profile]
+    assert len(profiled) >= 2
+    for w in profiled:
+        dur_eff = sum(dt for dt, *_ in w.substep_profile)
+        assert dur_eff > 0.0
+        e_prof = sum(
+            dt * ((1.0 - gamma) * p1 + gamma * p2)
+            for dt, p1, p2, _, _ in w.substep_profile
+        )
+        p_prof_avg = e_prof / dur_eff
+        assert abs(p_prof_avg - w.power_avg_w) < 1e-9, (
+            f"SDIRK2 profile avg {p_prof_avg:.12f} != ZOH window avg {w.power_avg_w:.12f}"
+        )
+        assert abs(e_prof - w.power_avg_w * dur_eff) < 1e-9
+
+
+def test_bg_fix_frac_quadrature_resolves_narrow_posterior() -> None:
+    """Concentrated bg_fix_frac posterior (sd ~ 0.001) keeps positive variance & accurate off-grid mean."""
+    from dataclasses import replace
+
+    from formal.adaptive_oed.inference import (
+        IDX_B0,
+        IDX_BG_FIX_FRAC,
+        UnifiedCartridgeState,
+        _forward_window_channels,
+        solve_map_laplace,
+    )
+
+    ap = AssemblyPriorSpec(
+        background_b0_w_mean=5.0,
+        background_b0_w_sd=0.002,  # tightly anchored B0 so f*B0 resolves f to sd ~ 0.001
+        bg_fix_frac_mean=0.45,
+        bg_fix_frac_sd=0.15,  # wide prior (coarse 35-pt spacing would be ~0.035 >> 0.001!)
+        rad_eps_a_log_sd=1e-4,
+        cu_cp_scale_sd=1e-4,
+        stage2_mass_cu_kg_sd=1e-4,
+        contact_g20_log_sd=1e-4,
+        contact_exp_sd=1e-4,
+        heater_contact_log_sd=1e-4,
+        power_gain_sd=1e-5,
+    )
+    cfg = PlantConfig(dt_control_s=1.0, t_init_k=120.0, assembly_prior=ap)
+    prior = build_prior_from_assembly(ap)
+    n_knots = prior.n_knots
+    f_true = 0.4373  # strictly off any coarse grid node
+    theta_true = prior.mean.copy()
+    theta_true[n_knots + IDX_B0] = 5.0
+    theta_true[n_knots + IDX_BG_FIX_FRAC] = f_true
+
+    # Seal real WindowSummary records from a brief plant snippet, then assign exact noise-free
+    # observations at theta_true with tight fixture/s2 variances so f posterior SD ~ 0.001.
+    sc = make_benchmark_scenarios()[0]
+    plant = CoupledCryoPlant(sc, cfg)
+    st = plant.state()
+    led = ObservationLedger()
+    est = SequentialBayesianEstimator(cfg, prior=prior)
+    for _ in range(70):
+        evs = led.ingest(plant.observe(), st.now_s)
+        est.update(st, evs, led, target_window_s=6.0)
+        st = plant.advance(10.0, dt_s=1.0)
+
+    assert len(est.windows) >= 6
+    cart_st = UnifiedCartridgeState()
+    synth_wins = []
+    for w in est.windows[:8]:
+        w_tight = replace(
+            w,
+            var_fix_w2=2e-4,
+            var_s2_w2=2e-4,
+            var_tot_w2=2e-4,
+            var_corr_w2=0.0,
+            var_contact_ou_w2=0.0,
+        )
+        ch_out = _forward_window_channels(theta_true, w_tight, n_knots, cart_st)
+        pred_map = {name: pred for name, _, pred, _, _, _ in ch_out}
+        synth_wins.append(
+            replace(
+                w_tight,
+                y_fix_w=pred_map["fix"],
+                y_s2_w=pred_map["s2"],
+                y_grad_k=pred_map.get("grad", w_tight.y_grad_k),
+            )
+        )
+
+    res = solve_map_laplace(
+        windows=synth_wins,
+        prior=prior,
+        noise=NoiseModelConfig(),
+        t2_samples_k=[w.t2_mid_k for w in synth_wins],
+        target_resolution_k=2.0,
+        now_s=float(synth_wins[-1].t_end_s),
+        unique_conversions=100,
+    )
+    f_idx = n_knots + IDX_BG_FIX_FRAC
+    f_post_mean = float(res.theta_map[f_idx])
+    f_post_var = float(res.cov[f_idx, f_idx])
+    f_post_sd = math.sqrt(max(f_post_var, 0.0))
+
+    assert f_post_var > 0.0
+    assert 3e-4 < f_post_sd < 0.01, f"Expected narrow positive posterior SD ~ 0.001, got {f_post_sd}"
+    assert abs(f_post_mean - f_true) < 0.003, (
+        f"Expected off-grid f_true={f_true}, got f_post_mean={f_post_mean} (snapped to coarse grid?)"
+    )

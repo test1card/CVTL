@@ -25,6 +25,7 @@ import copy
 import csv
 import math
 import sys
+from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -63,7 +64,7 @@ from formal.adaptive_oed.inference import (
     build_prior_from_assembly,
 )
 from formal.adaptive_oed.physics import DEFAULT_T_GRID_K, specific_heat_j_kg_k
-from formal.adaptive_oed.plant import make_benchmark_scenarios
+from formal.adaptive_oed.plant import CoupledCryoPlant, make_benchmark_scenarios
 from formal.adaptive_oed.replay import (
     _match_exact_cf_row,
     _reconstruct_branch_power_events,
@@ -496,40 +497,26 @@ def test_pr25_f7_shared_m2_baselines_honor_custom_assembly_prior() -> None:
 
 def test_pr25_f8_batch_map_laplace_filters_bad_events_by_available_time_s() -> None:
     """Bad T2 sampled at 5 s but available at 100 s is invisible at now_s=10 s, active at 100 s."""
-    cfg = PlantConfig(dt_control_s=1.0)
+    scenario = replace(
+        make_benchmark_scenarios()[0],
+        scenario_id="pr25_f8_causal_bad_prefix",
+        seed=8081,
+        cooler_scale=1.12,
+        dropout_prob=0.0,
+    )
+    cfg = PlantConfig(dt_control_s=1.0, max_horizon_s=60.0, t_init_k=112.0)
+    plant = CoupledCryoPlant(scenario, cfg)
+    state = plant.state()
     led_clean = ObservationLedger()
     led_late_bad = ObservationLedger()
 
-    events: list[InputEvent] = []
-    cid = 0
-    for t in range(26):
-        t_f = float(t)
-        t2 = 100.0 - 0.1 * t_f
-        for ch, val, unit in (
-            ("T2", t2, "K"),
-            ("T1", 120.0 - 0.05 * t_f, "K"),
-            ("Tf_mid", t2 + 0.5, "K"),
-            ("Tf_top", t2 + 0.6, "K"),
-            ("Tf_bot", t2 + 0.4, "K"),
-            ("T_screen", 120.0, "K"),
-            ("P_total", 0.0, "W"),
-        ):
-            cid += 1
-            events.append(
-                InputEvent(
-                    channel=ch,
-                    conversion_id=cid,
-                    sample_time_s=t_f,
-                    available_time_s=t_f + 0.1,
-                    aperture_s=0.1,
-                    value=val,
-                    unit=unit,
-                    quality="good",
-                )
-            )
+    for step in range(26):
+        raw = plant.observe()
+        led_clean.ingest(raw, now_s=state.now_s)
+        led_late_bad.ingest(raw, now_s=state.now_s)
+        if step < 25:
+            state = plant.advance(0.0, dt_s=cfg.dt_control_s, actuator_mode="TRACK")
 
-    led_clean.ingest(events, now_s=30.0)
-    led_late_bad.ingest(events, now_s=30.0)
     led_late_bad.ingest(
         [
             InputEvent(
@@ -589,6 +576,10 @@ def test_pr25_f8_batch_map_laplace_filters_bad_events_by_available_time_s() -> N
     assert not np.allclose(
         res_clean_100.snapshot.q2_mean_w, res_late_100.snapshot.q2_mean_w, atol=1e-12
     )
+    assert not np.allclose(
+        res_clean_100.snapshot.q2_sd_w, res_late_100.snapshot.q2_sd_w, atol=1e-12
+    )
+    assert res_clean_100.nis_chi2 != pytest.approx(res_late_100.nis_chi2, abs=1e-9)
 
 
 # ---------------------------------------------------------------------------

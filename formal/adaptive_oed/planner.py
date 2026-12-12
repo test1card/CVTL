@@ -837,6 +837,7 @@ class Oed2Planner(ControllerProtocol):
         self._active_target_power_w: float = 0.0
         self._active_window: WindowDecision | None = None
         self._active_stopping: StoppingDecision | None = None
+        self._refinement_diagnostic: StoppingDecision | None = None
         self._active_reason: str = "init"
         self._last_safe_power_w: float = 0.0
         self._stopped: bool = False
@@ -884,6 +885,11 @@ class Oed2Planner(ControllerProtocol):
     @property
     def settlement_witness(self) -> SettlementWitness | None:
         return self._settlement_witness
+
+    @property
+    def refinement_diagnostic(self) -> StoppingDecision | None:
+        """Latest live refinement diagnostic (never emitted as a pre-completion stop)."""
+        return self._refinement_diagnostic
 
     @property
     def last_decision_record(self) -> dict[str, Any]:
@@ -2044,6 +2050,11 @@ class Oed2Planner(ControllerProtocol):
         stop_status = (
             action.stopping_decision.status if action.stopping_decision is not None else "continue"
         )
+        refinement_status = (
+            self._refinement_diagnostic.status
+            if self._refinement_diagnostic is not None
+            else "continue"
+        )
         record: dict[str, Any] = {
             "now_s": float(state.now_s),
             "applied_interval_s": [float(applied_interval_s[0]), float(applied_interval_s[1])],
@@ -2081,6 +2092,7 @@ class Oed2Planner(ControllerProtocol):
                 action.window_decision.status if action.window_decision is not None else None
             ),
             "stopping_status": stop_status,
+            "refinement_status": refinement_status,
             "q2_certified": bool(stop_status == "target_reached"),
             "limiting_group": limiting_group,
             "limiting_gain_mw": float(limiting_gain_mw),
@@ -2812,7 +2824,9 @@ class Oed2Planner(ControllerProtocol):
                 e.gain.sd_reduction_rms_w > 1e-7 or e.gain.predicted_span_k > 1e-4
                 for e in evals
             )
-            # Refinement diagnostic ONLY — never stops the physical pass while P > 0!
+            # Refinement diagnostic ONLY — stored strictly outside `action.stopping_decision`
+            # so neither `Oed2Planner` nor `B3FrozenPlanner` terminates `run_closed_loop` before
+            # `TERMINAL_RAMP_DOWN -> ZERO_LOAD_COOLDOWN_SETTLE -> BASE_SETTLED -> RUN_COMPLETE`!
             refinement_dec = evaluate_stopping_rule(
                 state=state,
                 belief=belief,
@@ -2822,7 +2836,7 @@ class Oed2Planner(ControllerProtocol):
                 has_improving_action=has_improving,
                 observed_cooling_rate_k_per_s=obs_cool_rate,
             )
-            self._active_stopping = refinement_dec
+            self._refinement_diagnostic = refinement_dec
             self._last_decision_s = float(state.now_s)
             self._last_decision_t2_k = t2_cur
             self._last_window_count = n_windows
@@ -2861,7 +2875,7 @@ class Oed2Planner(ControllerProtocol):
             self._active_reason = (
                 f"argmin:{chosen.menu_id}:J={chosen.objective_j:.4f}:"
                 f"target={chosen.target_power_w:.2f}W:gain={chosen.marginal_gain_w_per_hr:.4f}W/hr:"
-                f"{exec_guard.reason}"
+                f"refinement={refinement_dec.status}:{exec_guard.reason}"
             )
             action = ControlAction(
                 power_w=exec_guard.power_w,
@@ -2871,7 +2885,7 @@ class Oed2Planner(ControllerProtocol):
                 no_reversal_capped=exec_guard.no_reversal_capped,
                 fallback_used=False,
                 window_decision=self._active_window,
-                stopping_decision=refinement_dec,
+                stopping_decision=None,
                 evidence_event_count=ledger.unique_count,
                 actuator_mode=exec_guard.actuator_mode,
                 lifecycle_phase="RUN_COMPLETE" if self._tripped else self._lifecycle_phase,
@@ -2917,7 +2931,7 @@ class Oed2Planner(ControllerProtocol):
             no_reversal_capped=guard.no_reversal_capped,
             fallback_used=False,
             window_decision=self._active_window,
-            stopping_decision=self._active_stopping,
+            stopping_decision=None,
             evidence_event_count=ledger.unique_count,
             actuator_mode=guard.actuator_mode,
             lifecycle_phase="RUN_COMPLETE" if self._tripped else self._lifecycle_phase,
