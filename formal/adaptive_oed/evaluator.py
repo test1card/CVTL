@@ -966,6 +966,7 @@ def verify_closed_loop_decisions_by_replay(
     max_consecutive_fallbacks: int = 3,
     max_defer_rate: float = 0.02,
     enforce_policy_diagnostics: bool = False,
+    expected_external_deadline_ms: float | None = None,
     power_tol_w: float = 1e-6,
     cost_tol: float = 1e-6,
     window_tol_s: float = 1e-6,
@@ -1038,6 +1039,20 @@ def verify_closed_loop_decisions_by_replay(
     clock_replay_aborted = False
     ctrl_pcfg = getattr(controller, "_planner_cfg", getattr(controller, "planner_cfg", None))
     exp_deadline_ms = float(getattr(ctrl_pcfg, "deadline_ms", DEFAULT_DEADLINE_MS))
+    if expected_external_deadline_ms is not None:
+        if (
+            isinstance(expected_external_deadline_ms, bool)
+            or not isinstance(expected_external_deadline_ms, (int, float))
+            or not math.isfinite(float(expected_external_deadline_ms))
+            or float(expected_external_deadline_ms) <= 0.0
+        ):
+            raise ValueError(
+                f"invalid_expected_external_deadline_ms:{expected_external_deadline_ms!r}"
+            )
+        exp_ext_deadline_ms = float(expected_external_deadline_ms)
+    else:
+        exp_ext_deadline_ms = exp_deadline_ms
+    seen_ext_deadline_ms: float | None = None
     validated_witness_dicts: list[dict[str, Any] | None] | None = None
 
     if require_clock_witness and raw_witnesses is None:
@@ -1271,7 +1286,7 @@ def verify_closed_loop_decisions_by_replay(
                 row_tick_ms_valid = True
                 row_tick_ms_val = float(raw_t_ms)
 
-        row_deadline_ms = exp_deadline_ms
+        row_deadline_ms = exp_ext_deadline_ms
         if "external_deadline_ms" in row:
             raw_ext_dl = row["external_deadline_ms"]
             if (
@@ -1290,7 +1305,31 @@ def verify_closed_loop_decisions_by_replay(
                     }
                 )
             else:
-                row_deadline_ms = float(raw_ext_dl)
+                ext_dl_val = float(raw_ext_dl)
+                if seen_ext_deadline_ms is None:
+                    seen_ext_deadline_ms = ext_dl_val
+                elif abs(ext_dl_val - seen_ext_deadline_ms) > 1e-9:
+                    mismatches.append(
+                        {
+                            "tick_index": tick_idx,
+                            "now_s": now_s,
+                            "field": "trace.external_deadline_ms",
+                            "reason": "non_constant_external_deadline_ms",
+                            "recorded": ext_dl_val,
+                            "replayed": seen_ext_deadline_ms,
+                        }
+                    )
+                if abs(ext_dl_val - exp_ext_deadline_ms) > 1e-9:
+                    mismatches.append(
+                        {
+                            "tick_index": tick_idx,
+                            "now_s": now_s,
+                            "field": "trace.external_deadline_ms",
+                            "reason": "external_deadline_ms_mismatch",
+                            "recorded": ext_dl_val,
+                            "replayed": exp_ext_deadline_ms,
+                        }
+                    )
 
         if "controller_wall_deadline_exceeded" in row:
             raw_wall_exc = row["controller_wall_deadline_exceeded"]

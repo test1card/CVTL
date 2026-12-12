@@ -900,3 +900,58 @@ def test_redteam_p2_3_custom_planner_deadline_aligns_external_wall_deadline() ->
     assert any(
         m["field"] == "trace.controller_wall_deadline_exceeded" for m in res_bad["mismatches"]
     )
+
+
+def test_redteam_p2_3_external_deadline_ms_constant_and_bound_to_expected() -> None:
+    """P2-3 hardening (A4): `trace[i]["external_deadline_ms"]` must stay constant across ticks
+    and match `exp_deadline_ms` unless an explicit `expected_external_deadline_ms` override is
+    supplied (so tampering `external_deadline_ms=999.0` cannot hide a slow `tick_ms`).
+    """
+    cfg, trace, dec, _, _ = _run_scripted_closed_loop(schedule={}, max_horizon_s=2.0)
+
+    # 1. Single-tick tamper to hide a 250 ms external wall-deadline exceedance -> REJECTED!
+    tr_one = copy.deepcopy(trace)
+    tr_one[2]["external_deadline_ms"] = 999.0
+    tr_one[2]["tick_ms"] = 250.0
+    tr_one[2]["controller_wall_deadline_exceeded"] = False
+    res_one = verify_closed_loop_decisions_by_replay(
+        tr_one,
+        cfg,
+        lambda _c: Oed2Planner(clock_fn=lambda: 0.0),
+        decision_records=dec,
+        use_recorded_clock=True,
+    )
+    assert res_one["passed"] is False
+    reasons_one = {str(m.get("reason", m.get("field"))) for m in res_one["mismatches"]}
+    assert "non_constant_external_deadline_ms" in reasons_one
+    assert "external_deadline_ms_mismatch" in reasons_one
+    assert any(
+        m["field"] == "trace.controller_wall_deadline_exceeded" for m in res_one["mismatches"]
+    )
+
+    # 2. Uniform tamper across all ticks without explicit expected override -> REJECTED!
+    tr_all = copy.deepcopy(trace)
+    for row in tr_all:
+        row["external_deadline_ms"] = 120.0
+        row["controller_wall_deadline_exceeded"] = bool(float(row["tick_ms"]) > 120.0)
+    res_all_rej = verify_closed_loop_decisions_by_replay(
+        tr_all,
+        cfg,
+        lambda _c: Oed2Planner(clock_fn=lambda: 0.0),
+        decision_records=dec,
+        use_recorded_clock=True,
+    )
+    assert res_all_rej["passed"] is False
+    assert any(m.get("reason") == "external_deadline_ms_mismatch" for m in res_all_rej["mismatches"])
+
+    # 3. Same trace WITH explicit expected_external_deadline_ms=120.0 -> PASSES cleanly!
+    res_all_ok = verify_closed_loop_decisions_by_replay(
+        tr_all,
+        cfg,
+        lambda _c: Oed2Planner(clock_fn=lambda: 0.0),
+        decision_records=dec,
+        use_recorded_clock=True,
+        expected_external_deadline_ms=120.0,
+    )
+    assert res_all_ok["passed"] is True
+    assert res_all_ok["mismatches"] == []
