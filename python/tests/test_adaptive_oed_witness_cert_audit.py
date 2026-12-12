@@ -8,6 +8,7 @@ import hashlib
 import math
 import os
 import sys
+from collections.abc import Callable
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
@@ -60,6 +61,7 @@ from formal.adaptive_oed.contracts import (
     PlantConfig,
     PlantState,
 )
+from formal.adaptive_oed.physics import DEFAULT_T_GRID_K
 from formal.adaptive_oed.planner import PlannerConfig
 from formal.adaptive_oed.plant import (
     BenchmarkScenario,
@@ -67,6 +69,7 @@ from formal.adaptive_oed.plant import (
     make_benchmark_scenarios,
 )
 from formal.adaptive_oed.sbc_coupled import (
+    MatchedPriorPredictivePlant,
     PriorPredictivePlant,
     build_prior_from_assembly,
     draw_prior_theta,
@@ -128,6 +131,7 @@ def _run_short_certified_trace(
     n_steps: int = 3,
     dt_s: float = 0.2,
     powers_w: tuple[float, ...] = (0.0, 0.2, 0.35),
+    plant_factory: Callable[[BenchmarkScenario, PlantConfig], CoupledCryoPlant] = CoupledCryoPlant,
 ):
     cfg = PlantConfig(dt_control_s=dt_s, t_init_k=300.0)
     sc = (
@@ -135,7 +139,7 @@ def _run_short_certified_trace(
         if scenario is not None
         else BenchmarkScenario(scenario_id="dev_01_nominal", seed=1001, split="dev")
     )
-    plant = CoupledCryoPlant(sc, cfg)
+    plant = plant_factory(sc, cfg)
     st = plant.reset(sc)
     manifest = build_preseal_generator_manifest(plant)
     collector = TraceCertificateCollector(cfg, plant=plant)
@@ -487,6 +491,39 @@ def test_generator_config_digest_covers_all_physics_and_prior_draw_fields() -> N
     pp_b = PriorPredictivePlant(draw_b, base_sc, base_cfg)
     pp_b.reset(base_sc)
     assert compute_plant_generator_config_digest(pp_a) != compute_plant_generator_config_digest(pp_b)
+
+
+@pytest.mark.parametrize("plant_type", [PriorPredictivePlant, MatchedPriorPredictivePlant])
+def test_root_provenance_binds_prior_predictive_temperature_grid(
+    plant_type: type[PriorPredictivePlant],
+) -> None:
+    prior = build_prior_from_assembly(PlantConfig().assembly_prior)
+    draw = draw_prior_theta(prior, np.random.default_rng(1001))
+    grid = DEFAULT_T_GRID_K
+    sc, cfg, plant, manifest, certs, _ = _run_short_certified_trace(
+        n_steps=1, plant_factory=lambda sc, cfg: plant_type(draw, sc, cfg, t_grid_k=grid)
+    )
+    genuine = verify_thermal_provenance_against_root(certs, expected_manifest=manifest)
+    assert genuine["passed"] is True, genuine["failures"]
+    assert manifest.generator_config_digest == compute_plant_generator_config_digest(plant)
+
+    for changed_knot in (grid[1] + 1.0, math.nextafter(grid[1], math.inf)):
+        other_grid = (grid[0], changed_knot, *grid[2:])
+        other = plant_type(draw, sc, cfg, t_grid_k=other_grid)
+        other.reset(sc)
+        # Match the run identity and salt so only the generator grid can distinguish the roots.
+        other._plant_run_id = plant._plant_run_id
+        other_digest = compute_plant_generator_config_digest(other)
+        other_manifest = build_preseal_generator_manifest(other, salt=manifest.commitment_salt)
+        assert other_manifest.initial_snapshot_digest == manifest.initial_snapshot_digest
+        assert other_digest != manifest.generator_config_digest
+        assert other_manifest.generator_config_digest == other_digest
+        assert other_manifest.manifest_sha256 != manifest.manifest_sha256
+
+        verdict = verify_thermal_provenance_against_root(certs, expected_manifest=other_manifest)
+        assert verdict["passed"] is False
+        assert verdict["root_provenance_verified"] is False
+        assert any("generator_config_digest_mismatch_with_root" in f for f in verdict["failures"])
 
 
 def test_empty_or_whitespace_generator_config_digest_rejected_under_strict_provenance() -> None:

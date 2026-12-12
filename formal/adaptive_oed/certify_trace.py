@@ -752,8 +752,9 @@ def compute_plant_generator_config_digest(plant: Any) -> str:
 
     Covers ALL `BenchmarkScenario` fields (`background_b0_w`, `cp_scale`, `memory_strength_w`,
     `background_fix_frac`, `screen_*`, `gm_ripple_*`, `contact_*`, `cp_bump_*`, `seed`, ...),
-    ALL `PlantConfig` fields (including `assembly_prior`), `PriorPredictivePlant._draw`,
-    effective power gain, initial thermal masses & enthalpy, integrator version, and code digest.
+    ALL `PlantConfig` fields (including `assembly_prior`), the prior draw and its effective
+    temperature grid, effective power gain, initial thermal masses & enthalpy, integrator version,
+    and code digest.
     """
     sc = getattr(plant, "_scenario", None)
     cfg = getattr(plant, "_config", None)
@@ -783,6 +784,11 @@ def compute_plant_generator_config_digest(plant: Any) -> str:
         "prior_draw": _encode_lossless_for_digest(getattr(plant, "_draw", None)),
         "initial_masses_and_enthalpy": init_masses_enthalpy,
     }
+    t_grid_k = getattr(plant, "_t_grid_k", None)
+    if t_grid_k is None:
+        t_grid_k = getattr(plant, "t_grid_k", None)
+    if t_grid_k is not None:
+        payload["t_grid_k"] = _encode_lossless_for_digest(tuple(float(t) for t in t_grid_k))
     return _canonical_sha256(payload)
 
 
