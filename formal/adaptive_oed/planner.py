@@ -2640,7 +2640,7 @@ class Oed2Planner(ControllerProtocol):
                 self._settlement_witness = witness
                 # Unresolved settlement at max_settle_s / horizon -> NEVER emit target_reached or
                 # diminishing_returns (would contradict ClosedLoop.lean runCompleteGateOk = False!).
-                stop_dec = self._build_incomplete_stopping(belief, cap_witness.reason)
+                stop_dec = self._build_incomplete_stopping(belief, witness.reason)
                 self._active_stopping = stop_dec
                 action = ControlAction(
                     power_w=0.0,

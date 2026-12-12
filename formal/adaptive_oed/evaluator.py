@@ -2241,8 +2241,35 @@ def validate_settlement_witness(
         if ledger is None:
             return False, "insufficient_evidence:missing_ledger", None
 
-    # 4. Applied-power trailing zero-load binding
+    # Pre-extract ledger T2 clock anchor so power tails are bound to the SAME settlement clock
+    # as lifecycle_events, ledger, and total_time_s (prevents forward/backward-shifted tails).
+    all_t2: list[tuple[float, float]] | None = None
+    if ledger is not None:
+        all_t2 = _extract_causal_channel_samples(ledger, "T2")
+        if not all_t2:
+            return False, "missing_ledger_t2_for_settlement", None
+
+    t_settle_end: float | None = None
+    end_clock_tol = power_gap_limit_s
+    if lc_tb is not None:
+        t_settle_end = lc_tb
+    elif all_t2 is not None:
+        t_settle_end = all_t2[-1][0]
+        end_clock_tol = max(power_gap_limit_s, max_t2_gap_s)
+    elif total_time_s is not None:
+        t_settle_end = float(total_time_s)
+
+    t_settle_start: float | None = None
+    start_clock_tol = power_gap_limit_s
+    if lc_t0 is not None:
+        t_settle_start = lc_t0
+    elif t_settle_end is not None:
+        t_settle_start = max(0.0, t_settle_end - zl_dur)
+        start_clock_tol = end_clock_tol
+
+    # 4. Applied-power trailing zero-load binding (duration + temporal clock alignment)
     parsed_applied: list[tuple[float, float]] | None = None
+    start_idx = 0
     if applied_powers is not None and len(applied_powers) > 0:
         parsed_applied = []
         prev_t = -math.inf
@@ -2259,10 +2286,16 @@ def validate_settlement_witness(
             prev_t = t_f
             parsed_applied.append((t_f, p_f))
 
+        # Bound final power timestamp to the run / settlement clock (reject shifted future tails)
+        if total_time_s is not None and parsed_applied[-1][0] > float(total_time_s) + power_gap_limit_s + 1e-9:
+            return False, "zero_load_applied_power_clock_mismatch", None
+        if t_settle_end is not None and parsed_applied[-1][0] > t_settle_end + end_clock_tol + 1e-9:
+            return False, "zero_load_applied_power_clock_mismatch", None
+
         # Check uninterrupted zero-load from lc_t0 onward if lc_t0 is recorded
         if lc_t0 is not None:
             after_t0 = [(t, p) for t, p in parsed_applied if t >= lc_t0 - 1e-9]
-            if len(after_t0) < 2:
+            if len(after_t0) < 2 or after_t0[0][0] > lc_t0 + power_gap_limit_s + 1e-9:
                 return False, "insufficient_zero_load_applied_power_tail", None
             for idx, (t_f, p_f) in enumerate(after_t0):
                 if abs(p_f) > 1e-6:
@@ -2284,6 +2317,25 @@ def validate_settlement_witness(
         trailing_zero_dur = parsed_applied[-1][0] - parsed_applied[start_idx][0]
         if trailing_zero_dur < min_zero_load_dur_s - 1e-6 or zl_dur > trailing_zero_dur + 1.0:
             return False, "insufficient_zero_load_applied_power_tail", None
+
+        # Require uninterrupted zero-load coverage across the actual settlement interval [t_settle_start, t_settle_end]
+        if t_settle_start is not None and t_settle_end is not None:
+            in_win = [
+                (t, p)
+                for t, p in parsed_applied
+                if (t_settle_start - 1e-9) <= t <= (t_settle_end + 1e-9)
+            ]
+            if (
+                len(in_win) < 2
+                or in_win[0][0] > t_settle_start + start_clock_tol + 1e-9
+                or in_win[-1][0] < t_settle_end - end_clock_tol - 1e-9
+            ):
+                return False, "zero_load_applied_power_clock_mismatch", None
+            for idx, (t_f, p_f) in enumerate(in_win):
+                if abs(p_f) > 1e-6:
+                    return False, "reheating_or_gap_in_zero_load_applied_powers", None
+                if idx > 0 and (t_f - in_win[idx - 1][0]) > power_gap_limit_s + 1e-9:
+                    return False, "reheating_or_gap_in_zero_load_applied_powers", None
 
     # 5. Branch-power trailing zero-load binding (actual commanded/applied A & B, NEVER noisy ledger!)
     parsed_branch: list[tuple[float, float, float]] | None = None
@@ -2308,9 +2360,15 @@ def validate_settlement_witness(
             prev_t = t_f
             parsed_branch.append((t_f, pa_f, pb_f))
 
+        # Bound final branch-power timestamp to the run / settlement clock
+        if total_time_s is not None and parsed_branch[-1][0] > float(total_time_s) + power_gap_limit_s + 1e-9:
+            return False, "zero_load_branch_power_clock_mismatch", None
+        if t_settle_end is not None and parsed_branch[-1][0] > t_settle_end + end_clock_tol + 1e-9:
+            return False, "zero_load_branch_power_clock_mismatch", None
+
         if lc_t0 is not None:
             after_t0_b = [(t, pa, pb) for t, pa, pb in parsed_branch if t >= lc_t0 - 1e-9]
-            if len(after_t0_b) < 2:
+            if len(after_t0_b) < 2 or after_t0_b[0][0] > lc_t0 + power_gap_limit_s + 1e-9:
                 return False, "insufficient_zero_load_branch_power_tail", None
             for idx, (t_f, pa_f, pb_f) in enumerate(after_t0_b):
                 if abs(pa_f) > 1e-6 or abs(pb_f) > 1e-6:
@@ -2336,7 +2394,28 @@ def validate_settlement_witness(
         if trailing_b_zero_dur < min_zero_load_dur_s - 1e-6 or zl_dur > trailing_b_zero_dur + 1.0:
             return False, "insufficient_zero_load_branch_power_tail", None
 
+        # Require uninterrupted zero-load A/B coverage across [t_settle_start, t_settle_end]
+        if t_settle_start is not None and t_settle_end is not None:
+            in_win_b = [
+                (t, pa, pb)
+                for t, pa, pb in parsed_branch
+                if (t_settle_start - 1e-9) <= t <= (t_settle_end + 1e-9)
+            ]
+            if (
+                len(in_win_b) < 2
+                or in_win_b[0][0] > t_settle_start + start_clock_tol + 1e-9
+                or in_win_b[-1][0] < t_settle_end - end_clock_tol - 1e-9
+            ):
+                return False, "zero_load_branch_power_clock_mismatch", None
+            for idx, (t_f, pa_f, pb_f) in enumerate(in_win_b):
+                if abs(pa_f) > 1e-6 or abs(pb_f) > 1e-6:
+                    return False, "reheating_or_gap_in_zero_load_branch_powers", None
+                if idx > 0 and (t_f - in_win_b[idx - 1][0]) > power_gap_limit_s + 1e-9:
+                    return False, "reheating_or_gap_in_zero_load_branch_powers", None
+
         if parsed_applied is not None:
+            if abs(parsed_applied[-1][0] - parsed_branch[-1][0]) > power_gap_limit_s + 1e-9:
+                return False, "zero_load_branch_power_clock_mismatch", None
             # Verify (p_a + p_b) matches applied total power on aligned timestamps in zero-load tail
             t_tail_floor = parsed_branch[b_start_idx][0]
             app_tail = [(t, p) for t, p in parsed_applied if t >= t_tail_floor - 1e-6]
@@ -2355,9 +2434,7 @@ def validate_settlement_witness(
 
     # 6. Ledger tail binding & pure-reducer numerical recomputation
     if ledger is not None:
-        all_t2 = _extract_causal_channel_samples(ledger, "T2")
-        if not all_t2:
-            return False, "missing_ledger_t2_for_settlement", None
+        assert all_t2 is not None
 
         if lc_tb is not None:
             t_end = lc_tb

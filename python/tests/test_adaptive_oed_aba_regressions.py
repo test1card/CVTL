@@ -1310,3 +1310,172 @@ def test_frozen_descent_curve_bit_for_bit_immutable_after_shelves(
     assert _snapshot_canonical_digest(frozen_after) == digest_before
     # Confirm shelves actually refined the separate post-shelf posterior (non-vacuous check)
     assert _snapshot_canonical_digest(refined_after) != digest_before
+
+
+def test_validate_settlement_witness_rejects_shifted_zero_power_tails(
+    producer_settled_template: _ProducerSettledBundle,
+) -> None:
+    """Shifting zero-power applied/branch tails by +10,000 s (or -10,000 s) fails closed everywhere."""
+    (
+        cfg,
+        pcfg,
+        raw_plant,
+        ledger,
+        est,
+        witness,
+        settle_belief,
+        applied_powers,
+        branch_powers,
+        lifecycle_events,
+        total_time_s,
+    ) = _clone_bundle(producer_settled_template)
+
+    # Positive control passes with aligned clocks
+    ok, reason, validated = validate_settlement_witness(
+        witness,
+        config=cfg,
+        planner_config=pcfg,
+        noise_config=est.noise,
+        applied_powers=applied_powers,
+        branch_powers=branch_powers,
+        lifecycle_events=lifecycle_events,
+        ledger=ledger,
+        total_time_s=total_time_s,
+        require_tail_binding=True,
+    )
+    assert ok is True, f"Positive control unexpectedly failed: {reason}"
+    assert validated is not None
+
+    # Attack: shift both zero-power tails forward by +10,000 s (no OFF evidence during settlement clock)
+    shifted_fwd_applied = [(t + 10000.0, p) for t, p in applied_powers]
+    shifted_fwd_branch = [(t + 10000.0, pa, pb) for t, pa, pb in branch_powers]
+    ok_fwd, reason_fwd, val_fwd = validate_settlement_witness(
+        witness,
+        config=cfg,
+        planner_config=pcfg,
+        noise_config=est.noise,
+        applied_powers=shifted_fwd_applied,
+        branch_powers=shifted_fwd_branch,
+        lifecycle_events=lifecycle_events,
+        ledger=ledger,
+        total_time_s=total_time_s,
+        require_tail_binding=True,
+    )
+    assert ok_fwd is False
+    assert val_fwd is None
+    assert "clock_mismatch" in reason_fwd
+
+    # Attack 2: keep initial active-like sample at t=0, then shift zero-power tail +10,000 s
+    spliced_applied = [(0.0, 1.5)] + shifted_fwd_applied
+    spliced_branch = [(0.0, 1.0, 0.5)] + shifted_fwd_branch
+    ok_spl, reason_spl, val_spl = validate_settlement_witness(
+        witness,
+        config=cfg,
+        planner_config=pcfg,
+        noise_config=est.noise,
+        applied_powers=spliced_applied,
+        branch_powers=spliced_branch,
+        lifecycle_events=lifecycle_events,
+        ledger=ledger,
+        total_time_s=total_time_s,
+        require_tail_binding=True,
+    )
+    assert ok_spl is False
+    assert val_spl is None
+    assert "clock_mismatch" in reason_spl
+
+    # Verify BOTH pre-heating shelf guard and truth evaluator reject the +10,000 s shifted tails
+    proxy = _AbaPlantProxy(raw_plant, match_env_t1_k=40.0, match_env_t_screen_k=45.0)
+    shelf_res = run_terminal_stationary_shelves_post_freeze(
+        proxy,  # type: ignore[arg-type]
+        ledger,
+        est,
+        cfg,
+        shelf_powers_w=(2.5,),
+        shelf_dwell_s=15.0,
+        max_shelf_s=180.0,
+        settlement_witness=witness,
+        planner_config=pcfg,
+        applied_powers=shifted_fwd_applied,
+        branch_powers=shifted_fwd_branch,
+        lifecycle_events=lifecycle_events,
+    )
+    shelf_ctrl = shelf_res["terminal_stationary_controls"]
+    assert shelf_ctrl["control_heating_allowed"] is False
+    assert proxy._heated is False
+    assert shelf_res["t_min_initial_k"] is None
+    assert "clock_mismatch" in str(shelf_ctrl["control_heating_blocked_reason"])
+
+    truth = raw_plant.truth_for_evaluator()
+    eval_out = evaluate_belief_against_truth(
+        scenario=producer_settled_template.scenario,
+        config=cfg,
+        method="B2_preopt",
+        stopping_status="target_reached",
+        stopping_reason="shifted_tail_check",
+        total_time_s=total_time_s,
+        belief=settle_belief,
+        truth=truth,
+        ledger=ledger,
+        latencies_ms=[0.5],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.1,
+        applied_powers=shifted_fwd_applied,
+        branch_powers=shifted_fwd_branch,
+        lifecycle_events=lifecycle_events,
+        settlement_witness=witness,
+        required_protocol_profile="comparator_with_terminal_settle",
+        planner_config=pcfg,
+        noise_config=est.noise,
+        settlement_belief=settle_belief,
+    )
+    pa = eval_out.extra["protocol_adherence"]
+    assert eval_out.succeeded is False
+    assert pa["settlement_verified"] is False
+    assert eval_out.extra["t_min_initial_k"] is None
+    assert "clock_mismatch" in str(pa["settlement_failure_reason"])
+
+
+def test_oed2_planner_horizon_during_terminal_ramp_returns_incomplete_without_unbound_error() -> None:
+    """Reaching max_horizon_s during TERMINAL_RAMP_DOWN returns incomplete cleanly (no UnboundLocalError)."""
+    scenario = make_benchmark_scenarios()[0]
+    cfg = PlantConfig(
+        t_init_k=6.0,
+        max_horizon_s=5.0,
+        dt_control_s=0.2,
+    )
+    planner = Oed2Planner(clock_fn=lambda: 0.0)
+    plant = CoupledCryoPlant()
+    state = plant.reset(scenario, cfg)
+    ledger = ObservationLedger()
+    planner.reset(cfg)
+
+    # Put planner into TERMINAL_RAMP_DOWN with positive power and drive directly to horizon
+    planner._lifecycle_phase = "TERMINAL_RAMP_DOWN"
+    planner._terminal_ramp_start_s = 0.0
+    planner._terminal_ramp_start_power_w = 2.0
+    planner._terminal_ramp_duration_s = 120.0
+    planner._last_power_w = 1.5
+
+    raw_ev = plant.observe()
+    accepted = ledger.ingest(raw_ev, state.now_s)
+    state_at_horizon = replace(
+        state,
+        now_s=cfg.max_horizon_s,
+        done=True,
+        last_applied_power_w=1.5,
+        power_a_w=1.0,
+        power_b_w=0.5,
+    )
+    action = planner.step(state_at_horizon, accepted, ledger)
+
+    assert action.lifecycle_phase == "RUN_COMPLETE"
+    assert action.mode == "stop"
+    assert action.power_w == 0.0
+    assert action.stopping_decision is not None
+    assert action.stopping_decision.status == "incomplete"
+    assert "horizon_reached_during_terminal_ramp" in action.stopping_decision.reason
+    assert action.settlement_witness is not None
+    assert action.settlement_witness.settled is False
+    assert action.settlement_witness.reason == "horizon_reached_during_terminal_ramp"
