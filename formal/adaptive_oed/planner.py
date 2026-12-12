@@ -145,6 +145,11 @@ class PlannerConfig:
     # Causal terminal Hermite ramp-down & zero-load base settlement
     terminal_ramp_entry_t2_k: float = 12.0
     terminal_ramp_durations_s: tuple[float, ...] = (120.0, 240.0, 320.0)
+    # Power-aware braking veto before terminal ramp onset (P1 V3_band_4p8_0p90_nowindup)
+    terminal_ramp_veto_t_guard_k: float = 4.8
+    terminal_ramp_veto_v_guard_k_per_s: float = 0.10
+    terminal_ramp_veto_power_frac: float = 0.90
+    terminal_ramp_veto_horizon_margin_s: float = 30.0
     settle_block_s: float = 60.0
     settle_drift_tol_k: float = 0.005
     settle_env_tol_k: float = 0.005
@@ -809,6 +814,9 @@ class Oed2Planner(ControllerProtocol):
         self._seen_t2_conv_ids: set[int] = set()
         self._engaged: bool = False
         self._engage_time_s: float = math.inf
+        self._emitted_active_tick: bool = False
+        self._ramp_veto_count: int = 0
+        self._ramp_horizon_release_count: int = 0
         self._tripped: bool = False
         # Curvature-limited smooth power tracker & dwell state
         self._cmd_power_w: float = 0.0
@@ -1350,6 +1358,17 @@ class Oed2Planner(ControllerProtocol):
 
         Uses ONLY `design_belief` / `design_cov` (zero posterior leakage in `B3FrozenPlanner`!).
         """
+        # Fix #2 (Astra #15 #1): require at least one emitted ACTIVE_CONTINUOUS_HEATING tick
+        # AND real positive applied A/B power (NO arbitrary 0.045 W floor — works at 0.02 W!).
+        if not self._emitted_active_tick:
+            return False, float(self._planner_cfg.terminal_ramp_durations_s[1])
+        if not (
+            float(state.last_applied_power_w) > 0.0
+            and float(state.power_a_w) > 0.0
+            and float(state.power_b_w) > 0.0
+        ):
+            return False, float(self._planner_cfg.terminal_ramp_durations_s[1])
+
         t2_cur = (
             float(state.t2_latest_k)
             if state.t2_latest_k is not None and math.isfinite(state.t2_latest_k)
@@ -1362,9 +1381,11 @@ class Oed2Planner(ControllerProtocol):
             warm_mid_visited and t2_cur <= 14.0
         )
         if not eligible:
-            return False, self._planner_cfg.terminal_ramp_durations_s[1]
+            return False, float(self._planner_cfg.terminal_ramp_durations_s[1])
 
-        p_start = max(float(state.last_applied_power_w), self._cmd_power_w, 0.05)
+        # Fix #3 (Astra #15 #2): strictly use actual applied power (NO 0.05 W floor in forecast!)
+        p_avail = max(0.0, float(state.last_applied_power_w))
+        p_start = p_avail
         c_path = self._local_path_capacity_j_per_k(state, design_belief)
         t_scr = (
             float(state.t_screen_latest_k)
@@ -1373,7 +1394,7 @@ class Oed2Planner(ControllerProtocol):
         )
 
         # Evaluate starting Hermite ramp NOW over candidate durations R in (120, 240, 320) s
-        best_r = self._planner_cfg.terminal_ramp_durations_s[0]
+        best_r = float(self._planner_cfg.terminal_ramp_durations_s[0])
         best_now_score = math.inf
         for r_dur in self._planner_cfg.terminal_ramp_durations_s:
             sc_now, _, _ = self._simulate_terminal_ramp_score(
@@ -1387,23 +1408,41 @@ class Oed2Planner(ControllerProtocol):
             )
             if sc_now < best_now_score:
                 best_now_score = sc_now
-                best_r = r_dur
+                best_r = float(r_dur)
+
+        # Fix #1: Power-aware braking veto BEFORE all affirmative onset returns
+        # Fail-closed when observed cooling rate is non-finite (never let NaN > v_guard evaluate False!)
+        bg_pos = max(float(design_belief.background_mean_w), 0.0)
+        t_guard = float(self._planner_cfg.terminal_ramp_veto_t_guard_k)
+        v_guard = float(self._planner_cfg.terminal_ramp_veto_v_guard_k_per_s)
+        p_frac = float(self._planner_cfg.terminal_ramp_veto_power_frac)
+        h_margin = float(self._planner_cfg.terminal_ramp_veto_horizon_margin_s)
+        q2_guard, _ = _interp_q2_and_sd(t_guard, design_belief, posterior_cov=design_cov)
+        n_guard = max(0.0, q2_guard - bg_pos)
+        rem_h = max(0.0, float(self._config.max_horizon_s) - float(state.now_s))
+        reserve_needed = best_r + h_margin + float(self._planner_cfg.max_settle_s)
+        rate_triggers_veto = (not math.isfinite(obs_cool_rate)) or (obs_cool_rate > v_guard)
+        if t2_cur > t_guard and rate_triggers_veto and p_avail < p_frac * n_guard:
+            if rem_h > reserve_needed:
+                self._ramp_veto_count += 1
+                return False, best_r
+            self._ramp_horizon_release_count += 1
 
         # Predict state after delaying one replan step (dt_wait = decision_period_s)
         wait_dt = max(self._planner_cfg.decision_period_s, 2.0)
         q2_cur, _ = _interp_q2_and_sd(t2_cur, design_belief, posterior_cov=design_cov)
-        bg_pos = max(float(design_belief.background_mean_w), 0.0)
         n_cur = max(0.0, q2_cur - bg_pos)
-        rate_pred = max(obs_cool_rate, (n_cur - p_start) / max(c_path, 0.2))
+        obs_rate_safe = obs_cool_rate if math.isfinite(obs_cool_rate) else 0.0
+        rate_pred = max(obs_rate_safe, (n_cur - p_start) / max(c_path, 0.2))
         t2_next = max(2.90, t2_cur - max(rate_pred, 0.0) * wait_dt)
 
         # If delaying one step would drop past 4.6 K, commit immediately;
         # otherwise wait until cold braking has matched local load (or T2 <= 6.2 K) so the
         # Hermite ramp starts with sufficient braking power to achieve ~0.10-0.18 K / 10 s at 4.2-4.5 K!
         if t2_next <= 4.75 or t2_cur <= 6.2:
-            return True, float(best_r)
+            return True, best_r
         if t2_cur > 7.5 and p_start < 0.72 * n_cur:
-            return False, float(best_r)
+            return False, best_r
 
         best_wait_score = math.inf
         for r_dur in self._planner_cfg.terminal_ramp_durations_s:
@@ -1419,7 +1458,7 @@ class Oed2Planner(ControllerProtocol):
             sc_w += self._planner_cfg.lambda_time_w_per_hr * (wait_dt / 3600.0)
             best_wait_score = min(best_wait_score, sc_w)
 
-        return bool(best_now_score <= best_wait_score + 1e-4), float(best_r)
+        return bool(best_now_score <= best_wait_score + 1e-4), best_r
 
     def _build_admissible_menu(
         self,
@@ -2253,9 +2292,11 @@ class Oed2Planner(ControllerProtocol):
                 reason=f"deadline_fallback_trip:{guard.reason}",
             )
 
+        # Fix #4 (Astra #15 #3): sync _cmd_power_w to guarded fallback and zero tracker velocity
+        # without altering the emitted fallback command (preserves Lean safeFallbackPowerRat!).
         self._last_safe_power_w = guard.power_w
         self._cmd_power_w = guard.power_w
-        self._cmd_rate_w_per_s = (guard.power_w - last_applied) / dt_eff
+        self._cmd_rate_w_per_s = 0.0
         if self._lifecycle_phase == "TERMINAL_RAMP_DOWN":
             self._ramp_power_ceiling_w = min(self._ramp_power_ceiling_w, guard.power_w)
 
@@ -2808,11 +2849,16 @@ class Oed2Planner(ControllerProtocol):
                 obs_cool_rate=obs_cool_rate,
             )
             if should_ramp:
+                # Fix #3 (Astra #15 #2): strictly anchor ramp start & ceiling to actual applied power
+                # (NO 0.05 W floor — preserves power_w <= p_prev even when p_prev < 0.05 W!).
+                p_avail = max(0.0, float(state.last_applied_power_w))
                 self._lifecycle_phase = "TERMINAL_RAMP_DOWN"
                 self._ramp_start_s = float(state.now_s)
-                self._ramp_start_power_w = max(float(state.last_applied_power_w), self._cmd_power_w, 0.05)
+                self._ramp_start_power_w = p_avail
                 self._ramp_duration_s = float(r_opt)
                 self._ramp_power_ceiling_w = self._ramp_start_power_w
+                self._cmd_power_w = min(self._cmd_power_w, p_avail)
+                self._cmd_rate_w_per_s = min(self._cmd_rate_w_per_s, 0.0)
                 self._active_mode = "terminal_ramp"
                 self._active_menu_id = f"terminal_ramp_R{int(r_opt)}"
                 self._record_lifecycle_event(state.now_s, "TERMINAL_RAMP_DOWN")
@@ -2979,6 +3025,8 @@ class Oed2Planner(ControllerProtocol):
                 applied_interval_s=applied_interval,
                 evaluated_candidates=eval_cand_records,
             )
+            if action.lifecycle_phase == "ACTIVE_CONTINUOUS_HEATING":
+                self._emitted_active_tick = True
             return action
 
         # Fast inner tick between menu re-evaluations: smoothly track active continuous mode
@@ -3024,6 +3072,8 @@ class Oed2Planner(ControllerProtocol):
             decision_kind="trip" if self._tripped else "hold",
             applied_interval_s=applied_interval,
         )
+        if action.lifecycle_phase == "ACTIVE_CONTINUOUS_HEATING":
+            self._emitted_active_tick = True
         return action
 
 

@@ -1151,16 +1151,18 @@ def _run_single_trial(spec: TrialSpec) -> dict[str, Any]:
     final_mean = est.posterior_mean.copy()
     final_cov = est.posterior_cov.copy()
 
-    if checkpoint_snap is None:
-        checkpoint_snap = (final_belief, final_mean, final_cov)
-
-    # Strictly post-hoc SBC evaluation (zero truth exposure inside the loop!)
-    eval_ckpt = _evaluate_snapshot_sbc(
-        draw=draw,
-        belief=checkpoint_snap[0],
-        post_mean=checkpoint_snap[1],
-        post_cov=checkpoint_snap[2],
-        t_grid_k=prior.t_grid_k,
+    # Strictly post-hoc SBC evaluation (zero truth exposure inside the loop!).
+    # NEVER backfill an unreached fixed checkpoint with the early-stop final snapshot.
+    eval_ckpt: dict[str, Any] | None = (
+        _evaluate_snapshot_sbc(
+            draw=draw,
+            belief=checkpoint_snap[0],
+            post_mean=checkpoint_snap[1],
+            post_cov=checkpoint_snap[2],
+            t_grid_k=prior.t_grid_k,
+        )
+        if reached_checkpoint and checkpoint_snap is not None
+        else None
     )
     eval_stop = _evaluate_snapshot_sbc(
         draw=draw,
@@ -1168,6 +1170,11 @@ def _run_single_trial(spec: TrialSpec) -> dict[str, Any]:
         post_mean=final_mean,
         post_cov=final_cov,
         t_grid_k=prior.t_grid_k,
+    )
+    reached_2400s = (
+        reached_checkpoint
+        if abs(float(spec.checkpoint_s) - 2400.0) <= 1e-6
+        else bool(float(state.now_s) >= 2400.0 - 1e-9)
     )
 
     truth = plant.truth_for_evaluator()
@@ -1184,13 +1191,16 @@ def _run_single_trial(spec: TrialSpec) -> dict[str, Any]:
         "stop_reason": stop_reason,
         "total_time_s": float(state.now_s),
         "heater_energy_j": float(state.energy_delivered_j),
+        "checkpoint_s": float(spec.checkpoint_s),
         "reached_checkpoint": reached_checkpoint,
+        "reached_2400s": reached_2400s,
         "energy_ledger_max_uW": float(truth.energy_ledger_max_residual_w * 1e6),
         "n_windows": len(est.windows),
         "unique_conversions": ledger.unique_count,
         "wall_time_s": float(wall_s),
         "checkpoint": eval_ckpt,
         "stop": eval_stop,
+        "final_at_stop": eval_stop,
     }
 
 
@@ -1264,12 +1274,35 @@ def _rank_uniformity_stats(ranks: Sequence[float], n_bins: int = 10) -> dict[str
     }
 
 
+def _safe_mean(vals: Sequence[float]) -> float | None:
+    return float(np.mean(vals)) if vals else None
+
+
+def _safe_median(vals: Sequence[float]) -> float | None:
+    return float(np.median(vals)) if vals else None
+
+
+def _safe_rmse(vals: Sequence[float]) -> float | None:
+    return float(np.sqrt(np.mean(np.square(vals)))) if vals else None
+
+
 def _aggregate_stage(
     trials: list[dict[str, Any]],
     stage_key: str,
     prior: PriorSpec,
 ) -> dict[str, Any]:
-    n_trials = len(trials)
+    n_total = len(trials)
+    if stage_key == "checkpoint":
+        valid_trials = [
+            tr
+            for tr in trials
+            if bool(tr.get("reached_checkpoint", False)) and tr.get(stage_key) is not None
+        ]
+    else:
+        valid_trials = [tr for tr in trials if tr.get(stage_key) is not None]
+    n_trials = len(valid_trials)
+    n_missing = n_total - n_trials
+
     t_grid = tuple(float(t) for t in prior.t_grid_k)
     n_knots = len(t_grid)
     names = tuple(prior.param_names)
@@ -1286,11 +1319,11 @@ def _aggregate_stage(
     vis_q2_ranks: list[float] = []
 
     for i, tk in enumerate(t_grid):
-        errs = [float(tr[stage_key]["q2_err"][i]) for tr in trials]
-        sds = [float(tr[stage_key]["q2_sd"][i]) for tr in trials]
-        ranks = [float(tr[stage_key]["q2_rank"][i]) for tr in trials]
-        hits = [bool(tr[stage_key]["q2_hit90"][i]) for tr in trials]
-        vis = [bool(tr[stage_key]["visited_mask"][i]) for tr in trials]
+        errs = [float(tr[stage_key]["q2_err"][i]) for tr in valid_trials]
+        sds = [float(tr[stage_key]["q2_sd"][i]) for tr in valid_trials]
+        ranks = [float(tr[stage_key]["q2_rank"][i]) for tr in valid_trials]
+        hits = [bool(tr[stage_key]["q2_hit90"][i]) for tr in valid_trials]
+        vis = [bool(tr[stage_key]["visited_mask"][i]) for tr in valid_trials]
 
         k_all = sum(hits)
         ci_all = clopper_pearson_ci95(k_all, n_trials)
@@ -1311,14 +1344,14 @@ def _aggregate_stage(
             {
                 "t_k": tk,
                 "visit_count": n_vis,
-                "visit_rate": float(n_vis / max(n_trials, 1)),
-                "mean_bias_w": float(np.mean(errs)),
-                "rmse_w": float(np.sqrt(np.mean(np.square(errs)))),
-                "mean_sd_w": float(np.mean(sds)),
-                "cov90_all": float(k_all / max(n_trials, 1)),
+                "visit_rate": float(n_vis / n_trials) if n_trials > 0 else None,
+                "mean_bias_w": _safe_mean(errs),
+                "rmse_w": _safe_rmse(errs),
+                "mean_sd_w": _safe_mean(sds),
+                "cov90_all": float(k_all / n_trials) if n_trials > 0 else None,
                 "cov90_all_k": k_all,
                 "cov90_all_n": n_trials,
-                "cov90_all_ci95": [ci_all[0], ci_all[1]],
+                "cov90_all_ci95": [ci_all[0], ci_all[1]] if n_trials > 0 else [None, None],
                 "cov90_visited": float(k_vis / n_vis) if n_vis > 0 else None,
                 "cov90_visited_k": k_vis,
                 "cov90_visited_n": n_vis,
@@ -1337,11 +1370,11 @@ def _aggregate_stage(
     all_net_ranks: list[float] = []
     vis_net_ranks: list[float] = []
     for i, tk in enumerate(t_grid):
-        errs = [float(tr[stage_key]["net_err"][i]) for tr in trials]
-        sds = [float(tr[stage_key]["net_sd"][i]) for tr in trials]
-        ranks = [float(tr[stage_key]["net_rank"][i]) for tr in trials]
-        hits = [bool(tr[stage_key]["net_hit90"][i]) for tr in trials]
-        vis = [bool(tr[stage_key]["visited_mask"][i]) for tr in trials]
+        errs = [float(tr[stage_key]["net_err"][i]) for tr in valid_trials]
+        sds = [float(tr[stage_key]["net_sd"][i]) for tr in valid_trials]
+        ranks = [float(tr[stage_key]["net_rank"][i]) for tr in valid_trials]
+        hits = [bool(tr[stage_key]["net_hit90"][i]) for tr in valid_trials]
+        vis = [bool(tr[stage_key]["visited_mask"][i]) for tr in valid_trials]
         k_net = sum(hits)
         ci_net = clopper_pearson_ci95(k_net, n_trials)
         all_net_hits += k_net
@@ -1358,13 +1391,13 @@ def _aggregate_stage(
         per_knot_net.append(
             {
                 "t_k": tk,
-                "mean_bias_w": float(np.mean(errs)),
-                "rmse_w": float(np.sqrt(np.mean(np.square(errs)))),
-                "mean_sd_w": float(np.mean(sds)),
-                "cov90": float(k_net / max(n_trials, 1)),
+                "mean_bias_w": _safe_mean(errs),
+                "rmse_w": _safe_rmse(errs),
+                "mean_sd_w": _safe_mean(sds),
+                "cov90": float(k_net / n_trials) if n_trials > 0 else None,
                 "cov90_k": k_net,
                 "cov90_n": n_trials,
-                "cov90_ci95": [ci_net[0], ci_net[1]],
+                "cov90_ci95": [ci_net[0], ci_net[1]] if n_trials > 0 else [None, None],
                 "rank": _rank_uniformity_stats(ranks),
             }
         )
@@ -1372,51 +1405,56 @@ def _aggregate_stage(
     # 3. Assembly parameters SBC table (1 trial = 1 independent replicate!)
     asm_table: list[dict[str, Any]] = []
     for j in range(n_asm):
-        errs = [float(tr[stage_key]["asm_err"][j]) for tr in trials]
-        sds = [float(tr[stage_key]["asm_sd"][j]) for tr in trials]
-        ranks = [float(tr[stage_key]["asm_rank"][j]) for tr in trials]
-        hits = [bool(tr[stage_key]["asm_hit90"][j]) for tr in trials]
+        errs = [float(tr[stage_key]["asm_err"][j]) for tr in valid_trials]
+        sds = [float(tr[stage_key]["asm_sd"][j]) for tr in valid_trials]
+        ranks = [float(tr[stage_key]["asm_rank"][j]) for tr in valid_trials]
+        hits = [bool(tr[stage_key]["asm_hit90"][j]) for tr in valid_trials]
         k_j = sum(hits)
         ci_j = clopper_pearson_ci95(k_j, n_trials)
-        mean_sd = float(np.mean(sds))
+        mean_sd = _safe_mean(sds)
         asm_table.append(
             {
                 "name": names[j],
                 "prior_sd": float(prior_asm_sd[j]),
                 "mean_post_sd": mean_sd,
-                "sd_compression_ratio": float(mean_sd / max(float(prior_asm_sd[j]), 1e-12)),
-                "mean_bias": float(np.mean(errs)),
-                "rmse": float(np.sqrt(np.mean(np.square(errs)))),
-                "cov90": float(k_j / max(n_trials, 1)),
+                "sd_compression_ratio": (
+                    float(mean_sd / max(float(prior_asm_sd[j]), 1e-12))
+                    if mean_sd is not None
+                    else None
+                ),
+                "mean_bias": _safe_mean(errs),
+                "rmse": _safe_rmse(errs),
+                "cov90": float(k_j / n_trials) if n_trials > 0 else None,
                 "cov90_k": k_j,
                 "cov90_n": n_trials,
-                "cov90_ci95": [ci_j[0], ci_j[1]],
+                "cov90_ci95": [ci_j[0], ci_j[1]] if n_trials > 0 else [None, None],
                 "rank": _rank_uniformity_stats(ranks),
             }
         )
 
     # 4. Multivariate Mahalanobis chi^2 ellipsoids (strictly 1 trial = 1 independent replicate)
-    maha_q2_ranks = [float(tr[stage_key]["maha_q2_rank"]) for tr in trials]
-    maha_q2_hits = sum(1 for tr in trials if tr[stage_key]["maha_q2_hit90"])
+    maha_q2_ranks = [float(tr[stage_key]["maha_q2_rank"]) for tr in valid_trials]
+    maha_q2_hits = sum(1 for tr in valid_trials if tr[stage_key]["maha_q2_hit90"])
     maha_q2_ci = clopper_pearson_ci95(maha_q2_hits, n_trials)
 
-    maha_vis_valid = [tr for tr in trials if tr[stage_key]["maha_q2_vis_df"] > 0]
+    maha_vis_valid = [tr for tr in valid_trials if tr[stage_key]["maha_q2_vis_df"] > 0]
     maha_vis_ranks = [float(tr[stage_key]["maha_q2_vis_rank"]) for tr in maha_vis_valid]
     maha_vis_hits = sum(1 for tr in maha_vis_valid if tr[stage_key]["maha_q2_vis_hit90"])
     maha_vis_ci = clopper_pearson_ci95(maha_vis_hits, len(maha_vis_valid))
 
-    maha_full_ranks = [float(tr[stage_key]["maha_full_rank"]) for tr in trials]
-    maha_full_hits = sum(1 for tr in trials if tr[stage_key]["maha_full_hit90"])
+    maha_full_ranks = [float(tr[stage_key]["maha_full_rank"]) for tr in valid_trials]
+    maha_full_hits = sum(1 for tr in valid_trials if tr[stage_key]["maha_full_hit90"])
     maha_full_ci = clopper_pearson_ci95(maha_full_hits, n_trials)
 
     # 5. Per-trial scalar summary (counting 1 trial = 1 unit for trial-mean metrics)
-    trial_rmses = [float(tr[stage_key]["q2_rmse_w"]) for tr in trials]
-    trial_biases = [float(tr[stage_key]["q2_bias_w"]) for tr in trials]
-    trial_mean_sds = [float(tr[stage_key]["q2_mean_sd_w"]) for tr in trials]
-    trial_max_sds = [float(tr[stage_key]["q2_max_sd_w"]) for tr in trials]
-    trial_nis = [float(tr[stage_key]["nis_chi2"]) for tr in trials]
-    miscal_count = sum(1 for tr in trials if tr[stage_key]["miscalibrated"])
-    visit_4p5_count = sum(1 for tr in trials if tr[stage_key]["visited_4p5"])
+    trial_rmses = [float(tr[stage_key]["q2_rmse_w"]) for tr in valid_trials]
+    trial_biases = [float(tr[stage_key]["q2_bias_w"]) for tr in valid_trials]
+    trial_mean_sds = [float(tr[stage_key]["q2_mean_sd_w"]) for tr in valid_trials]
+    trial_max_sds = [float(tr[stage_key]["q2_max_sd_w"]) for tr in valid_trials]
+    trial_nis = [float(tr[stage_key]["nis_chi2"]) for tr in valid_trials]
+    miscal_count = sum(1 for tr in valid_trials if tr[stage_key]["miscalibrated"])
+    visit_4p5_count = sum(1 for tr in valid_trials if tr[stage_key]["visited_4p5"])
+    visited_counts = [float(tr[stage_key]["visited_count"]) for tr in valid_trials]
 
     q2_pooled_all_desc = _descriptive_rank_hist(all_q2_ranks)
     q2_pooled_vis_desc = _descriptive_rank_hist(vis_q2_ranks)
@@ -1435,28 +1473,32 @@ def _aggregate_stage(
 
     return {
         "n_trials": n_trials,
+        "n_reached": n_trials,
+        "n_total": n_total,
+        "n_missing": n_missing,
+        "reached_rate": float(n_trials / n_total) if n_total > 0 else None,
         "visit_4p5_count": visit_4p5_count,
-        "visit_4p5_rate": float(visit_4p5_count / max(n_trials, 1)),
-        "mean_visited_knots": float(np.mean([tr[stage_key]["visited_count"] for tr in trials])),
-        "mean_q2_rmse_w": float(np.mean(trial_rmses)),
-        "median_q2_rmse_w": float(np.median(trial_rmses)),
-        "mean_q2_bias_w": float(np.mean(trial_biases)),
-        "mean_q2_sd_w": float(np.mean(trial_mean_sds)),
-        "mean_q2_max_sd_w": float(np.mean(trial_max_sds)),
-        "mean_nis_chi2": float(np.mean(trial_nis)),
-        "median_nis_chi2": float(np.median(trial_nis)),
+        "visit_4p5_rate": float(visit_4p5_count / n_trials) if n_trials > 0 else None,
+        "mean_visited_knots": _safe_mean(visited_counts),
+        "mean_q2_rmse_w": _safe_mean(trial_rmses),
+        "median_q2_rmse_w": _safe_median(trial_rmses),
+        "mean_q2_bias_w": _safe_mean(trial_biases),
+        "mean_q2_sd_w": _safe_mean(trial_mean_sds),
+        "mean_q2_max_sd_w": _safe_mean(trial_max_sds),
+        "mean_nis_chi2": _safe_mean(trial_nis),
+        "median_nis_chi2": _safe_median(trial_nis),
         "miscalibration_count": miscal_count,
-        "miscalibration_rate": float(miscal_count / max(n_trials, 1)),
+        "miscalibration_rate": float(miscal_count / n_trials) if n_trials > 0 else None,
         "min_knot_ks_p_holm": min_knot_ks_p_holm,
         "min_knot_visited_ks_p_holm": min_knot_vis_ks_p_holm,
         "net_min_knot_ks_p_holm": net_min_knot_ks_p_holm,
-        "q2_pooled_all_knots_cov90": float(all_q2_hits / max(all_q2_den, 1)),
+        "q2_pooled_all_knots_cov90": float(all_q2_hits / all_q2_den) if all_q2_den > 0 else None,
         "q2_pooled_all_knots_denom": all_q2_den,
         "q2_pooled_visited_knots_cov90": (
             float(vis_q2_hits / vis_q2_den) if vis_q2_den > 0 else None
         ),
         "q2_pooled_visited_knots_denom": vis_q2_den,
-        "n_pooled_all_knots_cov90": float(all_net_hits / max(all_net_den, 1)),
+        "n_pooled_all_knots_cov90": float(all_net_hits / all_net_den) if all_net_den > 0 else None,
         "n_pooled_all_knots_denom": all_net_den,
         "n_pooled_visited_knots_cov90": (
             float(vis_net_hits / vis_net_den) if vis_net_den > 0 else None
@@ -1468,7 +1510,7 @@ def _aggregate_stage(
         "n_pooled_visited_rank": n_pooled_vis_desc,
         "pooled_descriptive": {
             "q2_pooled_all": {
-                "cov90": float(all_q2_hits / max(all_q2_den, 1)),
+                "cov90": float(all_q2_hits / all_q2_den) if all_q2_den > 0 else None,
                 "denom": all_q2_den,
                 **q2_pooled_all_desc,
             },
@@ -1478,7 +1520,7 @@ def _aggregate_stage(
                 **q2_pooled_vis_desc,
             },
             "n_pooled_all": {
-                "cov90": float(all_net_hits / max(all_net_den, 1)),
+                "cov90": float(all_net_hits / all_net_den) if all_net_den > 0 else None,
                 "denom": all_net_den,
                 **n_pooled_all_desc,
             },
@@ -1492,9 +1534,9 @@ def _aggregate_stage(
             "q2_13d": {
                 "df": n_knots,
                 "n_trials": n_trials,
-                "cov90": float(maha_q2_hits / max(n_trials, 1)),
+                "cov90": float(maha_q2_hits / n_trials) if n_trials > 0 else None,
                 "cov90_k": maha_q2_hits,
-                "cov90_ci95": [maha_q2_ci[0], maha_q2_ci[1]],
+                "cov90_ci95": [maha_q2_ci[0], maha_q2_ci[1]] if n_trials > 0 else [None, None],
                 "rank": _rank_uniformity_stats(maha_q2_ranks),
             },
             "q2_visited_subspace": {
@@ -1507,9 +1549,9 @@ def _aggregate_stage(
             "full_joint": {
                 "df": prior.dim,
                 "n_trials": n_trials,
-                "cov90": float(maha_full_hits / max(n_trials, 1)),
+                "cov90": float(maha_full_hits / n_trials) if n_trials > 0 else None,
                 "cov90_k": maha_full_hits,
-                "cov90_ci95": [maha_full_ci[0], maha_full_ci[1]],
+                "cov90_ci95": [maha_full_ci[0], maha_full_ci[1]] if n_trials > 0 else [None, None],
                 "rank": _rank_uniformity_stats(maha_full_ranks),
             },
         },
@@ -1557,14 +1599,22 @@ def _fmt_p(val: float | None) -> str:
     return f"{val:.3f}"
 
 
+def _fmt_num(val: float | None, fmt: str = ".4f") -> str:
+    if val is None or not math.isfinite(val):
+        return "—"
+    return format(val, fmt)
+
+
 def _render_markdown(summary: dict[str, Any]) -> str:
+    n_reached_ckpt = int(summary.get("n_reached_checkpoint", summary["stages"]["checkpoint"]["n_trials"]))
+    n_total_all = int(summary.get("n_total", summary["n_trials"]))
     lines: list[str] = [
         f"# Coupled 5-Node SBC Report (`policy={summary['policy']}`)",
         "",
         f"- **Timestamp (UTC):** {summary['timestamp_utc']}",
         f"- **Git SHA:** `{summary['git_sha']}`",
         f"- **Policy:** `{summary['policy']}` | **Trials (independent replicates):** `{summary['n_trials']}` | **Workers:** `{summary['workers']}`",
-        f"- **Seed base:** `{summary['seed_base']}` | **Checkpoint:** `{summary['checkpoint_s']:.0f} s` | **GM ripple:** `{summary['with_ripple']}`",
+        f"- **Seed base:** `{summary['seed_base']}` | **Checkpoint:** `{summary['checkpoint_s']:.0f} s` (`reached {n_reached_ckpt}/{n_total_all}`, unreached omitted — never backfilled) | **GM ripple:** `{summary['with_ripple']}`",
         f"- **Wall time:** `{summary['wall_time_s']:.2f} s` (`{summary['wall_time_s'] / max(summary['n_trials'], 1):.2f} s/trial` effective)",
         f"- **Signed `background_b0_w` truncation rate:** `{_fmt_pct(summary['b0_truncation_rate'])}` (`{summary['b0_truncated_count']}/{summary['n_trials']}`)",
         f"- **Tail physical-positivity clip rate (all other params):** `{_fmt_pct(summary['physical_clip_rate'])}` (`{summary['physical_clipped_count']}/{summary['n_trials']}`)",
@@ -1573,16 +1623,32 @@ def _render_markdown(summary: dict[str, Any]) -> str:
         "",
     ]
 
-    for stage_label, stage_key in (("Stopping Time", "stop"), (f"Fixed Checkpoint ({summary['checkpoint_s']:.0f} s)", "checkpoint")):
+    for stage_label, stage_key in (("Stopping Time (`final_at_stop`)", "stop"), (f"Fixed Checkpoint ({summary['checkpoint_s']:.0f} s)", "checkpoint")):
         st = summary["stages"][stage_key]
+        n_st = int(st["n_trials"])
+        n_st_tot = int(st.get("n_total", summary["n_trials"]))
+        n_st_miss = int(st.get("n_missing", max(0, n_st_tot - n_st)))
         lines.extend(
             [
                 f"## {stage_label}",
                 "",
-                f"- **4.5 K visit rate:** `{st['visit_4p5_count']}/{st['n_trials']}` (`{_fmt_pct(st['visit_4p5_rate'])}`), mean visited knots: `{st['mean_visited_knots']:.2f}/13`",
-                f"- **Q2 accuracy:** mean RMSE `{st['mean_q2_rmse_w']:.4f} W` (median `{st['median_q2_rmse_w']:.4f} W`), mean bias `{st['mean_q2_bias_w']:+.4f} W`, mean SD `{st['mean_q2_sd_w']:.4f} W`, mean maxSD `{st['mean_q2_max_sd_w']:.4f} W`",
+                f"- **Denominator:** `{n_st}/{n_st_tot}` trials (`{n_st_miss}` unreached/omitted; never backfilled from early-stop finals)",
+            ]
+        )
+        if n_st == 0:
+            lines.extend(
+                [
+                    f"- **Status:** No trials reached this checkpoint; all checkpoint statistics are explicitly `None` (`0/{n_st_tot}`).",
+                    "",
+                ]
+            )
+            continue
+        lines.extend(
+            [
+                f"- **4.5 K visit rate:** `{st['visit_4p5_count']}/{n_st}` (`{_fmt_pct(st['visit_4p5_rate'])}`), mean visited knots: `{_fmt_num(st['mean_visited_knots'], '.2f')}/13`",
+                f"- **Q2 accuracy:** mean RMSE `{_fmt_num(st['mean_q2_rmse_w'])} W` (median `{_fmt_num(st['median_q2_rmse_w'])} W`), mean bias `{_fmt_num(st['mean_q2_bias_w'], '+.4f')} W`, mean SD `{_fmt_num(st['mean_q2_sd_w'])} W`, mean maxSD `{_fmt_num(st['mean_q2_max_sd_w'])} W`",
                 f"- **Trial-level Holm-Bonferroni min per-knot KS p:** `min_knot_ks_p_holm = {_fmt_p(st['min_knot_ks_p_holm'])}` (Q2 all-knot), `{_fmt_p(st['min_knot_visited_ks_p_holm'])}` (Q2 visited), `{_fmt_p(st['net_min_knot_ks_p_holm'])}` (Net N all-knot)",
-                f"- **NIS chi^2:** mean `{st['mean_nis_chi2']:.3f}`, median `{st['median_nis_chi2']:.3f}`, miscalibration rate `{st['miscalibration_count']}/{st['n_trials']}` (`{_fmt_pct(st['miscalibration_rate'])}`)",
+                f"- **NIS chi^2:** mean `{_fmt_num(st['mean_nis_chi2'], '.3f')}`, median `{_fmt_num(st['median_nis_chi2'], '.3f')}`, miscalibration rate `{st['miscalibration_count']}/{n_st}` (`{_fmt_pct(st['miscalibration_rate'])}`)",
                 "",
                 "### Pooled Cross-Knot Summary (Descriptive Only — Within-Trial Knot Correlation)",
                 "",
@@ -1724,7 +1790,7 @@ def _write_trials_csv(path: Path, trials: list[dict[str, Any]]) -> None:
         writer.writeheader()
         for tr in trials:
             st = tr["stop"]
-            ck = tr["checkpoint"]
+            ck = tr["checkpoint"] if bool(tr.get("reached_checkpoint", False)) else None
             row: dict[str, Any] = {
                 "trial_idx": tr["trial_idx"],
                 "seed": tr["seed"],
@@ -1751,13 +1817,13 @@ def _write_trials_csv(path: Path, trials: list[dict[str, Any]]) -> None:
                 "stop_maha_q2_hit90": st["maha_q2_hit90"],
                 "stop_maha_full_rank": round(st["maha_full_rank"], 6),
                 "stop_maha_full_hit90": st["maha_full_hit90"],
-                "ckpt_visited_count": ck["visited_count"],
-                "ckpt_visited_4p5": ck["visited_4p5"],
-                "ckpt_q2_rmse_w": round(ck["q2_rmse_w"], 5),
-                "ckpt_q2_bias_w": round(ck["q2_bias_w"], 5),
-                "ckpt_q2_mean_sd_w": round(ck["q2_mean_sd_w"], 5),
-                "ckpt_maha_q2_rank": round(ck["maha_q2_rank"], 6),
-                "ckpt_maha_full_rank": round(ck["maha_full_rank"], 6),
+                "ckpt_visited_count": ck["visited_count"] if ck is not None else "",
+                "ckpt_visited_4p5": ck["visited_4p5"] if ck is not None else "",
+                "ckpt_q2_rmse_w": round(ck["q2_rmse_w"], 5) if ck is not None else "",
+                "ckpt_q2_bias_w": round(ck["q2_bias_w"], 5) if ck is not None else "",
+                "ckpt_q2_mean_sd_w": round(ck["q2_mean_sd_w"], 5) if ck is not None else "",
+                "ckpt_maha_q2_rank": round(ck["maha_q2_rank"], 6) if ck is not None else "",
+                "ckpt_maha_full_rank": round(ck["maha_full_rank"], 6) if ck is not None else "",
             }
             for j, nm in enumerate(names):
                 row[f"stop_rank_{nm}"] = round(float(st["asm_rank"][j]), 6)
@@ -1818,6 +1884,14 @@ def run_sbc_campaign(
 
     b0_trunc = sum(1 for tr in trials if tr["b0_truncated"])
     phys_clip = sum(1 for tr in trials if tr["any_physical_clipped"])
+    n_reached_ckpt = sum(
+        1
+        for tr in trials
+        if bool(tr.get("reached_checkpoint", False)) and tr.get("checkpoint") is not None
+    )
+    n_reached_2400s = sum(1 for tr in trials if bool(tr.get("reached_2400s", False)))
+    ckpt_stage = _aggregate_stage(trials, "checkpoint", prior)
+    stop_stage = _aggregate_stage(trials, "stop", prior)
     summary: dict[str, Any] = {
         "schema_version": "oed2_sbc_coupled_v1",
         "timestamp_utc": datetime.now(UTC).isoformat(),
@@ -1825,6 +1899,11 @@ def run_sbc_campaign(
         "cli_command": cli_command,
         "policy": policy,
         "n_trials": n_trials,
+        "n_total": n_trials,
+        "n_reached_checkpoint": n_reached_ckpt,
+        "n_missing_checkpoint": n_trials - n_reached_ckpt,
+        "reached_checkpoint_rate": float(n_reached_ckpt / n_trials),
+        "n_reached_2400s": n_reached_2400s,
         "workers": workers_eff,
         "seed_base": int(seed_base),
         "checkpoint_s": float(checkpoint_s),
@@ -1839,8 +1918,9 @@ def run_sbc_campaign(
         "mean_total_time_s": float(np.mean([tr["total_time_s"] for tr in trials])),
         "mean_heater_energy_j": float(np.mean([tr["heater_energy_j"] for tr in trials])),
         "stages": {
-            "checkpoint": _aggregate_stage(trials, "checkpoint", prior),
-            "stop": _aggregate_stage(trials, "stop", prior),
+            "checkpoint": ckpt_stage,
+            "stop": stop_stage,
+            "final_at_stop": stop_stage,
         },
     }
 
