@@ -39,12 +39,15 @@ from formal.adaptive_oed.certify_trace import (
     ThermalStepLedger,
     TraceCertificateCollector,
     WindowCertificate,
+    assemble_chunked_certificates,
     audit_certificates,
     build_menu_certificate,
     build_prior_chain_witness,
     build_step_certificate,
     build_window_certificate,
+    check_chunk_assembly,
     check_nominal_descent,
+    check_physical_descent_completion,
     check_settlement_evidence,
     check_step_certificate,
     check_terminal_release,
@@ -55,8 +58,11 @@ from formal.adaptive_oed.certify_trace import (
     safe_fallback_power_rat,
     seal_publication_bundle,
     snapshot_plant_energy,
+    summarize_chunk,
     verify_certificates_in_lean,
+    verify_chunk_assembly_in_lean,
     verify_nominal_descent_in_lean,
+    verify_physical_descent_completion_in_lean,
     verify_publication_bundle,
     verify_settlement_evidence_in_lean,
     verify_terminal_release_in_lean,
@@ -922,6 +928,7 @@ def _make_valid_fresh_chain() -> list[StepCertificate]:
     step1 = replace(
         base,
         now=Fraction(15, 1),
+        interval_start=Fraction(12, 1),
         events=(ev3, ev4),
         bad_events=(),
         p_prev=Fraction(5, 1),
@@ -2659,3 +2666,369 @@ def test_astra5_settlement_evidence_7d2_and_588s_gap_python_and_lean(tmp_path: P
         )
         == 1
     )
+
+
+# ---------------------------------------------------------------------------
+# 11. Stage 3 Hardening: `splice43.py` seams/dupID, compositional assembly & phase-gated stops
+# ---------------------------------------------------------------------------
+
+
+def _shift_cert_time(cert: StepCertificate, delta_s: Fraction) -> StepCertificate:
+    return replace(
+        cert,
+        now=cert.now + delta_s,
+        interval_start=cert.interval_start + delta_s,
+        events=tuple(
+            replace(
+                ev,
+                sample_time_s=ev.sample_time_s + delta_s,
+                available_time_s=ev.available_time_s + delta_s,
+            )
+            for ev in cert.events
+        ),
+        bad_events=tuple(
+            replace(
+                ev,
+                sample_time_s=ev.sample_time_s + delta_s,
+                available_time_s=ev.available_time_s + delta_s,
+            )
+            for ev in cert.bad_events
+        ),
+    )
+
+
+def test_stage3_splice43_chunk_assembly_and_phase_gated_stops_python_and_lean() -> None:
+    """Stage 3 M5 hardening regressions (`splice43.py` + Astra Consultation #6 & #6B):
+    1. Exact interval-seam continuity (`gap600` & `overlap1` rejected in full chain, chunked
+       continuation, `check_chunk_assembly`, AND Lean 4 `decide +kernel`);
+    2. Exact cross-chunk duplicate ID rejection (`dupID` `T2#501` rejected on `right`, in 3-chunk
+       cumulative chaining, AND in `check_chunk_assembly`, while legitimate late-arriving lower
+       unseen conversion IDs are ACCEPTED!);
+    3. Interval stretching (`dt = 603 > max_step_dt = 5`) rejected in Python & Lean;
+    4. Phase-gated terminal stop semantics (Astra #6 §4): early `target_sd` allows `continue`
+       during active descent, `diminishing_returns` is forbidden during `PRE_ENGAGE..BASE_SETTLED`,
+       and verified `BASE_SETTLED -> RUN_COMPLETE` with `target_sd` unmet separates
+       `descent_completion_ok=True` from `target_sd_attained=False` (`completed_target_unmet`)
+       in both Python and Lean!
+    """
+    use_lean = _has_lean_mathlib()
+    base = _make_valid_nominal_6phase_release_chain(core_bounds=False)
+    s0, s1, s2, b3, b4, b5 = base
+
+    # Build settled 6-phase chain (`t_off=100, t_end=220, L=60`)
+    s3 = replace(
+        b3,
+        now=Fraction(100),
+        interval_start=Fraction(18),
+        events=(
+            _mk_t2_ev(801, Fraction(40), Fraction(60)),
+            _mk_t2_ev(802, Fraction(80), Fraction(35)),
+        ),
+        prior_unique_count=6,
+        min_required_samples=16,
+    )
+    s4 = replace(
+        b4,
+        now=Fraction(210),
+        interval_start=Fraction(100),
+        events=(
+            _mk_t2_ev(803, Fraction(110), Fraction(15)),
+            _mk_t2_ev(804, Fraction(125), Fraction(15001, 1000)),
+            _mk_t2_ev(805, Fraction(140), Fraction(14999, 1000)),
+            _mk_t2_ev(806, Fraction(155), Fraction(15)),
+            _mk_t2_ev(807, Fraction(170), Fraction(15)),
+            _mk_t2_ev(808, Fraction(185), Fraction(14998, 1000)),
+            _mk_t2_ev(809, Fraction(200), Fraction(15)),
+        ),
+        prior_unique_count=8,
+        min_required_samples=16,
+    )
+    s5 = replace(
+        b5,
+        now=Fraction(220),
+        interval_start=Fraction(210),
+        events=(_mk_t2_ev(810, Fraction(215), Fraction(14998, 1000)),),
+        prior_unique_count=15,
+        min_required_samples=16,
+    )
+    settled = [s0, s1, s2, s3, s4, s5]
+    base_pub = {
+        "t_grid_k": [4.5, 6.0, 8.0, 10.0, 14.0, 20.0, 30.0, 50.0, 80.0, 120.0, 170.0, 220.0, 280.0],
+        "q2_mean_w": [1.2 + 0.5 * i for i in range(13)],
+        "q2_sd_w": [0.08] * 13,
+        "visited_mask": [True] * 13,
+        "recovered_mask": [True] * 13,
+        "replay_verified": True,
+        "replay_max_mean_diff_w": 1e-5,
+        "replay_min_sd_ratio": 0.9995,
+        "replay_max_sd_ratio": 1.0004,
+    }
+
+    # --- 1. `splice43.py`: control passes; gap600 & overlap1 rejected in Python AND Lean ---
+    gap600 = [*settled[:2], *[_shift_cert_time(c, Fraction(600)) for c in settled[2:]]]
+    overlap1 = [*settled[:2], *[_shift_cert_time(c, Fraction(-1)) for c in settled[2:]]]
+    dup_id = [
+        *settled[:2],
+        replace(
+            settled[2],
+            events=(
+                replace(settled[2].events[0], conversion_id=settled[0].events[0].conversion_id),
+                *settled[2].events[1:],
+            ),
+        ),
+        *settled[3:],
+    ]
+
+    left_ok = audit_certificates(settled[:2])
+    assert left_ok.passed is True and left_ok.prior_chain_witness is not None
+    right_ok = audit_certificates(settled[2:], prior_chain_witness=left_ok.prior_chain_witness)
+    assert right_ok.passed is True
+    assert right_ok.prior_chain_witness is not None
+    assert right_ok.prior_chain_witness.total_steps == 6
+
+    for attack_name, attack_chain, expected_tag in (
+        ("gap600", gap600, "interval_gap"),
+        ("overlap1", overlap1, "interval_overlap"),
+    ):
+        ok_ch, fails_ch = check_trace_chain(attack_chain)
+        assert ok_ch is False, f"{attack_name} must fail check_trace_chain"
+        assert any(expected_tag in f for f in fails_ch), f"{attack_name}: {fails_ch}"
+
+        right_bad = audit_certificates(
+            attack_chain[2:], prior_chain_witness=left_ok.prior_chain_witness
+        )
+        assert right_bad.passed is False, f"{attack_name} must fail chunk continuation"
+        assert any(expected_tag in f for f in right_bad.chain_failures)
+
+        asm_bad = assemble_chunked_certificates(
+            [attack_chain[:2], attack_chain[2:]],
+            require_terminal_release=True,
+            require_settlement_evidence=True,
+            t_cold_max_k=20.0,
+            t_warm_min_k=200.0,
+            max_allowed_temp_gap_k=30.0,
+            settle_min_block_samples=4,
+            settle_max_gap_s=20.0,
+            publication=seal_publication_bundle(attack_chain, base_pub)[1],
+            require_replay_verified=True,
+            run_lean=False,
+        )
+        assert asm_bad.passed is False and asm_bad.assembly_ok is False
+        if use_lean:
+            assert (
+                verify_terminal_release_in_lean(
+                    attack_chain,
+                    t_cold_max_k=20.0,
+                    t_warm_min_k=200.0,
+                    max_allowed_temp_gap_k=30.0,
+                    require_settlement_evidence=True,
+                    settle_min_block_samples=4,
+                    settle_max_gap_s=20.0,
+                    expected=False,
+                ).passed
+                is True
+            )
+
+    # --- 2. `dupID` (`T2#501`) rejected on `right`, 3-chunk chaining, AND `check_chunk_assembly` ---
+    right_dup = audit_certificates(dup_id[2:], prior_chain_witness=left_ok.prior_chain_witness)
+    assert right_dup.passed is False
+    assert any("cross_chunk_duplicate_id:T2#501" in f for f in right_dup.chain_failures)
+
+    # 3-chunk cumulative witness chaining (Astra #6B): dup from chunk 0 caught in chunk 2!
+    c0_rep = audit_certificates(settled[:2])
+    c1_rep = audit_certificates(settled[2:4], prior_chain_witness=c0_rep.prior_chain_witness)
+    assert c1_rep.passed is True and c1_rep.prior_chain_witness is not None
+    assert c1_rep.prior_chain_witness.total_steps == 4
+    c2_dup = [
+        replace(
+            settled[4],
+            events=(
+                replace(settled[4].events[0], conversion_id=settled[0].events[0].conversion_id),
+                *settled[4].events[1:],
+            ),
+        ),
+        settled[5],
+    ]
+    c2_dup_rep = audit_certificates(c2_dup, prior_chain_witness=c1_rep.prior_chain_witness)
+    assert c2_dup_rep.passed is False
+    assert any("cross_chunk_duplicate_id:T2#501" in f for f in c2_dup_rep.chain_failures)
+
+    # Legitimate late-arriving lower unseen conversion_id (`T2#499` < `504`, never seen!) ACCEPTED!
+    late_unseen_s2 = replace(
+        settled[2],
+        events=(replace(settled[2].events[0], conversion_id=499), *settled[2].events[1:]),
+    )
+    right_late = audit_certificates(
+        [late_unseen_s2, *settled[3:]], prior_chain_witness=left_ok.prior_chain_witness
+    )
+    assert right_late.passed is True, f"late unseen ID rejected: {right_late.chain_failures}"
+
+    # Compositional assembly passes on valid 2-chunk split in BOTH Python & Lean, rejects dupID
+    sealed_ok, pub_ok = seal_publication_bundle(settled, base_pub)
+    asm_ok = assemble_chunked_certificates(
+        [sealed_ok[:2], sealed_ok[2:]],
+        require_terminal_release=True,
+        require_nominal_descent=True,
+        require_settlement_evidence=True,
+        t_cold_max_k=20.0,
+        t_warm_min_k=200.0,
+        max_allowed_temp_gap_k=30.0,
+        settle_min_block_samples=4,
+        settle_max_gap_s=20.0,
+        publication=pub_ok,
+        require_replay_verified=True,
+        run_lean=use_lean,
+    )
+    assert asm_ok.passed is True
+    assert asm_ok.assembly_ok is True
+    assert asm_ok.global_report is not None and asm_ok.global_report.passed is True
+    if use_lean:
+        assert asm_ok.lean_assembly_passed is True
+        dup_sums = [summarize_chunk(dup_id[:2]), summarize_chunk(dup_id[2:])]
+        assert (
+            check_chunk_assembly(
+                dup_sums,
+                require_nominal_descent=True,
+                require_settlement_evidence=True,
+                t_cold_max_k=20.0,
+                t_warm_min_k=200.0,
+                max_allowed_temp_gap_k=30.0,
+                settle_min_block_samples=4,
+                settle_max_gap_s=20.0,
+            )[0]
+            is False
+        )
+        assert (
+            verify_chunk_assembly_in_lean(
+                dup_sums,
+                require_nominal_descent=True,
+                require_settlement_evidence=True,
+                t_cold_max_k=20.0,
+                t_warm_min_k=200.0,
+                max_allowed_temp_gap_k=30.0,
+                settle_min_block_samples=4,
+                settle_max_gap_s=20.0,
+                expected=False,
+            ).passed
+            is True
+        )
+
+    # --- 3. Interval stretch (`now - interval_start = 603 > max_step_dt = 5`) rejected ---
+    stretched = replace(s2, interval_start=Fraction(15), now=Fraction(618), max_step_dt=Fraction(5))
+    st_res = check_step_certificate(stretched)
+    assert st_res.passed is False
+    assert any("step_duration_exceeds_max_step_dt" in f for f in st_res.failures)
+    if use_lean:
+        assert verify_certificates_in_lean([stretched], expected=[False]).passed is True
+
+    # --- 4. Phase-gated terminal stop semantics (Astra #6 §4) ---
+    # 4a: Early target attainment during ACTIVE_CONTINUOUS_HEATING still allows `continue`
+    active_early = replace(
+        s1,
+        coverage=Fraction(1),
+        max_sd=Fraction(1, 10),
+        calibrated=True,
+        min_required_samples=1,
+        claimed_stop="continue",
+    )
+    assert check_step_certificate(active_early).passed is True
+
+    # 4b: `diminishing_returns` during ACTIVE_CONTINUOUS_HEATING is forbidden even with allow=True
+    active_bad_dim = replace(
+        s1,
+        allow_diminishing_stop=True,
+        best_marginal_gain=Fraction(0),
+        gain_threshold=Fraction(1, 20),
+        claimed_stop="diminishing_returns",
+    )
+    assert check_step_certificate(active_bad_dim).passed is False
+
+    # 4c: Verified BASE_SETTLED -> RUN_COMPLETE with target_sd unmet (`completed_target_unmet`)
+    s5_unmet = replace(
+        s5,
+        max_sd=Fraction(1, 4),
+        target_sd=Fraction(3, 20),
+        allow_diminishing_stop=False,
+        claimed_stop="diminishing_returns",
+    )
+    unmet_chain = [s0, active_early, s2, s3, s4, s5_unmet]
+    assert check_physical_descent_completion(
+        unmet_chain,
+        t_cold_max_k=20.0,
+        t_warm_min_k=200.0,
+        max_allowed_temp_gap_k=30.0,
+        require_settlement_evidence=True,
+        settle_min_block_samples=4,
+        settle_max_gap_s=20.0,
+    ) == (True, ())
+    assert (
+        check_terminal_release(
+            unmet_chain,
+            t_cold_max_k=20.0,
+            t_warm_min_k=200.0,
+            max_allowed_temp_gap_k=30.0,
+            require_settlement_evidence=True,
+            settle_min_block_samples=4,
+            settle_max_gap_s=20.0,
+        )[0]
+        is False
+    )
+
+    unmet_pub = {**base_pub, "q2_sd_w": [0.25] * 13}
+    sealed_unmet, pub_unmet = seal_publication_bundle(unmet_chain, unmet_pub)
+    # Strict target-release audit separates descent_completion_ok=True from target_sd_attained=False
+    rep_strict = audit_certificates(
+        sealed_unmet,
+        require_terminal_release=True,
+        require_target_sd_attained=True,
+        require_settlement_evidence=True,
+        t_cold_max_k=20.0,
+        t_warm_min_k=200.0,
+        max_allowed_temp_gap_k=30.0,
+        settle_min_block_samples=4,
+        settle_max_gap_s=20.0,
+        publication=pub_unmet,
+        require_replay_verified=True,
+        run_lean=False,
+    )
+    assert rep_strict.passed is False
+    assert rep_strict.experiment_execution_ok is True
+    assert rep_strict.descent_completion_ok is True
+    assert rep_strict.target_sd_attained is False
+    assert rep_strict.terminal_classification == "completed_target_unmet"
+    assert rep_strict.terminal_release_ok is False
+
+    # Physical-completion-only audit (`require_target_sd_attained=False`) passes BOTH Python & Lean!
+    rep_phys = audit_certificates(
+        sealed_unmet,
+        require_terminal_release=True,
+        require_target_sd_attained=False,
+        require_settlement_evidence=True,
+        t_cold_max_k=20.0,
+        t_warm_min_k=200.0,
+        max_allowed_temp_gap_k=30.0,
+        settle_min_block_samples=4,
+        settle_max_gap_s=20.0,
+        publication=pub_unmet,
+        require_replay_verified=True,
+        run_lean=use_lean,
+    )
+    assert rep_phys.passed is True
+    assert rep_phys.descent_completion_ok is True
+    assert rep_phys.target_sd_attained is False
+    assert rep_phys.terminal_classification == "completed_target_unmet"
+    if use_lean:
+        assert rep_phys.lean_passed is True
+        assert (
+            verify_physical_descent_completion_in_lean(
+                unmet_chain,
+                t_cold_max_k=20.0,
+                t_warm_min_k=200.0,
+                max_allowed_temp_gap_k=30.0,
+                require_settlement_evidence=True,
+                settle_min_block_samples=4,
+                settle_max_gap_s=20.0,
+                expected=True,
+            ).passed
+            is True
+        )

@@ -537,6 +537,7 @@ class StepCertificate:
     actuator_mode: ActuatorMode = "TRACK"
     decision_kind: DecisionKind = "REPLAN"
     interval_start: Fraction = Fraction(0, 1)
+    max_step_dt: Fraction = Fraction(0, 1)
     # Nominal 6-phase lifecycle & Keithley 2604B 2:1 branch (`R_A=50 Ohm, R_B=25 Ohm`) witnesses
     lifecycle_phase: LifecyclePhase = "PRE_ENGAGE"
     power_a_w: Fraction = Fraction(0, 1)
@@ -574,6 +575,7 @@ class StepCertificate:
             "energy_tol": fraction_to_json(self.energy_tol),
             "now": fraction_to_json(self.now),
             "interval_start": fraction_to_json(self.interval_start),
+            "max_step_dt": fraction_to_json(self.max_step_dt),
             "events": [e.to_dict() for e in self.events],
             "bad_events": [e.to_dict() for e in self.bad_events],
             "prior_ledger_valid": self.prior_ledger_valid,
@@ -630,6 +632,7 @@ class StepCertificate:
             energy_tol=fraction_from_json(data["energy_tol"]),
             now=fraction_from_json(data["now"]),
             interval_start=fraction_from_json(data.get("interval_start", 0)),
+            max_step_dt=fraction_from_json(data.get("max_step_dt", 0)),
             events=tuple(RationalEvent.from_dict(e) for e in data.get("events", ())),
             bad_events=tuple(RationalEvent.from_dict(e) for e in data.get("bad_events", ())),
             prior_ledger_valid=bool(data.get("prior_ledger_valid", True)),
@@ -704,6 +707,7 @@ class StepCertificate:
             f"    energyTol := {rat_to_lean(self.energy_tol)}\n"
             f"    now := {rat_to_lean(self.now)}\n"
             f"    intervalStart := {rat_to_lean(self.interval_start)}\n"
+            f"    maxStepDt := {rat_to_lean(self.max_step_dt)}\n"
             f"    events := {ev_block}\n"
             f"    badEvents := {bad_block}\n"
             f"    priorLedgerValid := {bool_to_lean(self.prior_ledger_valid)}\n"
@@ -1413,15 +1417,61 @@ def is_admissible_power_rat(cert: StepCertificate, power_w: Fraction) -> bool:
     )
 
 
-def decide_stop_rat(cert: StepCertificate) -> StoppingStatus:
-    """Mirror of `ClosedLoop.decideStopRat`."""
-    if (
+def target_preconditions_met_rat(cert: StepCertificate) -> bool:
+    """Mirror of `ClosedLoop.targetPreconditionsMetRat`."""
+    return (
         cert.min_coverage <= cert.coverage
         and cert.max_sd <= cert.target_sd
         and cert.calibrated
         and cert.prior_ledger_valid
         and cert.min_required_samples <= cert.prior_unique_count + accepted_count(cert)
+    )
+
+
+def run_complete_gate_ok(cert: StepCertificate) -> bool:
+    """Mirror of `ClosedLoop.runCompleteGateOk`."""
+    return (
+        cert.lifecycle_phase == "RUN_COMPLETE"
+        and cert.actuator_mode == "TRACK"
+        and cert.power_w == 0
+        and cert.power_a_w == 0
+        and cert.power_b_w == 0
+        and cert.branch_a_off_confirmed
+        and cert.branch_b_off_confirmed
+        and cert.settlement_verified
+        and cert.frozen_before_post_heat
+    )
+
+
+def decide_stop_rat(cert: StepCertificate) -> StoppingStatus:
+    """Phase-gated mirror of `ClosedLoop.decideStopRat` (Astra Consultation #6 §4)."""
+    phase = cert.lifecycle_phase
+    if phase in (
+        "ACTIVE_CONTINUOUS_HEATING",
+        "TERMINAL_RAMP_DOWN",
+        "ZERO_LOAD_COOLDOWN_SETTLE",
+        "BASE_SETTLED",
     ):
+        if cert.horizon_exhausted or not cert.feasible_menu_nonempty:
+            return "incomplete"
+        return "continue"
+
+    if phase == "RUN_COMPLETE":
+        if target_preconditions_met_rat(cert) and run_complete_gate_ok(cert):
+            return "target_reached"
+        if cert.horizon_exhausted or not cert.feasible_menu_nonempty:
+            return "incomplete"
+        if run_complete_gate_ok(cert):
+            return "diminishing_returns"
+        return "continue"
+
+    # PRE_ENGAGE: nominal zero-power PreEngage disallows early TargetReached/DiminishingReturns;
+    # legacy standalone non-zero-power per-step certs retain standalone OptimalStopping hierarchy.
+    if cert.power_w == 0 and cert.power_a_w == 0 and cert.power_b_w == 0:
+        if cert.horizon_exhausted or not cert.feasible_menu_nonempty:
+            return "incomplete"
+        return "continue"
+    if target_preconditions_met_rat(cert):
         return "target_reached"
     if cert.horizon_exhausted or not cert.feasible_menu_nonempty:
         return "incomplete"
@@ -1749,6 +1799,14 @@ def check_step_certificate(cert: StepCertificate) -> PythonCheckResult:
         range_failures.append("range.branch_ratio_tol_negative")
     if cert.interval_start > cert.now:
         range_failures.append("range.interval_start_after_now")
+    if cert.max_step_dt < 0:
+        range_failures.append("range.max_step_dt_negative")
+    elif cert.max_step_dt > 0 and (cert.now - cert.interval_start) > cert.max_step_dt:
+        range_failures.append(
+            f"range.step_duration_exceeds_max_step_dt:"
+            f"dt={fraction_to_json(cert.now - cert.interval_start)}s>"
+            f"max={fraction_to_json(cert.max_step_dt)}s"
+        )
     branch_ok, branch_failures = check_branch_split(cert)
     range_failures.extend(branch_failures)
     pev_ok, pev_failures = check_power_events_consistent(cert)
@@ -2322,7 +2380,13 @@ def _is_valid_sha256_digest(text: Any) -> bool:
 
 @dataclass(frozen=True)
 class PriorChainWitness:
-    """Cryptographically bound witness sealing an already-verified trace prefix."""
+    """Cryptographically bound cumulative witness sealing all verified trace chunks so far.
+
+    Carries cumulative `total_steps`, hash-chained `prefix_sha256` (binding `prev.digest` on >2
+    chunks), exact deduplicated `seen_event_ids` (BOTH good AND bad events — preserving late-arrival
+    support while rejecting cross-chunk duplicates like `splice43.py`'s `dupID`), and boundary
+    actuator/phase/settlement state.
+    """
 
     digest: str
     prefix_sha256: str
@@ -2332,6 +2396,13 @@ class PriorChainWitness:
     chain_ok: bool
     final_power_w: Fraction = Fraction(0, 1)
     final_actuator_mode: ActuatorMode = "TRACK"
+    final_power_a_w: Fraction = Fraction(0, 1)
+    final_power_b_w: Fraction = Fraction(0, 1)
+    final_lifecycle_phase: LifecyclePhase = "PRE_ENGAGE"
+    tripped_so_far: bool = False
+    seen_event_ids: tuple[tuple[str, int], ...] = ()
+    seen_event_ids_digest: str = ""
+    first_zero_load_settle_time_s: Fraction | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2343,10 +2414,24 @@ class PriorChainWitness:
             "chain_ok": self.chain_ok,
             "final_power_w": fraction_to_json(self.final_power_w),
             "final_actuator_mode": self.final_actuator_mode,
+            "final_power_a_w": fraction_to_json(self.final_power_a_w),
+            "final_power_b_w": fraction_to_json(self.final_power_b_w),
+            "final_lifecycle_phase": self.final_lifecycle_phase,
+            "tripped_so_far": self.tripped_so_far,
+            "seen_event_ids": [[ch, cid] for ch, cid in self.seen_event_ids],
+            "seen_event_ids_digest": self.seen_event_ids_digest,
+            "first_zero_load_settle_time_s": (
+                fraction_to_json(self.first_zero_load_settle_time_s)
+                if self.first_zero_load_settle_time_s is not None
+                else None
+            ),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PriorChainWitness:
+        raw_seen = data.get("seen_event_ids", ())
+        seen_ids = tuple((str(pair[0]), int(pair[1])) for pair in raw_seen)
+        raw_off = data.get("first_zero_load_settle_time_s")
         return cls(
             digest=str(data["digest"]),
             prefix_sha256=str(data["prefix_sha256"]),
@@ -2356,7 +2441,21 @@ class PriorChainWitness:
             chain_ok=bool(data["chain_ok"]),
             final_power_w=fraction_from_json(data.get("final_power_w", 0)),
             final_actuator_mode=data.get("final_actuator_mode", "TRACK"),
+            final_power_a_w=fraction_from_json(data.get("final_power_a_w", 0)),
+            final_power_b_w=fraction_from_json(data.get("final_power_b_w", 0)),
+            final_lifecycle_phase=data.get("final_lifecycle_phase", "PRE_ENGAGE"),
+            tripped_so_far=bool(data.get("tripped_so_far", False)),
+            seen_event_ids=seen_ids,
+            seen_event_ids_digest=str(data.get("seen_event_ids_digest", "")),
+            first_zero_load_settle_time_s=(
+                fraction_from_json(raw_off) if raw_off is not None else None
+            ),
         )
+
+
+def compute_seen_event_ids_digest(seen_event_ids: Sequence[tuple[str, int]]) -> str:
+    """Compute canonical SHA-256 digest over the exact sequence of seen `(channel, conversion_id)` pairs."""
+    return _canonical_sha256([[str(ch), int(cid)] for ch, cid in seen_event_ids])
 
 
 def compute_prior_witness_digest(
@@ -2368,11 +2467,17 @@ def compute_prior_witness_digest(
     chain_ok: bool,
     final_power_w: Fraction = Fraction(0, 1),
     final_actuator_mode: ActuatorMode = "TRACK",
+    final_power_a_w: Fraction = Fraction(0, 1),
+    final_power_b_w: Fraction = Fraction(0, 1),
+    final_lifecycle_phase: LifecyclePhase = "PRE_ENGAGE",
+    tripped_so_far: bool = False,
+    seen_event_ids_digest: str = "",
+    first_zero_load_settle_time_s: Fraction | None = None,
 ) -> str:
-    """Compute canonical SHA-256 digest binding all fields of a `PriorChainWitness`."""
+    """Compute canonical SHA-256 digest binding all cumulative fields of a `PriorChainWitness`."""
     return _canonical_sha256(
         {
-            "schema": "oed2_prior_chain_witness_v2",
+            "schema": "oed2_prior_chain_witness_v3",
             "prefix_sha256": prefix_sha256,
             "final_unique_count": int(final_unique_count),
             "final_now_s": fraction_to_json(final_now_s),
@@ -2380,6 +2485,16 @@ def compute_prior_witness_digest(
             "chain_ok": bool(chain_ok),
             "final_power_w": fraction_to_json(final_power_w),
             "final_actuator_mode": final_actuator_mode,
+            "final_power_a_w": fraction_to_json(final_power_a_w),
+            "final_power_b_w": fraction_to_json(final_power_b_w),
+            "final_lifecycle_phase": final_lifecycle_phase,
+            "tripped_so_far": bool(tripped_so_far),
+            "seen_event_ids_digest": seen_event_ids_digest,
+            "first_zero_load_settle_time_s": (
+                fraction_to_json(first_zero_load_settle_time_s)
+                if first_zero_load_settle_time_s is not None
+                else None
+            ),
         }
     )
 
@@ -2389,16 +2504,59 @@ def build_prior_chain_witness(
     *,
     prior_chain_witness: PriorChainWitness | TraceAuditReport | dict[str, Any] | None = None,
 ) -> PriorChainWitness:
-    """Build a sealed `PriorChainWitness` from a verified non-empty certificate chain."""
+    """Build a sealed cumulative `PriorChainWitness` from a verified non-empty certificate chunk."""
     ok, failures = check_trace_chain(certs, prior_chain_witness=prior_chain_witness)
     if not ok:
         raise ValueError(f"cannot build prior chain witness from invalid chain: {failures}")
-    prefix_sha = _canonical_sha256([c.to_dict() for c in certs])
-    final_count = certs[-1].prior_unique_count + accepted_count(certs[-1])
-    final_now = certs[-1].now
-    final_power = certs[-1].power_w
-    final_mode = certs[-1].actuator_mode
-    n_steps = len(certs)
+
+    verified_prior: PriorChainWitness | None = None
+    if prior_chain_witness is not None:
+        _, verified_prior, _ = verify_prior_chain_witness(prior_chain_witness)
+
+    chunk_sha = _canonical_sha256([c.to_dict() for c in certs])
+    if verified_prior is not None:
+        prefix_sha = _canonical_sha256(
+            {"prev_witness_digest": verified_prior.digest, "chunk_sha256": chunk_sha}
+        )
+        n_steps = verified_prior.total_steps + len(certs)
+        prior_seen = verified_prior.seen_event_ids
+        prior_tripped = verified_prior.tripped_so_far
+        prior_first_off = verified_prior.first_zero_load_settle_time_s
+    else:
+        prefix_sha = chunk_sha
+        n_steps = len(certs)
+        prior_seen = ()
+        prior_tripped = False
+        prior_first_off = None
+
+    chunk_ids = tuple(
+        (ev.channel, ev.conversion_id)
+        for c in certs
+        for ev in (*c.events, *c.bad_events)
+    )
+    all_seen_ids = (*prior_seen, *chunk_ids)
+    seen_digest = compute_seen_event_ids_digest(all_seen_ids)
+
+    chunk_first_off: Fraction | None = None
+    for c in certs:
+        if (
+            c.lifecycle_phase == "ZERO_LOAD_COOLDOWN_SETTLE"
+            and c.branch_a_off_confirmed
+            and c.branch_b_off_confirmed
+        ):
+            chunk_first_off = c.now
+            break
+    first_off = prior_first_off if prior_first_off is not None else chunk_first_off
+    tripped = prior_tripped or any(c.actuator_mode == "TRIP" for c in certs)
+
+    last = certs[-1]
+    final_count = last.prior_unique_count + accepted_count(last)
+    final_now = last.now
+    final_power = last.power_w
+    final_mode = last.actuator_mode
+    final_pa = last.power_a_w
+    final_pb = last.power_b_w
+    final_phase = last.lifecycle_phase
     digest = compute_prior_witness_digest(
         prefix_sha256=prefix_sha,
         final_unique_count=final_count,
@@ -2407,6 +2565,12 @@ def build_prior_chain_witness(
         chain_ok=True,
         final_power_w=final_power,
         final_actuator_mode=final_mode,
+        final_power_a_w=final_pa,
+        final_power_b_w=final_pb,
+        final_lifecycle_phase=final_phase,
+        tripped_so_far=tripped,
+        seen_event_ids_digest=seen_digest,
+        first_zero_load_settle_time_s=first_off,
     )
     return PriorChainWitness(
         digest=digest,
@@ -2417,6 +2581,13 @@ def build_prior_chain_witness(
         chain_ok=True,
         final_power_w=final_power,
         final_actuator_mode=final_mode,
+        final_power_a_w=final_pa,
+        final_power_b_w=final_pb,
+        final_lifecycle_phase=final_phase,
+        tripped_so_far=tripped,
+        seen_event_ids=all_seen_ids,
+        seen_event_ids_digest=seen_digest,
+        first_zero_load_settle_time_s=first_off,
     )
 
 
@@ -2458,8 +2629,14 @@ def verify_prior_chain_witness(
         failures.append("chain.prior_witness_negative_unique_count")
     if w.final_actuator_mode not in ("TRACK", "TRIP"):
         failures.append(f"chain.prior_witness_invalid_actuator_mode:{w.final_actuator_mode}")
+    if w.final_lifecycle_phase not in _LIFECYCLE_TO_LEAN:
+        failures.append(f"chain.prior_witness_invalid_lifecycle_phase:{w.final_lifecycle_phase}")
     if not _is_valid_sha256_digest(w.prefix_sha256):
         failures.append("chain.prior_witness_invalid_prefix_sha256")
+    if not _is_valid_sha256_digest(w.seen_event_ids_digest):
+        failures.append("chain.prior_witness_invalid_seen_event_ids_digest")
+    elif compute_seen_event_ids_digest(w.seen_event_ids) != w.seen_event_ids_digest:
+        failures.append("chain.prior_witness_seen_event_ids_digest_mismatch")
     if not _is_valid_sha256_digest(w.digest):
         failures.append("chain.prior_witness_invalid_digest_format")
     else:
@@ -2471,6 +2648,12 @@ def verify_prior_chain_witness(
             chain_ok=w.chain_ok,
             final_power_w=w.final_power_w,
             final_actuator_mode=w.final_actuator_mode,
+            final_power_a_w=w.final_power_a_w,
+            final_power_b_w=w.final_power_b_w,
+            final_lifecycle_phase=w.final_lifecycle_phase,
+            tripped_so_far=w.tripped_so_far,
+            seen_event_ids_digest=w.seen_event_ids_digest,
+            first_zero_load_settle_time_s=w.first_zero_load_settle_time_s,
         )
         if w.digest != expected_digest:
             failures.append("chain.prior_witness_digest_mismatch")
@@ -3692,6 +3875,76 @@ def verify_terminal_release_in_lean(
             shutil.rmtree(olean_dir, ignore_errors=True)
 
 
+def check_link_ok(
+    prev: StepCertificate,
+    curr: StepCertificate,
+    *,
+    prefix: str = "link",
+) -> tuple[bool, tuple[str, ...]]:
+    """Shared exact pairwise link check mirroring `ClosedLoop.linkOK` (Astra Consultation #6B).
+
+    Used identically inside chunks (`check_trace_chain`) AND across chunk seams (`check_chunk_assembly`).
+    """
+    failures: list[str] = []
+    if not (curr.now > prev.now):
+        failures.append(
+            f"{prefix}.non_increasing_timestamp:"
+            f"{fraction_to_json(prev.now)}->{fraction_to_json(curr.now)}"
+        )
+    if curr.interval_start > prev.now:
+        failures.append(
+            f"{prefix}.interval_gap:"
+            f"prev_end={fraction_to_json(prev.now)}s,next_start={fraction_to_json(curr.interval_start)}s"
+        )
+    elif curr.interval_start < prev.now:
+        failures.append(
+            f"{prefix}.interval_overlap:"
+            f"prev_end={fraction_to_json(prev.now)}s,next_start={fraction_to_json(curr.interval_start)}s"
+        )
+    if not (curr.interval_start < curr.now):
+        failures.append(
+            f"{prefix}.nonpositive_step_duration:"
+            f"{fraction_to_json(curr.interval_start)}->{fraction_to_json(curr.now)}"
+        )
+    exp_prior = prev.prior_unique_count + accepted_count(prev)
+    if curr.prior_unique_count != exp_prior:
+        failures.append(
+            f"{prefix}.prior_unique_count_mismatch:"
+            f"expected={exp_prior},got={curr.prior_unique_count}"
+        )
+    if curr.p_prev != prev.power_w:
+        failures.append(
+            f"{prefix}.power_discontinuity:"
+            f"expected_p_prev={fraction_to_json(prev.power_w)},"
+            f"got={fraction_to_json(curr.p_prev)}"
+        )
+    if prev.actuator_mode == "TRIP" and (
+        curr.actuator_mode != "TRIP" or curr.power_w != Fraction(0)
+    ):
+        failures.append(f"{prefix}.trip_latch_violated")
+    return (len(failures) == 0), tuple(failures)
+
+
+def _valid_witness_boundary_phase_transition(
+    prior_w: PriorChainWitness,
+    first_cert: StepCertificate,
+) -> tuple[bool, tuple[str, ...]]:
+    """Check nominal lifecycle phase transition across a `PriorChainWitness` -> `first_cert` seam."""
+    if prior_w.tripped_so_far or prior_w.final_actuator_mode == "TRIP" or first_cert.actuator_mode == "TRIP":
+        return True, ()
+    # Construct a lightweight boundary proxy carrying the witness's exact final phase/powers/time
+    proxy = replace(
+        first_cert,
+        now=prior_w.final_now_s,
+        power_w=prior_w.final_power_w,
+        power_a_w=prior_w.final_power_a_w,
+        power_b_w=prior_w.final_power_b_w,
+        lifecycle_phase=prior_w.final_lifecycle_phase,
+        actuator_mode=prior_w.final_actuator_mode,
+    )
+    return valid_phase_transition(proxy, first_cert)
+
+
 def check_trace_chain(
     certs: Sequence[StepCertificate],
     *,
@@ -3707,21 +3960,23 @@ def check_trace_chain(
     3. Fresh-start initial `prior_unique_count == 0`, OR an explicitly verified structured
        `prior_chain_witness` whose canonical SHA-256 matches its fields (raw unverified strings
        such as `prior_chain_digest="x"` are strictly rejected!);
-    4. Active `TRACK` decision steps (`claimed_stop != 'incomplete'` and not `deadline_missed`)
+    4. Active `REPLAN` `TRACK` steps (`claimed_stop != 'incomplete'` and not `deadline_missed`)
        MUST carry both `window_cert` and `menu_cert`;
-    5. Strictly monotonic timestamps (`certs[k+1].now > certs[k].now`, and `certs[0].now >
-       prior_chain_witness.final_now_s` on continuation slices);
+    5. Exact rational interval-seam continuity (`curr.interval_start == prev.now`, rejecting BOTH
+       gaps and overlaps inside the chain AND across a `prior_chain_witness` seam!) plus strictly
+       monotonic timestamps (`curr.now > prev.now` and `curr.interval_start < curr.now`);
     6. Exact cumulative history linking
        (`certs[k+1].prior_unique_count == certs[k].prior_unique_count + accepted_count(certs[k])`);
     7. Exact actuator power continuity (`certs[k+1].p_prev == certs[k].power_w`) and `TRIP`
-       latching (`certs[k].actuator_mode == 'TRIP' => certs[k+1].actuator_mode == 'TRIP' and
-       certs[k+1].power_w == 0`);
-    8. Cross-step `(channel, conversion_id)` deduplication across all steps.
+       latching across steps and across `prior_chain_witness` seams;
+    8. Exact cross-step AND cross-chunk `(channel, conversion_id)` deduplication across BOTH good
+       and bad events (rejects `splice43.py`'s `dupID` while permitting legitimate late arrivals!).
     """
     if len(certs) == 0:
         return False, ("empty_certificate_chain",)
 
     failures: list[str] = []
+    prior_seen_ids: set[tuple[str, int]] = set()
 
     if prior_chain_witness is None:
         if prior_chain_digest is not None:
@@ -3735,6 +3990,7 @@ def check_trace_chain(
         if not w_ok or verified_w is None:
             failures.extend(w_fails)
         else:
+            prior_seen_ids = set(verified_w.seen_event_ids)
             if prior_chain_digest is not None and prior_chain_digest != verified_w.digest:
                 failures.append("chain.prior_chain_digest_mismatch_with_witness")
             if certs[0].prior_unique_count != verified_w.final_unique_count:
@@ -3747,16 +4003,37 @@ def check_trace_chain(
                     f"chain.continuation_timestamp_not_after_prior:"
                     f"{fraction_to_json(verified_w.final_now_s)}->{fraction_to_json(certs[0].now)}"
                 )
+            if certs[0].interval_start > verified_w.final_now_s:
+                failures.append(
+                    f"chain.continuation_interval_gap:"
+                    f"prior_end={fraction_to_json(verified_w.final_now_s)}s,"
+                    f"first_start={fraction_to_json(certs[0].interval_start)}s"
+                )
+            elif certs[0].interval_start < verified_w.final_now_s:
+                failures.append(
+                    f"chain.continuation_interval_overlap:"
+                    f"prior_end={fraction_to_json(verified_w.final_now_s)}s,"
+                    f"first_start={fraction_to_json(certs[0].interval_start)}s"
+                )
+            if not (certs[0].interval_start < certs[0].now):
+                failures.append(
+                    f"chain.continuation_nonpositive_step_duration:"
+                    f"{fraction_to_json(certs[0].interval_start)}->{fraction_to_json(certs[0].now)}"
+                )
             if certs[0].p_prev != verified_w.final_power_w:
                 failures.append(
                     f"chain.continuation_power_discontinuity:"
                     f"expected={fraction_to_json(verified_w.final_power_w)},"
                     f"got={fraction_to_json(certs[0].p_prev)}"
                 )
-            if verified_w.final_actuator_mode == "TRIP" and (
+            if (verified_w.tripped_so_far or verified_w.final_actuator_mode == "TRIP") and (
                 certs[0].actuator_mode != "TRIP" or certs[0].power_w != Fraction(0)
             ):
                 failures.append("chain.continuation_trip_latch_violated")
+            ph_ok, ph_fails = _valid_witness_boundary_phase_transition(verified_w, certs[0])
+            if not ph_ok:
+                for pf in ph_fails:
+                    failures.append(f"chain.continuation_phase_boundary.{pf}")
             if (
                 expected_initial_prior_count is not None
                 and certs[0].prior_unique_count != expected_initial_prior_count
@@ -3786,6 +4063,10 @@ def check_trace_chain(
 
         for ev in (*cert.events, *cert.bad_events):
             key = (ev.channel, ev.conversion_id)
+            if key in prior_seen_ids:
+                failures.append(
+                    f"chain.step_{idx}.cross_chunk_duplicate_id:{ev.channel}#{ev.conversion_id}"
+                )
             prev_step = seen_global.get(key)
             if prev_step is not None and prev_step != idx:
                 failures.append(
@@ -3796,31 +4077,664 @@ def check_trace_chain(
                 seen_global[key] = idx
 
     for idx in range(len(certs) - 1):
-        c_cur = certs[idx]
-        c_nxt = certs[idx + 1]
-        if not (c_nxt.now > c_cur.now):
-            failures.append(
-                f"chain.step_{idx}_to_{idx + 1}.non_increasing_timestamp:"
-                f"{fraction_to_json(c_cur.now)}->{fraction_to_json(c_nxt.now)}"
-            )
-        exp_prior = c_cur.prior_unique_count + accepted_count(c_cur)
-        if c_nxt.prior_unique_count != exp_prior:
-            failures.append(
-                f"chain.step_{idx}_to_{idx + 1}.prior_unique_count_mismatch:"
-                f"expected={exp_prior},got={c_nxt.prior_unique_count}"
-            )
-        if c_nxt.p_prev != c_cur.power_w:
-            failures.append(
-                f"chain.step_{idx}_to_{idx + 1}.power_discontinuity:"
-                f"expected_p_prev={fraction_to_json(c_cur.power_w)},"
-                f"got={fraction_to_json(c_nxt.p_prev)}"
-            )
-        if c_cur.actuator_mode == "TRIP" and (
-            c_nxt.actuator_mode != "TRIP" or c_nxt.power_w != Fraction(0)
-        ):
-            failures.append(f"chain.step_{idx}_to_{idx + 1}.trip_latch_violated")
+        link_ok, link_fails = check_link_ok(
+            certs[idx], certs[idx + 1], prefix=f"chain.step_{idx}_to_{idx + 1}"
+        )
+        if not link_ok:
+            failures.extend(link_fails)
 
     return (len(failures) == 0), tuple(failures)
+
+
+def has_verified_base_settled_to_run_complete_edge(certs: Sequence[StepCertificate]) -> bool:
+    """Mirror of `ClosedLoop.hasVerifiedBaseSettledToRunCompleteEdge`."""
+    for idx in range(len(certs) - 1):
+        c1 = certs[idx]
+        c2 = certs[idx + 1]
+        if (
+            c1.lifecycle_phase == "BASE_SETTLED"
+            and c2.lifecycle_phase == "RUN_COMPLETE"
+            and valid_phase_transition(c1, c2)[0]
+            and run_complete_gate_ok(c2)
+        ):
+            return True
+    return False
+
+
+def check_physical_descent_completion(
+    certs: Sequence[StepCertificate],
+    *,
+    t_cold_max_k: float | Fraction = CORE_T_COLD_MAX_K,
+    t_warm_min_k: float | Fraction = CORE_T_WARM_MIN_K,
+    max_allowed_temp_gap_k: float | Fraction = CORE_MAX_TEMP_GAP_K,
+    cooling_noise_tol_k: float | Fraction = CORE_COOLING_NOISE_TOL_K,
+    require_settlement_evidence: bool = False,
+    settle_min_block_samples: int = DEFAULT_SETTLE_MIN_BLOCK_SAMPLES,
+    settle_max_gap_s: float | Fraction = DEFAULT_SETTLE_MAX_GAP_S,
+    settle_drift_tol_k: float | Fraction = DEFAULT_SETTLE_DRIFT_TOL_K,
+    prior_chain_witness: PriorChainWitness | TraceAuditReport | dict[str, Any] | None = None,
+    prior_chain_digest: str | None = None,
+    expected_initial_prior_count: int | None = None,
+) -> tuple[bool, tuple[str, ...]]:
+    """Mirror of `ClosedLoop.checkPhysicalDescentCompletion` (Astra Consultation #6 §4).
+
+    Certifies physical 6-phase completion + verified `BASE_SETTLED -> RUN_COMPLETE` edge +
+    chronological cooling direction + core `T2` support + settlement evidence (if required),
+    allowing terminal `RUN_COMPLETE` to carry either `target_reached` OR honest
+    `diminishing_returns` (`completed_target_unmet`) — strictly separated from `target_sd_attained`.
+    """
+    chain_ok, chain_failures = check_trace_chain(
+        certs,
+        prior_chain_witness=prior_chain_witness,
+        prior_chain_digest=prior_chain_digest,
+        expected_initial_prior_count=expected_initial_prior_count,
+    )
+    failures: list[str] = list(chain_failures)
+    if len(certs) == 0:
+        return False, tuple(failures)
+
+    for idx, cert in enumerate(certs[:-1]):
+        if cert.claimed_stop != "continue":
+            failures.append(
+                f"descent.prefix_step_{idx}_not_continue:got={cert.claimed_stop}"
+            )
+
+    nom_ok, nom_failures = check_nominal_descent(certs)
+    if not nom_ok:
+        failures.extend(nom_failures)
+
+    if not has_verified_base_settled_to_run_complete_edge(certs):
+        failures.append("descent.missing_verified_base_settled_to_run_complete_edge")
+
+    last = certs[-1]
+    if not run_complete_gate_ok(last):
+        failures.append("descent.terminal_step_fails_run_complete_gate")
+    if last.claimed_stop not in ("target_reached", "diminishing_returns"):
+        failures.append(
+            f"descent.terminal_step_not_completed_status:got={last.claimed_stop}"
+        )
+
+    t_cold_q = to_rational(t_cold_max_k)
+    t_warm_q = to_rational(t_warm_min_k)
+    max_gap_q = to_rational(max_allowed_temp_gap_k)
+    if not (t_cold_q < t_warm_q):
+        failures.append("descent.invalid_temperature_support_bounds")
+    elif not (max_gap_q > 0):
+        failures.append("descent.nonpositive_max_allowed_temp_gap")
+    else:
+        t2_vals = [
+            ev.value
+            for c in certs
+            for ev in c.events
+            if ev.channel == "T2" and ev.is_good
+        ]
+        if not any(t <= t_cold_q for t in t2_vals):
+            failures.append(f"descent.missing_cold_t2_support_le_{fraction_to_json(t_cold_q)}K")
+        if not any(t >= t_warm_q for t in t2_vals):
+            failures.append(f"descent.missing_warm_t2_support_ge_{fraction_to_json(t_warm_q)}K")
+        interior = sorted(t for t in t2_vals if t_cold_q <= t <= t_warm_q)
+        grid = [t_cold_q, *interior, t_warm_q]
+        max_observed_gap = max(grid[i + 1] - grid[i] for i in range(len(grid) - 1))
+        if max_observed_gap > max_gap_q:
+            failures.append(
+                f"descent.interior_temperature_gap_exceeded:"
+                f"max_gap={fraction_to_json(max_observed_gap)}K>"
+                f"limit={fraction_to_json(max_gap_q)}K"
+            )
+
+    cool_ok, cool_failures = has_cooling_direction(
+        certs,
+        t_cold_max_k=t_cold_max_k,
+        t_warm_min_k=t_warm_min_k,
+        cooling_noise_tol_k=cooling_noise_tol_k,
+    )
+    if not cool_ok:
+        failures.extend(cool_failures)
+
+    if require_settlement_evidence:
+        settle_ok, settle_failures = check_settlement_evidence(
+            certs,
+            min_block_samples=settle_min_block_samples,
+            max_gap_s=settle_max_gap_s,
+            drift_tol_k=settle_drift_tol_k,
+        )
+        if not settle_ok:
+            failures.extend(settle_failures)
+
+    return (chain_ok and len(failures) == 0), tuple(failures)
+
+
+def generate_lean_physical_descent_witness_source(
+    certs: Sequence[StepCertificate],
+    *,
+    t_cold_max_k: float | Fraction = CORE_T_COLD_MAX_K,
+    t_warm_min_k: float | Fraction = CORE_T_WARM_MIN_K,
+    max_allowed_temp_gap_k: float | Fraction = CORE_MAX_TEMP_GAP_K,
+    require_fresh_start: bool = True,
+    cooling_noise_tol_k: float | Fraction = CORE_COOLING_NOISE_TOL_K,
+    require_settlement_evidence: bool = False,
+    settle_min_block_samples: int = DEFAULT_SETTLE_MIN_BLOCK_SAMPLES,
+    settle_max_gap_s: float | Fraction = DEFAULT_SETTLE_MAX_GAP_S,
+    settle_drift_tol_k: float | Fraction = DEFAULT_SETTLE_DRIFT_TOL_K,
+    expected: bool = True,
+) -> str:
+    """Generate a Lean 4 witness proving `checkPhysicalDescentCompletion` via `decide +kernel`."""
+    t_cold_q = to_rational(t_cold_max_k)
+    t_warm_q = to_rational(t_warm_min_k)
+    max_gap_q = to_rational(max_allowed_temp_gap_k)
+    noise_q = to_rational(cooling_noise_tol_k)
+    s_gap_q = to_rational(settle_max_gap_s)
+    s_drift_q = to_rational(settle_drift_tol_k)
+    lines: list[str] = [
+        "import ClosedLoop",
+        "",
+        "namespace CVTL.AdaptiveOED.PhysicalDescentWitness",
+        "",
+        "open CVTL.AdaptiveOED.ObservationLedger",
+        "open CVTL.AdaptiveOED.OptimalStopping",
+        "open CVTL.AdaptiveOED.ClosedLoop",
+        "",
+    ]
+    names: list[str] = []
+    for idx, cert in enumerate(certs):
+        name = f"cert_{idx}"
+        names.append(name)
+        lines.append(f"abbrev {name} : StepCertificate :=")
+        lines.append(f"  {cert.to_lean()}")
+        lines.append("")
+
+    list_expr = "[" + ", ".join(names) + "]"
+    fresh_lit = bool_to_lean(require_fresh_start)
+    settle_lit = bool_to_lean(require_settlement_evidence)
+    exp_lit = bool_to_lean(expected)
+    lines.append(
+        "theorem physical_descent_verified : "
+        f"checkPhysicalDescentCompletion {list_expr} {rat_to_lean(t_cold_q)} "
+        f"{rat_to_lean(t_warm_q)} {rat_to_lean(max_gap_q)} {fresh_lit} "
+        f"{rat_to_lean(noise_q)} {settle_lit} {int(settle_min_block_samples)} "
+        f"{rat_to_lean(s_gap_q)} {rat_to_lean(s_drift_q)} = {exp_lit} := by"
+    )
+    lines.append("  decide +kernel")
+    lines.append("")
+    lines.append("end CVTL.AdaptiveOED.PhysicalDescentWitness")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def verify_physical_descent_completion_in_lean(
+    certs: Sequence[StepCertificate],
+    *,
+    t_cold_max_k: float | Fraction = CORE_T_COLD_MAX_K,
+    t_warm_min_k: float | Fraction = CORE_T_WARM_MIN_K,
+    max_allowed_temp_gap_k: float | Fraction = CORE_MAX_TEMP_GAP_K,
+    require_fresh_start: bool = True,
+    cooling_noise_tol_k: float | Fraction = CORE_COOLING_NOISE_TOL_K,
+    require_settlement_evidence: bool = False,
+    settle_min_block_samples: int = DEFAULT_SETTLE_MIN_BLOCK_SAMPLES,
+    settle_max_gap_s: float | Fraction = DEFAULT_SETTLE_MAX_GAP_S,
+    settle_drift_tol_k: float | Fraction = DEFAULT_SETTLE_DRIFT_TOL_K,
+    expected: bool = True,
+    formal_dir: Path | None = None,
+    mathlib_root: str | Path | None = None,
+    lean_bin: str | Path | None = None,
+    use_cache: bool = True,
+    keep_witness_path: str | Path | None = None,
+    timeout_s: float = 180.0,
+) -> LeanVerificationResult:
+    """Verify physical 6-phase completion via Lean 4 `ClosedLoop.checkPhysicalDescentCompletion`."""
+    t0 = time.monotonic()
+    src_dir, m_root, l_bin = resolve_lean_toolchain(
+        formal_dir=formal_dir,
+        mathlib_root=mathlib_root,
+        lean_bin=lean_bin,
+    )
+    olean_dir, lean_ver = ensure_compiled_oleans(
+        formal_dir=src_dir,
+        mathlib_root=m_root,
+        lean_bin=l_bin,
+        use_cache=use_cache,
+    )
+    cleanup_oleans = not use_cache
+    witness_src = generate_lean_physical_descent_witness_source(
+        certs,
+        t_cold_max_k=t_cold_max_k,
+        t_warm_min_k=t_warm_min_k,
+        max_allowed_temp_gap_k=max_allowed_temp_gap_k,
+        require_fresh_start=require_fresh_start,
+        cooling_noise_tol_k=cooling_noise_tol_k,
+        require_settlement_evidence=require_settlement_evidence,
+        settle_min_block_samples=settle_min_block_samples,
+        settle_max_gap_s=settle_max_gap_s,
+        settle_drift_tol_k=settle_drift_tol_k,
+        expected=expected,
+    )
+    saved_witness: str | None = None
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="cvtl-oed2-phys-descent-witness-") as tmp:
+            tmp_path = Path(tmp)
+            witness_file = tmp_path / "PhysicalDescentWitness.lean"
+            witness_file.write_text(witness_src, encoding="utf-8")
+            if keep_witness_path is not None:
+                dest = Path(keep_witness_path)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(witness_src, encoding="utf-8")
+                saved_witness = str(dest)
+
+            verify_script = (
+                'oleans="$1"; tmp="$2"; wfile="$3"; '
+                'export LEAN_PATH="$oleans:${LEAN_PATH:-}"; '
+                'lean -DwarningAsError=true -R "$tmp" -o "$tmp/PhysicalDescentWitness.olean" "$wfile"'
+            )
+            proc = subprocess.run(
+                [
+                    str(l_bin / "lake"),
+                    "env",
+                    "bash",
+                    "-e",
+                    "-c",
+                    verify_script,
+                    "_",
+                    str(olean_dir),
+                    str(tmp_path),
+                    str(witness_file),
+                ],
+                cwd=str(m_root),
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+            elapsed = time.monotonic() - t0
+            return LeanVerificationResult(
+                passed=(proc.returncode == 0),
+                exit_code=int(proc.returncode),
+                checked_count=len(certs),
+                lean_version=lean_ver,
+                elapsed_s=elapsed,
+                witness_path=saved_witness,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+                per_step_expected=(bool(expected),),
+            )
+    finally:
+        if cleanup_oleans:
+            shutil.rmtree(olean_dir, ignore_errors=True)
+
+
+@dataclass(frozen=True)
+class ChunkSummary:
+    """Compositional summary mirroring `ClosedLoop.ChunkSummary` (Astra Consultation #6B)."""
+
+    first: StepCertificate
+    last: StepCertificate
+    n_steps: int
+    event_ids: tuple[tuple[str, int], ...]
+    good_t2: tuple[tuple[Fraction, Fraction], ...]
+    first_off: Fraction | None
+
+    def to_lean(self) -> str:
+        ev_ids_lit = (
+            "[" + ", ".join(f'⟨"{ch}", {cid}⟩' for ch, cid in self.event_ids) + "]"
+            if self.event_ids
+            else "[]"
+        )
+        t2_lit = (
+            "["
+            + ", ".join(f"({rat_to_lean(t)}, {rat_to_lean(v)})" for t, v in self.good_t2)
+            + "]"
+            if self.good_t2
+            else "[]"
+        )
+        off_lit = "none" if self.first_off is None else f"some ({rat_to_lean(self.first_off)})"
+        return (
+            "{\n"
+            f"    first := {self.first.to_lean()}\n"
+            f"    last := {self.last.to_lean()}\n"
+            f"    nSteps := {self.n_steps}\n"
+            f"    eventIds := {ev_ids_lit}\n"
+            f"    goodT2 := {t2_lit}\n"
+            f"    firstOff := {off_lit}\n"
+            "  }"
+        )
+
+
+def summarize_chunk(certs: Sequence[StepCertificate]) -> ChunkSummary:
+    """Extract a `ChunkSummary` mirroring `ClosedLoop.summarizeChunk` from a non-empty chunk."""
+    if not certs:
+        raise ValueError("cannot summarize empty chunk")
+    event_ids = tuple(
+        (ev.channel, ev.conversion_id)
+        for c in certs
+        for ev in (*c.events, *c.bad_events)
+    )
+    good_t2 = tuple(
+        (ev.sample_time_s, ev.value)
+        for c in certs
+        for ev in c.events
+        if ev.channel == "T2" and ev.is_good
+    )
+    first_off: Fraction | None = None
+    for c in certs:
+        if (
+            c.lifecycle_phase == "ZERO_LOAD_COOLDOWN_SETTLE"
+            and c.branch_a_off_confirmed
+            and c.branch_b_off_confirmed
+        ):
+            first_off = c.now
+            break
+    return ChunkSummary(
+        first=certs[0],
+        last=certs[-1],
+        n_steps=len(certs),
+        event_ids=event_ids,
+        good_t2=good_t2,
+        first_off=first_off,
+    )
+
+
+def check_chunk_assembly(
+    summaries: Sequence[ChunkSummary],
+    *,
+    require_fresh_start: bool = True,
+    require_nominal_descent: bool = False,
+    require_settlement_evidence: bool = False,
+    t_cold_max_k: float | Fraction = CORE_T_COLD_MAX_K,
+    t_warm_min_k: float | Fraction = CORE_T_WARM_MIN_K,
+    max_allowed_temp_gap_k: float | Fraction = CORE_MAX_TEMP_GAP_K,
+    cooling_noise_tol_k: float | Fraction = CORE_COOLING_NOISE_TOL_K,
+    settle_min_block_samples: int = DEFAULT_SETTLE_MIN_BLOCK_SAMPLES,
+    settle_max_gap_s: float | Fraction = DEFAULT_SETTLE_MAX_GAP_S,
+    settle_drift_tol_k: float | Fraction = DEFAULT_SETTLE_DRIFT_TOL_K,
+) -> tuple[bool, tuple[str, ...]]:
+    """Mirror of `ClosedLoop.checkChunkAssembly` over verified `ChunkSummary` records."""
+    if not summaries:
+        return False, ("assembly.empty_summaries",)
+
+    failures: list[str] = []
+    for idx, s in enumerate(summaries):
+        if s.n_steps <= 0:
+            failures.append(f"assembly.chunk_{idx}_nonpositive_steps")
+
+    s0 = summaries[0]
+    s_last = summaries[-1]
+    if require_fresh_start and s0.first.prior_unique_count != 0:
+        failures.append(
+            f"assembly.initial_prior_unique_count_nonzero:{s0.first.prior_unique_count}"
+        )
+
+    for idx in range(len(summaries) - 1):
+        ok_link, link_fails = check_link_ok(
+            summaries[idx].last,
+            summaries[idx + 1].first,
+            prefix=f"assembly.seam_{idx}_to_{idx + 1}",
+        )
+        if not ok_link:
+            failures.extend(link_fails)
+        if require_nominal_descent:
+            ok_ph, ph_fails = valid_phase_transition(
+                summaries[idx].last, summaries[idx + 1].first
+            )
+            if not ok_ph:
+                for pf in ph_fails:
+                    failures.append(f"assembly.seam_{idx}_to_{idx + 1}.{pf}")
+
+    seen_ids: dict[tuple[str, int], int] = {}
+    for idx, s in enumerate(summaries):
+        for ch, cid in s.event_ids:
+            key = (ch, cid)
+            prev_chunk = seen_ids.get(key)
+            if prev_chunk is not None:
+                failures.append(
+                    f"assembly.chunk_{idx}.duplicate_event_id:{ch}#{cid}:first_chunk_{prev_chunk}"
+                )
+            else:
+                seen_ids[key] = idx
+
+    all_good_t2 = [pt for s in summaries for pt in s.good_t2]
+    if require_nominal_descent:
+        if s0.first.lifecycle_phase not in ("PRE_ENGAGE", "ACTIVE_CONTINUOUS_HEATING"):
+            failures.append(f"assembly.invalid_initial_phase:{s0.first.lifecycle_phase}")
+        if not run_complete_gate_ok(s_last.last):
+            failures.append("assembly.final_step_fails_run_complete_gate")
+
+        t_cold_q = to_rational(t_cold_max_k)
+        t_warm_q = to_rational(t_warm_min_k)
+        max_gap_q = to_rational(max_allowed_temp_gap_k)
+        noise_q = to_rational(cooling_noise_tol_k)
+        t2_vals = [v for _, v in all_good_t2]
+        if not (t_cold_q < t_warm_q) or not (max_gap_q > 0):
+            failures.append("assembly.invalid_temperature_support_bounds")
+        else:
+            if not any(t <= t_cold_q for t in t2_vals):
+                failures.append("assembly.missing_cold_t2_support")
+            if not any(t >= t_warm_q for t in t2_vals):
+                failures.append("assembly.missing_warm_t2_support")
+            interior = sorted(t for t in t2_vals if t_cold_q <= t <= t_warm_q)
+            grid = [t_cold_q, *interior, t_warm_q]
+            if max(grid[i + 1] - grid[i] for i in range(len(grid) - 1)) > max_gap_q:
+                failures.append("assembly.interior_temperature_gap_exceeded")
+
+        # Global chronological cooling direction over concatenated good_t2
+        timed = sorted(all_good_t2, key=lambda p: p[0])
+        if noise_q < 0 or len(timed) < 2:
+            failures.append("assembly.cooling.insufficient_t2_samples")
+        else:
+            warm_ev = [p for p in timed if p[1] >= t_warm_q]
+            cold_ev = [p for p in timed if p[1] <= t_cold_q]
+            if not warm_ev or not cold_ev:
+                failures.append("assembly.cooling.missing_warm_or_cold_endpoint")
+            else:
+                v0, v_last = timed[0][1], timed[-1][1]
+                if not (
+                    v0 >= t_warm_q - noise_q
+                    and v_last <= t_cold_q + noise_q
+                    and v_last < v0
+                    and warm_ev[0][0] < cold_ev[-1][0]
+                ):
+                    failures.append("assembly.cooling.direction_violated")
+                else:
+                    run_min = v0
+                    for _, temp in timed[1:]:
+                        if temp > run_min + noise_q:
+                            failures.append("assembly.cooling.sustained_warming_reversal")
+                            break
+                        run_min = min(run_min, temp)
+
+    if require_settlement_evidence:
+        first_off = next((s.first_off for s in summaries if s.first_off is not None), None)
+        t_end = s_last.last.now
+        max_gap_s_q = to_rational(settle_max_gap_s)
+        drift_q = to_rational(settle_drift_tol_k)
+        min_dur_q = DEFAULT_SETTLE_MIN_BLOCK_DUR_S
+        max_dur_q = DEFAULT_SETTLE_MAX_BLOCK_DUR_S
+        if first_off is None:
+            failures.append("assembly.settlement.missing_zero_load_settle_step")
+        else:
+            block_l = min((t_end - first_off) * Fraction(1, 2), max_dur_q)
+            if block_l < min_dur_q:
+                failures.append("assembly.settlement.insufficient_zero_load_duration")
+            else:
+                pts = sorted(all_good_t2, key=lambda p: p[0])
+                b1_start = t_end - 2 * block_l
+                b1_end = t_end - block_l
+                b1 = [p for p in pts if b1_start <= p[0] < b1_end]
+                b2 = [p for p in pts if b1_end <= p[0] <= t_end]
+                n1, n2 = len(b1), len(b2)
+                if n1 < settle_min_block_samples:
+                    failures.append("assembly.settlement.block1_insufficient_samples")
+                if n2 < settle_min_block_samples:
+                    failures.append("assembly.settlement.block2_insufficient_samples")
+                g1 = [b1_start, *(p[0] for p in b1), b1_end]
+                g2 = [b1_end, *(p[0] for p in b2), t_end]
+                if max(g1[i + 1] - g1[i] for i in range(len(g1) - 1)) > max_gap_s_q:
+                    failures.append("assembly.settlement.block1_gap_exceeded")
+                if max(g2[i + 1] - g2[i] for i in range(len(g2) - 1)) > max_gap_s_q:
+                    failures.append("assembly.settlement.block2_gap_exceeded")
+                if not pts or not (Fraction(0) <= t_end - pts[-1][0] <= max_gap_s_q):
+                    failures.append("assembly.settlement.stale_latest_t2")
+                if n1 >= 1 and n2 >= 1:
+                    s1_val = sum((p[1] for p in b1), Fraction(0))
+                    s2_val = sum((p[1] for p in b2), Fraction(0))
+                    if abs(s2_val * n1 - s1_val * n2) > drift_q * n1 * n2:
+                        failures.append("assembly.settlement.block_mean_drift_exceeded")
+
+    return (len(failures) == 0), tuple(failures)
+
+
+def generate_lean_chunk_assembly_witness_source(
+    summaries: Sequence[ChunkSummary],
+    *,
+    require_fresh_start: bool = True,
+    require_nominal_descent: bool = False,
+    require_settlement_evidence: bool = False,
+    t_cold_max_k: float | Fraction = CORE_T_COLD_MAX_K,
+    t_warm_min_k: float | Fraction = CORE_T_WARM_MIN_K,
+    max_allowed_temp_gap_k: float | Fraction = CORE_MAX_TEMP_GAP_K,
+    cooling_noise_tol_k: float | Fraction = CORE_COOLING_NOISE_TOL_K,
+    settle_min_block_samples: int = DEFAULT_SETTLE_MIN_BLOCK_SAMPLES,
+    settle_max_gap_s: float | Fraction = DEFAULT_SETTLE_MAX_GAP_S,
+    settle_drift_tol_k: float | Fraction = DEFAULT_SETTLE_DRIFT_TOL_K,
+    expected: bool = True,
+) -> str:
+    """Generate a Lean 4 witness proving `ClosedLoop.checkChunkAssembly` via `decide +kernel`."""
+    lines: list[str] = [
+        "import ClosedLoop",
+        "",
+        "namespace CVTL.AdaptiveOED.ChunkAssemblyWitness",
+        "",
+        "open CVTL.AdaptiveOED.ObservationLedger",
+        "open CVTL.AdaptiveOED.OptimalStopping",
+        "open CVTL.AdaptiveOED.ClosedLoop",
+        "",
+    ]
+    names: list[str] = []
+    for idx, summ in enumerate(summaries):
+        name = f"summary_{idx}"
+        names.append(name)
+        lines.append(f"abbrev {name} : ChunkSummary :=")
+        lines.append(f"  {summ.to_lean()}")
+        lines.append("")
+
+    list_expr = "[" + ", ".join(names) + "]"
+    lines.append(
+        "theorem chunk_assembly_verified : "
+        f"checkChunkAssembly {list_expr} {bool_to_lean(require_fresh_start)} "
+        f"{bool_to_lean(require_nominal_descent)} {bool_to_lean(require_settlement_evidence)} "
+        f"{rat_to_lean(to_rational(t_cold_max_k))} {rat_to_lean(to_rational(t_warm_min_k))} "
+        f"{rat_to_lean(to_rational(max_allowed_temp_gap_k))} "
+        f"{rat_to_lean(to_rational(cooling_noise_tol_k))} {int(settle_min_block_samples)} "
+        f"{rat_to_lean(to_rational(settle_max_gap_s))} "
+        f"{rat_to_lean(to_rational(settle_drift_tol_k))} = {bool_to_lean(expected)} := by"
+    )
+    lines.append("  decide +kernel")
+    lines.append("")
+    lines.append("end CVTL.AdaptiveOED.ChunkAssemblyWitness")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def verify_chunk_assembly_in_lean(
+    summaries: Sequence[ChunkSummary],
+    *,
+    require_fresh_start: bool = True,
+    require_nominal_descent: bool = False,
+    require_settlement_evidence: bool = False,
+    t_cold_max_k: float | Fraction = CORE_T_COLD_MAX_K,
+    t_warm_min_k: float | Fraction = CORE_T_WARM_MIN_K,
+    max_allowed_temp_gap_k: float | Fraction = CORE_MAX_TEMP_GAP_K,
+    cooling_noise_tol_k: float | Fraction = CORE_COOLING_NOISE_TOL_K,
+    settle_min_block_samples: int = DEFAULT_SETTLE_MIN_BLOCK_SAMPLES,
+    settle_max_gap_s: float | Fraction = DEFAULT_SETTLE_MAX_GAP_S,
+    settle_drift_tol_k: float | Fraction = DEFAULT_SETTLE_DRIFT_TOL_K,
+    expected: bool = True,
+    formal_dir: Path | None = None,
+    mathlib_root: str | Path | None = None,
+    lean_bin: str | Path | None = None,
+    use_cache: bool = True,
+    keep_witness_path: str | Path | None = None,
+    timeout_s: float = 180.0,
+) -> LeanVerificationResult:
+    """Verify compositional chunk assembly via Lean 4 `ClosedLoop.checkChunkAssembly` (`decide +kernel`)."""
+    t0 = time.monotonic()
+    src_dir, m_root, l_bin = resolve_lean_toolchain(
+        formal_dir=formal_dir,
+        mathlib_root=mathlib_root,
+        lean_bin=lean_bin,
+    )
+    olean_dir, lean_ver = ensure_compiled_oleans(
+        formal_dir=src_dir,
+        mathlib_root=m_root,
+        lean_bin=l_bin,
+        use_cache=use_cache,
+    )
+    cleanup_oleans = not use_cache
+    witness_src = generate_lean_chunk_assembly_witness_source(
+        summaries,
+        require_fresh_start=require_fresh_start,
+        require_nominal_descent=require_nominal_descent,
+        require_settlement_evidence=require_settlement_evidence,
+        t_cold_max_k=t_cold_max_k,
+        t_warm_min_k=t_warm_min_k,
+        max_allowed_temp_gap_k=max_allowed_temp_gap_k,
+        cooling_noise_tol_k=cooling_noise_tol_k,
+        settle_min_block_samples=settle_min_block_samples,
+        settle_max_gap_s=settle_max_gap_s,
+        settle_drift_tol_k=settle_drift_tol_k,
+        expected=expected,
+    )
+    saved_witness: str | None = None
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="cvtl-oed2-assembly-witness-") as tmp:
+            tmp_path = Path(tmp)
+            witness_file = tmp_path / "ChunkAssemblyWitness.lean"
+            witness_file.write_text(witness_src, encoding="utf-8")
+            if keep_witness_path is not None:
+                dest = Path(keep_witness_path)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(witness_src, encoding="utf-8")
+                saved_witness = str(dest)
+
+            verify_script = (
+                'oleans="$1"; tmp="$2"; wfile="$3"; '
+                'export LEAN_PATH="$oleans:${LEAN_PATH:-}"; '
+                'lean -DwarningAsError=true -R "$tmp" -o "$tmp/ChunkAssemblyWitness.olean" "$wfile"'
+            )
+            proc = subprocess.run(
+                [
+                    str(l_bin / "lake"),
+                    "env",
+                    "bash",
+                    "-e",
+                    "-c",
+                    verify_script,
+                    "_",
+                    str(olean_dir),
+                    str(tmp_path),
+                    str(witness_file),
+                ],
+                cwd=str(m_root),
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+            elapsed = time.monotonic() - t0
+            return LeanVerificationResult(
+                passed=(proc.returncode == 0),
+                exit_code=int(proc.returncode),
+                checked_count=len(summaries),
+                lean_version=lean_ver,
+                elapsed_s=elapsed,
+                witness_path=saved_witness,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+                per_step_expected=(bool(expected),),
+            )
+    finally:
+        if cleanup_oleans:
+            shutil.rmtree(olean_dir, ignore_errors=True)
 
 
 
@@ -4154,6 +5068,8 @@ class TraceAuditReport:
     experiment_execution_failures: tuple[str, ...] = ()
     descent_completion_ok: bool | None = None
     descent_completion_failures: tuple[str, ...] = ()
+    target_sd_attained: bool | None = None
+    terminal_classification: str | None = None
     curve_validity_ok: bool | None = None
     curve_validity_failures: tuple[str, ...] = ()
     curve_validity_notes: tuple[str, ...] = ()
@@ -4167,6 +5083,8 @@ class TraceAuditReport:
                 "experiment_execution_failures": list(self.experiment_execution_failures),
                 "descent_completion_ok": self.descent_completion_ok,
                 "descent_completion_failures": list(self.descent_completion_failures),
+                "target_sd_attained": self.target_sd_attained,
+                "terminal_classification": self.terminal_classification,
                 "curve_validity_ok": self.curve_validity_ok,
                 "curve_validity_failures": list(self.curve_validity_failures),
                 "curve_validity_notes": list(self.curve_validity_notes),
@@ -4175,6 +5093,8 @@ class TraceAuditReport:
             "experiment_execution_failures": list(self.experiment_execution_failures),
             "descent_completion_ok": self.descent_completion_ok,
             "descent_completion_failures": list(self.descent_completion_failures),
+            "target_sd_attained": self.target_sd_attained,
+            "terminal_classification": self.terminal_classification,
             "curve_validity_ok": self.curve_validity_ok,
             "curve_validity_failures": list(self.curve_validity_failures),
             "curve_validity_notes": list(self.curve_validity_notes),
@@ -4218,6 +5138,7 @@ def audit_certificates(
     expected_initial_prior_count: int | None = None,
     require_terminal_release: bool = False,
     require_nominal_descent: bool = True,
+    require_target_sd_attained: bool = True,
     t_cold_max_k: float | Fraction = CORE_T_COLD_MAX_K,
     t_warm_min_k: float | Fraction = CORE_T_WARM_MIN_K,
     max_allowed_temp_gap_k: float | Fraction = CORE_MAX_TEMP_GAP_K,
@@ -4276,6 +5197,8 @@ def audit_certificates(
     settlement_failures: tuple[str, ...] = ()
     terminal_ok: bool | None = None
     terminal_failures: tuple[str, ...] = ()
+    target_sd_attained: bool | None = None
+    terminal_classification: str | None = None
     descent_failures_list: list[str] = []
     if require_terminal_release:
         if require_nominal_descent:
@@ -4302,10 +5225,44 @@ def audit_certificates(
             prior_chain_digest=prior_chain_digest,
             expected_initial_prior_count=expected_initial_prior_count,
         )
-        # Descent-completion failures exclude per-step/chain execution failures already reported
-        # under `experiment_execution_failures`, keeping the 3 verdicts cleanly separated.
+        # Separate physical descent completion (`descent_completion_ok`) from `target_sd_attained`
+        # (Astra Consultation #6 §4): a verified `BASE_SETTLED -> RUN_COMPLETE` pass with
+        # `diminishing_returns` (`completed_target_unmet`) passes `descent_completion_ok=True`
+        # while reporting `target_sd_attained=False` and failing strict target-labelled release.
         chain_fail_set = set(chain_failures)
-        descent_failures_list = [f for f in terminal_failures if f not in chain_fail_set]
+        if require_nominal_descent:
+            _, phys_failures = check_physical_descent_completion(
+                certs,
+                t_cold_max_k=t_cold_max_k,
+                t_warm_min_k=t_warm_min_k,
+                max_allowed_temp_gap_k=max_allowed_temp_gap_k,
+                cooling_noise_tol_k=cooling_noise_tol_k,
+                require_settlement_evidence=require_settlement_evidence,
+                settle_min_block_samples=settle_min_block_samples,
+                settle_max_gap_s=settle_max_gap_s,
+                settle_drift_tol_k=settle_drift_tol_k,
+                prior_chain_witness=prior_chain_witness,
+                prior_chain_digest=prior_chain_digest,
+                expected_initial_prior_count=expected_initial_prior_count,
+            )
+            descent_failures_list = [f for f in phys_failures if f not in chain_fail_set]
+        else:
+            descent_failures_list = [f for f in terminal_failures if f not in chain_fail_set]
+
+        if certs:
+            last_c = certs[-1]
+            target_sd_attained = bool(
+                last_c.claimed_stop == "target_reached" and target_preconditions_met_rat(last_c)
+            )
+            if last_c.claimed_stop == "target_reached":
+                terminal_classification = "target_reached"
+            elif last_c.claimed_stop == "diminishing_returns" and run_complete_gate_ok(last_c):
+                terminal_classification = "completed_target_unmet"
+            else:
+                terminal_classification = last_c.claimed_stop
+        else:
+            target_sd_attained = False
+            terminal_classification = "empty"
 
     pub_checked = False
     pub_ok: bool | None = None
@@ -4348,25 +5305,45 @@ def audit_certificates(
 
     if run_lean:
         if require_terminal_release:
-            lean_res = verify_terminal_release_in_lean(
-                certs,
-                t_cold_max_k=t_cold_max_k,
-                t_warm_min_k=t_warm_min_k,
-                max_allowed_temp_gap_k=max_allowed_temp_gap_k,
-                require_fresh_start=lean_require_fresh,
-                require_nominal_descent=require_nominal_descent,
-                cooling_noise_tol_k=cooling_noise_tol_k,
-                require_settlement_evidence=require_settlement_evidence,
-                settle_min_block_samples=settle_min_block_samples,
-                settle_max_gap_s=settle_max_gap_s,
-                settle_drift_tol_k=settle_drift_tol_k,
-                expected=True,
-                formal_dir=formal_dir,
-                mathlib_root=mathlib_root,
-                lean_bin=lean_bin,
-                use_cache=use_cache,
-                keep_witness_path=keep_witness_path,
-            )
+            if require_target_sd_attained:
+                lean_res = verify_terminal_release_in_lean(
+                    certs,
+                    t_cold_max_k=t_cold_max_k,
+                    t_warm_min_k=t_warm_min_k,
+                    max_allowed_temp_gap_k=max_allowed_temp_gap_k,
+                    require_fresh_start=lean_require_fresh,
+                    require_nominal_descent=require_nominal_descent,
+                    cooling_noise_tol_k=cooling_noise_tol_k,
+                    require_settlement_evidence=require_settlement_evidence,
+                    settle_min_block_samples=settle_min_block_samples,
+                    settle_max_gap_s=settle_max_gap_s,
+                    settle_drift_tol_k=settle_drift_tol_k,
+                    expected=True,
+                    formal_dir=formal_dir,
+                    mathlib_root=mathlib_root,
+                    lean_bin=lean_bin,
+                    use_cache=use_cache,
+                    keep_witness_path=keep_witness_path,
+                )
+            else:
+                lean_res = verify_physical_descent_completion_in_lean(
+                    certs,
+                    t_cold_max_k=t_cold_max_k,
+                    t_warm_min_k=t_warm_min_k,
+                    max_allowed_temp_gap_k=max_allowed_temp_gap_k,
+                    require_fresh_start=lean_require_fresh,
+                    cooling_noise_tol_k=cooling_noise_tol_k,
+                    require_settlement_evidence=require_settlement_evidence,
+                    settle_min_block_samples=settle_min_block_samples,
+                    settle_max_gap_s=settle_max_gap_s,
+                    settle_drift_tol_k=settle_drift_tol_k,
+                    expected=True,
+                    formal_dir=formal_dir,
+                    mathlib_root=mathlib_root,
+                    lean_bin=lean_bin,
+                    use_cache=use_cache,
+                    keep_witness_path=keep_witness_path,
+                )
         else:
             lean_res = verify_trace_chain_in_lean(
                 certs,
@@ -4402,7 +5379,7 @@ def audit_certificates(
 
     overall_passed = (
         experiment_execution_ok
-        and (terminal_ok is not False)
+        and ((terminal_ok is not False) if require_target_sd_attained else True)
         and (descent_completion_ok is not False)
         and (curve_validity_ok is not False)
         and (lean_passed is not False)
@@ -4439,9 +5416,159 @@ def audit_certificates(
         experiment_execution_failures=tuple(exec_failures),
         descent_completion_ok=descent_completion_ok,
         descent_completion_failures=descent_completion_failures,
+        target_sd_attained=target_sd_attained,
+        terminal_classification=terminal_classification,
         curve_validity_ok=curve_validity_ok,
         curve_validity_failures=curve_validity_failures,
         curve_validity_notes=tuple(pub_notes),
+    )
+
+
+@dataclass(frozen=True)
+class ChunkedAssemblyReport:
+    """Global compositional audit receipt combining per-chunk audits + `check_chunk_assembly`."""
+
+    passed: bool
+    n_chunks: int
+    total_steps: int
+    chunk_reports: tuple[TraceAuditReport, ...]
+    assembly_ok: bool
+    assembly_failures: tuple[str, ...]
+    global_report: TraceAuditReport | None
+    lean_assembly_passed: bool | None = None
+
+
+def assemble_chunked_certificates(
+    chunks: Sequence[Sequence[StepCertificate]],
+    *,
+    require_fresh_start: bool = True,
+    require_terminal_release: bool = False,
+    require_nominal_descent: bool = True,
+    require_target_sd_attained: bool = True,
+    require_settlement_evidence: bool = False,
+    t_cold_max_k: float | Fraction = CORE_T_COLD_MAX_K,
+    t_warm_min_k: float | Fraction = CORE_T_WARM_MIN_K,
+    max_allowed_temp_gap_k: float | Fraction = CORE_MAX_TEMP_GAP_K,
+    cooling_noise_tol_k: float | Fraction = CORE_COOLING_NOISE_TOL_K,
+    settle_min_block_samples: int = DEFAULT_SETTLE_MIN_BLOCK_SAMPLES,
+    settle_max_gap_s: float | Fraction = DEFAULT_SETTLE_MAX_GAP_S,
+    settle_drift_tol_k: float | Fraction = DEFAULT_SETTLE_DRIFT_TOL_K,
+    publication: dict[str, Any] | None = None,
+    require_replay_verified: bool = False,
+    run_lean: bool = False,
+    formal_dir: Path | None = None,
+    mathlib_root: str | Path | None = None,
+    lean_bin: str | Path | None = None,
+    use_cache: bool = True,
+) -> ChunkedAssemblyReport:
+    """Explicit compositional chunk assembler (Astra Consultation #6B).
+
+    Verifies EVERY chunk sequentially with chained `PriorChainWitness`, runs `check_chunk_assembly`
+    over their `ChunkSummary` records (and optionally proves it in Lean 4 via `decide +kernel`),
+    and runs global `audit_certificates` on the assembled sequence — refusing to equate isolated
+    chunk passes to a global terminal certificate.
+    """
+    if not chunks or any(len(ch) == 0 for ch in chunks):
+        return ChunkedAssemblyReport(
+            passed=False,
+            n_chunks=len(chunks),
+            total_steps=sum(len(ch) for ch in chunks),
+            chunk_reports=(),
+            assembly_ok=False,
+            assembly_failures=("assembly.empty_chunk_list_or_empty_chunk",),
+            global_report=None,
+            lean_assembly_passed=None,
+        )
+
+    chunk_reports: list[TraceAuditReport] = []
+    prior_w: PriorChainWitness | None = None
+    all_chunks_ok = True
+    for ch in chunks:
+        rep = audit_certificates(
+            ch,
+            prior_chain_witness=prior_w,
+            require_terminal_release=False,
+            run_lean=False,
+        )
+        chunk_reports.append(rep)
+        if not rep.passed or rep.prior_chain_witness is None:
+            all_chunks_ok = False
+            break
+        prior_w = rep.prior_chain_witness
+
+    summaries = [summarize_chunk(ch) for ch in chunks]
+    asm_ok, asm_fails = check_chunk_assembly(
+        summaries,
+        require_fresh_start=require_fresh_start,
+        require_nominal_descent=require_nominal_descent if require_terminal_release else False,
+        require_settlement_evidence=require_settlement_evidence if require_terminal_release else False,
+        t_cold_max_k=t_cold_max_k,
+        t_warm_min_k=t_warm_min_k,
+        max_allowed_temp_gap_k=max_allowed_temp_gap_k,
+        cooling_noise_tol_k=cooling_noise_tol_k,
+        settle_min_block_samples=settle_min_block_samples,
+        settle_max_gap_s=settle_max_gap_s,
+        settle_drift_tol_k=settle_drift_tol_k,
+    )
+
+    lean_asm_passed: bool | None = None
+    if run_lean:
+        lean_asm_res = verify_chunk_assembly_in_lean(
+            summaries,
+            require_fresh_start=require_fresh_start,
+            require_nominal_descent=require_nominal_descent if require_terminal_release else False,
+            require_settlement_evidence=require_settlement_evidence
+            if require_terminal_release
+            else False,
+            t_cold_max_k=t_cold_max_k,
+            t_warm_min_k=t_warm_min_k,
+            max_allowed_temp_gap_k=max_allowed_temp_gap_k,
+            cooling_noise_tol_k=cooling_noise_tol_k,
+            settle_min_block_samples=settle_min_block_samples,
+            settle_max_gap_s=settle_max_gap_s,
+            settle_drift_tol_k=settle_drift_tol_k,
+            expected=True,
+            formal_dir=formal_dir,
+            mathlib_root=mathlib_root,
+            lean_bin=lean_bin,
+            use_cache=use_cache,
+        )
+        lean_asm_passed = lean_asm_res.passed
+
+    flat_certs = [c for ch in chunks for c in ch]
+    global_rep = audit_certificates(
+        flat_certs,
+        require_terminal_release=require_terminal_release,
+        require_nominal_descent=require_nominal_descent,
+        require_target_sd_attained=require_target_sd_attained,
+        t_cold_max_k=t_cold_max_k,
+        t_warm_min_k=t_warm_min_k,
+        max_allowed_temp_gap_k=max_allowed_temp_gap_k,
+        cooling_noise_tol_k=cooling_noise_tol_k,
+        require_settlement_evidence=require_settlement_evidence,
+        settle_min_block_samples=settle_min_block_samples,
+        settle_max_gap_s=settle_max_gap_s,
+        settle_drift_tol_k=settle_drift_tol_k,
+        publication=publication,
+        require_replay_verified=require_replay_verified,
+        run_lean=False,
+    )
+
+    overall_ok = (
+        all_chunks_ok
+        and asm_ok
+        and global_rep.passed
+        and (lean_asm_passed is not False)
+    )
+    return ChunkedAssemblyReport(
+        passed=overall_ok,
+        n_chunks=len(chunks),
+        total_steps=len(flat_certs),
+        chunk_reports=tuple(chunk_reports),
+        assembly_ok=asm_ok,
+        assembly_failures=asm_fails,
+        global_report=global_rep,
+        lean_assembly_passed=lean_asm_passed,
     )
 
 
@@ -4615,6 +5742,8 @@ __all__ = [
     "LEAN_MODULES",
     "RATIONAL_SCALE",
     "ActuatorMode",
+    "ChunkSummary",
+    "ChunkedAssemblyReport",
     "DecisionKind",
     "LeanVerificationResult",
     "LifecyclePhase",
@@ -4629,6 +5758,7 @@ __all__ = [
     "TraceCertificateCollector",
     "WindowCertificate",
     "accepted_count",
+    "assemble_chunked_certificates",
     "audit_certificates",
     "branch_ratio_bound_rat",
     "branch_sum_tol_rat",
@@ -4638,10 +5768,13 @@ __all__ = [
     "build_step_certificate",
     "build_window_certificate",
     "check_branch_split",
+    "check_chunk_assembly",
     "check_decision_kind_consistent",
+    "check_link_ok",
     "check_menu_certificate",
     "check_nominal_descent",
     "check_nominal_step_phase",
+    "check_physical_descent_completion",
     "check_power_events_consistent",
     "check_settlement_evidence",
     "check_step_certificate",
@@ -4654,18 +5787,22 @@ __all__ = [
     "compute_possible_winners",
     "compute_prior_witness_digest",
     "compute_publication_binding_sha256",
+    "compute_seen_event_ids_digest",
     "decide_stop_rat",
     "ensure_compiled_oleans",
     "fraction_from_json",
     "fraction_to_json",
     "generate_lean_chain_witness_source",
+    "generate_lean_chunk_assembly_witness_source",
     "generate_lean_nominal_descent_witness_source",
+    "generate_lean_physical_descent_witness_source",
     "generate_lean_settlement_evidence_witness_source",
     "generate_lean_terminal_release_witness_source",
     "generate_lean_witness_source",
     "has_cooling_direction",
     "has_invalid_power_evidence",
     "has_invalid_t2_evidence",
+    "has_verified_base_settled_to_run_complete_edge",
     "is_admissible_power_rat",
     "load_trace_bundle",
     "load_trace_certificates",
@@ -4674,13 +5811,18 @@ __all__ = [
     "normalize_decision_kind",
     "rat_to_lean",
     "resolve_lean_toolchain",
+    "run_complete_gate_ok",
     "safe_fallback_power_rat",
     "seal_publication_bundle",
     "snapshot_plant_energy",
+    "summarize_chunk",
+    "target_preconditions_met_rat",
     "to_rational",
     "valid_phase_transition",
     "verify_certificates_in_lean",
+    "verify_chunk_assembly_in_lean",
     "verify_nominal_descent_in_lean",
+    "verify_physical_descent_completion_in_lean",
     "verify_prior_chain_witness",
     "verify_publication_bundle",
     "verify_settlement_evidence_in_lean",

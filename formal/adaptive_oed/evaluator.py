@@ -63,6 +63,7 @@ from .inference import (
     build_default_prior,
     build_prior_from_assembly,
     estimate_local_cold_tail,
+    q2_basis_weights,
 )
 from .physics import specific_enthalpy_j_kg, true_q2_curve_w
 from .plant import CoupledCryoPlant
@@ -82,6 +83,48 @@ EXT_CERT_MIN_LEDGER_T2_SAMPLES: int = 4
 
 # Checkpoint cadence [s] for post-hoc error-at-equal-time evaluation
 ERROR_VS_TIME_STRIDE_S: float = 60.0
+
+# Protocol profiles that mandate continuous positive heating on active measurement descent
+CONTINUOUS_PROTOCOL_PROFILES: frozenset[str] = frozenset(
+    {"continuous_oed2", "continuous_six_phase"}
+)
+_LEGACY_CONTINUOUS_METHOD_NAMES: frozenset[str] = frozenset(
+    {
+        "B3_oed2",
+        "B3_frozen",
+        "B3_oed2_fixed_window",
+        "joint_assembly_adaptive_oed2",
+    }
+)
+
+
+def resolve_controller_protocol_profile(
+    controller: Any | None,
+    method: str,
+    *,
+    required_protocol_profile: str | None = None,
+) -> str:
+    """Resolve required protocol profile from explicit override or controller metadata.
+
+    Never relies solely on display-name whitelists when a controller object or explicit
+    override is supplied, so renaming a continuous controller in ablations (e.g.
+    `Arm_A`, `Arm_D`) cannot bypass mandatory protocol adherence gating.
+    """
+    if required_protocol_profile is not None and str(required_protocol_profile).strip():
+        return str(required_protocol_profile).strip()
+    if controller is not None:
+        explicit = getattr(controller, "protocol_profile", None)
+        if isinstance(explicit, str) and explicit.strip():
+            return explicit.strip()
+        if hasattr(controller, "_lifecycle_phase") and hasattr(
+            controller, "_evaluate_zero_load_settlement"
+        ):
+            return "continuous_six_phase"
+        if bool(getattr(controller, "_enable_terminal_settle", False)):
+            return "comparator_with_terminal_settle"
+    if method in _LEGACY_CONTINUOUS_METHOD_NAMES:
+        return "continuous_oed2"
+    return "legacy_or_comparator"
 
 
 def _json_float(value: float | None) -> float | None:
@@ -1142,7 +1185,7 @@ def _compute_regime_split(
     3. Total error vs stationary reference `truth.q2_true_w` on `truth.t_grid_k`.
     """
     t_grid = np.asarray(truth.t_grid_k, dtype=np.float64)
-    log_grid = np.log(np.maximum(t_grid, 1e-6))
+    t_grid_tuple = tuple(float(x) for x in truth.t_grid_k)
     q2_ref_grid = np.asarray(truth.q2_true_w, dtype=np.float64)
     n_knots = len(truth.t_grid_k)
 
@@ -1186,7 +1229,11 @@ def _compute_regime_split(
         if bool(np.any(in_vis)) and np.all(np.isfinite(q2_mean)):
             t_sel = t_arr[in_vis]
             q_eff_sel = q_eff_arr[in_vis]
-            q_est_sel = np.interp(np.log(np.maximum(t_sel, 1e-6)), log_grid, q2_mean)
+            # Exact natural log-T cubic spline basis matching `inference.py::q2_basis_weights`
+            q_est_sel = np.asarray(
+                [float(q2_basis_weights(float(t_val), t_grid_tuple) @ q2_mean) for t_val in t_sel],
+                dtype=np.float64,
+            )
             err_vs_path = q_est_sel - q_eff_sel
             rmse_vs_path = float(np.sqrt(np.mean(err_vs_path * err_vs_path)))
             bias_vs_path = float(np.mean(err_vs_path))
@@ -1232,6 +1279,7 @@ def _compute_regime_split(
 
     err_vs_ref = q2_mean - q2_ref_grid
     return {
+        "interpolation_basis": "natural_log_t_cubic_spline",
         "n_path_points": int(n_path_points),
         "n_path_knots": int(n_path_knots),
         "q2_eff_path_w": q2_eff_path,
@@ -1683,6 +1731,7 @@ def evaluate_belief_against_truth(
     branch_powers: list[tuple[float, float, float]] | None = None,
     lifecycle_events: dict[str, Any] | None = None,
     settlement_witness: SettlementWitness | None = None,
+    required_protocol_profile: str | None = None,
 ) -> BenchmarkOutcome:
     """Compute standardized `BenchmarkOutcome` with ONE identical external certification rule.
 
@@ -1942,7 +1991,7 @@ def evaluate_belief_against_truth(
     elif provenance_verified is False:
         cert_failures.append("provenance_replay_mismatch")
 
-    # Continuity audit & protocol adherence (evaluated BEFORE finalizing external_certified!)
+    # Continuity audit & profile-bound protocol adherence (evaluated BEFORE external_certified!)
     continuity_audit = (
         _invoke_audit_continuous_heating(
             applied_powers,
@@ -1952,14 +2001,31 @@ def evaluate_belief_against_truth(
         if applied_powers is not None
         else None
     )
-    continuous_oed2_methods = {
-        "B3_oed2",
-        "B3_frozen",
-        "B3_oed2_fixed_window",
-        "joint_assembly_adaptive_oed2",
-    }
-    continuous_required = method in continuous_oed2_methods
+    resolved_profile = resolve_controller_protocol_profile(
+        None,
+        method,
+        required_protocol_profile=required_protocol_profile,
+    )
+    continuous_required = resolved_profile in CONTINUOUS_PROTOCOL_PROFILES
     lc_ev = dict(lifecycle_events) if isinstance(lifecycle_events, dict) else {}
+    uses_6phase = (
+        resolved_profile == "continuous_six_phase"
+        or bool(lc_ev.get("uses_6phase_lifecycle", False))
+        or (settlement_witness is not None)
+    )
+    continuity_passed = (
+        bool(continuity_audit.get("strictly_continuous_positive", False))
+        if continuity_audit is not None
+        else None
+    )
+    settlement_verified = bool(
+        settlement_witness is not None
+        and bool(settlement_witness.settled)
+        and bool(settlement_witness.branch_a_off_confirmed)
+        and bool(settlement_witness.branch_b_off_confirmed)
+        and settlement_witness.env_displacement_upper_k is not None
+        and math.isfinite(float(settlement_witness.env_displacement_upper_k))
+    )
     protocol_violations: list[str] = []
     if continuous_required and applied_powers is not None:
         if int(lc_ev.get("trip_count", 0)) > 0 or lc_ev.get("trip_time_s") is not None:
@@ -1970,28 +2036,28 @@ def evaluate_belief_against_truth(
             protocol_violations.append("premature_zero_or_step_violation")
         if ledger.unique_count < EXT_CERT_MIN_LEDGER_T2_SAMPLES:
             protocol_violations.append("missing_ledger_evidence")
-        uses_6phase = bool(lc_ev.get("uses_6phase_lifecycle", False)) or (
-            settlement_witness is not None
+    settle_gate_required = (
+        resolved_profile == "continuous_six_phase"
+        or (
+            (continuous_required or resolved_profile == "comparator_with_terminal_settle")
+            and uses_6phase
         )
-        if (
-            uses_6phase
-            and stopping_status == "target_reached"
-            and (
-                settlement_witness is None
-                or not bool(settlement_witness.settled)
-                or not bool(settlement_witness.branch_a_off_confirmed)
-                or not bool(settlement_witness.branch_b_off_confirmed)
-            )
-        ):
-            protocol_violations.append("incomplete_terminal_zero_load_settle")
-        if stopping_status == "target_reached" and protocol_violations:
-            cert_failures.append("protocol_adherence_failed")
+    )
+    if (
+        settle_gate_required
+        and stopping_status == "target_reached"
+        and not settlement_verified
+    ):
+        protocol_violations.append("incomplete_terminal_zero_load_settle")
+    if stopping_status == "target_reached" and protocol_violations:
+        cert_failures.append("protocol_adherence_failed")
 
     protocol_adherence: dict[str, Any] = {
-        "profile": "continuous_oed2" if continuous_required else "legacy_or_comparator",
+        "profile": resolved_profile,
         "continuous_required": continuous_required,
-        "uses_6phase_lifecycle": bool(lc_ev.get("uses_6phase_lifecycle", False))
-        or (settlement_witness is not None),
+        "uses_6phase_lifecycle": uses_6phase,
+        "continuity_passed": continuity_passed,
+        "settlement_verified": settlement_verified,
         "passed": len(protocol_violations) == 0,
         "violations": protocol_violations,
         "lifecycle_events": lc_ev,
@@ -2357,6 +2423,7 @@ def evaluate_release_against_truth(
     posterior_cov: np.ndarray | None = None,
     tol_w: float = 1e-4,
     sd_rel_tol: float = 1e-3,
+    required_protocol_profile: str | None = None,
 ) -> BenchmarkOutcome:
     """Release-grade certification entry point: verifies strict replay provenance BEFORE evaluating truth."""
     replay_check = verify_release_by_replay(
@@ -2387,6 +2454,7 @@ def evaluate_release_against_truth(
         require_provenance_replay=False,
         provenance_verified=bool(replay_check["passed"]),
         applied_powers=applied_powers,
+        required_protocol_profile=required_protocol_profile,
     )
     outcome.extra["provenance_replay"] = replay_check
     return outcome
@@ -2400,6 +2468,7 @@ def _execute_closed_loop_core(
     record_trace: bool = False,
     deadline_ms: float = DEFAULT_DEADLINE_MS,
     checkpoint_stride_s: float = ERROR_VS_TIME_STRIDE_S,
+    required_protocol_profile: str | None = None,
 ) -> tuple[BenchmarkOutcome, list[dict[str, Any]], ObservationLedger, TruthReference, list[float], float]:
     """Internal closed-loop executor returning post-hoc ledger/truth for evaluator-only diagnostics."""
     plant = CoupledCryoPlant()
@@ -2534,10 +2603,16 @@ def _execute_closed_loop_core(
     post_cov = getattr(est_obj, "posterior_cov", None) if est_obj is not None else None
     est_windows = getattr(est_obj, "windows", None) if est_obj is not None else None
 
+    method_name = str(getattr(controller, "name", controller.__class__.__name__))
+    effective_profile = resolve_controller_protocol_profile(
+        controller,
+        method_name,
+        required_protocol_profile=required_protocol_profile,
+    )
     outcome = evaluate_belief_against_truth(
         scenario=scenario,
         config=config,
-        method=str(getattr(controller, "name", controller.__class__.__name__)),
+        method=method_name,
         stopping_status=final_stop_status,
         stopping_reason=final_stop_reason,
         total_time_s=float(state.now_s),
@@ -2556,6 +2631,7 @@ def _execute_closed_loop_core(
         branch_powers=branch_powers,
         lifecycle_events=lifecycle_events,
         settlement_witness=final_settlement_witness,
+        required_protocol_profile=effective_profile,
     )
     return outcome, trace, ledger, truth, latencies_ms, wall_time_s
 
@@ -2568,6 +2644,7 @@ def run_closed_loop(
     record_trace: bool = False,
     deadline_ms: float = DEFAULT_DEADLINE_MS,
     checkpoint_stride_s: float = ERROR_VS_TIME_STRIDE_S,
+    required_protocol_profile: str | None = None,
 ) -> tuple[BenchmarkOutcome, list[dict[str, Any]]]:
     """Run a strict anti-leakage 5 Hz closed-loop simulation and evaluate against hidden truth."""
     outcome, trace, _, _, _, _ = _execute_closed_loop_core(
@@ -2577,6 +2654,7 @@ def run_closed_loop(
         record_trace=record_trace,
         deadline_ms=deadline_ms,
         checkpoint_stride_s=checkpoint_stride_s,
+        required_protocol_profile=required_protocol_profile,
     )
     return outcome, trace
 
@@ -2589,6 +2667,7 @@ def run_closed_loop_with_oracle_bound(
     record_trace: bool = False,
     deadline_ms: float = DEFAULT_DEADLINE_MS,
     checkpoint_stride_s: float = ERROR_VS_TIME_STRIDE_S,
+    required_protocol_profile: str | None = None,
 ) -> tuple[BenchmarkOutcome, BenchmarkOutcome, list[dict[str, Any]]]:
     """Run closed-loop simulation AND compute post-hoc evaluator-only `oracle_known_assembly` bound."""
     outcome, trace, ledger, truth, latencies_ms, wall_time_s = _execute_closed_loop_core(
@@ -2598,6 +2677,7 @@ def run_closed_loop_with_oracle_bound(
         record_trace=record_trace,
         deadline_ms=deadline_ms,
         checkpoint_stride_s=checkpoint_stride_s,
+        required_protocol_profile=required_protocol_profile,
     )
     oracle_outcome = evaluate_oracle_known_assembly(
         scenario=scenario,
@@ -2904,6 +2984,7 @@ def outcome_to_flat_dict(outcome: BenchmarkOutcome) -> dict[str, Any]:
 
 __all__ = [
     "ACHIEVABILITY_BANDS_K",
+    "CONTINUOUS_PROTOCOL_PROFILES",
     "DEFAULT_DEADLINE_MS",
     "ERROR_VS_TIME_STRIDE_S",
     "EXT_CERT_MAX_RMSE_MULT",
@@ -2922,6 +3003,7 @@ __all__ = [
     "evaluate_release_against_truth",
     "extract_assembly_parameter_summary",
     "outcome_to_flat_dict",
+    "resolve_controller_protocol_profile",
     "run_closed_loop",
     "run_closed_loop_with_oracle_bound",
     "run_gauge_shift_counterexample",

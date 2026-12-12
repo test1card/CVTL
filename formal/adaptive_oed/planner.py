@@ -342,6 +342,7 @@ def apply_physical_guards(
 
     dt_eff = max(float(dt_s), 1e-3)
     p_prev = max(0.0, float(state.last_applied_power_w))
+    p_slew_lo_ref = max(0.0, p_prev - config.slew_down_w_per_s * dt_eff)
 
     reversal_cap = math.inf
     if observed_cooling_rate_k_per_s < -0.001 and mode not in ("terminal_ramp", "zero_load_settle", "stop"):
@@ -350,7 +351,7 @@ def apply_physical_guards(
         if p_prev <= 3.5 and t2_cur <= 12.0:
             reversal_cap = max(p_rev_floor, min(p_rev_slew, max(p_rev_floor, p_prev - 0.8 * dt_eff)))
         else:
-            reversal_cap = max(p_rev_floor, min(conservative_no_rev * 0.5, p_rev_slew))
+            reversal_cap = max(p_rev_floor, min(p_rev_slew, max(p_slew_lo_ref, conservative_no_rev * 0.5)))
     elif observed_cooling_rate_k_per_s < -0.001 and mode == "terminal_ramp":
         # Inside terminal ramp-down, monotonically pull downward toward 0 W on warming reversal
         reversal_cap = max(0.0, p_prev - 0.5 * config.slew_down_w_per_s * max(dt_eff, 0.2))
@@ -360,15 +361,39 @@ def apply_physical_guards(
     # Hard physical safety ceiling: NEVER exceeded regardless of slew_down or raw_power_w!
     p_hard_upper = max(0.0, min(p_env, p_heater_safe, p_no_rev_eff))
 
-    # 4. Slew corridor strictly intersected with [0, p_hard_upper] (fail-closed on empty intersection)
+    # 4. Slew corridor strictly intersected with [0, p_hard_upper].
+    #    NEVER silently lower p_lo below p_slew_lo to hide an empty admissible TRACK corridor:
+    #    if [p_lo, p_hi] is empty (p_lo > p_hi), fail closed and latch TRIP (0.0 W).
     if ignore_slew:
         p_lo = 0.0
         p_hi = p_hard_upper
     else:
         p_slew_hi = p_prev + config.slew_up_w_per_s * dt_eff
-        p_slew_lo = max(0.0, p_prev - config.slew_down_w_per_s * dt_eff)
+        p_slew_lo = p_slew_lo_ref
+        p_lo = p_slew_lo
         p_hi = min(p_slew_hi, p_hard_upper)
-        p_lo = min(p_slew_lo, p_hard_upper)
+        if p_lo > p_hi + 1e-12:
+            empty_reasons: list[str] = ["empty_admissible_corridor_trip"]
+            env_cap = (p_req > p_env + 1e-12) or (p_env < p_slew_lo - 1e-12)
+            htr_cap = (p_req > p_heater_safe + 1e-12) or (p_heater_safe < p_slew_lo - 1e-12)
+            nrv_cap = (p_req > p_no_rev_eff + 1e-12) or (p_no_rev_eff < p_slew_lo - 1e-12)
+            if env_cap:
+                empty_reasons.append("keithley_p_max")
+            if htr_cap:
+                empty_reasons.append("warm_heater_guard")
+            if nrv_cap:
+                empty_reasons.append(
+                    "active_reversal_clamp" if reversal_cap <= no_rev_limit else "no_reversal_q2_lower_bound"
+                )
+            return GuardResult(
+                power_w=0.0,
+                no_reversal_capped=nrv_cap,
+                heater_guard_capped=htr_cap,
+                slew_capped=False,
+                envelope_capped=env_cap,
+                reason="+".join(empty_reasons),
+                actuator_mode="TRIP",
+            )
 
     p = float(min(max(p_req, p_lo), p_hi))
 
@@ -2038,7 +2063,15 @@ class Oed2Planner(ControllerProtocol):
             "last_applied_power_w": float(state.last_applied_power_w),
             "power_a_w": float(state.power_a_w),
             "power_b_w": float(state.power_b_w),
-            "evaluated_candidates": list(evaluated_candidates),
+            "evaluated_candidates": tuple(evaluated_candidates),
+            "window_choice": (
+                {
+                    "duration_s": float(action.window_decision.duration_s),
+                    "status": str(action.window_decision.status),
+                }
+                if action.window_decision is not None
+                else None
+            ),
             "window_duration_s": (
                 float(action.window_decision.duration_s)
                 if action.window_decision is not None
@@ -2071,34 +2104,79 @@ class Oed2Planner(ControllerProtocol):
         t0: float,
         applied_interval_s: tuple[float, float],
     ) -> ControlAction:
-        """Verified safe fallback when wall-clock tick approaches/exceeds deadline_ms."""
+        """Verified safe fallback when wall-clock tick approaches/exceeds deadline_ms.
+
+        Matches `ClosedLoop.lean::safeFallbackPowerRat`:
+        - Computes `target_fallback = max(0.0, last_applied - slew_down * dt)` strictly from
+          previous applied power `state.last_applied_power_w` (and `0.0 W` in zero-load /
+          settled / complete phases).
+        - Applies hard physical guards on top; empty admissible corridor or thermal violation
+          latches `ActuatorMode = "TRIP"` (`0.0 W`).
+        - If fallback drives power to `0.0 W` during `ACTIVE_CONTINUOUS_HEATING`, records an
+          explicit protective interruption (`deadline_fallback_protective_zero`) without
+          inventing a retrospective terminal ramp so continuity auditing catches it honestly.
+        """
+        dt_eff = max(float(dt_s), 1e-3)
+        last_applied = (
+            max(0.0, float(state.last_applied_power_w))
+            if math.isfinite(state.last_applied_power_w)
+            else 0.0
+        )
+        zero_load_phase = self._lifecycle_phase in (
+            "ZERO_LOAD_COOLDOWN_SETTLE",
+            "BASE_SETTLED",
+            "RUN_COMPLETE",
+        )
+        target_fallback = (
+            0.0
+            if zero_load_phase
+            else max(0.0, last_applied - self._config.slew_down_w_per_s * dt_eff)
+        )
         guard = apply_physical_guards(
-            raw_power_w=self._last_safe_power_w,
+            raw_power_w=target_fallback,
             state=state,
             belief=belief,
             config=self._config,
-            mode=self._active_mode,
-            dt_s=dt_s,
+            mode="stop" if self._tripped else self._active_mode,
+            dt_s=dt_eff,
             observed_cooling_rate_k_per_s=obs_cool_rate,
             no_reversal_safety_factor=self._planner_cfg.no_reversal_safety_factor,
             no_reversal_sigma_mult=self._planner_cfg.no_reversal_sigma_mult,
             cold_no_reversal_max_factor=self._planner_cfg.cold_no_reversal_max_factor,
             posterior_cov=self._estimator.posterior_cov,
+            ignore_slew=zero_load_phase and last_applied <= 1e-12,
             latched_trip=self._tripped,
         )
         if guard.actuator_mode == "TRIP":
             self._tripped = True
             self._lifecycle_phase = "RUN_COMPLETE"
             self._record_lifecycle_event(state.now_s, "TRIP")
+
         self._last_safe_power_w = guard.power_w
+        self._cmd_power_w = guard.power_w
+        self._cmd_rate_w_per_s = (guard.power_w - last_applied) / dt_eff
+        if self._lifecycle_phase == "TERMINAL_RAMP_DOWN":
+            self._ramp_power_ceiling_w = min(self._ramp_power_ceiling_w, guard.power_w)
+
+        protective_zero = (
+            not self._tripped
+            and self._lifecycle_phase == "ACTIVE_CONTINUOUS_HEATING"
+            and guard.power_w <= 1e-12
+        )
+        if protective_zero:
+            self._record_lifecycle_event(state.now_s, "DEADLINE_FALLBACK_PROTECTIVE_ZERO")
+            reason = "deadline_fallback_protective_zero"
+        else:
+            reason = f"deadline_guard_fallback:{guard.reason}"
+
         action = ControlAction(
             power_w=guard.power_w,
             mode="stop" if self._tripped else self._active_mode,
-            reason=f"deadline_guard_fallback:{guard.reason}",
-            menu_id="trip" if self._tripped else "fallback_hold",
+            reason=reason,
+            menu_id="trip" if self._tripped else "deadline_fallback",
             no_reversal_capped=guard.no_reversal_capped,
             fallback_used=True,
-            window_decision=self._active_window,
+            window_decision=None,
             stopping_decision=self._active_stopping,
             evidence_event_count=ledger.unique_count,
             actuator_mode=guard.actuator_mode,
@@ -2114,6 +2192,7 @@ class Oed2Planner(ControllerProtocol):
             actual_replan_dt_s=None,
             decision_kind="trip" if self._tripped else "fallback",
             applied_interval_s=applied_interval_s,
+            evaluated_candidates=(),
         )
         return action
 

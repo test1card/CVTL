@@ -39,11 +39,8 @@ if str(_REPO_ROOT) not in sys.path:
 
 from formal.adaptive_oed.benchmark import build_controller
 from formal.adaptive_oed.certify_trace import (
-    MenuCertificate,
-    MenuOptionCert,
     RationalEvent,
     StepCertificate,
-    WindowCertificate,
     audit_certificates,
     seal_publication_bundle,
     verify_publication_bundle,
@@ -280,9 +277,13 @@ def test_pr25_f4_replay_contact_flow_matches_exact_windows_only(tmp_path: Path) 
     exact_hit = _match_exact_cf_row(cf_grid_rows, 2.0, 14.0, tol_s=1e-6)
     assert exact_hit is not None and exact_hit["window_id"] == "w_2_14"
 
-    # End-to-end shadow replay where passport fixed grid (10 s) != OED2 target window (6 s)
+    # End-to-end shadow replay where passport fixed grid (10 s) != OED2 target window (6 s),
+    # using a confirmed NIST copper_ofhc cp_table so the comparison is resolved (not provisional).
     journal, passport = analytic_case()
+    t_grid = [4.0, 10.0, 20.0, 50.0, 100.0, 200.0, 300.0]
+    cu_cp = [specific_heat_j_kg_k("copper_ofhc", t) for t in t_grid]
     p_mod = copy.deepcopy(passport)
+    p_mod["parts"][0]["model"] = {"kind": "cp_table", "T_K": t_grid, "cp_J_kg_K": cu_cp}
     p_mod["step_s"] = 10.0
     p_mod["window_lengths_s"] = [10.0]
 
@@ -291,10 +292,10 @@ def test_pr25_f4_replay_contact_flow_matches_exact_windows_only(tmp_path: Path) 
         journal,
         p_mod,
         out_dir,
-        provisional_prior_masses=True,
         target_window_s=6.0,
     )
     cf_cmp = summary["contact_flow_comparison"]
+    assert cf_cmp["status"] == "resolved"
     assert cf_cmp["window_pairing_mode"] == "exact_same_window_only"
 
     with (out_dir / "window_residuals.csv").open(encoding="utf-8", newline="") as fh:
@@ -619,37 +620,6 @@ def _make_valid_release_cert_chain() -> list[StepCertificate]:
         unit="K",
         source_id="ls218",
     )
-    wcert = WindowCertificate(
-        a_eff=Fraction(2, 1),
-        b_eff=Fraction(1, 20),
-        d_eff=Fraction(1, 500),
-        l_min=Fraction(10, 1),
-        l_max=Fraction(30, 1),
-        quantum=Fraction(2, 1),
-        n_grid=10,
-        chosen_idx=4,
-        target_err=Fraction(1, 5),
-        domain_valid=True,
-        claimed_status="within_model_budget",
-        reason="shortest_sufficient_k=4_of_10",
-    )
-    mcert = MenuCertificate(
-        options=(
-            MenuOptionCert(
-                mode_id="zero_settle",
-                power_w=Fraction(0, 1),
-                cost_lo=Fraction(1, 10),
-                cost_hi=Fraction(1, 5),
-                admissible=True,
-            ),
-        ),
-        chosen_mode_id="zero_settle",
-        chosen_power_w=Fraction(0, 1),
-        chosen_cost_lo=Fraction(1, 10),
-        chosen_cost_hi=Fraction(1, 5),
-        possible_winners=("zero_settle",),
-        tie_break_rule="deterministic_first_argmin_on_nominal_cost",
-    )
     return [
         StepCertificate(
             c_real=Fraction(120, 1),
@@ -674,7 +644,12 @@ def _make_valid_release_cert_chain() -> list[StepCertificate]:
             slew_down=Fraction(2, 1),
             p_no_rev=Fraction(12, 1),
             deadline_missed=False,
-            decision_kind="REPLAN",
+            decision_kind="ZERO_LOAD_SETTLE",
+            lifecycle_phase="RUN_COMPLETE",
+            branch_a_off_confirmed=True,
+            branch_b_off_confirmed=True,
+            settlement_verified=True,
+            frozen_before_post_heat=True,
             coverage=Fraction(1, 1),
             min_coverage=Fraction(19, 20),
             max_sd=Fraction(1, 10),
@@ -686,8 +661,8 @@ def _make_valid_release_cert_chain() -> list[StepCertificate]:
             horizon_exhausted=False,
             feasible_menu_nonempty=True,
             claimed_stop="target_reached",
-            window_cert=wcert,
-            menu_cert=mcert,
+            window_cert=None,
+            menu_cert=None,
             step_index=0,
             label="pr25_curve_validity_release",
         )
@@ -850,3 +825,286 @@ def test_curve_validity_empty_arrays_return_structured_refusal_no_zerodivision()
     assert "publication.recovered_mask_too_few_knots_lt_2:got=0" in fails
     assert "publication.t_grid_k_too_few_knots_lt_2:got=0" in fails
     assert rep.curve_validity_failures == fails
+
+
+# ---------------------------------------------------------------------------
+# Stage 3 Shadow-Replay Hardening: pre-sealing max_gap_s & 4-node parity
+# ---------------------------------------------------------------------------
+
+
+def _build_4node_isothermal_journal_and_passport(
+    *,
+    t_end_s: int = 60,
+    dt_s: float = 1.0,
+    rate_k_per_s: float = 0.10,
+    include_t_heater: bool = True,
+    max_gap_by_ch: dict[str, float] | None = None,
+    omit_times_by_ch: dict[str, set[int]] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build a noiseless 4-node NIST Cu+SS304 journal v1 + passport v1 with configurable gaps."""
+    t_dense = [float(x) for x in np.linspace(4.0, 40.0, 3601)]
+    cu_cp = [float(specific_heat_j_kg_k("copper_ofhc", t)) for t in t_dense]
+    ss_cp = [float(specific_heat_j_kg_k("ss304", t)) for t in t_dense]
+    gaps_cfg = max_gap_by_ch or {}
+    omits = omit_times_by_ch or {}
+
+    temp_chs = ["T2", "T1", "Tf_hot", "Tf_mid", "Tf_tail", "T_screen"]
+    if include_t_heater:
+        temp_chs.append("T_heater")
+
+    ch_meta: dict[str, Any] = {
+        ch: {
+            "unit": "K",
+            "location": ch,
+            "reconstruction": "linear",
+            "max_gap_s": float(gaps_cfg.get(ch, 5.0)),
+            "aperture_model": "point",
+        }
+        for ch in temp_chs
+    }
+    ch_meta["U_A"] = {
+        "unit": "V",
+        "location": "A",
+        "reconstruction": "previous",
+        "max_gap_s": float(gaps_cfg.get("U_A", 5.0)),
+        "aperture_model": "point",
+    }
+    ch_meta["I_A"] = {
+        "unit": "A",
+        "location": "A",
+        "reconstruction": "previous",
+        "max_gap_s": float(gaps_cfg.get("I_A", 5.0)),
+        "aperture_model": "point",
+    }
+
+    records: list[dict[str, Any]] = []
+    n_steps = round(t_end_s / dt_s)
+    for k in range(n_steps + 1):
+        t_s = float(k * dt_s)
+        t_int = round(t_s)
+        tf = 25.0 - rate_k_per_s * t_s
+        vals = {
+            "T2": tf - 2.0,
+            "T1": 80.0,
+            "Tf_hot": tf,
+            "Tf_mid": tf,
+            "Tf_tail": tf,
+            "T_screen": 80.0,
+            "U_A": 0.0,
+            "I_A": 0.0,
+        }
+        if include_t_heater:
+            vals["T_heater"] = tf
+        for ch, val in vals.items():
+            if t_int in omits.get(ch, set()):
+                continue
+            records.append(
+                {
+                    "channel": ch,
+                    "t_s": t_s,
+                    "aperture_start_s": t_s,
+                    "aperture_end_s": t_s,
+                    "available_at_s": t_s,
+                    "value": float(val),
+                    "quality": "good",
+                }
+            )
+
+    node0_ch = "T_heater" if include_t_heater else "Tf_hot"
+    journal: dict[str, Any] = {
+        "schema_version": 1,
+        "run_id": "stage3_4node_iso",
+        "assembly_id": "stage3_4node_iso",
+        "origin": {"kind": "test_only", "description": "Stage 3 4-node parity fixture"},
+        "snapshot": {
+            "assembly": "stage3_4node_iso",
+            "scheme": "synthetic",
+            "calibration": {"aperture": "point"},
+            "software": "stage3_test",
+            "clock": {"epoch": "0", "unit": "s", "monotonic": True},
+        },
+        "channels": ch_meta,
+        "records": records,
+        "commands": [],
+    }
+    passport: dict[str, Any] = {
+        "schema_version": 1,
+        "assembly_id": "stage3_4node_iso",
+        "status": "test_only",
+        "boundary": "object_to_stage2",
+        "parts": [
+            {
+                "id": "htr_cu",
+                "mass_kg": 0.052,
+                "temperature_channel": node0_ch,
+                "model": {"kind": "cp_table", "T_K": t_dense, "cp_J_kg_K": cu_cp},
+                "source": "stage3_test",
+            },
+            {
+                "id": "htr_ss",
+                "mass_kg": 0.020,
+                "temperature_channel": node0_ch,
+                "model": {"kind": "cp_table", "T_K": t_dense, "cp_J_kg_K": ss_cp},
+                "source": "stage3_test",
+            },
+            {
+                "id": "fix_top",
+                "mass_kg": 0.120,
+                "temperature_channel": "Tf_hot",
+                "model": {"kind": "cp_table", "T_K": t_dense, "cp_J_kg_K": cu_cp},
+                "source": "stage3_test",
+            },
+            {
+                "id": "fix_mid",
+                "mass_kg": 0.620,
+                "temperature_channel": "Tf_mid",
+                "model": {"kind": "cp_table", "T_K": t_dense, "cp_J_kg_K": cu_cp},
+                "source": "stage3_test",
+            },
+            {
+                "id": "fix_bot",
+                "mass_kg": 0.180,
+                "temperature_channel": "Tf_tail",
+                "model": {"kind": "cp_table", "T_K": t_dense, "cp_J_kg_K": cu_cp},
+                "source": "stage3_test",
+            },
+        ],
+        "branches": [
+            {
+                "id": "A",
+                "voltage_channel": "U_A",
+                "current_channel": "I_A",
+                "current_sign": 1,
+                "physical_boundary": "heater_sense",
+            }
+        ],
+        "temperatures": {"Tf": "Tf_mid", "T2": "T2", "T1": "T1", "screens": ["T_screen"]},
+        "background": {"status": "known", "constant_W": 0.0, "source": "stage3_test"},
+        "field_correction": {"status": "test_only", "constant_W": 0.0, "source": "stage3_test"},
+        "uncertainty": {"kind": "unknown", "parameters": []},
+        "window_lengths_s": [12.0],
+        "step_s": 12.0,
+        "start_s": 0.0,
+        "end_s": float(t_end_s),
+    }
+    return journal, passport
+
+
+def test_shadow_replay_enforces_tighter_journal_max_gap_s_before_sealing(tmp_path: Path) -> None:
+    """Tighter per-channel `max_gap_s` rejects 4-6 s gaps BEFORE sealing windows."""
+    # Case A: Uniform tight max_gap_s = 2.0 s with 4 s and 6 s omitted-row gaps (like _c1_rehearsal)
+    omitted_all = {20, 22, 24, 46, 48}  # creates 6 s gap [18, 26] and 4 s gap [44, 50] at dt=2 s
+    ch_gaps = {ch: 2.0 for ch in ("T2", "T1", "Tf_hot", "Tf_mid", "Tf_tail", "T_screen", "U_A", "I_A")}
+    journal_a, passport_a = _build_4node_isothermal_journal_and_passport(
+        t_end_s=70,
+        dt_s=2.0,
+        include_t_heater=False,
+        max_gap_by_ch=ch_gaps,
+        omit_times_by_ch={ch: omitted_all for ch in ch_gaps},
+    )
+    out_a = tmp_path / "tight_uniform_gap"
+    sum_a = run_journal_shadow_replay_objects(journal_a, passport_a, out_a, target_window_s=10.0)
+    assert sum_a["effective_max_gap_s"] == pytest.approx(2.0, abs=1e-12)
+    assert sum_a["windows_sealed"] >= 2
+    assert sum_a["windows_spanning_gap_or_bad"] == 0
+    assert sum_a["windows_clean"] == sum_a["windows_sealed"]
+
+    with (out_a / "window_residuals.csv").open(encoding="utf-8", newline="") as fh:
+        rows_a = list(csv.DictReader(fh))
+    assert all(r["spans_gap_or_bad"] == "False" for r in rows_a)
+    # Neither the 6 s gap [18, 26] nor the 4 s gap [44, 50] may be bridged by any sealed window
+    for r in rows_a:
+        a, b = float(r["t_start_s"]), float(r["t_end_s"])
+        assert not (a < 26.0 and b > 18.0)
+        assert not (a < 50.0 and b > 44.0)
+
+    # Case B: Heterogeneous per-channel max_gap_s (T2=10 s, Tf_hot=2 s w/ 5 s dropout, U/I=2 s w/ 5 s pause)
+    het_gaps = {
+        "T2": 10.0,
+        "T1": 10.0,
+        "Tf_hot": 2.0,
+        "Tf_mid": 10.0,
+        "Tf_tail": 10.0,
+        "T_screen": 10.0,
+        "U_A": 2.0,
+        "I_A": 2.0,
+    }
+    journal_b, passport_b = _build_4node_isothermal_journal_and_passport(
+        t_end_s=70,
+        dt_s=1.0,
+        include_t_heater=False,
+        max_gap_by_ch=het_gaps,
+        omit_times_by_ch={
+            "Tf_hot": {18, 19, 20, 21},  # 5 s gap [17, 22] > Tf_hot max_gap_s=2 s
+            "U_A": {45, 46, 47, 48},  # simultaneous 5 s power pause [44, 49] > 2 s
+            "I_A": {45, 46, 47, 48},
+        },
+    )
+    out_b = tmp_path / "heterogeneous_gap"
+    sum_b = run_journal_shadow_replay_objects(journal_b, passport_b, out_b, target_window_s=10.0)
+    assert sum_b["windows_sealed"] >= 2
+    assert sum_b["windows_spanning_gap_or_bad"] == 0
+    with (out_b / "window_residuals.csv").open(encoding="utf-8", newline="") as fh:
+        rows_b = list(csv.DictReader(fh))
+    assert all(r["spans_gap_or_bad"] == "False" for r in rows_b)
+
+
+def test_shadow_replay_4node_contact_flow_parity_node0_metadata_and_unresolved(
+    tmp_path: Path,
+) -> None:
+    """4-node boundary achieves <= 1 uW (measured T_heater) / < 1 mW (inferred Node 0) & marks unsupported unresolved."""
+    from tools.contact_flow.examples import analytic_case
+
+    # 1. Direct measured T_heater on matched 4-node isothermal Cu+SS304 ramp: <= 1 uW parity
+    j_meas, p_meas = _build_4node_isothermal_journal_and_passport(
+        t_end_s=60, dt_s=1.0, rate_k_per_s=0.10, include_t_heater=True
+    )
+    out_meas = tmp_path / "parity_4node_measured"
+    sum_meas = run_journal_shadow_replay_objects(j_meas, p_meas, out_meas, target_window_s=12.0)
+    cf_meas = sum_meas["contact_flow_comparison"]
+    assert cf_meas["status"] == "resolved"
+    assert cf_meas["boundary_model"] == "4node_full_fixture_E_minus_dH0_minus_dH123"
+    assert cf_meas["model_assisted_node0"] is False
+    assert cf_meas["direct_measured_node0_windows"] == 4
+    assert cf_meas["n_exact_paired_windows"] == 4
+    assert cf_meas["median_abs_diff_measurable_comb_w"] <= 1e-6  # <= 1 uW
+    assert cf_meas["max_abs_diff_measurable_comb_w"] <= 1e-6  # <= 1 uW
+    with (out_meas / "window_residuals.csv").open(encoding="utf-8", newline="") as fh:
+        rows_meas = list(csv.DictReader(fh))
+    assert all(r["node0_source"] == "measured_t_heater" for r in rows_meas)
+    assert all(r["model_assisted_node0"] == "False" for r in rows_meas)
+
+    # 2. Unmeasured Node 0 (T_heater absent) on slow 4-node isothermal ramp: < 1 mW & model_assisted_node0=True
+    j_inf, p_inf = _build_4node_isothermal_journal_and_passport(
+        t_end_s=60, dt_s=1.0, rate_k_per_s=0.02, include_t_heater=False
+    )
+    out_inf = tmp_path / "parity_4node_inferred"
+    sum_inf = run_journal_shadow_replay_objects(j_inf, p_inf, out_inf, target_window_s=12.0)
+    cf_inf = sum_inf["contact_flow_comparison"]
+    assert cf_inf["status"] == "resolved"
+    assert cf_inf["model_assisted_node0"] is True
+    assert cf_inf["model_assisted_node0_windows"] == 4
+    assert cf_inf["n_exact_paired_windows"] == 4
+    assert cf_inf["median_abs_diff_measurable_comb_w"] < 1e-3  # < 1 mW
+    with (out_inf / "window_residuals.csv").open(encoding="utf-8", newline="") as fh:
+        rows_inf = list(csv.DictReader(fh))
+    assert all(r["node0_source"] == "inferred_unified_cartridge" for r in rows_inf)
+    assert all(r["model_assisted_node0"] == "True" for r in rows_inf)
+
+    # 3. Unsupported inventory (constant_cp with provisional override) -> explicit `unresolved` status
+    j_unsup, p_unsup = analytic_case()
+    out_unsup = tmp_path / "parity_unresolved_unsupported"
+    sum_unsup = run_journal_shadow_replay_objects(
+        j_unsup, p_unsup, out_unsup, provisional_prior_masses=True, target_window_s=6.0
+    )
+    cf_unsup = sum_unsup["contact_flow_comparison"]
+    assert cf_unsup["status"] == "unresolved"
+    assert cf_unsup["unresolved_reason"] == "unsupported_or_unconfirmed_inventory"
+    assert cf_unsup["n_unresolved_windows"] == sum_unsup["windows_sealed"] > 0
+    assert cf_unsup["n_exact_paired_windows"] == 0
+    assert cf_unsup["median_abs_diff_measurable_comb_w"] is None
+    assert cf_unsup["max_abs_diff_measurable_comb_w"] is None
+    with (out_unsup / "window_residuals.csv").open(encoding="utf-8", newline="") as fh:
+        rows_unsup = list(csv.DictReader(fh))
+    assert all(r["contact_flow_pairing_status"] == "unresolved_unsupported_inventory" for r in rows_unsup)
+    assert all(r["residual_vs_measurable_comb_w"] == "" for r in rows_unsup)

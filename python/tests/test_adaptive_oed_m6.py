@@ -25,6 +25,7 @@ from formal.adaptive_oed.benchmark import (
     FixedWindowOed2Planner,
     SnodgrassM2Controller,
     _reevaluate_non_adaptive_for_target_sd,
+    _TerminalZeroLoadSettleFSM,
     build_benchmark_analytics,
     build_controller,
     build_paired_screen_controllers,
@@ -40,6 +41,7 @@ from formal.adaptive_oed.contracts import (
     PlantConfig,
     PlantState,
     SettlementWitness,
+    StoppingDecision,
     TruthReference,
 )
 from formal.adaptive_oed.evaluator import (
@@ -50,6 +52,7 @@ from formal.adaptive_oed.evaluator import (
     evaluate_belief_against_truth,
     evaluate_release_against_truth,
     outcome_to_flat_dict,
+    resolve_controller_protocol_profile,
     run_closed_loop,
     run_gauge_shift_counterexample,
     run_terminal_stationary_shelves_post_freeze,
@@ -59,9 +62,9 @@ from formal.adaptive_oed.evaluator import (
     verify_closed_loop_decisions_by_replay,
     verify_release_by_replay,
 )
-from formal.adaptive_oed.inference import SequentialBayesianEstimator
+from formal.adaptive_oed.inference import SequentialBayesianEstimator, q2_basis_weights
 from formal.adaptive_oed.physics import DEFAULT_T_GRID_K, true_q2_curve_w
-from formal.adaptive_oed.planner import B3FrozenPlanner, Oed2Planner
+from formal.adaptive_oed.planner import B3FrozenPlanner, Oed2Planner, PlannerConfig
 from formal.adaptive_oed.plant import CoupledCryoPlant, make_benchmark_scenarios
 from formal.adaptive_oed.replay import (
     main as replay_main,
@@ -1222,11 +1225,13 @@ def test_shadow_replay_c1_rehearsal_tf_check_quarantine_and_holdout_isolation(tm
     assert summary["prior_vs_posterior_assembly"]["has_full_assembly_params"] is True
     assert len(summary["prior_vs_posterior_assembly"]["q2_conditional_sd_gain_by_group_mw"]) > 0
 
-    # Verify window_residuals.csv and receipt.json hashes exist and match
+    # Verify window_residuals.csv and receipt.json hashes exist and match;
+    # hardened pre-sealing max_gap_s prevents gap-bridged windows from being sealed.
     with (out_dir / "window_residuals.csv").open("r", encoding="utf-8") as f:
         res_rows = list(csv.DictReader(f))
     assert len(res_rows) == summary["windows_sealed"]
-    assert any(r["spans_gap_or_bad"] == "True" for r in res_rows)
+    assert summary["windows_spanning_gap_or_bad"] == 0
+    assert all(r["spans_gap_or_bad"] == "False" for r in res_rows)
 
     # Also verify Python API run_journal_shadow_replay with --exclude-intervals works cleanly
     out_excl = tmp_path / "c1_shadow_excl"
@@ -1707,7 +1712,8 @@ def test_shared_terminal_zero_load_settle_and_lifecycle_adherence() -> None:
     out_snod, trace_snod = run_closed_loop(sc, cfg, snod, record_trace=True)
     assert len(trace_snod) > 0
     assert "lifecycle_phase" in trace_snod[0]["action"]
-    assert out_snod.extra["protocol_adherence"]["profile"] == "legacy_or_comparator"
+    assert out_snod.extra["protocol_adherence"]["profile"] == "comparator_with_terminal_settle"
+    assert out_snod.extra["protocol_adherence"]["continuous_required"] is False
 
     # Protocol adherence rejects B3_oed2 target_reached if TRIP or premature zero drop occurred
     truth, ledger = _make_full_truth_and_ledger(sc, t_min_reached_k=4.5, t_max_reached_k=290.0)
@@ -1911,3 +1917,432 @@ def test_verify_closed_loop_decisions_by_replay_passes_live_and_catches_2c_3c_5a
     assert res_5a2["passed"] is False
     assert res_5a2["decision_provenance_status"] == "mismatch"
     assert any(m["field"] == "decision_kind" for m in res_5a2["mismatches"])
+
+
+# ---------------------------------------------------------------------------
+# Stage 3 Surgical Patch Tests (Astra Consultation #6 §§1–2):
+# Unified comparator settlement (60–300 s, 5 mK drift + fail-closed env,
+# BASE_SETTLED -> RUN_COMPLETE, slew_down_w_per_s), profile-bound protocol
+# adherence (no rename bypass), and natural log-T cubic spline regime split.
+# ---------------------------------------------------------------------------
+
+
+def test_comparator_terminal_settle_unified_5mk_and_fail_closed_env() -> None:
+    """Unified comparator settlement enforces 60–300 s 5 mK + env bounds and BASE_SETTLED -> RUN_COMPLETE."""
+    cfg = PlantConfig(dt_control_s=0.2, max_horizon_s=2000.0, target_sd_w=0.15)
+    pcfg = PlannerConfig(settle_block_s=60.0, settle_drift_tol_k=0.005, settle_env_tol_k=0.005)
+    est = SequentialBayesianEstimator(cfg)
+    fsm = _TerminalZeroLoadSettleFSM(planner_config=pcfg)
+    ledger = ObservationLedger()
+
+    pre_stop = StoppingDecision(
+        status="target_reached",
+        reason="pre_ramp_target",
+        achieved_max_sd_w=0.10,
+        achieved_rms_sd_w=0.08,
+        target_sd_w=0.15,
+        domain_coverage_frac=1.0,
+        marginal_gain_w_per_hr=0.0,
+    )
+    def _mk_state(t_s: float, t2_k: float, p_w: float) -> PlantState:
+        return PlantState(
+            now_s=t_s,
+            t2_latest_k=t2_k,
+            tf_top_latest_k=t2_k + 0.02,
+            tf_mid_latest_k=t2_k + 0.015,
+            tf_bot_latest_k=t2_k + 0.01,
+            heater_temp_est_k=t2_k + 0.05,
+            t1_latest_k=45.0,
+            t_screen_latest_k=110.0,
+            last_applied_power_w=p_w,
+            power_a_w=0.5 * p_w,
+            power_b_w=0.5 * p_w,
+        )
+
+    st0 = _mk_state(500.0, 3.2, 1.6)
+    fsm.start_terminal_ramp(state=st0, stopping_decision=pre_stop)
+    assert fsm.phase == "TERMINAL_RAMP_DOWN"
+
+    # 1. Verify benchmark.py:353 fix (`config.slew_down_w_per_s`): smooth ramp down without AttributeError
+    belief_ok = replace(
+        est.snapshot(),
+        q2_sd_w=(0.08,) * len(DEFAULT_T_GRID_K),
+        visited_mask=(True,) * len(DEFAULT_T_GRID_K),
+        unique_conversions=200,
+        miscalibration_flag=False,
+    )
+    ramp_powers: list[float] = []
+    t_now = 500.0
+    p_cur = 1.6
+    for _ in range(25):
+        st = _mk_state(t_now, 3.2, p_cur)
+        act = fsm.step_terminal(
+            state=st,
+            new_events=[],
+            ledger=ledger,
+            config=cfg,
+            live_belief=belief_ok,
+            estimator=est,
+            planner_cfg=pcfg,
+            prefix="test_comp",
+        )
+        ramp_powers.append(act.power_w)
+        p_cur = act.power_w
+        t_now += 0.2
+        if fsm.phase == "ZERO_LOAD_COOLDOWN_SETTLE":
+            break
+    assert fsm.phase == "ZERO_LOAD_COOLDOWN_SETTLE"
+    assert len(ramp_powers) >= 3
+    assert all(ramp_powers[i] >= ramp_powers[i + 1] - 1e-12 for i in range(len(ramp_powers) - 1))
+    assert ramp_powers[-1] == pytest.approx(0.0)
+
+    def _mk_ev(ch: str, ts: float, val: float, conv_id: int) -> InputEvent:
+        return InputEvent(
+            channel=ch,
+            conversion_id=conv_id,
+            sample_time_s=ts,
+            available_time_s=ts,
+            aperture_s=0.1,
+            value=val,
+            unit="K",
+            quality="good",
+        )
+
+    # 2. Fail-closed when T_screen/T1 are missing during zero-load settlement (even after 160 s of flat T2!)
+    t_zero = float(fsm.zero_confirmed_at_s or t_now)
+    cid = 1
+    for dt_i in range(165):
+        ts = t_zero + float(dt_i)
+        evs = [_mk_ev("T2", ts, 2.900, cid)]
+        cid += 1
+        ledger.ingest(evs, ts)
+        st = _mk_state(ts, 2.900, 0.0)
+        act = fsm.step_terminal(
+            state=st,
+            new_events=evs,
+            ledger=ledger,
+            config=cfg,
+            live_belief=belief_ok,
+            estimator=est,
+            planner_cfg=pcfg,
+            prefix="test_comp",
+        )
+        assert act.lifecycle_phase == "ZERO_LOAD_COOLDOWN_SETTLE"
+    w_missing_env = fsm._evaluate_zero_load_settlement(
+        state=st,
+        live_belief=belief_ok,
+        config=cfg,
+        estimator=est,
+        planner_cfg=pcfg,
+    )
+    assert w_missing_env.settled is False
+    assert w_missing_env.status == "unresolved_settlement"
+    assert w_missing_env.env_displacement_upper_k is None
+    assert w_missing_env.reason == "missing_environmental_settlement_evidence"
+
+    # 2b. Stale (> 60 s old) T_screen + T1 samples must ALSO fail closed!
+    stale_evs = [
+        _mk_ev("T_screen", t_zero + 10.0 + float(k), 110.0, cid + k)
+        for k in range(8)
+    ] + [
+        _mk_ev("T1", t_zero + 10.0 + float(k), 45.0, cid + 20 + k)
+        for k in range(8)
+    ]
+    cid += 40
+    fsm._ingest_zl_events(stale_evs)
+    w_stale_env = fsm._evaluate_zero_load_settlement(
+        state=st,
+        live_belief=belief_ok,
+        config=cfg,
+        estimator=est,
+        planner_cfg=pcfg,
+    )
+    assert w_stale_env.settled is False
+    assert w_stale_env.status == "unresolved_settlement"
+    assert w_stale_env.env_displacement_upper_k is None
+    assert w_stale_env.reason == "missing_environmental_settlement_evidence"
+
+    # 3. Supply fresh steady T_screen + T1 + Tf_top -> emits BASE_SETTLED first, then RUN_COMPLETE!
+    # Also flip post-settlement live_belief to miscalibrated so we verify RUN_COMPLETE recomputes
+    # stopping_decision on live_belief instead of returning stale pre-ramp `target_reached`!
+    base_settled_action: ControlAction | None = None
+    run_complete_action: ControlAction | None = None
+    belief_post_miscal = replace(belief_ok, miscalibration_flag=True, nis_chi2=5.2)
+    for dt_i in range(165, 450):
+        ts = t_zero + float(dt_i)
+        evs = [
+            _mk_ev("T2", ts, 2.900, cid),
+            _mk_ev("T1", ts, 45.000, cid + 1),
+            _mk_ev("T_screen", ts, 110.000, cid + 2),
+            _mk_ev("Tf_top", ts, 2.920, cid + 3),
+        ]
+        cid += 4
+        ledger.ingest(evs, ts)
+        st = _mk_state(ts, 2.900, 0.0)
+        act = fsm.step_terminal(
+            state=st,
+            new_events=evs,
+            ledger=ledger,
+            config=cfg,
+            live_belief=belief_post_miscal,
+            estimator=est,
+            planner_cfg=pcfg,
+            prefix="test_comp",
+        )
+        if act.lifecycle_phase == "BASE_SETTLED":
+            base_settled_action = act
+        elif act.lifecycle_phase == "RUN_COMPLETE":
+            run_complete_action = act
+            break
+
+    assert base_settled_action is not None
+    assert base_settled_action.stopping_decision is None
+    assert base_settled_action.settlement_witness is not None
+    assert base_settled_action.settlement_witness.settled is True
+    assert base_settled_action.settlement_witness.zero_load_duration_s >= 120.0
+    assert base_settled_action.settlement_witness.block_drift_upper_95_k is not None
+    assert base_settled_action.settlement_witness.block_drift_upper_95_k <= 0.005
+    assert base_settled_action.settlement_witness.env_displacement_upper_k is not None
+    assert base_settled_action.settlement_witness.env_displacement_upper_k <= 0.005
+
+    assert run_complete_action is not None
+    assert run_complete_action.mode == "stop"
+    assert run_complete_action.stopping_decision is not None
+    # Recomputed on miscalibrated post-settlement live_belief — NOT stale pre-ramp `target_reached`!
+    assert run_complete_action.stopping_decision.status != "target_reached"
+
+    # 4. End-to-end closed-loop check on SnodgrassM2Controller & B2PreoptController with enable_terminal_settle=True
+    sc = make_benchmark_scenarios()[0]
+    cold_cfg = PlantConfig(t_init_k=12.0, max_horizon_s=450.0, target_sd_w=0.50)
+    for ctrl in (
+        SnodgrassM2Controller(enable_terminal_settle=True),
+        B2PreoptController(enable_terminal_settle=True),
+    ):
+        outcome, trace = run_closed_loop(sc, cold_cfg, ctrl, record_trace=True)
+        assert outcome.total_time_s > 0.0
+        assert outcome.extra["protocol_adherence"]["profile"] == "comparator_with_terminal_settle"
+        assert len(trace) > 0
+
+
+def test_protocol_adherence_profile_bound_catches_renamed_continuous_controller() -> None:
+    """Renamed continuous controllers cannot bypass mandatory protocol_adherence gating."""
+    sc = make_benchmark_scenarios()[0]
+    cfg = PlantConfig(t_init_k=30.0, max_horizon_s=180.0, target_sd_w=1.5)
+    truth, ledger = _make_full_truth_and_ledger(sc, t_min_reached_k=4.5, t_max_reached_k=280.0)
+    q2_true = tuple(float(v) for v in truth.q2_true_w)
+    good_belief = BeliefSnapshot(
+        now_s=180.0,
+        t_grid_k=DEFAULT_T_GRID_K,
+        q2_mean_w=q2_true,
+        q2_sd_w=(0.08,) * len(DEFAULT_T_GRID_K),
+        qc_latest_mean_w=1.2,
+        qc_latest_sd_w=0.05,
+        net_latest_mean_w=1.1,
+        net_latest_sd_w=0.05,
+        background_mean_w=float(truth.background_true_w),
+        background_sd_w=0.05,
+        nis_chi2=1.05,
+        miscalibration_flag=False,
+        covariance_inflated=False,
+        last_map_relin_s=170.0,
+        relin_count=3,
+        unique_conversions=ledger.unique_count,
+        visited_mask=(True,) * len(DEFAULT_T_GRID_K),
+    )
+
+    # 1. Renamed Oed2Planner instance automatically resolves to `continuous_six_phase`
+    renamed_planner = Oed2Planner()
+    renamed_planner.name = "Arm_A_renamed"
+    assert (
+        resolve_controller_protocol_profile(renamed_planner, renamed_planner.name)
+        == "continuous_six_phase"
+    )
+
+    # 2. Custom renamed controller with `protocol_profile = "continuous_six_phase"` + premature zero drop
+    class _RenamedContinuousBadController:
+        name: str = "Arm_D_renamed"
+        protocol_profile: str = "continuous_six_phase"
+
+        def __init__(self) -> None:
+            self._belief = good_belief
+            self._tick = 0
+
+        def reset(self, config: PlantConfig) -> None:
+            _ = config
+            self._tick = 0
+
+        def belief(self) -> BeliefSnapshot:
+            return self._belief
+
+        def step(
+            self,
+            state: PlantState,
+            new_events: list[InputEvent],
+            ledger: ObservationLedger,
+        ) -> ControlAction:
+            _ = new_events
+            self._tick += 1
+            # Engage to 1.0 W, drop abruptly to 0.0 W mid-descent, then resume 1.0 W, then claim target_reached
+            if self._tick <= 5:
+                p_cmd = 1.0
+            elif self._tick <= 10:
+                p_cmd = 0.0
+            elif self._tick <= 15:
+                p_cmd = 1.0
+            else:
+                stop = StoppingDecision(
+                    status="target_reached",
+                    reason="premature_claim",
+                    achieved_max_sd_w=0.08,
+                    achieved_rms_sd_w=0.08,
+                    target_sd_w=1.5,
+                    domain_coverage_frac=1.0,
+                )
+                return ControlAction(
+                    power_w=0.0,
+                    mode="stop",
+                    reason="done",
+                    menu_id="stop",
+                    stopping_decision=stop,
+                    evidence_event_count=ledger.unique_count,
+                    lifecycle_phase="RUN_COMPLETE",
+                )
+            return ControlAction(
+                power_w=p_cmd,
+                mode="hold_pace",
+                reason="test",
+                menu_id="test",
+                evidence_event_count=ledger.unique_count,
+                lifecycle_phase="ACTIVE_CONTINUOUS_HEATING",
+            )
+
+    bad_ctrl = _RenamedContinuousBadController()
+    assert resolve_controller_protocol_profile(bad_ctrl, bad_ctrl.name) == "continuous_six_phase"
+    outcome, _ = run_closed_loop(sc, cfg, bad_ctrl, record_trace=False)
+    pa = outcome.extra["protocol_adherence"]
+    assert pa["profile"] == "continuous_six_phase"
+    assert pa["continuous_required"] is True
+    assert pa["passed"] is False
+    assert "premature_zero_or_step_violation" in pa["violations"]
+    assert "incomplete_terminal_zero_load_settle" in pa["violations"]
+    assert "protocol_adherence_failed" in outcome.extra["certification_failures"]
+    assert outcome.succeeded is False
+
+    # 3. Direct evaluate_belief_against_truth with explicit required_protocol_profile="continuous_six_phase"
+    # passes continuity on smooth positive powers, YET still fails when SettlementWitness is missing!
+    smooth_powers = [(float(i), 1.0) for i in range(1, 31)]
+    out_no_settle = evaluate_belief_against_truth(
+        scenario=sc,
+        config=PlantConfig(target_sd_w=0.15),
+        method="Arm_Z_custom",
+        stopping_status="target_reached",
+        stopping_reason="claimed",
+        total_time_s=30.0,
+        belief=good_belief,
+        truth=truth,
+        ledger=ledger,
+        latencies_ms=[1.0],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.01,
+        applied_powers=smooth_powers,
+        required_protocol_profile="continuous_six_phase",
+    )
+    pa2 = out_no_settle.extra["protocol_adherence"]
+    assert pa2["profile"] == "continuous_six_phase"
+    assert pa2["continuity_passed"] is True
+    assert pa2["settlement_verified"] is False
+    assert "incomplete_terminal_zero_load_settle" in pa2["violations"]
+    assert "protocol_adherence_failed" in out_no_settle.extra["certification_failures"]
+    assert out_no_settle.succeeded is False
+
+
+def test_regime_split_uses_exact_natural_log_t_cubic_spline_representation() -> None:
+    """`_compute_regime_split` uses natural log-T cubic spline matching `inference.py` with 0.0 mW static null."""
+    sc = make_benchmark_scenarios()[0]
+    cfg = PlantConfig(target_sd_w=0.20)
+    t_grid = np.asarray(DEFAULT_T_GRID_K, dtype=np.float64)
+    q2_knots = np.maximum(np.asarray(true_q2_curve_w(t_grid, sc), dtype=np.float64), 0.0)
+
+    # Sample strictly between knots across [4.5, 280 K] where log-linear != natural cubic spline
+    t_hist = np.geomspace(4.5, 280.0, 250)
+    # 1. Exact static curve check: physical_regime_departure == 0.0 mW
+    q2_static_hist = np.maximum(np.asarray(true_q2_curve_w(t_hist, sc), dtype=np.float64), 0.0)
+    truth_static, ledger = _make_full_truth_and_ledger(sc, t_min_reached_k=4.5, t_max_reached_k=280.0)
+    truth_static = replace(
+        truth_static,
+        history_t2_k=tuple(float(x) for x in t_hist),
+        history_q2_w=tuple(float(x) for x in q2_static_hist),
+    )
+    belief_exact_knots = BeliefSnapshot(
+        now_s=1000.0,
+        t_grid_k=DEFAULT_T_GRID_K,
+        q2_mean_w=tuple(float(x) for x in q2_knots),
+        q2_sd_w=(0.05,) * len(DEFAULT_T_GRID_K),
+        qc_latest_mean_w=1.0,
+        qc_latest_sd_w=0.04,
+        net_latest_mean_w=0.9,
+        net_latest_sd_w=0.04,
+        background_mean_w=float(truth_static.background_true_w),
+        background_sd_w=0.05,
+        nis_chi2=1.0,
+        miscalibration_flag=False,
+        covariance_inflated=False,
+        last_map_relin_s=990.0,
+        relin_count=2,
+        unique_conversions=ledger.unique_count,
+        visited_mask=(True,) * len(DEFAULT_T_GRID_K),
+    )
+    out_static = evaluate_belief_against_truth(
+        scenario=sc,
+        config=cfg,
+        method="B1_free_with_m2_bayes",
+        stopping_status="target_reached",
+        stopping_reason="done",
+        total_time_s=1000.0,
+        belief=belief_exact_knots,
+        truth=truth_static,
+        ledger=ledger,
+        latencies_ms=[1.0],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.01,
+    )
+    reg_static = out_static.extra["regime_split"]
+    assert reg_static["interpolation_basis"] == "natural_log_t_cubic_spline"
+    assert reg_static["physical_regime_departure_rms_w"] < 1e-12
+    assert reg_static["physical_regime_departure_max_w"] < 1e-12
+
+    # 2. Exact spline-representation check: if history_q2_w lies on the natural log-T cubic spline,
+    # `rmse_vs_path_q2_w` MUST be 0.000 mW (whereas log-linear np.interp has > 50 mW artifact!).
+    q2_spline_hist = np.asarray(
+        [float(q2_basis_weights(float(t_val), DEFAULT_T_GRID_K) @ q2_knots) for t_val in t_hist],
+        dtype=np.float64,
+    )
+    log_lin_hist = np.interp(np.log(t_hist), np.log(t_grid), q2_knots)
+    assert float(np.sqrt(np.mean((log_lin_hist - q2_spline_hist) ** 2))) > 0.05
+
+    truth_spline = replace(
+        truth_static,
+        history_t2_k=tuple(float(x) for x in t_hist),
+        history_q2_w=tuple(float(x) for x in q2_spline_hist),
+    )
+    out_spline = evaluate_belief_against_truth(
+        scenario=sc,
+        config=cfg,
+        method="B1_free_with_m2_bayes",
+        stopping_status="target_reached",
+        stopping_reason="done",
+        total_time_s=1000.0,
+        belief=belief_exact_knots,
+        truth=truth_spline,
+        ledger=ledger,
+        latencies_ms=[1.0],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.01,
+    )
+    reg_spline = out_spline.extra["regime_split"]
+    assert reg_spline["interpolation_basis"] == "natural_log_t_cubic_spline"
+    assert reg_spline["rmse_vs_path_q2_w"] < 1e-12
+    assert abs(reg_spline["bias_vs_path_q2_w"]) < 1e-12

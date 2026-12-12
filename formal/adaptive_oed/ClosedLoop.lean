@@ -515,6 +515,7 @@ structure StepCertificate where
   -- Causal deduplicated event ledger & history link; half-open application interval `[intervalStart, now)`
   now : ℚ
   intervalStart : ℚ := 0
+  maxStepDt : ℚ := 0
   events : List (InputEvent ℚ)
   badEvents : List (InputEvent ℚ) := []
   priorLedgerValid : Bool := true
@@ -593,21 +594,104 @@ def checkMenuCertificate (c : StepCertificate) (m : MenuCertificate) : Bool :=
       !o.admissible || decide (m.chosenCostLo ≤ o.costHi)
   optionsWellFormed && chosenMatches && nonDominated
 
-/-- Decidable stopping-verdict consistency check on rational diagnostics, including
-    accumulated-history validity and minimum sample count for `TargetReached`. -/
+/-- Conjunction of all scientific & history preconditions required for `TargetReached`. -/
+def targetPreconditionsMetRat (c : StepCertificate) : Bool :=
+  decide (c.minCoverage ≤ c.coverage) &&
+  decide (c.maxSd ≤ c.targetSd) &&
+  c.calibrated &&
+  c.priorLedgerValid &&
+  decide (c.minRequiredSamples ≤ c.priorUniqueCount + acceptedCount c)
+
+/-- Verified zero-load, settled, frozen `RunComplete` gate (required to emit terminal
+    `TargetReached` or `DiminishingReturns` / `completed_target_unmet` on `RunComplete`). -/
+def runCompleteGateOk (c : StepCertificate) : Bool :=
+  decide (c.lifecyclePhase = LifecyclePhase.RunComplete) &&
+  decide (c.actuatorMode = ActuatorMode.Track) &&
+  decide (c.powerW = 0) &&
+  decide (c.powerAW = 0) &&
+  decide (c.powerBW = 0) &&
+  c.branchAOffConfirmed &&
+  c.branchBOffConfirmed &&
+  c.settlementVerified &&
+  c.frozenBeforePostHeat
+
+/-- Phase-gated decidable stopping-verdict consistency check (Astra Consultation #6 §4):
+    - During `ActiveContinuousHeating | TerminalRampDown | ZeroLoadCooldownSettle | BaseSettled`
+      (and zero-power nominal `PreEngage`): `DiminishingReturns` is STRICTLY disallowed (even if
+      `allowDiminishingStop = true`), and hitting `target_sd` early returns `Continue` so the
+      physical pass completes cleanly to zero load and base settlement (`Incomplete` only on
+      horizon exhaustion or empty feasible menu).
+    - On `RunComplete`: strictly requires `runCompleteGateOk` (`Track`, `0 W`, A/B OFF confirmed,
+      `settlementVerified`, `frozenBeforePostHeat`), returning `TargetReached` iff all target
+      preconditions hold, `Incomplete` on horizon exhaustion / empty menu, or `DiminishingReturns`
+      (`completed_target_unmet`) strictly on verified `RunComplete` — NEVER from an arbitrary
+      caller boolean alone.
+    - On legacy standalone non-zero-power `PreEngage` certificates (`powerW ≠ 0`), retains the
+      exact standalone `OptimalStopping` hierarchy for per-step unit audits. -/
 def decideStopRat (c : StepCertificate) : StoppingStatus :=
-  if c.minCoverage ≤ c.coverage ∧
-     c.maxSd ≤ c.targetSd ∧
-     c.calibrated = true ∧
-     c.priorLedgerValid = true ∧
-     c.minRequiredSamples ≤ c.priorUniqueCount + acceptedCount c then
-    StoppingStatus.TargetReached
-  else if c.horizonExhausted || !c.feasibleMenuNonempty then
-    StoppingStatus.Incomplete
-  else if c.allowDiminishingStop ∧ c.bestMarginalGain < c.gainThreshold then
-    StoppingStatus.DiminishingReturns
-  else
-    StoppingStatus.Continue
+  match c.lifecyclePhase with
+  | LifecyclePhase.ActiveContinuousHeating
+  | LifecyclePhase.TerminalRampDown
+  | LifecyclePhase.ZeroLoadCooldownSettle
+  | LifecyclePhase.BaseSettled =>
+      if c.horizonExhausted || !c.feasibleMenuNonempty then
+        StoppingStatus.Incomplete
+      else
+        StoppingStatus.Continue
+  | LifecyclePhase.RunComplete =>
+      if targetPreconditionsMetRat c && runCompleteGateOk c then
+        StoppingStatus.TargetReached
+      else if c.horizonExhausted || !c.feasibleMenuNonempty then
+        StoppingStatus.Incomplete
+      else if runCompleteGateOk c then
+        StoppingStatus.DiminishingReturns
+      else
+        StoppingStatus.Continue
+  | LifecyclePhase.PreEngage =>
+      if decide (c.powerW = 0) && decide (c.powerAW = 0) && decide (c.powerBW = 0) then
+        if c.horizonExhausted || !c.feasibleMenuNonempty then
+          StoppingStatus.Incomplete
+        else
+          StoppingStatus.Continue
+      else if targetPreconditionsMetRat c then
+        StoppingStatus.TargetReached
+      else if c.horizonExhausted || !c.feasibleMenuNonempty then
+        StoppingStatus.Incomplete
+      else if c.allowDiminishingStop && decide (c.bestMarginalGain < c.gainThreshold) then
+        StoppingStatus.DiminishingReturns
+      else
+        StoppingStatus.Continue
+
+/-- Lemma: whenever `decideStopRat c = TargetReached`, all five target preconditions hold. -/
+lemma decideStopRat_targetReached_implies (c : StepCertificate)
+    (h : decideStopRat c = StoppingStatus.TargetReached) :
+    c.minCoverage ≤ c.coverage ∧
+    c.maxSd ≤ c.targetSd ∧
+    c.calibrated = true ∧
+    c.priorLedgerValid = true ∧
+    c.minRequiredSamples ≤ c.priorUniqueCount + acceptedCount c := by
+  have hpre : targetPreconditionsMetRat c = true := by
+    unfold decideStopRat at h
+    cases hp : c.lifecyclePhase with
+    | ActiveContinuousHeating =>
+        rw [hp] at h; dsimp only at h; split_ifs at h
+    | TerminalRampDown =>
+        rw [hp] at h; dsimp only at h; split_ifs at h
+    | ZeroLoadCooldownSettle =>
+        rw [hp] at h; dsimp only at h; split_ifs at h
+    | BaseSettled =>
+        rw [hp] at h; dsimp only at h; split_ifs at h
+    | RunComplete =>
+        rw [hp] at h; dsimp only at h
+        split_ifs at h with h1
+        exact ((Bool.and_eq_true _ _).mp h1).1
+    | PreEngage =>
+        rw [hp] at h; dsimp only at h
+        split_ifs at h with h0 _ h1
+        exact h1
+  unfold targetPreconditionsMetRat at hpre
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hpre
+  exact ⟨hpre.1.1.1.1, hpre.1.1.1.2, hpre.1.1.2, hpre.1.2, hpre.2⟩
 
 /-- Branch sum tolerance (`max energyTol 1e-6` W) allowing `1e-9` W rational quantization. -/
 def branchSumTolRat (c : StepCertificate) : ℚ :=
@@ -739,7 +823,9 @@ def checkStepCertificate (c : StepCertificate) : Bool :=
     decide (0 ≤ c.powerAW) &&
     decide (0 ≤ c.powerBW) &&
     decide (0 ≤ c.branchRatioTol) &&
-    decide (c.intervalStart ≤ c.now)
+    decide (c.intervalStart ≤ c.now) &&
+    decide (0 ≤ c.maxStepDt) &&
+    (decide (c.maxStepDt = 0) || decide (c.now - c.intervalStart ≤ c.maxStepDt))
   let ledgerOk :=
     nodupIds ((c.events ++ c.badEvents).map (·.id)) &&
     allCausalAt c.now c.events &&
@@ -808,7 +894,7 @@ theorem checkStepCertificate_sound (c : StepCertificate)
   unfold checkStepCertificate branchSplitOk at hok
   simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hok
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hcr, hcv⟩, _⟩, heLo⟩, heHi⟩,
-    ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hcov0, hcov1⟩, _⟩, _⟩, hsd0⟩, htsd⟩, hminS⟩, hpenv0⟩, _⟩, _⟩, _⟩, hpnr0⟩, _⟩, _⟩, _⟩, hint⟩⟩,
+    ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hcov0, hcov1⟩, _⟩, _⟩, hsd0⟩, htsd⟩, hminS⟩, hpenv0⟩, _⟩, _⟩, _⟩, hpnr0⟩, _⟩, _⟩, _⟩, hint⟩, _⟩, _⟩⟩,
     ⟨⟨⟨hbsLo, hbsHi⟩, hbrLo⟩, hbrHi⟩⟩,
     hpev⟩,
     hdk⟩,
@@ -848,9 +934,7 @@ theorem checkStepCertificate_sound (c : StepCertificate)
       by rw [hp0]; exact hpnr0⟩
   · intro htr
     rw [hstop] at htr
-    unfold decideStopRat at htr
-    split_ifs at htr with h1 h2 h3
-    · exact h1
+    exact decideStopRat_targetReached_implies c htr
   · intro w hw
     rw [hw] at hwin
     exact hwin
@@ -1070,21 +1154,30 @@ def activeStepHasSubcerts (c : StepCertificate) : Bool :=
   else
     true
 
-/-- Pairwise step-to-step chain invariant:
-    1. Strictly increasing timestamps (`c₁.now < c₂.now`);
-    2. Exact cumulative unique-sample linking (`c₂.priorUniqueCount = c₁.priorUniqueCount + acceptedCount c₁`);
-    3. Exact actuator power continuity (`c₂.pPrev = c₁.powerW`);
-    4. `Trip` latching: once `c₁.actuatorMode = Trip`, `c₂` must stay in `Trip` with `c₂.powerW = 0`. -/
+/-- Shared exact pairwise link predicate used BOTH inside chunks (`checkChainLinks`) AND across
+    chunk seams (`checkSummarySeams`, Astra Consultation #6B):
+    1. Strictly increasing timestamps (`prev.now < curr.now`);
+    2. Exact rational interval-seam continuity (`curr.intervalStart = prev.now`, zero tolerance;
+       rejects both `+600 s` gaps and `-1 s` overlaps from `splice43.py`!);
+    3. Strictly positive step duration (`curr.intervalStart < curr.now`);
+    4. Exact cumulative unique-sample linking (`curr.priorUniqueCount = prev.priorUniqueCount + acceptedCount prev`);
+    5. Exact actuator power continuity (`curr.pPrev = prev.powerW`);
+    6. `Trip` latching: once `prev.actuatorMode = Trip`, `curr` stays in `Trip` with `curr.powerW = 0`. -/
+def linkOK (prev curr : StepCertificate) : Bool :=
+  decide (prev.now < curr.now) &&
+  decide (curr.intervalStart = prev.now) &&
+  decide (curr.intervalStart < curr.now) &&
+  decide (curr.priorUniqueCount = prev.priorUniqueCount + acceptedCount prev) &&
+  decide (curr.pPrev = prev.powerW) &&
+  (decide (prev.actuatorMode = ActuatorMode.Track) ||
+    (decide (curr.actuatorMode = ActuatorMode.Trip) && decide (curr.powerW = 0)))
+
+/-- Pairwise step-to-step chain invariant via shared `linkOK`. -/
 def checkChainLinks : List StepCertificate → Bool
   | [] => true
   | [_] => true
   | c₁ :: c₂ :: rest =>
-      decide (c₁.now < c₂.now) &&
-      decide (c₂.priorUniqueCount = c₁.priorUniqueCount + acceptedCount c₁) &&
-      decide (c₂.pPrev = c₁.powerW) &&
-      (decide (c₁.actuatorMode = ActuatorMode.Track) ||
-        (decide (c₂.actuatorMode = ActuatorMode.Trip) && decide (c₂.powerW = 0))) &&
-      checkChainLinks (c₂ :: rest)
+      linkOK c₁ c₂ && checkChainLinks (c₂ :: rest)
 
 /-- Soundness of `Trip` latching: once any step enters `ActuatorMode.Trip`, every subsequent
     step in a verified chain remains latched in `ActuatorMode.Trip` with `powerW = 0`. -/
@@ -1095,8 +1188,8 @@ theorem checkChainLinks_trip_latches :
       ∀ c ∈ rest, c.actuatorMode = ActuatorMode.Trip ∧ c.powerW = 0
   | _, [], _, _, _, hc => by simp at hc
   | c₁, c₂ :: rest, hok, htrip, c, hc => by
-      simp only [checkChainLinks, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hok
-      obtain ⟨⟨⟨⟨_, _⟩, _⟩, hlatch⟩, hrest⟩ := hok
+      simp only [checkChainLinks, linkOK, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hok
+      obtain ⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, _⟩, hlatch⟩, hrest⟩ := hok
       have hc2 : c₂.actuatorMode = ActuatorMode.Trip ∧ c₂.powerW = 0 := by
         rcases hlatch with htrack | hboth
         · rw [htrip] at htrack; exact ActuatorMode.noConfusion htrack
@@ -1109,8 +1202,35 @@ theorem checkChainLinks_trip_latches :
 theorem checkChainLinks_power_continuity {c₁ c₂ : StepCertificate} {rest : List StepCertificate}
     (hok : checkChainLinks (c₁ :: c₂ :: rest) = true) :
     c₂.pPrev = c₁.powerW := by
-  simp only [checkChainLinks, Bool.and_eq_true, decide_eq_true_eq] at hok
+  simp only [checkChainLinks, linkOK, Bool.and_eq_true, decide_eq_true_eq] at hok
   exact hok.1.1.2
+
+/-- Exact interval-seam continuity between consecutive steps (`c₂.intervalStart = c₁.now`). -/
+theorem checkChainLinks_interval_seam {c₁ c₂ : StepCertificate} {rest : List StepCertificate}
+    (hok : checkChainLinks (c₁ :: c₂ :: rest) = true) :
+    c₂.intervalStart = c₁.now := by
+  simp only [checkChainLinks, linkOK, Bool.and_eq_true, decide_eq_true_eq] at hok
+  exact hok.1.1.1.1.1.2
+
+/-- Compositional concatenation theorem for `checkChainLinks`: two verified chunks joined by
+    `linkOK last_left first_right = true` satisfy `checkChainLinks (xs ++ ys) = true`. -/
+theorem checkChainLinks_append :
+    ∀ (xs ys : List StepCertificate),
+      checkChainLinks xs = true →
+      checkChainLinks ys = true →
+      (∀ x y, xs.getLast? = some x → ys.head? = some y → linkOK x y = true) →
+      checkChainLinks (xs ++ ys) = true
+  | [], ys, _, hys, _ => hys
+  | [x], [], _, _, _ => rfl
+  | [x], y :: ys, _, hys, hseam => by
+      simp only [List.singleton_append, checkChainLinks, Bool.and_eq_true]
+      exact ⟨hseam x y rfl rfl, hys⟩
+  | x₁ :: x₂ :: xs, ys, hxs, hys, hseam => by
+      simp only [checkChainLinks, Bool.and_eq_true] at hxs
+      have hrec := checkChainLinks_append (x₂ :: xs) ys hxs.2 hys fun x y hlast hhead =>
+        hseam x y (by simpa [List.getLast?_cons_cons] using hlast) hhead
+      simp only [List.cons_append, checkChainLinks, Bool.and_eq_true]
+      exact ⟨hxs.1, hrec⟩
 
 /-- All `(channel, conversionId)` event IDs appearing across every step in a trace chain. -/
 def chainEventIds (certs : List StepCertificate) : List EventId :=
@@ -1193,6 +1313,7 @@ abbrev sampleEvent4 : InputEvent ℚ :=
 abbrev sampleChainStep1 : StepCertificate :=
   { sampleValidCert with
     now := 15
+    intervalStart := 12
     events := [sampleEvent3, sampleEvent4]
     priorLedgerValid := true
     priorUniqueCount := 2
@@ -1438,6 +1559,25 @@ def checkNominalPhaseLinks : List StepCertificate → Bool
   | c₁ :: c₂ :: rest =>
       validPhaseTransition c₁ c₂ && checkNominalPhaseLinks (c₂ :: rest)
 
+/-- Compositional concatenation theorem for `checkNominalPhaseLinks`. -/
+theorem checkNominalPhaseLinks_append :
+    ∀ (xs ys : List StepCertificate),
+      checkNominalPhaseLinks xs = true →
+      checkNominalPhaseLinks ys = true →
+      (∀ x y, xs.getLast? = some x → ys.head? = some y → validPhaseTransition x y = true) →
+      checkNominalPhaseLinks (xs ++ ys) = true
+  | [], ys, _, hys, _ => hys
+  | [x], [], _, _, _ => rfl
+  | [x], y :: ys, _, hys, hseam => by
+      simp only [List.singleton_append, checkNominalPhaseLinks, Bool.and_eq_true]
+      exact ⟨hseam x y rfl rfl, hys⟩
+  | x₁ :: x₂ :: xs, ys, hxs, hys, hseam => by
+      simp only [checkNominalPhaseLinks, Bool.and_eq_true] at hxs
+      have hrec := checkNominalPhaseLinks_append (x₂ :: xs) ys hxs.2 hys fun x y hlast hhead =>
+        hseam x y (by simpa [List.getLast?_cons_cons] using hlast) hhead
+      simp only [List.cons_append, checkNominalPhaseLinks, Bool.and_eq_true]
+      exact ⟨hxs.1, hrec⟩
+
 /-- Executable verifier for the full nominal 6-phase continuous descent & zero-load settlement:
     - Non-empty, starting in `PreEngage` or `ActiveContinuousHeating` (forbidding direct jump to late phases);
     - Every step passes `nominalStepPhaseOk` (no `Trip`, branch conservation, strict positivity in active heating);
@@ -1563,19 +1703,25 @@ def consecutiveGapsBounded (maxGap : ℚ) : List ℚ → Bool
   | [_] => true
   | a :: b :: rest => decide (b - a ≤ maxGap) && consecutiveGapsBounded maxGap (b :: rest)
 
-/-- Checks that actual certified `T2` observations across the chain span both the cold bound
-    (`≤ tColdMax`) and warm bound (`≥ tWarmMin`) AND have no interior temperature gap
-    exceeding `maxAllowedGap` across `[tColdMax, tWarmMin]`. -/
-def hasColdWarmAndInteriorT2Support
-    (certs : List StepCertificate) (tColdMax tWarmMin maxAllowedGap : ℚ) : Bool :=
+/-- Factor `hasColdWarmAndInteriorT2Support` over an explicit list of `(sampleTime, value)` pairs
+    for compositional chunk assembly. -/
+def hasColdWarmAndInteriorT2SupportFrom
+    (pts : List (ℚ × ℚ)) (tColdMax tWarmMin maxAllowedGap : ℚ) : Bool :=
   decide (tColdMax < tWarmMin) &&
   decide (0 < maxAllowedGap) &&
-  let vals := chainGoodT2Values certs
+  let vals := pts.map (·.2)
   let interior := vals.filter fun t => decide (tColdMax ≤ t) && decide (t ≤ tWarmMin)
   let grid := [tColdMax] ++ sortRats interior ++ [tWarmMin]
   vals.any (fun t => decide (t ≤ tColdMax)) &&
   vals.any (fun t => decide (tWarmMin ≤ t)) &&
   consecutiveGapsBounded maxAllowedGap grid
+
+/-- Checks that actual certified `T2` observations across the chain span both the cold bound
+    (`≤ tColdMax`) and warm bound (`≥ tWarmMin`) AND have no interior temperature gap
+    exceeding `maxAllowedGap` across `[tColdMax, tWarmMin]`. -/
+def hasColdWarmAndInteriorT2Support
+    (certs : List StepCertificate) (tColdMax tWarmMin maxAllowedGap : ℚ) : Bool :=
+  hasColdWarmAndInteriorT2SupportFrom (chainGoodT2Timed certs) tColdMax tWarmMin maxAllowedGap
 
 /-- Check that chronologically ordered `T2` samples never rise above their running minimum by
     more than `noiseTol` (allows sensor noise / GM ripple while rejecting warming reversals). -/
@@ -1585,18 +1731,14 @@ def noSustainedWarmingAux (noiseTol : ℚ) (runMin : ℚ) : List (ℚ × ℚ) �
       decide (temp ≤ runMin + noiseTol) &&
       noSustainedWarmingAux noiseTol (min runMin temp) rest
 
-/-- Chronological cooling-direction gate (`review-06/TerminalScope.lean` fix):
-    1. At least 2 chronologically ordered good `T2` samples;
-    2. Earliest sample starts warm (`v₀ ≥ tWarmMin - noiseTol`);
-    3. Latest sample ends cold (`vLast ≤ tColdMax + noiseTol`) and strictly colder (`vLast < v₀`);
-    4. Earliest warm-support timestamp (`≥ tWarmMin`) strictly precedes latest cold-support timestamp (`≤ tColdMax`);
-    5. No sustained net warming reversal (`temp ≤ runMin + noiseTol` everywhere). -/
-def hasCoolingDirection
-    (certs : List StepCertificate)
+/-- Factor `hasCoolingDirection` over an explicit list of `(sampleTime, value)` pairs for
+    compositional chunk assembly. -/
+def hasCoolingDirectionFrom
+    (pts : List (ℚ × ℚ))
     (tColdMax tWarmMin : ℚ)
     (noiseTol : ℚ := 1) : Bool :=
   decide (0 ≤ noiseTol) &&
-  match sortTimed (chainGoodT2Timed certs) with
+  match sortTimed pts with
   | [] => false
   | [_] => false
   | (t0, v0) :: rest =>
@@ -1614,27 +1756,59 @@ def hasCoolingDirection
               noSustainedWarmingAux noiseTol v0 rest
           | _, _ => false
 
-/-- Exact terminal stopping progression: every strictly earlier step is `Continue`, and the
-    final step is `TargetReached` (rejects empty chains and any non-`TargetReached` end). -/
-def allPrefixStepsContinue : List StepCertificate → Bool
-  | [] => false
-  | [last] => decide (last.claimedStop = StoppingStatus.TargetReached)
-  | c :: rest =>
-      decide (c.claimedStop = StoppingStatus.Continue) &&
-      allPrefixStepsContinue rest
+/-- Chronological cooling-direction gate (`review-06/TerminalScope.lean` fix):
+    1. At least 2 chronologically ordered good `T2` samples;
+    2. Earliest sample starts warm (`v₀ ≥ tWarmMin - noiseTol`);
+    3. Latest sample ends cold (`vLast ≤ tColdMax + noiseTol`) and strictly colder (`vLast < v₀`);
+    4. Earliest warm-support timestamp (`≥ tWarmMin`) strictly precedes latest cold-support timestamp (`≤ tColdMax`);
+    5. No sustained net warming reversal (`temp ≤ runMin + noiseTol` everywhere). -/
+def hasCoolingDirection
+    (certs : List StepCertificate)
+    (tColdMax tWarmMin : ℚ)
+    (noiseTol : ℚ := 1) : Bool :=
+  hasCoolingDirectionFrom (chainGoodT2Timed certs) tColdMax tWarmMin noiseTol
 
-lemma allPrefixStepsContinue_last :
-    ∀ certs : List StepCertificate,
-      allPrefixStepsContinue certs = true →
-      ∃ last, certs.getLast? = some last ∧ last.claimedStop = StoppingStatus.TargetReached
-  | [], h => by simp [allPrefixStepsContinue] at h
-  | [last], h => by
-      simp only [allPrefixStepsContinue, decide_eq_true_eq] at h
-      exact ⟨last, rfl, h⟩
-  | c₁ :: c₂ :: rest, h => by
-      simp only [allPrefixStepsContinue, Bool.and_eq_true] at h
-      obtain ⟨last, hlast, htr⟩ := allPrefixStepsContinue_last (c₂ :: rest) h.2
-      exact ⟨last, by simpa [List.getLast?_cons_cons] using hlast, htr⟩
+/-- Strict prefix continuation predicate (Astra Consultation #6 §4): every strictly earlier step
+    BEFORE the final step has `claimedStop = Continue` (returns `false` on `[]`, `true` on `[_]`). -/
+def allStrictPrefixStepsContinue : List StepCertificate → Bool
+  | [] => false
+  | [_] => true
+  | c :: c₂ :: rest =>
+      decide (c.claimedStop = StoppingStatus.Continue) &&
+      allStrictPrefixStepsContinue (c₂ :: rest)
+
+/-- Terminal step explicitly claims `TargetReached`. -/
+def terminalStepTargetReached (certs : List StepCertificate) : Bool :=
+  match certs.getLast? with
+  | none => false
+  | some last => decide (last.claimedStop = StoppingStatus.TargetReached)
+
+/-- Exact verified `BaseSettled → RunComplete` transition check on a trace. -/
+def hasVerifiedBaseSettledToRunCompleteEdge : List StepCertificate → Bool
+  | [] => false
+  | [_] => false
+  | c₁ :: c₂ :: rest =>
+      (decide (c₁.lifecyclePhase = LifecyclePhase.BaseSettled) &&
+        decide (c₂.lifecyclePhase = LifecyclePhase.RunComplete) &&
+        validPhaseTransition c₁ c₂ &&
+        runCompleteGateOk c₂) ||
+      hasVerifiedBaseSettledToRunCompleteEdge (c₂ :: rest)
+
+/-- Exact terminal stopping progression for target-attained release: every strictly earlier step
+    is `Continue` AND the final step is `TargetReached`. -/
+def allPrefixStepsContinue (certs : List StepCertificate) : Bool :=
+  allStrictPrefixStepsContinue certs && terminalStepTargetReached certs
+
+lemma allPrefixStepsContinue_last (certs : List StepCertificate)
+    (h : allPrefixStepsContinue certs = true) :
+    ∃ last, certs.getLast? = some last ∧ last.claimedStop = StoppingStatus.TargetReached := by
+  unfold allPrefixStepsContinue terminalStepTargetReached at h
+  simp only [Bool.and_eq_true] at h
+  cases hgl : certs.getLast? with
+  | none => rw [hgl] at h; exact Bool.noConfusion h.2
+  | some last =>
+      rw [hgl] at h
+      exact ⟨last, rfl, decide_eq_true_eq.mp h.2⟩
 
 /-! ### Exact Rational Zero-Load Settlement Evidence (`checkSettlementEvidence`, Astra #5 / `7d2`) -/
 
@@ -1647,6 +1821,20 @@ def firstZeroLoadSettleTime? : List StepCertificate → Option ℚ
           c.branchAOffConfirmed && c.branchBOffConfirmed with
       | true => some c.now
       | false => firstZeroLoadSettleTime? rest
+
+lemma firstZeroLoadSettleTime?_append :
+    ∀ xs ys : List StepCertificate,
+      firstZeroLoadSettleTime? (xs ++ ys) =
+        match firstZeroLoadSettleTime? xs with
+        | some t => some t
+        | none => firstZeroLoadSettleTime? ys
+  | [], _ => rfl
+  | c :: xs, ys => by
+      simp only [List.cons_append, firstZeroLoadSettleTime?]
+      cases (decide (c.lifecyclePhase = LifecyclePhase.ZeroLoadCooldownSettle) &&
+          c.branchAOffConfirmed && c.branchBOffConfirmed)
+      · exact firstZeroLoadSettleTime?_append xs ys
+      · rfl
 
 /-- Kernel-reducible last-element helper avoiding `List.getLast` proof-term overhead. -/
 def lastOption? {α : Type} : List α → Option α
@@ -1697,22 +1885,12 @@ def sumBlockValues : List (ℚ × ℚ) → ℚ
   | [] => 0
   | (_, v) :: rest => v + sumBlockValues rest
 
-/-- Executable exact-rational settlement-evidence verifier over accumulated good unique causal `T2`
-    events (Astra Consultation #5 / closes Red-Team Attack `7d2` and the 588 s cluster-gap attack):
-    1. Anchor `t_off` at the first `ZeroLoadCooldownSettle` step with both A/B OFF confirmed;
-    2. Pin trailing block duration `L = min((t_end - t_off) / 2, maxBlockDur)` with `L ≥ minBlockDur`
-       (production defaults: `minBlockDur = 60 s`, `maxBlockDur = 300 s`, so `t_end - t_off ≥ 120 s`);
-    3. Split chronologically sorted unique good causal `T2` events into two disjoint trailing blocks:
-       - Block 1: `[t_end - 2*L, t_end - L)` (count `n1`, sum `S1`),
-       - Block 2: `[t_end - L, t_end]` (count `n2`, sum `S2`);
-    4. Require `n1 ≥ minBlockSamples` and `n2 ≥ minBlockSamples` (production default `10`);
-    5. Require bounded leading, interior, AND trailing timestamp gaps `≤ maxGap` inside BOTH blocks
-       (`[b1Start] ++ b1.times ++ [b1End]` and `[b1End] ++ b2.times ++ [tEnd]`) plus fresh latest `T2`
-       (`0 ≤ tEnd - last_t2 ≤ maxGap`);
-    6. Require exact division-free cross-multiplied block-mean drift
-       `|S2 * n1 - S1 * n2| ≤ driftTol * n1 * n2` (default `driftTol = 1/200 K = 5 mK`). -/
-def checkSettlementEvidence
-    (certs : List StepCertificate)
+/-- Factored exact-rational settlement-evidence verifier over explicit `(firstOff, tEnd, pts)`
+    used by BOTH `checkSettlementEvidence` AND compositional `checkChunkAssembly`. -/
+def checkSettlementEvidenceFrom
+    (firstOff : Option ℚ)
+    (tEnd : ℚ)
+    (rawPts : List (ℚ × ℚ))
     (minBlockSamples : ℕ := 10)
     (maxGap : ℚ := 5)
     (driftTol : ℚ := mkRat 1 200)
@@ -1723,11 +1901,10 @@ def checkSettlementEvidence
   decide (0 ≤ driftTol) &&
   decide (0 < minBlockDur) &&
   decide (minBlockDur ≤ maxBlockDur) &&
-  match firstZeroLoadSettleTime? certs, lastOption? certs with
-  | some tOff, some last =>
-      let tEnd := last.now
+  match firstOff with
+  | some tOff =>
       let blockL := ratMin ((tEnd - tOff) * mkRat 1 2) maxBlockDur
-      let pts := sortTimed (chainGoodUniqueCausalT2Timed certs)
+      let pts := sortTimed rawPts
       let b1Start := tEnd - 2 * blockL
       let b1End := tEnd - blockL
       let b1 := pts.filter fun p => decide (b1Start ≤ p.1) && decide (p.1 < b1End)
@@ -1750,7 +1927,37 @@ def checkSettlementEvidence
        | some (tLast, _) => decide (0 ≤ tEnd - tLast) && decide (tEnd - tLast ≤ maxGap)) &&
       decide (-bound ≤ diff) &&
       decide (diff ≤ bound)
-  | _, _ => false
+  | none => false
+
+/-- Executable exact-rational settlement-evidence verifier over accumulated good unique causal `T2`
+    events (Astra Consultation #5 / closes Red-Team Attack `7d2` and the 588 s cluster-gap attack):
+    1. Anchor `t_off` at the first `ZeroLoadCooldownSettle` step with both A/B OFF confirmed;
+    2. Pin trailing block duration `L = min((t_end - t_off) / 2, maxBlockDur)` with `L ≥ minBlockDur`
+       (production defaults: `minBlockDur = 60 s`, `maxBlockDur = 300 s`, so `t_end - t_off ≥ 120 s`);
+    3. Split chronologically sorted unique good causal `T2` events into two disjoint trailing blocks:
+       - Block 1: `[t_end - 2*L, t_end - L)` (count `n1`, sum `S1`),
+       - Block 2: `[t_end - L, t_end]` (count `n2`, sum `S2`);
+    4. Require `n1 ≥ minBlockSamples` and `n2 ≥ minBlockSamples` (production default `10`);
+    5. Require bounded leading, interior, AND trailing timestamp gaps `≤ maxGap` inside BOTH blocks
+       (`[b1Start] ++ b1.times ++ [b1End]` and `[b1End] ++ b2.times ++ [tEnd]`) plus fresh latest `T2`
+       (`0 ≤ tEnd - last_t2 ≤ maxGap`);
+    6. Require exact division-free cross-multiplied block-mean drift
+       `|S2 * n1 - S1 * n2| ≤ driftTol * n1 * n2` (default `driftTol = 1/200 K = 5 mK`). -/
+def checkSettlementEvidence
+    (certs : List StepCertificate)
+    (minBlockSamples : ℕ := 10)
+    (maxGap : ℚ := 5)
+    (driftTol : ℚ := mkRat 1 200)
+    (minBlockDur : ℚ := 60)
+    (maxBlockDur : ℚ := 300) : Bool :=
+  match lastOption? certs with
+  | none => false
+  | some last =>
+      checkSettlementEvidenceFrom
+        (firstZeroLoadSettleTime? certs)
+        last.now
+        (chainGoodUniqueCausalT2Timed certs)
+        minBlockSamples maxGap driftTol minBlockDur maxBlockDur
 
 /-- Soundness of `checkSettlementEvidence`: unpacks the anchored zero-load start `t_off`,
     pinned trailing block duration `L = min((t_end - t_off)/2, maxBlockDur) ≥ minBlockDur`,
@@ -1790,15 +1997,17 @@ theorem checkSettlementEvidence_sound
       |s2 / (n2 : ℚ) - s1 / (n1 : ℚ)| ≤ driftTol := by
   unfold checkSettlementEvidence at hok
   rw [lastOption?_eq_getLast?] at hok
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
-  obtain ⟨⟨⟨⟨⟨hminS, hgapPos⟩, hdriftNN⟩, hminDPos⟩, hdurOrd⟩, hbody⟩ := hok
-  cases hOff : firstZeroLoadSettleTime? certs with
-  | none => rw [hOff] at hbody; exact Bool.noConfusion hbody
-  | some tOff =>
-      cases hLast : certs.getLast? with
-      | none => rw [hOff, hLast] at hbody; exact Bool.noConfusion hbody
-      | some last =>
-          rw [hOff, hLast] at hbody
+  cases hLast : certs.getLast? with
+  | none => rw [hLast] at hok; exact Bool.noConfusion hok
+  | some last =>
+      rw [hLast] at hok
+      unfold checkSettlementEvidenceFrom at hok
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+      obtain ⟨⟨⟨⟨⟨hminS, hgapPos⟩, hdriftNN⟩, hminDPos⟩, hdurOrd⟩, hbody⟩ := hok
+      cases hOff : firstZeroLoadSettleTime? certs with
+      | none => rw [hOff] at hbody; exact Bool.noConfusion hbody
+      | some tOff =>
+          rw [hOff] at hbody
           have hhalfEq : (last.now - tOff) * mkRat 1 2 = (last.now - tOff) / 2 := by
             have h12 : mkRat 1 2 = (1 : ℚ) / 2 := by norm_num [mkRat]
             rw [h12]
@@ -1846,6 +2055,82 @@ theorem checkSettlementEvidence_sound
               rw [hgl] at hfresh
               simp only [Bool.and_eq_true, decide_eq_true_eq] at hfresh
               exact ⟨p.1, p.2, rfl, hfresh.1, hfresh.2⟩
+
+/-- Physical 6-phase descent completion verifier (Astra Consultation #6 §4):
+    Separates verified physical completion (`descent_completion_ok`) from `TargetReached`
+    attainment (`target_sd_attained`). Enforces:
+    1. `checkTraceChain`, `allStrictPrefixStepsContinue`, `checkNominalDescent`, and an explicit
+       verified `BaseSettled → RunComplete` transition;
+    2. Cold + warm + interior `T2` support and chronological cooling direction;
+    3. Exact two-block `T2` settlement evidence when `requireSettlementEvidence = true`;
+    4. Terminal `RunComplete` step carries `TargetReached` OR honest `DiminishingReturns`
+       (`completed_target_unmet`) — NEVER `Continue`, `Incomplete`, `Trip`, or nonzero power! -/
+def checkPhysicalDescentCompletion
+    (certs : List StepCertificate)
+    (tColdMax : ℚ := mkRat 9 2)
+    (tWarmMin : ℚ := 280)
+    (maxAllowedTempGap : ℚ := 5)
+    (requireFreshStart : Bool := true)
+    (coolingNoiseTol : ℚ := 1)
+    (requireSettlementEvidence : Bool := false)
+    (settleMinBlockSamples : ℕ := 10)
+    (settleMaxGap : ℚ := 5)
+    (settleDriftTol : ℚ := mkRat 1 200) : Bool :=
+  checkTraceChain certs requireFreshStart &&
+  allStrictPrefixStepsContinue certs &&
+  checkNominalDescent certs &&
+  hasVerifiedBaseSettledToRunCompleteEdge certs &&
+  hasColdWarmAndInteriorT2Support certs tColdMax tWarmMin maxAllowedTempGap &&
+  hasCoolingDirection certs tColdMax tWarmMin coolingNoiseTol &&
+  (match lastOption? certs with
+   | none => false
+   | some last =>
+       runCompleteGateOk last &&
+       (decide (last.claimedStop = StoppingStatus.TargetReached) ||
+         decide (last.claimedStop = StoppingStatus.DiminishingReturns))) &&
+  (!requireSettlementEvidence ||
+    checkSettlementEvidence certs settleMinBlockSamples settleMaxGap settleDriftTol)
+
+/-- Soundness of `checkPhysicalDescentCompletion`: proves physical 6-phase descent completion,
+    verified `BaseSettled → RunComplete` edge, cooling direction, settlement evidence (if required),
+    and terminal classification ∈ `{TargetReached, DiminishingReturns}` strictly under `runCompleteGateOk`. -/
+theorem checkPhysicalDescentCompletion_sound
+    (certs : List StepCertificate) (tColdMax tWarmMin maxAllowedTempGap : ℚ)
+    (requireFreshStart : Bool) (coolingNoiseTol : ℚ)
+    (requireSettlementEvidence : Bool := false)
+    (settleMinBlockSamples : ℕ := 10)
+    (settleMaxGap : ℚ := 5)
+    (settleDriftTol : ℚ := mkRat 1 200)
+    (hok : checkPhysicalDescentCompletion certs tColdMax tWarmMin maxAllowedTempGap
+      requireFreshStart coolingNoiseTol requireSettlementEvidence
+      settleMinBlockSamples settleMaxGap settleDriftTol = true) :
+    checkTraceChain certs requireFreshStart = true ∧
+    allStrictPrefixStepsContinue certs = true ∧
+    checkNominalDescent certs = true ∧
+    hasVerifiedBaseSettledToRunCompleteEdge certs = true ∧
+    hasColdWarmAndInteriorT2Support certs tColdMax tWarmMin maxAllowedTempGap = true ∧
+    hasCoolingDirection certs tColdMax tWarmMin coolingNoiseTol = true ∧
+    (∃ last, certs.getLast? = some last ∧
+      runCompleteGateOk last = true ∧
+      (last.claimedStop = StoppingStatus.TargetReached ∨
+        last.claimedStop = StoppingStatus.DiminishingReturns)) ∧
+    (requireSettlementEvidence = true →
+      checkSettlementEvidence certs settleMinBlockSamples settleMaxGap settleDriftTol = true) := by
+  unfold checkPhysicalDescentCompletion at hok
+  rw [lastOption?_eq_getLast?] at hok
+  simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at hok
+  obtain ⟨⟨⟨⟨⟨⟨⟨hchain, hpref⟩, hnom⟩, hedge⟩, hsup⟩, hcool⟩, hterm⟩, hsettle⟩ := hok
+  refine ⟨hchain, hpref, hnom, hedge, hsup, hcool, ?_, ?_⟩
+  · cases hgl : certs.getLast? with
+    | none => rw [hgl] at hterm; exact Bool.noConfusion hterm
+    | some last =>
+        rw [hgl] at hterm
+        simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hterm
+        exact ⟨last, rfl, hterm.1, hterm.2⟩
+  · intro hreq
+    rcases hsettle with hfalse | hse
+    · rw [hreq] at hfalse; exact Bool.noConfusion hfalse
+    · exact hse
 
 /-- Executable terminal-release verifier (strictly stronger than prefix validity `checkTraceChain`):
     1. Whole-trace chain integrity passes (`checkTraceChain`);
@@ -1914,7 +2199,12 @@ theorem checkTerminalRelease_sound
     (requireNominalDescent = true → checkNominalDescent certs = true) ∧
     (requireSettlementEvidence = true →
       checkSettlementEvidence certs settleMinBlockSamples settleMaxGap settleDriftTol = true) := by
-  unfold checkTerminalRelease hasColdWarmAndInteriorT2Support at hok
+  unfold checkTerminalRelease hasColdWarmAndInteriorT2Support hasColdWarmAndInteriorT2SupportFrom at hok
+  have hvalEq : (chainGoodT2Timed certs).map (·.2) = chainGoodT2Values certs := by
+    unfold chainGoodT2Timed chainGoodT2Values
+    rw [List.map_map]
+    rfl
+  rw [hvalEq] at hok
   simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
     List.any_eq_true, decide_eq_true_eq] at hok
   obtain ⟨⟨⟨⟨⟨⟨hchain, hterm⟩, ⟨hlt, hgapPos⟩, ⟨hcold, hwarm⟩, hgaps⟩, hcool⟩, hfinal⟩, hnom⟩, hsettle⟩ := hok
@@ -2574,6 +2864,538 @@ theorem sampleDriftingSettlement_rejected :
     checkTerminalRelease driftChain 20 200 30 true true 1 false = true ∧
     checkSettlementEvidence driftChain 4 20 (mkRat 1 200) = false ∧
     checkTerminalRelease driftChain 20 200 30 true true 1 true 4 20 (mkRat 1 200) = false := by
+  decide +kernel
+
+/-! ### Compositional Chunk Summary & Global Assembly (`ChunkSummary`, `checkChunkAssembly`, Astra #6B) -/
+
+/-- Minimal compositional summary of a single non-empty verified trace chunk (`Astra #6B`). -/
+structure ChunkSummary where
+  first : StepCertificate
+  last : StepCertificate
+  nSteps : ℕ
+  eventIds : List EventId
+  goodT2 : List (ℚ × ℚ)
+  firstOff : Option ℚ
+  deriving Repr
+
+/-- Extract a `ChunkSummary` from a non-empty chunk `certs`. -/
+def summarizeChunk (certs : List StepCertificate) : Option ChunkSummary :=
+  match certs, lastOption? certs with
+  | c₀ :: _, some cLast =>
+      some
+        { first := c₀
+          last := cLast
+          nSteps := certs.length
+          eventIds := chainEventIds certs
+          goodT2 := chainGoodT2Timed certs
+          firstOff := firstZeroLoadSettleTime? certs }
+  | _, _ => none
+
+/-- Extract summaries for every chunk in an ordered list (returns `none` if any chunk is empty). -/
+def summarizeChunks : List (List StepCertificate) → Option (List ChunkSummary)
+  | [] => some []
+  | ch :: rest =>
+      match summarizeChunk ch, summarizeChunks rest with
+      | some s, some ss => some (s :: ss)
+      | _, _ => none
+
+/-- Pairwise cross-chunk seam check using the EXACT same `linkOK` (and optional
+    `validPhaseTransition`) predicate used inside chunks. -/
+def checkSummarySeams (requireNominal : Bool) : List ChunkSummary → Bool
+  | [] => true
+  | [_] => true
+  | s₁ :: s₂ :: rest =>
+      linkOK s₁.last s₂.first &&
+      (!requireNominal || validPhaseTransition s₁.last s₂.first) &&
+      checkSummarySeams requireNominal (s₂ :: rest)
+
+/-- Earliest zero-load settlement anchor `t_off` across an ordered list of chunk summaries. -/
+def summariesFirstOff : List ChunkSummary → Option ℚ
+  | [] => none
+  | s :: rest =>
+      match s.firstOff with
+      | some t => some t
+      | none => summariesFirstOff rest
+
+/-- Executable compositional global assembly checker over verified chunk summaries:
+    - Enforces non-empty chunks, fresh start (`priorUniqueCount = 0` when required),
+      exact cross-chunk seams (`linkOK`, rejecting `+600 s` gaps and `-1 s` overlaps),
+      global event-ID uniqueness (`nodupIds` over BOTH good AND bad events, rejecting `dupID`
+      while still allowing legitimate out-of-order late arrivals!),
+    - Evaluates global `T2` support, chronological cooling direction, and two-block `T2` settlement
+      evidence ONCE over the concatenated global `goodT2` and `summariesFirstOff`. -/
+def checkChunkAssembly
+    (summaries : List ChunkSummary)
+    (requireFreshStart : Bool := true)
+    (requireNominalDescent : Bool := false)
+    (requireSettlementEvidence : Bool := false)
+    (tColdMax : ℚ := mkRat 9 2)
+    (tWarmMin : ℚ := 280)
+    (maxAllowedTempGap : ℚ := 5)
+    (coolingNoiseTol : ℚ := 1)
+    (settleMinBlockSamples : ℕ := 10)
+    (settleMaxGap : ℚ := 5)
+    (settleDriftTol : ℚ := mkRat 1 200) : Bool :=
+  match summaries, lastOption? summaries with
+  | s₀ :: _, some sLast =>
+      summaries.all (fun s => decide (0 < s.nSteps)) &&
+      (!requireFreshStart || decide (s₀.first.priorUniqueCount = 0)) &&
+      checkSummarySeams requireNominalDescent summaries &&
+      nodupIds (summaries.flatMap (·.eventIds)) &&
+      (!requireNominalDescent ||
+        ((decide (s₀.first.lifecyclePhase = LifecyclePhase.PreEngage) ||
+          decide (s₀.first.lifecyclePhase = LifecyclePhase.ActiveContinuousHeating)) &&
+         decide (sLast.last.lifecyclePhase = LifecyclePhase.RunComplete) &&
+         decide (sLast.last.actuatorMode = ActuatorMode.Track) &&
+         decide (sLast.last.powerW = 0) &&
+         decide (sLast.last.powerAW = 0) &&
+         decide (sLast.last.powerBW = 0) &&
+         sLast.last.branchAOffConfirmed &&
+         sLast.last.branchBOffConfirmed &&
+         sLast.last.settlementVerified &&
+         sLast.last.frozenBeforePostHeat &&
+         hasColdWarmAndInteriorT2SupportFrom
+           (summaries.flatMap (·.goodT2)) tColdMax tWarmMin maxAllowedTempGap &&
+         hasCoolingDirectionFrom
+           (summaries.flatMap (·.goodT2)) tColdMax tWarmMin coolingNoiseTol)) &&
+      (!requireSettlementEvidence ||
+        checkSettlementEvidenceFrom
+          (summariesFirstOff summaries) sLast.last.now
+          (summaries.flatMap (·.goodT2))
+          settleMinBlockSamples settleMaxGap settleDriftTol)
+  | _, _ => false
+
+private lemma dedupT2ByCid_of_nodup :
+    ∀ (seen : List ℕ) (es : List (InputEvent ℚ)),
+      (es.map (·.id.conversionId)).Nodup →
+      (∀ e ∈ es, e.id.conversionId ∉ seen) →
+      dedupT2ByCid seen es = es.map fun e => (e.sampleTime, e.value)
+  | _, [], _, _ => rfl
+  | seen, e :: rest, hnd, hnot => by
+      simp only [List.map_cons, List.nodup_cons, List.mem_map] at hnd
+      have heNot : seen.contains e.id.conversionId = false := by
+        cases hc : seen.contains e.id.conversionId
+        · rfl
+        · exfalso
+          exact hnot e (List.mem_cons_self ..) (List.contains_iff_mem.mp hc)
+      unfold dedupT2ByCid
+      rw [heNot]
+      dsimp only
+      congr 1
+      apply dedupT2ByCid_of_nodup (e.id.conversionId :: seen) rest hnd.2
+      intro e' he' hmem
+      rcases List.mem_cons.mp hmem with heq | hseen
+      · exact hnd.1 ⟨e', he', heq⟩
+      · exact hnot e' (List.mem_cons_of_mem _ he') hseen
+
+private lemma nodup_t2_cids_of_nodup_ids :
+    ∀ es : List (InputEvent ℚ),
+      (es.map (·.id)).Nodup →
+      (∀ e ∈ es, e.id.channel = "T2") →
+      (es.map (·.id.conversionId)).Nodup
+  | [], _, _ => List.nodup_nil
+  | e :: rest, hnd, hch => by
+      simp only [List.map_cons, List.nodup_cons, List.mem_map] at hnd ⊢
+      refine ⟨?_, nodup_t2_cids_of_nodup_ids rest hnd.2 (fun x hx => hch x (List.mem_cons_of_mem _ hx))⟩
+      rintro ⟨e', he', hcid⟩
+      apply hnd.1
+      refine ⟨e', he', ?_⟩
+      have h1 := hch e (List.mem_cons_self ..)
+      have h2 := hch e' (List.mem_cons_of_mem _ he')
+      cases hEq1 : e.id with
+      | mk ch1 id1 =>
+        cases hEq2 : e'.id with
+        | mk ch2 id2 =>
+          rw [hEq1] at h1 hcid
+          rw [hEq2] at h2 hcid
+          simp only at h1 h2 hcid
+          subst hcid
+          rw [h1, h2]
+
+private lemma chainGoodUniqueCausalT2Timed_eq_chainGoodT2Timed
+    (certs : List StepCertificate) (reqFresh : Bool)
+    (hok : checkTraceChain certs reqFresh = true) :
+    chainGoodUniqueCausalT2Timed certs = chainGoodT2Timed certs := by
+  have hsound := checkTraceChain_sound certs reqFresh hok
+  obtain ⟨_, _, hall, _, hnodup⟩ := hsound
+  have hfiltEq :
+      (certs.flatMap fun c =>
+        c.events.filter fun e =>
+          decide (e.id.channel = "T2") && e.isGood &&
+          decide (0 ≤ e.aperture) &&
+          decide (e.sampleTime ≤ e.availableTime) &&
+          decide (e.availableTime ≤ c.now)) =
+      ((certs.flatMap (·.events)).filter fun e => decide (e.id.channel = "T2") && e.isGood) := by
+    rw [List.filter_flatMap]
+    apply List.flatMap_congr
+    intro c hc
+    have hstep := checkStepCertificate_sound c (hall c hc).1
+    obtain ⟨_, _, ⟨_, hca, _, hap, _, _⟩, _, _, _, _, _⟩ := hstep
+    apply List.filter_congr
+    intro e he
+    have h1 : 0 ≤ e.aperture := hap e he
+    have h2 : e.sampleTime ≤ e.availableTime ∧ e.availableTime ≤ c.now := hca e he
+    simp [h1, h2.1, h2.2]
+  unfold chainGoodUniqueCausalT2Timed chainGoodT2Timed
+  rw [hfiltEq]
+  set raw := (certs.flatMap (·.events)).filter fun e => decide (e.id.channel = "T2") && e.isGood
+  have hsub : raw.Sublist (certs.flatMap fun c => c.events ++ c.badEvents) := by
+    have h1 : raw.Sublist (certs.flatMap (·.events)) := List.filter_sublist
+    have h2 : (certs.flatMap (·.events)).Sublist (certs.flatMap fun c => c.events ++ c.badEvents) := by
+      clear * -
+      induction certs with
+      | nil => exact List.Sublist.slnil
+      | cons c cs ih =>
+          simp only [List.flatMap_cons]
+          exact List.Sublist.append (List.sublist_append_left c.events c.badEvents) ih
+    exact h1.trans h2
+  have hndIds : (raw.map (·.id)).Nodup := hnodup.sublist (hsub.map (·.id))
+  have hchT2 : ∀ e ∈ raw, e.id.channel = "T2" := by
+    intro e he
+    have hf := (List.mem_filter.mp he).2
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hf
+    exact hf.1
+  have hndCids : (raw.map (·.id.conversionId)).Nodup := nodup_t2_cids_of_nodup_ids raw hndIds hchT2
+  exact dedupT2ByCid_of_nodup [] raw hndCids (fun _ _ h => by simp at h)
+
+private lemma summarizeChunk_head_last {ch : List StepCertificate} {s : ChunkSummary}
+    (hs : summarizeChunk ch = some s) :
+    ch.head? = some s.first ∧ ch.getLast? = some s.last ∧
+    s.eventIds = chainEventIds ch ∧ s.goodT2 = chainGoodT2Timed ch ∧
+    s.firstOff = firstZeroLoadSettleTime? ch ∧ ch ≠ [] := by
+  unfold summarizeChunk at hs
+  rw [lastOption?_eq_getLast?] at hs
+  cases ch with
+  | nil => simp at hs
+  | cons c₀ rest =>
+      cases hgl : (c₀ :: rest).getLast? with
+      | none => rw [hgl] at hs; simp at hs
+      | some cLast =>
+          rw [hgl] at hs
+          simp only [Option.some.injEq] at hs
+          subst hs
+          exact ⟨rfl, rfl, rfl, rfl, rfl, List.cons_ne_nil _ _⟩
+
+private lemma summarizeChunks_props (reqNom : Bool) :
+    ∀ (chunks : List (List StepCertificate)) (summaries : List ChunkSummary),
+      summarizeChunks chunks = some summaries →
+      (∀ ch ∈ chunks, checkChainLinks ch = true ∧
+        (reqNom = true → checkNominalPhaseLinks ch = true)) →
+      checkSummarySeams reqNom summaries = true →
+      summaries.flatMap (·.eventIds) = chainEventIds chunks.flatten ∧
+      summaries.flatMap (·.goodT2) = chainGoodT2Timed chunks.flatten ∧
+      summariesFirstOff summaries = firstZeroLoadSettleTime? chunks.flatten ∧
+      checkChainLinks chunks.flatten = true ∧
+      (reqNom = true → checkNominalPhaseLinks chunks.flatten = true) ∧
+      (∀ s₀, summaries.head? = some s₀ → chunks.flatten.head? = some s₀.first) ∧
+      (∀ sL, summaries.getLast? = some sL → chunks.flatten.getLast? = some sL.last)
+  | [], [], _, _, _ => by
+      refine ⟨rfl, rfl, rfl, rfl, fun _ => rfl, ?_, ?_⟩ <;> intro s hs <;> simp at hs
+  | [], _ :: _, hm, _, _ => by simp [summarizeChunks] at hm
+  | ch :: rest, summaries, hm, hall, hseams => by
+      unfold summarizeChunks at hm
+      cases hs : summarizeChunk ch with
+      | none => rw [hs] at hm; simp at hm
+      | some s =>
+          cases hrestM : summarizeChunks rest with
+          | none => rw [hs, hrestM] at hm; simp at hm
+          | some restS =>
+              rw [hs, hrestM] at hm
+              simp only [Option.some.injEq] at hm
+              subst hm
+              obtain ⟨hhead, hlast, hev, ht2, hoff, hne⟩ := summarizeChunk_head_last hs
+              have hchOk := hall ch (List.mem_cons_self ..)
+              have hrestOk : ∀ c ∈ rest, checkChainLinks c = true ∧
+                  (reqNom = true → checkNominalPhaseLinks c = true) :=
+                fun c hc => hall c (List.mem_cons_of_mem _ hc)
+              cases rest with
+              | nil =>
+                  simp only [summarizeChunks, Option.some.injEq] at hrestM
+                  subst hrestM
+                  simp only [List.flatten_cons, List.flatten_nil, List.append_nil,
+                    List.flatMap_cons, List.flatMap_nil, List.append_nil, summariesFirstOff]
+                  refine ⟨hev, ht2, ?_, hchOk.1, hchOk.2, ?_, ?_⟩
+                  · cases hfo : s.firstOff with
+                    | none => rw [hoff] at hfo; exact hfo.symm
+                    | some t => rw [hoff] at hfo; exact hfo.symm
+                  · intro s₀ hs₀; simp only [List.head?_cons, Option.some.injEq] at hs₀; subst hs₀; exact hhead
+                  · intro sL hsL; simp only [List.getLast?_singleton, Option.some.injEq] at hsL; subst hsL; exact hlast
+              | cons ch₂ rest' =>
+                  cases restS with
+                  | nil =>
+                      unfold summarizeChunks at hrestM
+                      cases h2 : summarizeChunk ch₂ <;> cases h3 : summarizeChunks rest' <;>
+                        simp [h2, h3] at hrestM
+                  | cons s₂ restS' =>
+                      simp only [checkSummarySeams, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at hseams
+                      obtain ⟨⟨hlink, hphase⟩, hseamsRest⟩ := hseams
+                      have ih := summarizeChunks_props reqNom (ch₂ :: rest') (s₂ :: restS') hrestM hrestOk hseamsRest
+                      obtain ⟨ihEv, ihT2, ihOff, ihLinks, ihNom, ihHead, ihLast⟩ := ih
+                      have hhead2 : (ch₂ :: rest').flatten.head? = some s₂.first := ihHead s₂ rfl
+                      have hneRest : (ch₂ :: rest').flatten ≠ [] := by
+                        intro hemp; rw [hemp] at hhead2; simp at hhead2
+                      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+                      · rw [List.flatMap_cons, List.flatten_cons, hev, ihEv]
+                        simp [chainEventIds]
+                      · rw [List.flatMap_cons, List.flatten_cons, ht2, ihT2]
+                        simp [chainGoodT2Timed]
+                      · rw [summariesFirstOff, List.flatten_cons, firstZeroLoadSettleTime?_append, hoff, ihOff]
+                      · rw [List.flatten_cons]
+                        apply checkChainLinks_append ch (ch₂ :: rest').flatten hchOk.1 ihLinks
+                        intro x y hx hy
+                        rw [hlast] at hx; rw [hhead2] at hy
+                        simp only [Option.some.injEq] at hx hy
+                        subst hx; subst hy; exact hlink
+                      · intro hreq
+                        rw [List.flatten_cons]
+                        apply checkNominalPhaseLinks_append ch (ch₂ :: rest').flatten (hchOk.2 hreq) (ihNom hreq)
+                        intro x y hx hy
+                        rw [hlast] at hx; rw [hhead2] at hy
+                        simp only [Option.some.injEq] at hx hy
+                        subst hx; subst hy
+                        rcases hphase with hf | hvp
+                        · rw [hreq] at hf; exact Bool.noConfusion hf
+                        · exact hvp
+                      · intro s₀ hs₀
+                        simp only [List.head?_cons, Option.some.injEq] at hs₀; subst hs₀
+                        cases ch with
+                        | nil => exact absurd rfl hne
+                        | cons c₀ cs => simpa [List.flatten_cons] using hhead
+                      · intro sL hsL
+                        have hsL' : (s₂ :: restS').getLast? = some sL := by
+                          simpa [List.getLast?_cons_cons] using hsL
+                        have hglRest := ihLast sL hsL'
+                        rw [List.flatten_cons, List.getLast?_append_of_ne_nil _ hneRest]
+                        exact hglRest
+
+/-- Compositional Soundness Theorem (Astra Consultation #6B):
+    If every chunk in `chunks` individually passes `checkTraceChain ch false` (and per-chunk
+    nominal invariants when `requireNominalDescent = true`) AND their `ChunkSummary` list passes
+    `checkChunkAssembly`, then the concatenated global trace `chunks.flatten` is GUARANTEED to pass:
+    1. Global `checkTraceChain chunks.flatten requireFreshStart = true`;
+    2. Global `checkNominalDescent chunks.flatten = true` (when `requireNominalDescent = true`);
+    3. Global `hasColdWarmAndInteriorT2Support` & `hasCoolingDirection` (when `requireNominalDescent = true`);
+    4. Global `checkSettlementEvidence chunks.flatten ... = true` (when `requireSettlementEvidence = true`)! -/
+theorem checkChunkAssembly_implies_global
+    (chunks : List (List StepCertificate))
+    (summaries : List ChunkSummary)
+    (requireFreshStart requireNominalDescent requireSettlementEvidence : Bool)
+    (tColdMax tWarmMin maxAllowedTempGap coolingNoiseTol : ℚ)
+    (settleMinBlockSamples : ℕ) (settleMaxGap settleDriftTol : ℚ)
+    (hmap : summarizeChunks chunks = some summaries)
+    (hchunks : ∀ ch ∈ chunks,
+      checkTraceChain ch false = true ∧
+      (requireNominalDescent = true →
+        ch.all nominalStepPhaseOk = true ∧ checkNominalPhaseLinks ch = true))
+    (hasm : checkChunkAssembly summaries requireFreshStart requireNominalDescent
+      requireSettlementEvidence tColdMax tWarmMin maxAllowedTempGap coolingNoiseTol
+      settleMinBlockSamples settleMaxGap settleDriftTol = true) :
+    checkTraceChain chunks.flatten requireFreshStart = true ∧
+    (requireNominalDescent = true →
+      checkNominalDescent chunks.flatten = true ∧
+      hasColdWarmAndInteriorT2Support chunks.flatten tColdMax tWarmMin maxAllowedTempGap = true ∧
+      hasCoolingDirection chunks.flatten tColdMax tWarmMin coolingNoiseTol = true) ∧
+    (requireSettlementEvidence = true →
+      checkSettlementEvidence chunks.flatten settleMinBlockSamples settleMaxGap settleDriftTol = true) := by
+  unfold checkChunkAssembly at hasm
+  rw [lastOption?_eq_getLast?] at hasm
+  cases hsum : summaries with
+  | nil => rw [hsum] at hasm; exact Bool.noConfusion hasm
+  | cons s₀ restS =>
+      rw [hsum] at hasm hmap
+      cases hglS : (s₀ :: restS).getLast? with
+      | none => rw [hglS] at hasm; exact Bool.noConfusion hasm
+      | some sLast =>
+          rw [hglS] at hasm
+          simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
+            List.all_eq_true, decide_eq_true_eq] at hasm
+          obtain ⟨⟨⟨⟨⟨_, hfresh⟩, hseams⟩, hnodup⟩, hnom⟩, hsettle⟩ := hasm
+          have hchLinks : ∀ ch ∈ chunks, checkChainLinks ch = true ∧
+              (requireNominalDescent = true → checkNominalPhaseLinks ch = true) := by
+            intro ch hc
+            have h1 := hchunks ch hc
+            exact ⟨(checkTraceChain_sound ch false h1.1).2.2.2.1, fun hr => (h1.2 hr).2⟩
+          obtain ⟨hEv, hT2, hOff, hLinks, hNomLinks, hHead, hLast⟩ :=
+            summarizeChunks_props requireNominalDescent chunks (s₀ :: restS) hmap hchLinks hseams
+          have hHeadFlat : chunks.flatten.head? = some s₀.first := hHead s₀ rfl
+          have hLastFlat : chunks.flatten.getLast? = some sLast.last := hLast sLast hglS
+          have hAllSteps : chunks.flatten.all (fun c => checkStepCertificate c && activeStepHasSubcerts c) = true := by
+            rw [List.all_eq_true]
+            intro c hc
+            rw [List.mem_flatten] at hc
+            obtain ⟨ch, hchMem, hcMem⟩ := hc
+            have hs := (checkTraceChain_sound ch false (hchunks ch hchMem).1).2.2.1 c hcMem
+            simp [hs.1, hs.2]
+          have hGlobalChain : checkTraceChain chunks.flatten requireFreshStart = true := by
+            cases hfl : chunks.flatten with
+            | nil => rw [hfl] at hHeadFlat; simp at hHeadFlat
+            | cons c₀ restC =>
+                rw [hfl] at hHeadFlat hAllSteps hLinks hEv
+                simp only [List.head?_cons, Option.some.injEq] at hHeadFlat
+                subst hHeadFlat
+                unfold checkTraceChain
+                simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq]
+                refine ⟨⟨⟨hfresh, hAllSteps⟩, hLinks⟩, ?_⟩
+                rw [← hEv]
+                exact hnodup
+          refine ⟨hGlobalChain, ?_, ?_⟩
+          · intro hreq
+            rcases hnom with hf | hnb
+            · rw [hreq] at hf; exact Bool.noConfusion hf
+            · obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hinit, hrc⟩, htr⟩, hp0⟩, ha0⟩, hb0⟩, haOff⟩, hbOff⟩, hsv⟩, hfrz⟩, hsup⟩, hcool⟩ := hnb
+              have hAllNom : chunks.flatten.all nominalStepPhaseOk = true := by
+                rw [List.all_eq_true]
+                intro c hc
+                rw [List.mem_flatten] at hc
+                obtain ⟨ch, hchMem, hcMem⟩ := hc
+                exact List.all_eq_true.mp ((hchunks ch hchMem).2 hreq).1 c hcMem
+              have hNomGlobal : checkNominalDescent chunks.flatten = true := by
+                cases hfl : chunks.flatten with
+                | nil => rw [hfl] at hHeadFlat; simp at hHeadFlat
+                | cons c₀ restC =>
+                    rw [hfl] at hHeadFlat hLastFlat hAllNom
+                    simp only [List.head?_cons, Option.some.injEq] at hHeadFlat
+                    subst hHeadFlat
+                    unfold checkNominalDescent
+                    rw [hLastFlat]
+                    simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]
+                    exact ⟨⟨⟨hinit, hAllNom⟩, by rw [← hfl]; exact hNomLinks hreq⟩,
+                      ⟨⟨⟨⟨⟨⟨⟨⟨hrc, htr⟩, hp0⟩, ha0⟩, hb0⟩, haOff⟩, hbOff⟩, hsv⟩, hfrz⟩⟩
+              refine ⟨hNomGlobal, ?_, ?_⟩
+              · unfold hasColdWarmAndInteriorT2Support; rw [← hT2]; exact hsup
+              · unfold hasCoolingDirection; rw [← hT2]; exact hcool
+          · intro hreq
+            rcases hsettle with hf | hse
+            · rw [hreq] at hf; exact Bool.noConfusion hf
+            · unfold checkSettlementEvidence
+              rw [lastOption?_eq_getLast?, hLastFlat]
+              rw [chainGoodUniqueCausalT2Timed_eq_chainGoodT2Timed chunks.flatten requireFreshStart hGlobalChain]
+              rw [← hOff, ← hT2]
+              exact hse
+
+/-! ### Stage 3 Kernel-Verified Regressions (`splice43.py` & Astra #6/#6B) -/
+
+/-- Shift all timestamps of a `StepCertificate` and its events by `d` seconds (mirrors `splice43.py`). -/
+def shiftCertTime (d : ℚ) (c : StepCertificate) : StepCertificate :=
+  { c with
+    now := c.now + d
+    intervalStart := c.intervalStart + d
+    events := c.events.map fun e =>
+      { e with sampleTime := e.sampleTime + d, availableTime := e.availableTime + d }
+    badEvents := c.badEvents.map fun e =>
+      { e with sampleTime := e.sampleTime + d, availableTime := e.availableTime + d } }
+
+/-- `splice43.py` Finding #1 (`gap600` & `overlap1`):
+    A `+600 s` interval gap (`c[1].now = 15, c[2].intervalStart = 615`) AND a `-1 s` overlap
+    (`c[1].now = 15, c[2].intervalStart = 14`) are BOTH strictly REJECTED by `checkTraceChain`
+    and `checkTerminalRelease` in the Lean kernel (`decide +kernel`)! -/
+theorem sampleBadIntervalGap600_and_Overlap1_rejected :
+    let gap600 : List StepCertificate :=
+      [ sampleNominalStep0PreEngage,
+        sampleNominalStep1Active,
+        shiftCertTime 600 sampleNominalStep2RampDown,
+        shiftCertTime 600 sampleNominalStep3ZeroSettle,
+        shiftCertTime 600 sampleNominalStep4BaseSettled,
+        shiftCertTime 600 sampleNominalStep5RunComplete ]
+    let overlap1 : List StepCertificate :=
+      [ sampleNominalStep0PreEngage,
+        sampleNominalStep1Active,
+        shiftCertTime (-1) sampleNominalStep2RampDown,
+        shiftCertTime (-1) sampleNominalStep3ZeroSettle,
+        shiftCertTime (-1) sampleNominalStep4BaseSettled,
+        shiftCertTime (-1) sampleNominalStep5RunComplete ]
+    checkTraceChain gap600 true = false ∧
+    checkTerminalRelease gap600 20 200 30 true true 1 false = false ∧
+    checkTraceChain overlap1 true = false ∧
+    checkTerminalRelease overlap1 20 200 30 true true 1 false = false := by
+  decide +kernel
+
+/-- Stretching a single step interval (`now - intervalStart = 603 > maxStepDt = 5`) is strictly
+    REJECTED by `checkStepCertificate` and `checkTraceChain`. -/
+theorem sampleBadStretchedInterval_rejected :
+    checkStepCertificate
+      { sampleNominalStep2RampDown with
+        intervalStart := 15, now := 618, maxStepDt := 5 } = false := by
+  decide +kernel
+
+/-- Compositional `checkChunkAssembly` passes on a valid 2-chunk split of a settled 6-phase chain
+    AND strictly REJECTS `gap600`, `overlap1`, cross-chunk `dupID` (`T2#501`), and a cross-chunk
+    phase jump (`ActiveContinuousHeating → BaseSettled`) via `decide +kernel`! -/
+theorem sampleChunkAssembly_passes_and_rejects_splice43_attacks :
+    let s3 : StepCertificate :=
+      { sampleNominalStep3ZeroSettle with
+        now := 100, intervalStart := 18,
+        events := [mkT2Sample 801 40 60, mkT2Sample 802 80 35],
+        priorUniqueCount := 6, minRequiredSamples := 16 }
+    let s4 : StepCertificate :=
+      { sampleNominalStep4BaseSettled with
+        now := 210, intervalStart := 100,
+        events :=
+          [ mkT2Sample 803 110 15, mkT2Sample 804 125 (mkRat 15001 1000),
+            mkT2Sample 805 140 (mkRat 14999 1000), mkT2Sample 806 155 15,
+            mkT2Sample 807 170 15, mkT2Sample 808 185 (mkRat 14998 1000),
+            mkT2Sample 809 200 15 ],
+        priorUniqueCount := 8, minRequiredSamples := 16 }
+    let s5 : StepCertificate :=
+      { sampleNominalStep5RunComplete with
+        now := 220, intervalStart := 210,
+        events := [mkT2Sample 810 215 (mkRat 14998 1000)],
+        priorUniqueCount := 15, minRequiredSamples := 16 }
+    let left : List StepCertificate := [sampleNominalStep0PreEngage, sampleNominalStep1Active]
+    let rightOk : List StepCertificate := [sampleNominalStep2RampDown, s3, s4, s5]
+    let rightGap := rightOk.map (shiftCertTime 600)
+    let rightOverlap := rightOk.map (shiftCertTime (-1))
+    let dupStep2 : StepCertificate :=
+      { sampleNominalStep2RampDown with
+        events := [mkT2Sample 501 16 110, mkT2Sample 506 17 85] }
+    let rightDup : List StepCertificate := [dupStep2, s3, s4, s5]
+    let rightPhaseJump : List StepCertificate := [{ s4 with intervalStart := 15, pPrev := 3 }, s5]
+    (match summarizeChunk left, summarizeChunk rightOk, summarizeChunk rightGap,
+          summarizeChunk rightOverlap, summarizeChunk rightDup, summarizeChunk rightPhaseJump with
+    | some sl, some srOk, some srGap, some srOv, some srDup, some srJump =>
+        checkChunkAssembly [sl, srOk] true true true 20 200 30 1 4 20 (mkRat 1 200) &&
+        !(checkChunkAssembly [sl, srGap] true true true 20 200 30 1 4 20 (mkRat 1 200)) &&
+        !(checkChunkAssembly [sl, srOv] true true true 20 200 30 1 4 20 (mkRat 1 200)) &&
+        !(checkChunkAssembly [sl, srDup] true true true 20 200 30 1 4 20 (mkRat 1 200)) &&
+        !(checkChunkAssembly [sl, srJump] true true false 20 200 30 1 4 20 (mkRat 1 200))
+    | _, _, _, _, _, _ => false) = true := by
+  decide +kernel
+
+/-- Astra Consultation #6 §4 phase-gated terminal stop semantics (`decide +kernel`):
+    1. Hitting `target_sd` early during `ActiveContinuousHeating` STILL allows `Continue` so the
+       physical cooldown pass completes to zero load;
+    2. Claiming `DiminishingReturns` during `ActiveContinuousHeating` is STRICTLY REJECTED even
+       when `allowDiminishingStop = true` and `bestMarginalGain < gainThreshold`;
+    3. On a verified `BaseSettled → RunComplete` transition with `target_sd` unmet (`maxSd = 1/4 > 3/20`),
+       `RunComplete` with `DiminishingReturns` (`completed_target_unmet`) PASSES
+       `checkPhysicalDescentCompletion` (physical descent completed!) while STILL FAILING strict
+       `checkTerminalRelease` (`target_sd` not attained!). -/
+theorem samplePhaseGatedStops_verified :
+    let activeEarlyTarget : StepCertificate :=
+      { sampleNominalStep1Active with
+        coverage := 1, maxSd := mkRat 1 10, calibrated := true,
+        minRequiredSamples := 1, claimedStop := StoppingStatus.Continue }
+    let activeBogusDim : StepCertificate :=
+      { sampleNominalStep1Active with
+        allowDiminishingStop := true, bestMarginalGain := 0, gainThreshold := mkRat 1 20,
+        claimedStop := StoppingStatus.DiminishingReturns }
+    let s5TargetUnmet : StepCertificate :=
+      { sampleNominalStep5RunComplete with
+        maxSd := mkRat 1 4, targetSd := mkRat 3 20,
+        allowDiminishingStop := false,
+        claimedStop := StoppingStatus.DiminishingReturns }
+    let unmetChain : List StepCertificate :=
+      [ sampleNominalStep0PreEngage,
+        activeEarlyTarget,
+        sampleNominalStep2RampDown,
+        sampleNominalStep3ZeroSettle,
+        sampleNominalStep4BaseSettled,
+        s5TargetUnmet ]
+    checkStepCertificate activeEarlyTarget = true ∧
+    checkStepCertificate activeBogusDim = false ∧
+    checkStepCertificate s5TargetUnmet = true ∧
+    checkPhysicalDescentCompletion unmetChain 20 200 30 true 1 false = true ∧
+    checkTerminalRelease unmetChain 20 200 30 true true 1 false = false := by
   decide +kernel
 
 end CVTL.AdaptiveOED.ClosedLoop

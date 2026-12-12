@@ -1419,9 +1419,16 @@ def test_deadline_guard_fallback() -> None:
     )
     action = planner.step(state, [], ledger)
     assert action.fallback_used is True
-    assert action.menu_id == "fallback_hold"
-    assert 0.0 <= action.power_w <= config.p_max_w
+    assert action.menu_id == "deadline_fallback"
+    assert action.window_decision is None
+    expected_fb = max(0.0, 5.0 - config.slew_down_w_per_s * config.dt_control_s)
+    assert action.power_w == pytest.approx(expected_fb, abs=1e-12)
     assert planner.trace[-1]["fallback_used"] is True
+    rec = planner.last_decision_record
+    assert rec["decision_kind"] == "fallback"
+    assert rec["evaluated_candidates"] == ()
+    assert rec["window_choice"] is None
+    assert rec["menu_id"] == "deadline_fallback"
 
 
 def test_e2e_oed2_and_baselines_with_m2_estimator_on_coupled_plant() -> None:
@@ -2364,7 +2371,7 @@ def test_stage2c_decision_record_candidates_and_applied_interval() -> None:
             # Lean checkMenu non-domination invariant: chosen.cost_lo <= opt.cost_hi for all options
             assert all(chosen["cost_lo"] <= c["cost_hi"] + 1e-12 for c in cands)
         else:
-            assert rec["evaluated_candidates"] == []
+            assert rec["evaluated_candidates"] == ()
 
         prev_t = float(state.now_s)
         state = plant.advance(act.power_w, dt_s=cfg.dt_control_s, actuator_mode=act.actuator_mode)
@@ -2563,3 +2570,193 @@ def test_settlement_rejects_588s_gap_and_missing_environment_astra_c5() -> None:
     assert w_ok.block_drift_k is not None and w_ok.block_drift_k <= 0.005
     assert w_ok.block_drift_upper_95_k is not None and w_ok.block_drift_upper_95_k <= 0.005
     assert w_ok.env_displacement_upper_k is not None and w_ok.env_displacement_upper_k <= 0.005
+
+
+def test_deadline_fallback_all_phases_empty_corridor_and_protective_zero() -> None:
+    """Astra #6 §4 & fullpass Finding #1 regression for `_deadline_fallback` and `apply_physical_guards`."""
+    from dataclasses import replace
+
+    cfg = PlantConfig(dt_control_s=0.2, slew_down_w_per_s=2.0)  # 0.4 W/tick at 5 Hz
+    ledger = ObservationLedger()
+
+    def _make_always_late_planner() -> Oed2Planner:
+        clk = [0.0]
+
+        def _late() -> float:
+            clk[0] += 0.25  # 250 ms > 180 ms deadline on every tick
+            return clk[0]
+
+        p = Oed2Planner(planner_config=PlannerConfig(deadline_ms=180.0), clock_fn=_late)
+        p.reset(cfg)
+        return p
+
+    base_active_st = PlantState(
+        now_s=500.0,
+        last_applied_power_w=6.0,
+        power_a_w=4.0,
+        power_b_w=2.0,
+        t2_latest_k=60.0,
+        t1_latest_k=95.0,
+        tf_top_latest_k=65.0,
+        tf_mid_latest_k=63.0,
+        tf_bot_latest_k=61.5,
+        t_screen_latest_k=100.0,
+        heater_temp_est_k=72.0,
+    )
+
+    # (a) Active positive power: fallback computed strictly from state.last_applied_power_w
+    #     (NOT _last_safe_power_w), matching ClosedLoop.lean::safeFallbackPowerRat!
+    p_act = _make_always_late_planner()
+    p_act._engaged = True
+    p_act._lifecycle_phase = "ACTIVE_CONTINUOUS_HEATING"
+    p_act._active_mode = "hold_pace"
+    p_act._last_safe_power_w = 12.0  # intentionally stale != last_applied_power_w (6.0)
+    act_a = p_act.step(base_active_st, [], ledger)
+    assert act_a.fallback_used is True
+    assert act_a.actuator_mode == "TRACK"
+    assert act_a.menu_id == "deadline_fallback"
+    assert act_a.window_decision is None
+    assert act_a.power_w == pytest.approx(5.6, abs=1e-12)
+    rec_a = p_act.last_decision_record
+    assert rec_a["decision_kind"] == "fallback"
+    assert rec_a["evaluated_candidates"] == ()
+    assert rec_a["window_choice"] is None
+    assert rec_a["menu_id"] == "deadline_fallback"
+
+    # (b) Repeated timeouts driving small positive power (0.6 -> 0.2 -> 0.0 W) during
+    #     ACTIVE_CONTINUOUS_HEATING: explicit protective zero, NO retrospective terminal ramp,
+    #     and audit_continuous_heating honestly flags premature_zero_violation!
+    p_rep = _make_always_late_planner()
+    p_rep._engaged = True
+    p_rep._engage_time_s = 10.0
+    p_rep._lifecycle_phase = "ACTIVE_CONTINUOUS_HEATING"
+    p_rep._active_mode = "hold_pace"
+    p_rep._record_lifecycle_event(10.0, "ACTIVE_CONTINUOUS_HEATING")
+
+    st1 = replace(base_active_st, now_s=500.0, last_applied_power_w=0.6, power_a_w=0.4, power_b_w=0.2)
+    a1 = p_rep.step(st1, [], ledger)
+    assert a1.power_w == pytest.approx(0.2, abs=1e-12)
+    assert a1.reason.startswith("deadline_guard_fallback:")
+
+    st2 = replace(base_active_st, now_s=500.2, last_applied_power_w=0.2, power_a_w=0.133, power_b_w=0.067)
+    a2 = p_rep.step(st2, [], ledger)
+    assert a2.power_w == 0.0
+    assert a2.actuator_mode == "TRACK"
+    assert a2.reason == "deadline_fallback_protective_zero"
+    assert a2.lifecycle_phase == "ACTIVE_CONTINUOUS_HEATING"
+    assert a2.menu_id == "deadline_fallback"
+    assert all(lbl != "TERMINAL_RAMP_DOWN" for _, lbl in p_rep.lifecycle_events)
+    assert any(lbl == "DEADLINE_FALLBACK_PROTECTIVE_ZERO" for _, lbl in p_rep.lifecycle_events)
+
+    aud_rep = audit_continuous_heating(
+        [(10.0, 0.6), (500.0, 0.6), (500.2, 0.2), (500.4, 0.0)],
+        lifecycle_events=p_rep.lifecycle_events,
+    )
+    assert aud_rep["strictly_continuous_positive"] is False
+    assert aud_rep["verdict"] == "premature_zero_violation"
+    assert aud_rep["zero_drop_count"] >= 1
+
+    # (c) Empty admissible corridor (p_slew_lo > p_hard_upper) MUST latch TRIP (0.0 W),
+    #     never silently lowering p_lo!
+    p_emp = _make_always_late_planner()
+    p_emp._engaged = True
+    p_emp._lifecycle_phase = "ACTIVE_CONTINUOUS_HEATING"
+    p_emp._active_mode = "slow_brake"
+    st_empty = PlantState(
+        now_s=20.0,
+        last_applied_power_w=10.0,  # p_slew_lo = 9.6 W > p_heater_safe (~4.9 W at Tf_top=286 K)
+        power_a_w=6.67,
+        power_b_w=3.33,
+        t2_latest_k=285.0,
+        t1_latest_k=290.0,
+        tf_top_latest_k=286.0,
+        tf_mid_latest_k=285.5,
+        tf_bot_latest_k=285.0,
+        t_screen_latest_k=290.0,
+        heater_temp_est_k=295.0,  # below 302 K thermal trip, so empty corridor triggers TRIP!
+    )
+    g_emp = apply_physical_guards(
+        raw_power_w=9.6,
+        state=st_empty,
+        belief=p_emp.belief(),
+        config=cfg,
+        mode="slow_brake",
+        dt_s=0.2,
+    )
+    assert g_emp.actuator_mode == "TRIP"
+    assert g_emp.power_w == 0.0
+    assert "empty_admissible_corridor_trip" in g_emp.reason
+
+    a_emp = p_emp.step(st_empty, [], ledger)
+    assert a_emp.actuator_mode == "TRIP"
+    assert a_emp.power_w == 0.0
+    assert a_emp.menu_id == "trip"
+    assert a_emp.lifecycle_phase == "RUN_COMPLETE"
+    assert p_emp.last_decision_record["decision_kind"] == "trip"
+    assert p_emp.last_decision_record["evaluated_candidates"] == ()
+    assert p_emp.last_decision_record["window_choice"] is None
+    # Verify TRIP stays latched on subsequent normal tick
+    a_after = p_emp.step(replace(base_active_st, now_s=20.2), [], ledger)
+    assert a_after.actuator_mode == "TRIP" and a_after.power_w == 0.0
+
+    # (d) TERMINAL_RAMP_DOWN fallback respects monotonic nonincreasing power (<= p_prev)
+    p_ramp = _make_always_late_planner()
+    p_ramp._engaged = True
+    p_ramp._lifecycle_phase = "TERMINAL_RAMP_DOWN"
+    p_ramp._active_mode = "terminal_ramp"
+    p_ramp._ramp_start_s = 3000.0
+    p_ramp._ramp_start_power_w = 2.0
+    p_ramp._ramp_duration_s = 120.0
+    p_ramp._ramp_power_ceiling_w = 1.8
+    st_ramp = PlantState(
+        now_s=3020.0,
+        last_applied_power_w=1.8,
+        power_a_w=1.2,
+        power_b_w=0.6,
+        t2_latest_k=6.5,
+        t1_latest_k=48.0,
+        tf_top_latest_k=8.0,
+        tf_mid_latest_k=7.5,
+        tf_bot_latest_k=7.0,
+        t_screen_latest_k=60.0,
+        heater_temp_est_k=9.5,
+    )
+    a_ramp = p_ramp.step(st_ramp, [], ledger)
+    assert a_ramp.fallback_used is True
+    assert a_ramp.actuator_mode == "TRACK"
+    assert a_ramp.power_w == pytest.approx(1.4, abs=1e-12)
+    assert a_ramp.power_w <= st_ramp.last_applied_power_w
+    assert p_ramp._ramp_power_ceiling_w <= a_ramp.power_w + 1e-12
+    assert p_ramp.last_decision_record["decision_kind"] == "fallback"
+    assert p_ramp.last_decision_record["evaluated_candidates"] == ()
+    assert p_ramp.last_decision_record["window_choice"] is None
+
+    # (e) ZERO_LOAD_COOLDOWN_SETTLE / BASE_SETTLED / RUN_COMPLETE stay at 0.0 W
+    for phase_name in ("ZERO_LOAD_COOLDOWN_SETTLE", "BASE_SETTLED", "RUN_COMPLETE"):
+        p_zl = _make_always_late_planner()
+        p_zl._engaged = True
+        p_zl._lifecycle_phase = phase_name
+        p_zl._active_mode = "zero_load_settle"
+        p_zl._zero_load_start_s = 3500.0
+        st_zl = PlantState(
+            now_s=3600.0,
+            last_applied_power_w=0.0,
+            power_a_w=0.0,
+            power_b_w=0.0,
+            t2_latest_k=2.9,
+            t1_latest_k=48.0,
+            tf_top_latest_k=3.0,
+            tf_mid_latest_k=3.0,
+            tf_bot_latest_k=2.95,
+            t_screen_latest_k=58.0,
+            heater_temp_est_k=3.0,
+        )
+        a_zl = p_zl.step(st_zl, [], ledger)
+        assert a_zl.power_w == 0.0
+        assert a_zl.actuator_mode == "TRACK"
+        assert a_zl.fallback_used is True
+        assert a_zl.menu_id == "deadline_fallback"
+        rec_zl = p_zl.last_decision_record
+        assert rec_zl["decision_kind"] == "fallback"
+        assert rec_zl["evaluated_candidates"] == ()
+        assert rec_zl["window_choice"] is None

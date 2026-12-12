@@ -383,10 +383,19 @@ def _get_node0_table(m_cu_kg: float = _HEATER_CU_KG, m_ss_kg: float = _HEATER_SS
 
 _DEFAULT_NODE0_TABLE: FastNode0EnthalpyTable = _get_node0_table(_HEATER_CU_KG, _HEATER_SS_KG)
 
+_SDIRK2_GAMMA: float = 1.0 - math.sqrt(0.5)
+_SDIRK2_A: float = (1.0 - _SDIRK2_GAMMA) / _SDIRK2_GAMMA
+_SDIRK2_1MG: float = 1.0 - _SDIRK2_GAMMA
+_SDIRK2_1MA: float = 1.0 - _SDIRK2_A
+_PHI_MIN: float = 0.70 + 0.30 * ((T_MIN_K * 0.005) ** 0.25)
+_PHI_MAX: float = 0.70 + 0.30 * ((T_MAX_K * 0.005) ** 0.25)
+# (dt_s, p_stage1_w, p_stage2_w, tf_top_stage1_k, tf_top_stage2_k)
+CartridgeSubstep = tuple[float, float, float, float, float]
+
 
 @dataclass(frozen=True)
 class CartridgeWindowInput:
-    """Compact per-window scalars required by the unified Node-0 cartridge propagator."""
+    """Compact per-window inputs required by the unified Node-0 cartridge propagator."""
 
     t_start_s: float
     t_end_s: float
@@ -400,6 +409,8 @@ class CartridgeWindowInput:
     var_contact_ou_w2: float = 0.0
     dh_top_rate_w: float | None = None
     dh_bot_rate_w: float | None = None
+    substep_profile: tuple[CartridgeSubstep, ...] | None = None
+    gap_profile: tuple[CartridgeSubstep, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -525,6 +536,378 @@ def _backward_euler_substep(
     return t_new, h_new, c_new, u_new, v_new, z_new, w_new, q01_new, abs(resid)
 
 
+def _sdirk2_substep(
+    t_old: float,
+    h_old: float,
+    c_old: float,
+    u_old: float,
+    v_old: float,
+    z_old: float,
+    w_old: float,
+    entry: CartridgeSubstep,
+    gp_eff: float,
+    s_cp: float,
+    gh: float,
+    table: FastNode0EnthalpyTable,
+) -> tuple[float, float, float, float, float, float, float, float, float]:
+    """One 2nd-order L-stable SDIRK2 substep + exact IFT sensitivities (u, v, z, w).
+
+    Reuses `_backward_euler_substep` twice with `gamma = 1 - 1/sqrt(2)` and
+    `a = (1 - gamma) / gamma = sqrt(2)`:
+      Stage 1: s_cp*(H1 - H0) + gamma*h*(q1 - gp*p1) = 0
+      Stage 2: s_cp*(H2 - ((1-a)*H0 + a*H1)) + gamma*h*(q2 - gp*p2) = 0
+    guaranteeing exact discrete energy closure:
+      h*((1-gamma)*q1 + gamma*q2) == gp*h*((1-gamma)*p1 + gamma*p2) - s_cp*(H2 - H0).
+    """
+    dt_s, p1_w, p2_w, tf1_k, tf2_k = entry
+    dt_stage = _SDIRK2_GAMMA * dt_s
+    t1, h1, c1, u1, v1, z1, w1, q1, e1 = _backward_euler_substep(
+        t_old,
+        h_old,
+        c_old,
+        u_old,
+        v_old,
+        z_old,
+        w_old,
+        tf1_k,
+        gp_eff * p1_w,
+        dt_stage,
+        s_cp,
+        gh,
+        table,
+    )
+    a0 = (1.0 - _SDIRK2_A) * c_old
+    a1 = _SDIRK2_A * c1
+    h_base = (1.0 - _SDIRK2_A) * h_old + _SDIRK2_A * h1
+    t2, h2, c2, u2, v2, z2, w2, q2, e2 = _backward_euler_substep(
+        t1,
+        h_base,
+        1.0,
+        a0 * u_old + a1 * u1,
+        a0 * v_old + a1 * v1,
+        a0 * z_old + a1 * z1,
+        a0 * w_old + a1 * w1,
+        tf2_k,
+        gp_eff * p2_w,
+        dt_stage,
+        s_cp,
+        gh,
+        table,
+    )
+    q01_step = (1.0 - _SDIRK2_GAMMA) * q1 + _SDIRK2_GAMMA * q2
+    return t2, h2, c2, u2, v2, z2, w2, q01_step, max(e1, e2)
+
+
+def _run_sdirk2_profile(
+    t_cur: float,
+    h_cur: float,
+    c_cur: float,
+    u_cur: float,
+    v_cur: float,
+    z_cur: float,
+    w_cur: float,
+    profile: tuple[CartridgeSubstep, ...],
+    gp_eff: float,
+    s_cp: float,
+    gh: float,
+    table: FastNode0EnthalpyTable,
+) -> tuple[float, float, float, float, float, float, float, float, float, float]:
+    """Fast inlined 2nd-order L-stable SDIRK2 sweep over a substep profile with exact IFT."""
+    t_list = table._t_list
+    a0_t = table._a0
+    a1_t = table._a1
+    a2_t = table._a2
+    a3_t = table._a3
+    n_last = table._n_int - 1
+    h_max = table._h_max
+    c_lo = table._c_lo
+    c_hi = table._c_hi
+    log_min = table._log_min
+    inv_dlog = table._inv_dlog
+    _log = math.log
+    gamma = _SDIRK2_GAMMA
+    one_mg = _SDIRK2_1MG
+    a_coef = _SDIRK2_A
+    one_ma = _SDIRK2_1MA
+    t_min_k = T_MIN_K
+    t_max_k = T_MAX_K
+    phi_min = _PHI_MIN
+    phi_max = _PHI_MAX
+
+    e_q01_j = 0.0
+    e_in_j = 0.0
+    max_resid = 0.0
+
+    for dt_s, p1_w, p2_w, tf1_k, tf2_k in profile:
+        dt_st = gamma * dt_s
+        p1_in = gp_eff * p1_w
+        p2_in = gp_eff * p2_w
+
+        # --- Stage 1: s_cp*(H1 - h_cur) + dt_st*(q1 - p1_in) = 0 ---
+        # Iteration 0 starts at (t_cur, h_cur, c_cur) already evaluated!
+        t1 = t_cur
+        h1 = h_cur
+        c1 = c_cur
+        q1 = 0.0
+        dq1 = 0.0
+        ares1 = 0.0
+        for it in range(12):
+            if it > 0:
+                if t1 <= t_min_k:
+                    h1 = c_lo * (t1 - t_min_k)
+                    c1 = c_lo
+                elif t1 >= t_max_k:
+                    h1 = h_max + c_hi * (t1 - t_max_k)
+                    c1 = c_hi
+                else:
+                    idx = int((_log(t1) - log_min) * inv_dlog)
+                    if idx < 0:
+                        idx = 0
+                    elif idx > n_last:
+                        idx = n_last
+                    while idx < n_last and t1 >= t_list[idx + 1]:
+                        idx += 1
+                    while idx > 0 and t1 < t_list[idx]:
+                        idx -= 1
+                    dx = t1 - t_list[idx]
+                    a3 = a3_t[idx]
+                    a2 = a2_t[idx]
+                    a1 = a1_t[idx]
+                    h1 = ((a3 * dx + a2) * dx + a1) * dx + a0_t[idx]
+                    c1 = (3.0 * a3 * dx + 2.0 * a2) * dx + a1
+
+            t01 = 0.5 * (t1 + tf1_k)
+            if t01 <= t_min_k:
+                g01 = gh * phi_min
+                dt_v = t1 - tf1_k
+                q1 = g01 * dt_v
+                dq1 = g01
+            elif t01 >= t_max_k:
+                g01 = gh * phi_max
+                dt_v = t1 - tf1_k
+                q1 = g01 * dt_v
+                dq1 = g01
+            else:
+                p25 = (t01 * 0.005) ** 0.25
+                g01 = gh * (0.70 + 0.30 * p25)
+                dt_v = t1 - tf1_k
+                q1 = g01 * dt_v
+                dq1 = g01 + gh * (0.0375 * p25 / t01) * dt_v
+
+            dh1 = h1 - h_cur
+            resid = s_cp * dh1 + dt_st * (q1 - p1_in)
+            ares1 = resid if resid >= 0.0 else -resid
+            adh = dh1 if dh1 >= 0.0 else -dh1
+            ap = dt_st * (p1_in if p1_in >= 0.0 else -p1_in)
+            aq = dt_st * (q1 if q1 >= 0.0 else -q1)
+            if ares1 <= 1e-14 * (1.0 + adh + ap + aq):
+                break
+
+            jac = s_cp * c1 + dt_st * dq1
+            if jac <= 1e-14:
+                jac = max(s_cp * c1 + dt_st * 1e-6, 1e-12)
+            step = resid / jac
+            if step > 40.0:
+                step = 40.0
+            elif step < -40.0:
+                step = -40.0
+            t_cand = t1 - step
+            if t_cand < 1.0:
+                t1 = 0.5 * (t1 + 1.0)
+            elif t_cand > 380.0:
+                t1 = 380.0
+            else:
+                t1 = t_cand
+            astep = step if step >= 0.0 else -step
+            at1 = t1 if t1 >= 0.0 else -t1
+            if astep <= 1e-14 * (1.0 + at1):
+                if t1 <= t_min_k:
+                    h1 = c_lo * (t1 - t_min_k)
+                    c1 = c_lo
+                elif t1 >= t_max_k:
+                    h1 = h_max + c_hi * (t1 - t_max_k)
+                    c1 = c_hi
+                else:
+                    idx = int((_log(t1) - log_min) * inv_dlog)
+                    if idx < 0:
+                        idx = 0
+                    elif idx > n_last:
+                        idx = n_last
+                    while idx < n_last and t1 >= t_list[idx + 1]:
+                        idx += 1
+                    while idx > 0 and t1 < t_list[idx]:
+                        idx -= 1
+                    dx = t1 - t_list[idx]
+                    a3 = a3_t[idx]
+                    a2 = a2_t[idx]
+                    a1 = a1_t[idx]
+                    h1 = ((a3 * dx + a2) * dx + a1) * dx + a0_t[idx]
+                    c1 = (3.0 * a3 * dx + 2.0 * a2) * dx + a1
+                t01 = 0.5 * (t1 + tf1_k)
+                if t01 <= t_min_k:
+                    g01 = gh * phi_min
+                    q1 = g01 * (t1 - tf1_k)
+                    dq1 = g01
+                elif t01 >= t_max_k:
+                    g01 = gh * phi_max
+                    q1 = g01 * (t1 - tf1_k)
+                    dq1 = g01
+                else:
+                    p25 = (t01 * 0.005) ** 0.25
+                    g01 = gh * (0.70 + 0.30 * p25)
+                    dt_v = t1 - tf1_k
+                    q1 = g01 * dt_v
+                    dq1 = g01 + gh * (0.0375 * p25 / t01) * dt_v
+                resid = s_cp * (h1 - h_cur) + dt_st * (q1 - p1_in)
+                ares1 = resid if resid >= 0.0 else -resid
+                break
+
+        jac1 = max(s_cp * c1 + dt_st * dq1, 1e-14)
+        inv_j1 = 1.0 / jac1
+        sc0 = s_cp * c_cur
+        u1 = (sc0 * u_cur - (h1 - h_cur)) * inv_j1
+        v1 = (sc0 * v_cur - dt_st * q1) * inv_j1
+        z1 = (sc0 * z_cur + dt_st * p1_in) * inv_j1
+        w1 = (sc0 * w_cur) * inv_j1
+
+        # --- Stage 2: s_cp*(H2 - h_base) + dt_st*(q2 - p2_in) = 0 ---
+        h_base = one_ma * h_cur + a_coef * h1
+        t2 = t1
+        h2 = h1
+        c2 = c1
+        q2 = 0.0
+        dq2 = 0.0
+        ares2 = 0.0
+        for it in range(12):
+            if it > 0:
+                if t2 <= t_min_k:
+                    h2 = c_lo * (t2 - t_min_k)
+                    c2 = c_lo
+                elif t2 >= t_max_k:
+                    h2 = h_max + c_hi * (t2 - t_max_k)
+                    c2 = c_hi
+                else:
+                    idx = int((_log(t2) - log_min) * inv_dlog)
+                    if idx < 0:
+                        idx = 0
+                    elif idx > n_last:
+                        idx = n_last
+                    while idx < n_last and t2 >= t_list[idx + 1]:
+                        idx += 1
+                    while idx > 0 and t2 < t_list[idx]:
+                        idx -= 1
+                    dx = t2 - t_list[idx]
+                    a3 = a3_t[idx]
+                    a2 = a2_t[idx]
+                    a1 = a1_t[idx]
+                    h2 = ((a3 * dx + a2) * dx + a1) * dx + a0_t[idx]
+                    c2 = (3.0 * a3 * dx + 2.0 * a2) * dx + a1
+
+            t01 = 0.5 * (t2 + tf2_k)
+            if t01 <= t_min_k:
+                g01 = gh * phi_min
+                dt_v = t2 - tf2_k
+                q2 = g01 * dt_v
+                dq2 = g01
+            elif t01 >= t_max_k:
+                g01 = gh * phi_max
+                dt_v = t2 - tf2_k
+                q2 = g01 * dt_v
+                dq2 = g01
+            else:
+                p25 = (t01 * 0.005) ** 0.25
+                g01 = gh * (0.70 + 0.30 * p25)
+                dt_v = t2 - tf2_k
+                q2 = g01 * dt_v
+                dq2 = g01 + gh * (0.0375 * p25 / t01) * dt_v
+
+            dh2 = h2 - h_base
+            resid = s_cp * dh2 + dt_st * (q2 - p2_in)
+            ares2 = resid if resid >= 0.0 else -resid
+            adh = dh2 if dh2 >= 0.0 else -dh2
+            ap = dt_st * (p2_in if p2_in >= 0.0 else -p2_in)
+            aq = dt_st * (q2 if q2 >= 0.0 else -q2)
+            if ares2 <= 1e-14 * (1.0 + adh + ap + aq):
+                break
+
+            jac = s_cp * c2 + dt_st * dq2
+            if jac <= 1e-14:
+                jac = max(s_cp * c2 + dt_st * 1e-6, 1e-12)
+            step = resid / jac
+            if step > 40.0:
+                step = 40.0
+            elif step < -40.0:
+                step = -40.0
+            t_cand = t2 - step
+            if t_cand < 1.0:
+                t2 = 0.5 * (t2 + 1.0)
+            elif t_cand > 380.0:
+                t2 = 380.0
+            else:
+                t2 = t_cand
+            astep = step if step >= 0.0 else -step
+            at2 = t2 if t2 >= 0.0 else -t2
+            if astep <= 1e-14 * (1.0 + at2):
+                if t2 <= t_min_k:
+                    h2 = c_lo * (t2 - t_min_k)
+                    c2 = c_lo
+                elif t2 >= t_max_k:
+                    h2 = h_max + c_hi * (t2 - t_max_k)
+                    c2 = c_hi
+                else:
+                    idx = int((_log(t2) - log_min) * inv_dlog)
+                    if idx < 0:
+                        idx = 0
+                    elif idx > n_last:
+                        idx = n_last
+                    while idx < n_last and t2 >= t_list[idx + 1]:
+                        idx += 1
+                    while idx > 0 and t2 < t_list[idx]:
+                        idx -= 1
+                    dx = t2 - t_list[idx]
+                    a3 = a3_t[idx]
+                    a2 = a2_t[idx]
+                    a1 = a1_t[idx]
+                    h2 = ((a3 * dx + a2) * dx + a1) * dx + a0_t[idx]
+                    c2 = (3.0 * a3 * dx + 2.0 * a2) * dx + a1
+                t01 = 0.5 * (t2 + tf2_k)
+                if t01 <= t_min_k:
+                    g01 = gh * phi_min
+                    q2 = g01 * (t2 - tf2_k)
+                    dq2 = g01
+                elif t01 >= t_max_k:
+                    g01 = gh * phi_max
+                    q2 = g01 * (t2 - tf2_k)
+                    dq2 = g01
+                else:
+                    p25 = (t01 * 0.005) ** 0.25
+                    g01 = gh * (0.70 + 0.30 * p25)
+                    dt_v = t2 - tf2_k
+                    q2 = g01 * dt_v
+                    dq2 = g01 + gh * (0.0375 * p25 / t01) * dt_v
+                resid = s_cp * (h2 - h_base) + dt_st * (q2 - p2_in)
+                ares2 = resid if resid >= 0.0 else -resid
+                break
+
+        jac2 = max(s_cp * c2 + dt_st * dq2, 1e-14)
+        inv_j2 = 1.0 / jac2
+        a0 = one_ma * c_cur
+        a1 = a_coef * c1
+        u_cur = (s_cp * (a0 * u_cur + a1 * u1) - (h2 - h_base)) * inv_j2
+        v_cur = (s_cp * (a0 * v_cur + a1 * v1) - dt_st * q2) * inv_j2
+        z_cur = (s_cp * (a0 * z_cur + a1 * z1) + dt_st * p2_in) * inv_j2
+        w_cur = (s_cp * (a0 * w_cur + a1 * w1)) * inv_j2
+        t_cur = t2
+        h_cur = h2
+        c_cur = c2
+
+        e_q01_j += dt_s * (one_mg * q1 + gamma * q2)
+        e_in_j += dt_s * (one_mg * p1_in + gamma * p2_in)
+        max_resid = max(max_resid, ares1, ares2)
+
+    return t_cur, h_cur, c_cur, u_cur, v_cur, z_cur, w_cur, e_q01_j, e_in_j, max_resid
+
+
 def propagate_cartridge_window(
     state: UnifiedCartridgeState,
     win: CartridgeWindowInput,
@@ -562,15 +945,15 @@ def propagate_cartridge_window(
     # 1. Bridge any inter-window gap [state.t_s, win.t_start_s] continuously
     gap_s = float(win.t_start_s) - state.t_s
     if gap_s > 1e-9:
-        p_gap_in = gp_eff * (win.power_avg_w if win.gap_power_w is None else float(win.gap_power_w))
-        n_gap = max(1, math.ceil(gap_s / max_substep_s))
-        dt_g = gap_s / float(n_gap)
-        tf0 = state.tf_top_k
-        tf1 = float(win.tf_top_start_k)
-        for k in range(1, n_gap + 1):
-            frac = k / float(n_gap)
-            tf_k = tf0 + frac * (tf1 - tf0)
-            t_cur, h_cur, c_cur, u_cur, v_cur, z_cur, w_cur, _, res = _backward_euler_substep(
+        gap_prof = win.gap_profile
+        use_gap_prof = (
+            gap_prof is not None
+            and len(gap_prof) > 0
+            and abs(sum(e[0] for e in gap_prof) - gap_s) <= 1e-4 * max(1.0, gap_s)
+        )
+        if use_gap_prof:
+            assert gap_prof is not None
+            t_cur, h_cur, c_cur, u_cur, v_cur, z_cur, w_cur, _, _, res_g = _run_sdirk2_profile(
                 t_cur,
                 h_cur,
                 c_cur,
@@ -578,14 +961,40 @@ def propagate_cartridge_window(
                 v_cur,
                 z_cur,
                 w_cur,
-                tf_k,
-                p_gap_in,
-                dt_g,
+                gap_prof,
+                gp_eff,
                 s_cp_eff,
                 gh_eff,
                 table,
             )
-            max_resid = max(max_resid, res)
+            max_resid = max(max_resid, res_g)
+        else:
+            p_gap_in = gp_eff * (
+                win.power_avg_w if win.gap_power_w is None else float(win.gap_power_w)
+            )
+            n_gap = max(1, math.ceil(gap_s / max_substep_s))
+            dt_g = gap_s / float(n_gap)
+            tf0 = state.tf_top_k
+            tf1 = float(win.tf_top_start_k)
+            for k in range(1, n_gap + 1):
+                frac = k / float(n_gap)
+                tf_k = tf0 + frac * (tf1 - tf0)
+                t_cur, h_cur, c_cur, u_cur, v_cur, z_cur, w_cur, _, res = _backward_euler_substep(
+                    t_cur,
+                    h_cur,
+                    c_cur,
+                    u_cur,
+                    v_cur,
+                    z_cur,
+                    w_cur,
+                    tf_k,
+                    p_gap_in,
+                    dt_g,
+                    s_cp_eff,
+                    gh_eff,
+                    table,
+                )
+                max_resid = max(max_resid, res)
 
     t_h_a = t_cur
     h_a = h_cur
@@ -595,7 +1004,8 @@ def propagate_cartridge_window(
     z_a = z_cur
     w_a = w_cur
 
-    # 2. Substep across window [win.t_start_s, win.t_end_s] with L-stable Backward Euler
+    # 2. Substep across window [win.t_start_s, win.t_end_s] with L-stable SDIRK2 (when
+    # fine causal sub-window profile is attached) or Backward Euler fallback.
     dur_s = float(win.t_end_s) - float(win.t_start_s)
     has_halves = win.power_first_half_w is not None and win.power_second_half_w is not None
     p_first = float(win.power_first_half_w) if has_halves else float(win.power_avg_w)
@@ -620,36 +1030,64 @@ def propagate_cartridge_window(
             max_newton_resid_j=max_resid,
         )
 
-    n_sub = max(min_substeps, math.ceil(dur_s / max_substep_s))
-    if has_halves and (n_sub % 2 != 0):
-        n_sub += 1
-    half_sub = n_sub // 2
-    dt_sub = dur_s / float(n_sub)
+    sub_prof = win.substep_profile
+    use_sub_prof = (
+        sub_prof is not None
+        and len(sub_prof) > 0
+        and abs(sum(e[0] for e in sub_prof) - dur_s) <= 1e-4 * max(1.0, dur_s)
+    )
     tf_a = float(win.tf_top_start_k)
     tf_b = float(win.tf_top_end_k)
     e_q01_j = 0.0
 
-    for k in range(1, n_sub + 1):
-        frac = k / float(n_sub)
-        tf_k = tf_a + frac * (tf_b - tf_a)
-        p_in_k = gp_eff * (p_first if (not has_halves or k <= half_sub) else p_second)
-        t_cur, h_cur, c_cur, u_cur, v_cur, z_cur, w_cur, q01_k, res = _backward_euler_substep(
-            t_cur,
-            h_cur,
-            c_cur,
-            u_cur,
-            v_cur,
-            z_cur,
-            w_cur,
-            tf_k,
-            p_in_k,
-            dt_sub,
-            s_cp_eff,
-            gh_eff,
-            table,
+    if use_sub_prof:
+        assert sub_prof is not None
+        t_cur, h_cur, c_cur, u_cur, v_cur, z_cur, w_cur, e_q01_j, e_in_j, res_w = (
+            _run_sdirk2_profile(
+                t_cur,
+                h_cur,
+                c_cur,
+                u_cur,
+                v_cur,
+                z_cur,
+                w_cur,
+                sub_prof,
+                gp_eff,
+                s_cp_eff,
+                gh_eff,
+                table,
+            )
         )
-        e_q01_j += dt_sub * q01_k
-        max_resid = max(max_resid, res)
+        max_resid = max(max_resid, res_w)
+        p_bar_in = e_in_j / dur_s
+    else:
+        n_sub = max(min_substeps, math.ceil(dur_s / max_substep_s))
+        if has_halves and (n_sub % 2 != 0):
+            n_sub += 1
+        half_sub = n_sub // 2
+        dt_sub = dur_s / float(n_sub)
+
+        for k in range(1, n_sub + 1):
+            frac = k / float(n_sub)
+            tf_k = tf_a + frac * (tf_b - tf_a)
+            p_in_k = gp_eff * (p_first if (not has_halves or k <= half_sub) else p_second)
+            t_cur, h_cur, c_cur, u_cur, v_cur, z_cur, w_cur, q01_k, res = _backward_euler_substep(
+                t_cur,
+                h_cur,
+                c_cur,
+                u_cur,
+                v_cur,
+                z_cur,
+                w_cur,
+                tf_k,
+                p_in_k,
+                dt_sub,
+                s_cp_eff,
+                gh_eff,
+                table,
+            )
+            e_q01_j += dt_sub * q01_k
+            max_resid = max(max_resid, res)
 
     t_h_b = t_cur
     h_b = h_cur
@@ -1004,6 +1442,8 @@ class WindowSummary:
     var_contact_ou_w2: float = 0.0
     dh_top_rate_w: float | None = None
     dh_bot_rate_w: float | None = None
+    substep_profile: tuple[CartridgeSubstep, ...] | None = None
+    gap_profile: tuple[CartridgeSubstep, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -1495,6 +1935,139 @@ class _CausalWindowBuilder:
             )
         return PowerIntegralResult(0.0, self._noise.power_noise_w**2, 1.0, 0.0, 1)
 
+    @staticmethod
+    def _integrate_power_channel_affine(
+        times: list[float],
+        vals: list[float],
+        knots: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Exact trapezoidal bin averages and endpoint diffs on `knots` using local causal slices."""
+        n_bins = knots.size - 1
+        if not times:
+            z = np.zeros(n_bins, dtype=np.float64)
+            return z, z, np.zeros(knots.size, dtype=np.float64)
+        i0 = max(0, bisect_left(times, float(knots[0])) - 1)
+        i1 = min(len(times), bisect_right(times, float(knots[-1])) + 1)
+        t_loc = np.asarray(times[i0:i1], dtype=np.float64)
+        v_loc = np.asarray(vals[i0:i1], dtype=np.float64)
+        if t_loc.size == 0:
+            z = np.zeros(n_bins, dtype=np.float64)
+            return z, z, np.zeros(knots.size, dtype=np.float64)
+        if t_loc.size == 1:
+            c0 = float(v_loc[0])
+            return (
+                np.full(n_bins, c0, dtype=np.float64),
+                np.zeros(n_bins, dtype=np.float64),
+                np.full(knots.size, c0, dtype=np.float64),
+            )
+        cum = np.empty(t_loc.size, dtype=np.float64)
+        cum[0] = 0.0
+        cum[1:] = np.cumsum(0.5 * (v_loc[:-1] + v_loc[1:]) * np.diff(t_loc))
+        y = np.interp(knots, t_loc, v_loc)
+        idx = np.searchsorted(t_loc, knots, side="right") - 1
+        idx_safe = np.clip(idx, 0, t_loc.size - 1)
+        f_vals = np.where(
+            idx < 0,
+            v_loc[0] * (knots - t_loc[0]),
+            cum[idx_safe] + 0.5 * (v_loc[idx_safe] + y) * (knots - t_loc[idx_safe]),
+        )
+        dt = np.diff(knots)
+        return np.diff(f_vals) / dt, np.diff(y), y
+
+    def _build_cartridge_profile(
+        self,
+        t_start: float,
+        t_end: float,
+        max_step_s: float,
+        tf_start_fallback: float,
+        tf_end_fallback: float,
+    ) -> tuple[tuple[CartridgeSubstep, ...], float, float]:
+        """Build causal energy-preserving limited affine SDIRK2 profile on `[t_start, t_end]`.
+
+        Returns `(profile, p_excursion_w, max_slew_w_per_s)` where `p_excursion_w = max_p - min_p`
+        across bins and knot evaluations (detecting symmetric excursions with equal half-means)
+        and `max_slew_w_per_s = max(|dp| / dt)` detects rapid power ramps or kinks.
+        """
+        span = float(t_end) - float(t_start)
+        if span <= 1e-12:
+            return (), 0.0, 0.0
+        n_steps = max(1, math.ceil(span / max(float(max_step_s), 1e-3) - 1e-7))
+        knots = np.linspace(float(t_start), float(t_end), n_steps + 1, dtype=np.float64)
+        dt = np.diff(knots)
+
+        if self._p_tot_times:
+            p_avg, dp, y_sum = self._integrate_power_channel_affine(
+                self._p_tot_times, self._p_tot_vals, knots
+            )
+        elif self._p_a_times or self._p_b_times:
+            pa, da, ya = self._integrate_power_channel_affine(
+                self._p_a_times, self._p_a_vals, knots
+            )
+            pb, db, yb = self._integrate_power_channel_affine(
+                self._p_b_times, self._p_b_vals, knots
+            )
+            p_avg = pa + pb
+            dp = da + db
+            y_sum = ya + yb
+        elif self._state_power_times:
+            p_avg, dp, y_sum = self._integrate_power_channel_affine(
+                self._state_power_times, self._state_power_vals, knots
+            )
+        else:
+            p_avg = np.zeros(n_steps, dtype=np.float64)
+            dp = np.zeros(n_steps, dtype=np.float64)
+            y_sum = np.zeros(n_steps + 1, dtype=np.float64)
+
+        p_avg = np.maximum(p_avg, 0.0)
+        dp = np.clip(dp, -2.0 * p_avg, 2.0 * p_avg)
+        p1 = p_avg + (_SDIRK2_GAMMA - 0.5) * dp
+        p2 = p_avg + 0.5 * dp
+
+        # Causally bracketed Tf_top interpolation at SDIRK2 stage times (c1 = gamma, c2 = 1)
+        t_s1 = knots[:-1] + _SDIRK2_GAMMA * dt
+        t_s2 = knots[1:]
+        tf_ts, tf_vs = self._tf_series["tf_top"]
+        if len(tf_ts) < 2:
+            ref_ts, ref_vs = self._tf_series["tf_mid"]
+            if len(ref_ts) >= 2:
+                tf_ts, tf_vs = ref_ts, ref_vs
+            else:
+                tf_ts, tf_vs = self._t2_times, self._t2_vals
+        if len(tf_ts) >= 2:
+            i0 = max(0, bisect_left(tf_ts, float(t_start)) - 1)
+            i1 = min(len(tf_ts), bisect_right(tf_ts, float(t_end)) + 1)
+            t_tf = np.asarray(tf_ts[i0:i1], dtype=np.float64)
+            v_tf = np.asarray(tf_vs[i0:i1], dtype=np.float64)
+            if t_tf.size >= 2:
+                tf1 = np.interp(t_s1, t_tf, v_tf)
+                tf2 = np.interp(t_s2, t_tf, v_tf)
+            else:
+                frac1 = (t_s1 - float(t_start)) / span
+                frac2 = (t_s2 - float(t_start)) / span
+                tf1 = tf_start_fallback + frac1 * (tf_end_fallback - tf_start_fallback)
+                tf2 = tf_start_fallback + frac2 * (tf_end_fallback - tf_start_fallback)
+        else:
+            frac1 = (t_s1 - float(t_start)) / span
+            frac2 = (t_s2 - float(t_start)) / span
+            tf1 = tf_start_fallback + frac1 * (tf_end_fallback - tf_start_fallback)
+            tf2 = tf_start_fallback + frac2 * (tf_end_fallback - tf_start_fallback)
+
+        p_exc = max(
+            float(np.max(p_avg) - np.min(p_avg)),
+            float(np.max(y_sum) - np.min(y_sum)),
+        )
+        max_slew = float(np.max(np.abs(dp) / np.maximum(dt, 1e-6)))
+        profile = tuple(
+            zip(
+                dt.tolist(),
+                p1.tolist(),
+                p2.tolist(),
+                tf1.tolist(),
+                tf2.tolist(),
+            )
+        )
+        return profile, p_exc, max_slew
+
     def _window_mean_in_interval(
         self,
         times: list[float],
@@ -1851,8 +2424,17 @@ class _CausalWindowBuilder:
             )
             t2_start_k = float(np.mean(sl_v[:k_edge]))
             t2_end_k = float(np.mean(sl_v[-k_edge:]))
-            t2_min_win = float(min(t2_start_k, t2_end_k, float(np.min(sl_v))))
-            t2_max_win = float(max(t2_start_k, t2_end_k, float(np.max(sl_v))))
+            if k_edge > 1:
+                va_t2, _, _ = _interp_to_boundary(self._t2_times, self._t2_vals, t_a_eff)
+                vb_t2, _, _ = _interp_to_boundary(self._t2_times, self._t2_vals, t_b_eff)
+                inner_mask = (sl_t > t_a_eff + 1e-12) & (sl_t < t_b_eff - 1e-12)
+                sl_t_eff = np.concatenate(([t_a_eff], sl_t[inner_mask], [t_b_eff]))
+                sl_v_eff = np.concatenate(([va_t2], sl_v[inner_mask], [vb_t2]))
+            else:
+                sl_t_eff = sl_t
+                sl_v_eff = sl_v
+            t2_min_win = float(min(t2_start_k, t2_end_k, float(np.min(sl_v_eff))))
+            t2_max_win = float(max(t2_start_k, t2_end_k, float(np.max(sl_v_eff))))
 
             # Exact Stage-2 enthalpy change over [t_a_eff, t_b_eff] with exact noise weights
             h_s2_start = float(
@@ -1913,8 +2495,33 @@ class _CausalWindowBuilder:
             p_h1 = float(self._window_power(t_a_eff, t_mid).power_avg_w) if dur_eff > 1e-6 else p_res.power_avg_w
             p_h2 = float(self._window_power(t_mid, t_b_eff).power_avg_w) if dur_eff > 1e-6 else p_res.power_avg_w
             gap_power_w: float | None = None
+            gap_profile: tuple[CartridgeSubstep, ...] | None = None
+            substep_profile: tuple[CartridgeSubstep, ...] | None = None
+            p_excursion_w = abs(p_h2 - p_h1)
             if self._last_sealed_t_end is not None and t_a_eff > self._last_sealed_t_end + 1e-9:
                 gap_power_w = float(self._window_power(self._last_sealed_t_end, t_a_eff).power_avg_w)
+            if has_fix:
+                is_cold_win = t2_min_win < 40.0 or tf_top_end_k < 40.0
+                is_warm_win = t2_min_win >= 80.0 and tf_top_end_k >= 80.0
+                h_init = 0.5 if is_cold_win else (2.0 if is_warm_win else 1.0)
+                substep_profile, p_excursion_w, max_slew = self._build_cartridge_profile(
+                    t_a_eff, t_b_eff, h_init, tf_top_start_k, tf_top_end_k
+                )
+                h_used = h_init
+                if not is_cold_win and max_slew > 0.25:
+                    h_used = 0.5
+                    substep_profile, p_excursion_w, max_slew = self._build_cartridge_profile(
+                        t_a_eff, t_b_eff, h_used, tf_top_start_k, tf_top_end_k
+                    )
+                elif is_warm_win and p_excursion_w > 0.5:
+                    h_used = 1.0
+                    substep_profile, p_excursion_w, max_slew = self._build_cartridge_profile(
+                        t_a_eff, t_b_eff, h_used, tf_top_start_k, tf_top_end_k
+                    )
+                if self._last_sealed_t_end is not None and t_a_eff > self._last_sealed_t_end + 1e-9:
+                    gap_profile, _, _ = self._build_cartridge_profile(
+                        self._last_sealed_t_end, t_a_eff, h_used, tf_top_start_k, tf_top_start_k
+                    )
 
             # Screen & Stage-1 temperatures and trapezoidal radiation drive
             screen_fallback = (
@@ -1944,13 +2551,13 @@ class _CausalWindowBuilder:
                 rad_frac_top = 0.25 * r_top / rad_drive if abs(rad_drive) > 1e-12 else 0.25
                 rad_frac_bot = 0.25 * r_bot / rad_drive if abs(rad_drive) > 1e-12 else 0.25
             else:
-                dt_seg = np.diff(sl_t)
-                r_pts = SIGMA_SB * (ts4 - np.maximum(sl_v, 2.0) ** 4)
-                rad_drive = float(np.sum(0.5 * (r_pts[:-1] + r_pts[1:]) * dt_seg) / duration)
+                dt_seg = np.diff(sl_t_eff)
+                r_pts = SIGMA_SB * (ts4 - np.maximum(sl_v_eff, 2.0) ** 4)
+                rad_drive = float(np.sum(0.5 * (r_pts[:-1] + r_pts[1:]) * dt_seg) / dur_eff)
                 rad_frac_top = 0.25
                 rad_frac_bot = 0.25
 
-            phi_bar = _trapezoidal_basis_weights(sl_t, sl_v, self._t_grid_k)
+            phi_bar = _trapezoidal_basis_weights(sl_t_eff, sl_v_eff, self._t_grid_k)
 
             # Local deterministic heat capacities
             if has_fix:
@@ -2018,9 +2625,10 @@ class _CausalWindowBuilder:
                 else 0.0
             )
 
-            # Note: bg_fix_frac is a shared latent parameter and Node 0 is propagated exactly
-            # with initial T_h0 variance added dynamically; add tiny intra-half power step variance.
-            var_p_intra = (0.03 * abs(p_h2 - p_h1)) ** 2 if has_fix else 0.0
+            # Note: bg_fix_frac is a shared latent parameter and Node 0 is propagated via
+            # 2nd-order SDIRK2 with initial T_h0 variance added dynamically; keep intra-window
+            # variance sensitive to full power excursion (incl. symmetric equal-half-mean swings).
+            var_p_intra = (0.03 * max(abs(p_h2 - p_h1), p_excursion_w)) ** 2 if has_fix else 0.0
             var_fix = max(
                 var_fix_dh + p_res.var_w2 + var_p_intra + var_curv_fix + var_contact_ind_w2 + var_qc_quad,
                 1e-8,
@@ -2088,9 +2696,9 @@ class _CausalWindowBuilder:
                 else 0.0
             )
 
-            # Strict full-interval [t_a, t_b] domain check: exclude flat-clamped 4.2 K & cold cliffs!
+            # Strict full-interval [t_a_eff, t_b_eff] domain check: exclude flat-clamped < 4.5 K & cold cliffs!
             in_q2_domain = bool(
-                t2_min_win >= self._t_grid_k[0] - 0.10
+                t2_min_win >= self._t_grid_k[0]
                 and t2_max_win <= self._t_grid_k[-1] + 20.0
             )
 
@@ -2152,6 +2760,8 @@ class _CausalWindowBuilder:
                 var_contact_ou_w2=var_contact_ou_w2,
                 dh_top_rate_w=dh_top_rate,
                 dh_bot_rate_w=dh_bot_rate,
+                substep_profile=substep_profile,
+                gap_profile=gap_profile,
             )
             sealed.append(summary)
             self._last_sealed_t_end = t_b_eff
@@ -2174,6 +2784,7 @@ def _forward_window_channels(
     *,
     sigma_th0_k: float = 0.5,
     table: FastNode0EnthalpyTable = _DEFAULT_NODE0_TABLE,
+    q01_out: list[float] | None = None,
 ) -> list[tuple[str, float, float, np.ndarray, float, float]]:
     """Evaluate all independent zero-EIV observation channels for one window.
 
@@ -2241,7 +2852,7 @@ def _forward_window_channels(
         jac[n_knots + IDX_STAGE2_MASS] -= pred * dk_tot_dms2 * inv_k
         return [("tot", window.y_obs_w, float(pred), jac, window.var_tot_w2, window.var_corr_w2)]
 
-    # Multi-node: propagate Node-0 heater cartridge with exact L-stable Backward Euler + IFT
+    # Multi-node: propagate Node-0 heater cartridge with exact L-stable SDIRK2/BE + IFT
     cart_out = propagate_cartridge_window(
         cart_state,
         CartridgeWindowInput(
@@ -2253,6 +2864,8 @@ def _forward_window_channels(
             gap_power_w=window.gap_power_w,
             power_first_half_w=window.power_first_half_w,
             power_second_half_w=window.power_second_half_w,
+            substep_profile=window.substep_profile,
+            gap_profile=window.gap_profile,
         ),
         s_cp,
         ln_gh,
@@ -2260,6 +2873,8 @@ def _forward_window_channels(
         table=table,
     )
     q01_bar = cart_out.q01_bar_w
+    if q01_out is not None:
+        q01_out.append(float(q01_bar))
 
     t34_ratio = max(window.t34_mid_k / 20.0, 0.05)
     ln_t34 = math.log(t34_ratio)
@@ -3051,10 +3666,13 @@ def solve_map_laplace(
             gap_power_w=w.gap_power_w,
             power_first_half_w=w.power_first_half_w,
             power_second_half_w=w.power_second_half_w,
+            substep_profile=w.substep_profile,
+            gap_profile=w.gap_profile,
         )
         for w in windows
     ]
     last_q01_box: list[float | None] = [None]
+    last_dq01_dth0_box: list[np.ndarray | None] = [None]
 
     tau_ou_eff = max(float(noise.ou_tau_s), 0.0)
     tau_fix_s2 = max(float(noise.corr_residual_tau_s), tau_ou_eff)
@@ -3195,6 +3813,7 @@ def solve_map_laplace(
                 dq01_dpg_all[k] = co.dq01_dln_pg
                 dq01_dth0_all[k] = co.dq01_dth0
             last_q01_box[0] = float(q01_all[idx_fix[-1]])
+            last_dq01_dth0_box[0] = dq01_dth0_all
 
             q_c_all = g20 * (t34_ratio_arr**c_exp) * dt_c_arr
             dqc_dexp_all = q_c_all * ln_t34_arr
@@ -3331,6 +3950,8 @@ def solve_map_laplace(
         return 0.5 * (float(np.dot(p_diff, p_diff)) + float(np.dot(z_vec, z_vec)))
 
     G_mat, z_vec, nis_z, nis_raw, nis_vars = _eval_whitened(theta)
+    accepted_q01 = last_q01_box[0]
+    accepted_dq01_dth0 = last_dq01_dth0_box[0]
     obj_cur = _objective(theta, z_vec)
     iters = 0
 
@@ -3351,6 +3972,8 @@ def solve_map_laplace(
             if obj_new <= obj_cur + 1e-12:
                 theta = cand
                 G_mat, z_vec, nis_z, nis_raw, nis_vars = G_new, z_new, nz_new, nr_new, nv_new
+                accepted_q01 = last_q01_box[0]
+                accepted_dq01_dth0 = last_dq01_dth0_box[0]
                 obj_cur = obj_new
                 accepted = True
                 break
@@ -3359,6 +3982,9 @@ def solve_map_laplace(
         step_norm = float(np.linalg.norm(prior.R_prior @ (alpha * step)))
         if not accepted or step_norm < tol:
             break
+
+    last_q01_box[0] = accepted_q01
+    last_dq01_dth0_box[0] = accepted_dq01_dth0
 
     A_final = np.vstack([prior.R_prior, G_mat])
     _, R_final = np.linalg.qr(A_final, mode="reduced")
@@ -3386,16 +4012,19 @@ def solve_map_laplace(
         if idx_tot.size > 0:
             g_nl_blocks.append(np.zeros(idx_tot.size, dtype=np.float64))
 
-        # Recompute cartridge dth0 variance for exact match to var_fix_eff at converged theta
-        cart_m = UnifiedCartridgeState()
-        ln_gh_m = float(np.clip(theta[n_knots + IDX_LN_HEATER_G], -4.0, 4.0))
-        ln_pg_m = float(np.clip(theta[n_knots + IDX_LN_POWER_GAIN], -0.10, 0.10))
-        dq01_dth0_m = np.zeros(m_win, dtype=np.float64)
-        for k in idx_fix:
-            co_m = propagate_cartridge_window(
-                cart_m, cart_inputs[int(k)], s_cp_m, ln_gh_m, ln_pg_m, table=node0_table
-            )
-            dq01_dth0_m[k] = co_m.dq01_dth0
+        # Reuse cached cartridge dth0 sensitivities from converged theta (exact match to var_fix_eff)
+        if last_dq01_dth0_box[0] is not None:
+            dq01_dth0_m = last_dq01_dth0_box[0]
+        else:
+            cart_m = UnifiedCartridgeState()
+            ln_gh_m = float(np.clip(theta[n_knots + IDX_LN_HEATER_G], -4.0, 4.0))
+            ln_pg_m = float(np.clip(theta[n_knots + IDX_LN_POWER_GAIN], -0.10, 0.10))
+            dq01_dth0_m = np.zeros(m_win, dtype=np.float64)
+            for k in idx_fix:
+                co_m = propagate_cartridge_window(
+                    cart_m, cart_inputs[int(k)], s_cp_m, ln_gh_m, ln_pg_m, table=node0_table
+                )
+                dq01_dth0_m[k] = co_m.dq01_dth0
         inv_scp_m = 1.0 / s_cp_m
         var_fix_eff_m = var_fix_arr[idx_fix] + ((dq01_dth0_m[idx_fix] * inv_scp_m) * sigma_th0_k) ** 2
         # Channel fix: pred_fix = (... - f*B0 ...) / s_cp -> d(pred_fix)/d(f*B0) = -1/s_cp
@@ -3988,7 +4617,7 @@ class SequentialBayesianEstimator:
 
         for w in new_windows:
             self._windows.append(w)
-            t_h_before = self._cart_state.t_h_k if self._cart_state.initialized else w.tf_top_start_k
+            q01_box: list[float] = []
             chans = _forward_window_channels(
                 self._theta_lin,
                 w,
@@ -3996,13 +4625,10 @@ class SequentialBayesianEstimator:
                 self._cart_state,
                 sigma_th0_k=self._sigma_th0_k,
                 table=self._node0_table,
+                q01_out=q01_box,
             )
-            if w.has_fixture_sensor and w.duration_s > 1e-12:
-                h_a, _ = self._node0_table.eval_h_and_c(t_h_before)
-                h_b, _ = self._node0_table.eval_h_and_c(self._cart_state.t_h_k)
-                s_cp_lin = max(float(self._theta_lin[n_knots + IDX_CP_SCALE]), 0.25)
-                gp_lin = math.exp(float(np.clip(self._theta_lin[n_knots + IDX_LN_POWER_GAIN], -0.10, 0.10)))
-                self._latest_q01_bar_w = gp_lin * w.power_avg_w - s_cp_lin * (h_b - h_a) / w.duration_s
+            if q01_box:
+                self._latest_q01_bar_w = q01_box[-1]
             tau_ou_eff = max(float(self._noise.ou_tau_s), 0.0)
             tau_fix_s2 = max(float(self._noise.corr_residual_tau_s), tau_ou_eff)
             for tag, y_obs, pred_lin, jac, v_ind, v_corr in chans:
@@ -4633,6 +5259,8 @@ def estimate_local_cold_tail(
                     gap_power_w=windows[i_w].gap_power_w,
                     power_first_half_w=windows[i_w].power_first_half_w,
                     power_second_half_w=windows[i_w].power_second_half_w,
+                    substep_profile=windows[i_w].substep_profile,
+                    gap_profile=windows[i_w].gap_profile,
                 )
                 for i_w in fix_indices
             ]
@@ -4831,6 +5459,7 @@ __all__ = [
     "NUISANCE_NAMES",
     "N_ASSEMBLY_PARAMS",
     "SIGMA_SB",
+    "CartridgeSubstep",
     "CartridgeWindowInput",
     "CartridgeWindowOutput",
     "ColdTailEstimate",

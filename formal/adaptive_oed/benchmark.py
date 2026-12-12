@@ -40,7 +40,7 @@ from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -75,17 +75,26 @@ from .evaluator import (
     run_gauge_shift_counterexample,
 )
 from .inference import (
+    IDX_CP_SCALE,
+    IDX_LN_RAD,
+    N_ASSEMBLY_PARAMS,
+    SIGMA_SB,
     NoiseModelConfig,
     SequentialBayesianEstimator,
     UnifiedCartridgeState,
     _forward_window_channels,
     build_prior_from_assembly,
+    copper_cp_j_per_kg_k,
     predict_information_gain,
+    ss304_cp_j_per_kg_k,
 )
 from .planner import (
     B3FrozenPlanner,
     Oed2Planner,
     PlannerConfig,
+    _check_block_density_and_gaps,
+    _interp_q2_and_sd,
+    _ou_block_diff_se_k,
     evaluate_stopping_rule,
 )
 from .plant import make_benchmark_scenarios
@@ -289,21 +298,19 @@ class _TerminalZeroLoadSettleFSM:
     Used by `B2PreoptController` and `SnodgrassM2Controller` when `enable_terminal_settle=True`
     (e.g. Astra's Step-3 paired screen) so comparator controllers execute the exact same
     `TERMINAL_RAMP_DOWN -> ZERO_LOAD_COOLDOWN_SETTLE -> BASE_SETTLED -> RUN_COMPLETE`
-    lifecycle and emit a verified `SettlementWitness` with `t_min_initial_k`.
+    lifecycle and the exact same 60–300 s two-block 5 mK drift + correlated OU uncertainty
+    + 5 mK environmental displacement verification (fail-closed on missing/stale `T_screen`/`T1`)
+    as `Oed2Planner`.
     """
 
     def __init__(
         self,
         *,
-        block_s: float = 30.0,
-        min_zero_load_s: float = 60.0,
-        drift_tol_k: float = 0.015,
-        off_threshold_w: float = 1e-3,
+        planner_config: PlannerConfig | None = None,
+        off_threshold_w: float = 1e-6,
     ) -> None:
-        self._block_s = max(float(block_s), 5.0)
-        self._min_zero_load_s = max(float(min_zero_load_s), 2.0 * self._block_s)
-        self._drift_tol_k = max(float(drift_tol_k), 1e-4)
-        self._off_threshold_w = max(float(off_threshold_w), 1e-6)
+        self._planner_cfg = planner_config if planner_config is not None else PlannerConfig()
+        self._off_threshold_w = max(float(off_threshold_w), 1e-9)
         self.reset()
 
     def reset(self) -> None:
@@ -311,9 +318,49 @@ class _TerminalZeroLoadSettleFSM:
         self.frozen_stopping: StoppingDecision | None = None
         self.ramp_power_w: float = 0.0
         self.zero_confirmed_at_s: float | None = None
-        self.zero_t2_samples: list[tuple[float, float]] = []
+        self._t2_raw_min_k: float = math.inf
+        self._zl_t2: list[tuple[float, float]] = []
+        self._zl_t1: list[tuple[float, float]] = []
+        self._zl_tscr: list[tuple[float, float]] = []
+        self._zl_tf_top: list[tuple[float, float]] = []
+        self._zl_seen_ids: set[tuple[str, int]] = set()
         self.witness: SettlementWitness | None = None
         self.done: bool = False
+
+    def observe_events(self, new_events: list[InputEvent]) -> None:
+        """Track raw minimum `T2` throughout the run (and zero-load buffers once settled-wait starts)."""
+        for ev in new_events:
+            if ev.quality != "good" or not math.isfinite(ev.value):
+                continue
+            if ev.channel == "T2" and float(ev.value) < self._t2_raw_min_k:
+                self._t2_raw_min_k = float(ev.value)
+        if self.phase == "ZERO_LOAD_COOLDOWN_SETTLE":
+            self._ingest_zl_events(new_events)
+
+    def _clear_zl_buffers(self) -> None:
+        self._zl_t2.clear()
+        self._zl_t1.clear()
+        self._zl_tscr.clear()
+        self._zl_tf_top.clear()
+        self._zl_seen_ids.clear()
+
+    def _ingest_zl_events(self, new_events: list[InputEvent]) -> None:
+        for ev in new_events:
+            if ev.quality != "good" or not math.isfinite(ev.value) or not math.isfinite(ev.sample_time_s):
+                continue
+            key = (str(ev.channel), int(ev.conversion_id))
+            if key in self._zl_seen_ids:
+                continue
+            self._zl_seen_ids.add(key)
+            pair = (float(ev.sample_time_s), float(ev.value))
+            if ev.channel == "T2":
+                self._zl_t2.append(pair)
+            elif ev.channel == "T1":
+                self._zl_t1.append(pair)
+            elif ev.channel == "T_screen":
+                self._zl_tscr.append(pair)
+            elif ev.channel == "Tf_top":
+                self._zl_tf_top.append(pair)
 
     def observe_active(self, power_w: float) -> LifecyclePhase:
         if self.phase == "PRE_ENGAGE" and power_w >= 0.05:
@@ -329,11 +376,69 @@ class _TerminalZeroLoadSettleFSM:
         if self.frozen_stopping is None:
             self.frozen_stopping = stopping_decision
         self.ramp_power_w = max(0.0, float(state.last_applied_power_w))
-        if self.ramp_power_w <= self._off_threshold_w:
+        branch_a_off = math.isfinite(state.power_a_w) and abs(float(state.power_a_w)) <= self._off_threshold_w
+        branch_b_off = math.isfinite(state.power_b_w) and abs(float(state.power_b_w)) <= self._off_threshold_w
+        if self.ramp_power_w <= self._off_threshold_w and branch_a_off and branch_b_off:
+            self.ramp_power_w = 0.0
             self.phase = "ZERO_LOAD_COOLDOWN_SETTLE"
             self.zero_confirmed_at_s = float(state.now_s)
+            self._clear_zl_buffers()
         else:
             self.phase = "TERMINAL_RAMP_DOWN"
+
+    @staticmethod
+    def _local_updated_capacity_j_per_k(
+        temp_k: float,
+        belief: BeliefSnapshot,
+        config: PlantConfig,
+    ) -> float:
+        """Match `Oed2Planner._local_updated_capacity_j_per_k` identically."""
+        s_cp = (
+            max(float(belief.param_post_mean[IDX_CP_SCALE]), 0.25)
+            if len(belief.param_post_mean) == N_ASSEMBLY_PARAMS
+            else max(float(config.assembly_prior.cu_cp_scale_mean), 0.25)
+        )
+        m_s2 = (
+            max(float(belief.stage2_mass_post_mean_kg), 0.02)
+            if belief.stage2_mass_post_mean_kg is not None
+            else max(float(config.assembly_prior.stage2_mass_cu_kg_mean), 0.02)
+        )
+        m_fix = max(float(config.assembly_prior.fixture_mass_cu_kg_mean), 0.05)
+        cp_cu = copper_cp_j_per_kg_k(temp_k)
+        cp_ss = ss304_cp_j_per_kg_k(temp_k)
+        return max((s_cp * m_fix + m_s2) * cp_cu + s_cp * 0.10 * cp_ss, 0.08)
+
+    @staticmethod
+    def _recompute_terminal_stopping(
+        *,
+        state: PlantState,
+        live_belief: BeliefSnapshot,
+        config: PlantConfig,
+        planner_cfg: PlannerConfig,
+        estimator: Any,
+    ) -> StoppingDecision:
+        """Recompute post-settlement terminal stopping status on live belief (never stale pre-ramp verdict)."""
+        obs_cool_rate = float(getattr(estimator, "latest_cooling_rate_k_per_s", 0.0) or 0.0)
+        stop_dec = evaluate_stopping_rule(
+            state=state,
+            belief=live_belief,
+            config=config,
+            planner_cfg=planner_cfg,
+            best_marginal_gain_w_per_hr=0.0,
+            has_improving_action=False,
+            observed_cooling_rate_k_per_s=obs_cool_rate,
+        )
+        if stop_dec.status == "continue":
+            stop_dec = evaluate_stopping_rule(
+                state=replace(state, done=True),
+                belief=live_belief,
+                config=config,
+                planner_cfg=planner_cfg,
+                best_marginal_gain_w_per_hr=0.0,
+                has_improving_action=False,
+                observed_cooling_rate_k_per_s=obs_cool_rate,
+            )
+        return stop_dec
 
     def step_terminal(
         self,
@@ -342,95 +447,174 @@ class _TerminalZeroLoadSettleFSM:
         new_events: list[InputEvent],
         ledger: ObservationLedger,
         config: PlantConfig,
+        live_belief: BeliefSnapshot,
+        estimator: Any,
+        planner_cfg: PlannerConfig | None = None,
         prefix: str,
     ) -> ControlAction:
+        cfg_plan = planner_cfg if planner_cfg is not None else self._planner_cfg
         now_s = float(state.now_s)
-        branch_a_off = abs(float(state.power_a_w)) <= self._off_threshold_w
-        branch_b_off = abs(float(state.power_b_w)) <= self._off_threshold_w
+        branch_a_off = math.isfinite(state.power_a_w) and abs(float(state.power_a_w)) <= self._off_threshold_w
+        branch_b_off = math.isfinite(state.power_b_w) and abs(float(state.power_b_w)) <= self._off_threshold_w
         both_off = branch_a_off and branch_b_off
 
-        if self.phase == "TERMINAL_RAMP_DOWN":
-            max_step = max(float(config.max_slew_w_per_s) * float(config.dt_control_s), 1e-3)
-            self.ramp_power_w = max(0.0, self.ramp_power_w - 0.8 * max_step)
-            if self.ramp_power_w <= self._off_threshold_w and both_off:
-                self.ramp_power_w = 0.0
-                self.phase = "ZERO_LOAD_COOLDOWN_SETTLE"
-                self.zero_confirmed_at_s = now_s
-            elif state.done or now_s >= float(config.max_horizon_s) - float(config.dt_control_s):
-                self.witness = self._build_unresolved(state, ledger, branch_a_off, branch_b_off, "horizon_during_ramp")
-                self.done = True
-                return ControlAction(
-                    power_w=0.0,
-                    mode="stop",
-                    reason=f"{prefix}_unresolved_ramp",
-                    menu_id=f"{prefix}_terminal_unresolved",
-                    stopping_decision=self.frozen_stopping,
-                    evidence_event_count=ledger.unique_count,
-                    actuator_mode="TRACK",
-                    lifecycle_phase="RUN_COMPLETE",
-                    settlement_witness=self.witness,
-                )
-            else:
-                return ControlAction(
-                    power_w=self.ramp_power_w,
-                    mode="terminal_ramp",
-                    reason=f"{prefix}_terminal_ramp_down",
-                    menu_id=f"{prefix}_terminal_ramp",
-                    stopping_decision=None,
-                    evidence_event_count=ledger.unique_count,
-                    actuator_mode="TRACK",
-                    lifecycle_phase="TERMINAL_RAMP_DOWN",
-                )
-
-        # ZERO_LOAD_COOLDOWN_SETTLE
-        if self.zero_confirmed_at_s is None and both_off:
-            self.zero_confirmed_at_s = now_s
-        for ev in new_events:
-            if ev.channel == "T2" and ev.quality == "good" and math.isfinite(ev.value):
-                self.zero_t2_samples.append((float(ev.sample_time_s), float(ev.value)))
-
-        zero_dur = (
-            max(0.0, now_s - self.zero_confirmed_at_s)
-            if self.zero_confirmed_at_s is not None
-            else 0.0
-        )
-        settled_witness = self._check_settlement(state, ledger, zero_dur, branch_a_off, branch_b_off)
-        if settled_witness is not None:
-            self.witness = settled_witness
-            self.phase = "RUN_COMPLETE"
-            self.done = True
-            return ControlAction(
-                power_w=0.0,
-                mode="stop",
-                reason=f"{prefix}_base_settled",
-                menu_id=f"{prefix}_base_settled",
-                stopping_decision=self.frozen_stopping,
-                evidence_event_count=ledger.unique_count,
-                actuator_mode="TRACK",
-                lifecycle_phase="RUN_COMPLETE",
-                settlement_witness=settled_witness,
+        # 1. Explicit BASE_SETTLED -> RUN_COMPLETE transition with recomputed post-settlement verdict
+        if self.phase == "BASE_SETTLED":
+            stop_dec = self._recompute_terminal_stopping(
+                state=state,
+                live_belief=live_belief,
+                config=config,
+                planner_cfg=cfg_plan,
+                estimator=estimator,
             )
-
-        if state.done or now_s >= float(config.max_horizon_s) - float(config.dt_control_s):
-            self.witness = self._build_unresolved(state, ledger, branch_a_off, branch_b_off, "horizon_during_settle")
+            self.frozen_stopping = stop_dec
             self.phase = "RUN_COMPLETE"
             self.done = True
             return ControlAction(
                 power_w=0.0,
                 mode="stop",
-                reason=f"{prefix}_unresolved_settle",
-                menu_id=f"{prefix}_unresolved_settle",
-                stopping_decision=self.frozen_stopping,
+                reason=(
+                    f"{prefix}_run_complete:"
+                    f"{self.witness.status if self.witness else 'settled'}:{stop_dec.status}"
+                ),
+                menu_id=f"{prefix}_run_complete",
+                stopping_decision=stop_dec,
                 evidence_event_count=ledger.unique_count,
                 actuator_mode="TRACK",
                 lifecycle_phase="RUN_COMPLETE",
                 settlement_witness=self.witness,
             )
 
+        # 2. TERMINAL_RAMP_DOWN -> smooth ramp to confirmed A/B OFF
+        if self.phase == "TERMINAL_RAMP_DOWN":
+            max_step = max(float(config.slew_down_w_per_s) * float(config.dt_control_s), 1e-3)
+            self.ramp_power_w = max(0.0, self.ramp_power_w - 0.8 * max_step)
+            if self.ramp_power_w <= self._off_threshold_w:
+                self.ramp_power_w = 0.0
+            if self.ramp_power_w <= self._off_threshold_w and both_off:
+                self.ramp_power_w = 0.0
+                self.phase = "ZERO_LOAD_COOLDOWN_SETTLE"
+                self.zero_confirmed_at_s = now_s
+                self._clear_zl_buffers()
+                self._ingest_zl_events(new_events)
+                return ControlAction(
+                    power_w=0.0,
+                    mode="zero_load_settle",
+                    reason=f"{prefix}_zero_load_settle_entered",
+                    menu_id=f"{prefix}_zero_load_settle",
+                    stopping_decision=None,
+                    evidence_event_count=ledger.unique_count,
+                    actuator_mode="TRACK",
+                    lifecycle_phase="ZERO_LOAD_COOLDOWN_SETTLE",
+                )
+            if state.done or now_s >= float(config.max_horizon_s) - float(config.dt_control_s):
+                self.witness = self._build_unresolved(
+                    state, ledger, branch_a_off, branch_b_off, "horizon_during_ramp"
+                )
+                stop_dec = self._recompute_terminal_stopping(
+                    state=state,
+                    live_belief=live_belief,
+                    config=config,
+                    planner_cfg=cfg_plan,
+                    estimator=estimator,
+                )
+                self.frozen_stopping = stop_dec
+                self.phase = "RUN_COMPLETE"
+                self.done = True
+                return ControlAction(
+                    power_w=0.0,
+                    mode="stop",
+                    reason=f"{prefix}_unresolved_ramp:{stop_dec.status}",
+                    menu_id=f"{prefix}_terminal_unresolved",
+                    stopping_decision=stop_dec,
+                    evidence_event_count=ledger.unique_count,
+                    actuator_mode="TRACK",
+                    lifecycle_phase="RUN_COMPLETE",
+                    settlement_witness=self.witness,
+                )
+            return ControlAction(
+                power_w=self.ramp_power_w,
+                mode="terminal_ramp",
+                reason=f"{prefix}_terminal_ramp_down",
+                menu_id=f"{prefix}_terminal_ramp",
+                stopping_decision=None,
+                evidence_event_count=ledger.unique_count,
+                actuator_mode="TRACK",
+                lifecycle_phase="TERMINAL_RAMP_DOWN",
+            )
+
+        # 3. ZERO_LOAD_COOLDOWN_SETTLE -> identical 60–300 s two-block 5 mK + env displacement check
+        if self.zero_confirmed_at_s is None and both_off:
+            self.zero_confirmed_at_s = now_s
+            self._clear_zl_buffers()
+        self._ingest_zl_events(new_events)
+
+        witness = self._evaluate_zero_load_settlement(
+            state=state,
+            live_belief=live_belief,
+            config=config,
+            estimator=estimator,
+            planner_cfg=cfg_plan,
+        )
+        zero_dur = (
+            max(0.0, now_s - self.zero_confirmed_at_s)
+            if self.zero_confirmed_at_s is not None
+            else 0.0
+        )
+        hit_cap = (
+            zero_dur >= float(cfg_plan.max_settle_s)
+            or state.done
+            or now_s >= float(config.max_horizon_s) - float(config.dt_control_s)
+        )
+        if witness.settled:
+            self.witness = witness
+            self.phase = "BASE_SETTLED"
+            return ControlAction(
+                power_w=0.0,
+                mode="zero_load_settle",
+                reason=f"{prefix}_base_settled:{witness.reason}",
+                menu_id=f"{prefix}_base_settled",
+                stopping_decision=None,
+                evidence_event_count=ledger.unique_count,
+                actuator_mode="TRACK",
+                lifecycle_phase="BASE_SETTLED",
+                settlement_witness=witness,
+            )
+
+        if hit_cap:
+            cap_witness = replace(
+                witness,
+                settled=False,
+                status="unresolved_settlement",
+                reason=f"settle_cap_or_horizon_reached:{witness.reason}",
+            )
+            self.witness = cap_witness
+            stop_dec = self._recompute_terminal_stopping(
+                state=state,
+                live_belief=live_belief,
+                config=config,
+                planner_cfg=cfg_plan,
+                estimator=estimator,
+            )
+            self.frozen_stopping = stop_dec
+            self.phase = "RUN_COMPLETE"
+            self.done = True
+            return ControlAction(
+                power_w=0.0,
+                mode="stop",
+                reason=f"{prefix}_unresolved_settle:{cap_witness.reason}",
+                menu_id=f"{prefix}_unresolved_settle",
+                stopping_decision=stop_dec,
+                evidence_event_count=ledger.unique_count,
+                actuator_mode="TRACK",
+                lifecycle_phase="RUN_COMPLETE",
+                settlement_witness=cap_witness,
+            )
+
         return ControlAction(
             power_w=0.0,
             mode="zero_load_settle",
-            reason=f"{prefix}_zero_load_settle",
+            reason=f"{prefix}_zero_load_settle:{witness.reason}",
             menu_id=f"{prefix}_zero_load_settle",
             stopping_decision=None,
             evidence_event_count=ledger.unique_count,
@@ -438,58 +622,257 @@ class _TerminalZeroLoadSettleFSM:
             lifecycle_phase="ZERO_LOAD_COOLDOWN_SETTLE",
         )
 
-    def _check_settlement(
+    def _evaluate_zero_load_settlement(
         self,
+        *,
         state: PlantState,
-        ledger: ObservationLedger,
-        zero_dur_s: float,
-        branch_a_off: bool,
-        branch_b_off: bool,
-    ) -> SettlementWitness | None:
-        if not (branch_a_off and branch_b_off) or zero_dur_s < self._min_zero_load_s:
-            return None
-        if len(self.zero_t2_samples) < 8:
-            return None
-        t_end = self.zero_t2_samples[-1][0]
-        b2 = [v for t, v in self.zero_t2_samples if t >= t_end - self._block_s]
-        b1 = [
-            v
-            for t, v in self.zero_t2_samples
-            if t_end - 2.0 * self._block_s <= t < t_end - self._block_s
+        live_belief: BeliefSnapshot,
+        config: PlantConfig,
+        estimator: Any,
+        planner_cfg: PlannerConfig,
+    ) -> SettlementWitness:
+        """Exact parity with `Oed2Planner._evaluate_zero_load_settlement` (60–300 s, 5 mK drift + env)."""
+        zero_load_dur = (
+            max(0.0, float(state.now_s) - self.zero_confirmed_at_s)
+            if self.zero_confirmed_at_s is not None
+            else 0.0
+        )
+        branch_a_off = math.isfinite(state.power_a_w) and abs(float(state.power_a_w)) <= self._off_threshold_w
+        branch_b_off = math.isfinite(state.power_b_w) and abs(float(state.power_b_w)) <= self._off_threshold_w
+        t_raw_min = self._t2_raw_min_k if math.isfinite(self._t2_raw_min_k) else state.t2_latest_k
+        t1_val = (
+            float(np.mean([v for _, v in self._zl_t1[-30:]]))
+            if self._zl_t1
+            else (float(state.t1_latest_k) if state.t1_latest_k is not None else None)
+        )
+        tscr_val = (
+            float(np.mean([v for _, v in self._zl_tscr[-30:]]))
+            if self._zl_tscr
+            else (float(state.t_screen_latest_k) if state.t_screen_latest_k is not None else None)
+        )
+
+        min_block_s = max(float(planner_cfg.settle_block_s), 60.0)
+        t_now = float(state.now_s)
+        max_gap_s = max(2.0, 4.0 * float(config.ls218_poll_interval_s))
+        env_stale_limit_s = 60.0
+
+        def _unresolved(
+            reason: str,
+            *,
+            status: Literal["not_reached", "unresolved_settlement"] = "unresolved_settlement",
+            t_min_init_val: float | None = None,
+            t_min_sd_val: float | None = None,
+            block_drift_val: float | None = None,
+            drift_u95_val: float | None = None,
+            env_u_val: float | None = None,
+        ) -> SettlementWitness:
+            return SettlementWitness(
+                settled=False,
+                status=status,
+                t_min_initial_k=t_min_init_val,
+                t_min_initial_sd_k=t_min_sd_val,
+                t_raw_min_k=float(t_raw_min) if t_raw_min is not None else None,
+                block_drift_k=block_drift_val,
+                block_drift_upper_95_k=drift_u95_val,
+                env_displacement_upper_k=env_u_val,
+                zero_load_duration_s=zero_load_dur,
+                branch_a_off_confirmed=branch_a_off,
+                branch_b_off_confirmed=branch_b_off,
+                t1_at_settle_k=t1_val,
+                t_screen_at_settle_k=tscr_val,
+                reason=reason,
+            )
+
+        if not (branch_a_off and branch_b_off):
+            return _unresolved("branches_not_confirmed_off")
+
+        b_eff = min(0.5 * zero_load_dur, 300.0)
+        if b_eff < min_block_s - 1e-6:
+            return _unresolved(
+                f"insufficient_zero_load_duration:dur={zero_load_dur:.1f}s",
+                status="not_reached",
+            )
+
+        b1_start = t_now - 2.0 * b_eff
+        b1_end = t_now - b_eff
+        b2_start = b1_end
+        b2_end = t_now
+
+        b1_raw = [
+            (ts, v)
+            for ts, v in self._zl_t2
+            if (b1_start - 1e-9) <= ts < (b1_end - 1e-9)
         ]
-        if len(b1) < 3 or len(b2) < 3:
-            return None
-        a1 = np.asarray(b1, dtype=np.float64)
-        a2 = np.asarray(b2, dtype=np.float64)
-        m1, m2 = float(np.mean(a1)), float(np.mean(a2))
-        s1 = float(np.std(a1, ddof=1)) / math.sqrt(float(a1.size))
-        s2 = float(np.std(a2, ddof=1)) / math.sqrt(float(a2.size))
-        drift = m2 - m1
-        se_drift = math.hypot(s1, s2)
-        drift_u95 = abs(drift) + 1.96 * se_drift
-        if drift_u95 > self._drift_tol_k:
-            return None
-        raw_t2 = [
-            float(ev.value)
-            for ev in ledger.channel_series("T2")
-            if ev.quality == "good" and math.isfinite(ev.value)
+        b2_raw = [
+            (ts, v)
+            for ts, v in self._zl_t2
+            if (b2_start - 1e-9) <= ts <= (b2_end + 1e-9)
         ]
-        t_raw_min = float(min(raw_t2)) if raw_t2 else float(np.min(a2))
-        return SettlementWitness(
-            settled=True,
-            status="settled",
-            t_min_initial_k=m2,
-            t_min_initial_sd_k=max(s2, 1e-4),
-            t_raw_min_k=t_raw_min,
-            block_drift_k=drift,
-            block_drift_upper_95_k=drift_u95,
-            env_displacement_upper_k=0.0,
-            zero_load_duration_s=zero_dur_s,
-            branch_a_off_confirmed=True,
-            branch_b_off_confirmed=True,
-            t1_at_settle_k=state.t1_latest_k,
-            t_screen_at_settle_k=state.t_screen_latest_k,
-            reason="two_block_zero_load_settled",
+        b1_ok, b1_gap, b1_s = _check_block_density_and_gaps(
+            b1_raw,
+            start_s=b1_start,
+            end_s=b1_end,
+            max_gap_s=max_gap_s,
+            min_samples=10,
+        )
+        b2_ok, b2_gap, b2_s = _check_block_density_and_gaps(
+            b2_raw,
+            start_s=b2_start,
+            end_s=b2_end,
+            max_gap_s=max_gap_s,
+            min_samples=10,
+        )
+        fresh_t2 = bool(b2_s) and ((t_now - b2_s[-1][0]) <= max_gap_s + 1e-9)
+
+        if not (b1_ok and b2_ok and fresh_t2):
+            return _unresolved(
+                f"t2_block_gap_or_sparsity_violation:"
+                f"n1={len(b1_s)}_gap1={b1_gap:.2f}s_n2={len(b2_s)}_gap2={b2_gap:.2f}s_"
+                f"max_gap={max_gap_s:.2f}s"
+            )
+
+        m1 = float(np.mean([v for _, v in b1_s]))
+        m2 = float(np.mean([v for _, v in b2_s]))
+        block_drift = abs(m2 - m1)
+        noise = getattr(estimator, "noise", None)
+        if not isinstance(noise, NoiseModelConfig):
+            noise = NoiseModelConfig(target_window_span_k=config.target_resolution_k)
+        se_diff, se_2b = _ou_block_diff_se_k(
+            block_dur_s=b_eff,
+            b1_samples=b1_s,
+            b2_samples=b2_s,
+            ou_k=noise.ou_k,
+            ou_tau_s=noise.ou_tau_s,
+            white_k=noise.white_k,
+        )
+        drift_u95 = block_drift + 1.6448536269514722 * se_diff
+        t_min_init = 0.5 * (m1 + m2)
+        t_min_sd = se_2b
+
+        # Fail-closed environmental settlement evidence: never treat missing/stale T_screen or T1 as 0 mK
+        scr_recent = sorted(
+            (
+                (float(ts), float(v))
+                for ts, v in self._zl_tscr
+                if (t_now - env_stale_limit_s - 1e-9) <= ts <= (t_now + 1e-9)
+                and math.isfinite(ts)
+                and math.isfinite(v)
+            ),
+            key=lambda p: p[0],
+        )
+        has_valid_tscr = (
+            len(scr_recent) >= 4
+            and (scr_recent[-1][0] - scr_recent[0][0]) >= 5.0
+            and (t_now - scr_recent[-1][0]) <= env_stale_limit_s + 1e-9
+        )
+
+        t1_present_in_state = state.t1_latest_k is not None and math.isfinite(state.t1_latest_k)
+        t1_recent = sorted(
+            (
+                (float(ts), float(v))
+                for ts, v in self._zl_t1
+                if (t_now - env_stale_limit_s - 1e-9) <= ts <= (t_now + 1e-9)
+                and math.isfinite(ts)
+                and math.isfinite(v)
+            ),
+            key=lambda p: p[0],
+        )
+        has_valid_t1 = (
+            len(t1_recent) >= 4
+            and (t1_recent[-1][0] - t1_recent[0][0]) >= 5.0
+            and (t_now - t1_recent[-1][0]) <= env_stale_limit_s + 1e-9
+        )
+
+        if not has_valid_tscr or (t1_present_in_state and not has_valid_t1):
+            return _unresolved(
+                "missing_environmental_settlement_evidence",
+                t_min_init_val=t_min_init,
+                t_min_sd_val=t_min_sd,
+                block_drift_val=block_drift,
+                drift_u95_val=drift_u95,
+                env_u_val=None,
+            )
+
+        eps_a = (
+            math.exp(float(np.clip(live_belief.param_post_mean[IDX_LN_RAD], -14.0, 0.0)))
+            if len(live_belief.param_post_mean) == N_ASSEMBLY_PARAMS
+            else float(config.assembly_prior.rad_eps_a_m2_mean)
+        )
+        dt_scr_s = scr_recent[-1][0] - scr_recent[0][0]
+        scr_cool_rate = max(0.0, (scr_recent[0][1] - scr_recent[-1][1]) / dt_scr_s)
+        t_scr_mean = float(np.mean([v for _, v in scr_recent]))
+        dt_scr_rem = min(25.0, scr_cool_rate * 180.0)
+        dq_rad_rem = eps_a * SIGMA_SB * 4.0 * (max(t_scr_mean, 20.0) ** 3) * dt_scr_rem
+
+        dq_t1_rem = 0.0
+        if has_valid_t1:
+            dt_t1_s = t1_recent[-1][0] - t1_recent[0][0]
+            t1_cool_rate = max(0.0, (t1_recent[0][1] - t1_recent[-1][1]) / dt_t1_s)
+            dq_t1_rem = 0.002 * min(10.0, t1_cool_rate * 120.0)
+
+        dq_tail_rem = 0.0
+        tf_recent = sorted(
+            (
+                (float(ts), float(v))
+                for ts, v in self._zl_tf_top
+                if (t_now - env_stale_limit_s - 1e-9) <= ts <= (t_now + 1e-9)
+                and math.isfinite(ts)
+                and math.isfinite(v)
+            ),
+            key=lambda p: p[0],
+        )
+        if len(tf_recent) >= 6 and (tf_recent[-1][0] - tf_recent[0][0]) >= 10.0:
+            tf_head = float(np.mean([v for _, v in tf_recent[: len(tf_recent) // 2]]))
+            tf_tail = float(np.mean([v for _, v in tf_recent[len(tf_recent) // 2 :]]))
+            dt_tf_s = max(0.5 * (tf_recent[-1][0] - tf_recent[0][0]), 5.0)
+            tf_cool_rate = max(0.0, (tf_head - tf_tail) / dt_tf_s)
+            c_fix_cold = self._local_updated_capacity_j_per_k(
+                max(t_min_init, 2.5), live_belief, config
+            )
+            dq_tail_rem = c_fix_cold * tf_cool_rate
+
+        q2_4p5, _ = _interp_q2_and_sd(4.5, live_belief)
+        s_cold = max(
+            0.5,
+            max(q2_4p5 - max(live_belief.background_mean_w, 0.0), 0.5)
+            / max(4.5 - t_min_init, 0.5),
+        )
+        env_u_k = (dq_rad_rem + dq_t1_rem + dq_tail_rem) / s_cold
+
+        if (
+            block_drift <= planner_cfg.settle_drift_tol_k
+            and drift_u95 <= planner_cfg.settle_drift_tol_k
+            and env_u_k <= planner_cfg.settle_env_tol_k
+        ):
+            return SettlementWitness(
+                settled=True,
+                status="settled",
+                t_min_initial_k=t_min_init,
+                t_min_initial_sd_k=t_min_sd,
+                t_raw_min_k=float(t_raw_min) if t_raw_min is not None else None,
+                block_drift_k=block_drift,
+                block_drift_upper_95_k=drift_u95,
+                env_displacement_upper_k=env_u_k,
+                zero_load_duration_s=zero_load_dur,
+                branch_a_off_confirmed=True,
+                branch_b_off_confirmed=True,
+                t1_at_settle_k=t1_val,
+                t_screen_at_settle_k=tscr_val,
+                reason=(
+                    f"settled_within_bounds:drift={block_drift * 1e3:.2f}mK_"
+                    f"drift_u95={drift_u95 * 1e3:.2f}mK_"
+                    f"env_u={env_u_k * 1e3:.2f}mK_dur={zero_load_dur:.0f}s"
+                ),
+            )
+
+        return _unresolved(
+            f"bounds_exceed_tolerance:drift={block_drift * 1e3:.2f}mK_"
+            f"drift_u95={drift_u95 * 1e3:.2f}mK_env_u={env_u_k * 1e3:.2f}mK",
+            t_min_init_val=t_min_init,
+            t_min_sd_val=t_min_sd,
+            block_drift_val=block_drift,
+            drift_u95_val=drift_u95,
+            env_u_val=env_u_k,
         )
 
     def _build_unresolved(
@@ -564,7 +947,12 @@ class B2PreoptController(ControllerProtocol):
         self._cold_confirm_points_w = cold_confirm_points_w
         self._freeze_assembly_prior = bool(freeze_assembly_prior)
         self._enable_terminal_settle = bool(enable_terminal_settle)
-        self._settle_fsm = _TerminalZeroLoadSettleFSM()
+        self._settle_fsm = _TerminalZeroLoadSettleFSM(planner_config=self._planner_cfg)
+        self.protocol_profile: str = (
+            "comparator_with_terminal_settle"
+            if self._enable_terminal_settle
+            else "legacy_or_comparator"
+        )
         if controller_name is not None:
             self.name = controller_name
 
@@ -626,19 +1014,26 @@ class B2PreoptController(ControllerProtocol):
         new_events: list[InputEvent],
         ledger: ObservationLedger,
     ) -> ControlAction:
+        self._settle_fsm.observe_events(new_events)
         if self._enable_terminal_settle and self._settle_fsm.phase in (
             "TERMINAL_RAMP_DOWN",
             "ZERO_LOAD_COOLDOWN_SETTLE",
+            "BASE_SETTLED",
         ):
             self._estimator.update(state, new_events, ledger)
+            live_belief = self._estimator.snapshot()
             action = self._settle_fsm.step_terminal(
                 state=state,
                 new_events=new_events,
                 ledger=ledger,
                 config=self._config,
+                live_belief=live_belief,
+                estimator=self._estimator,
+                planner_cfg=self._planner_cfg,
                 prefix="b2_preopt",
             )
             if self._settle_fsm.done:
+                self._active_stopping = action.stopping_decision
                 self._stopped = True
             return action
 
@@ -732,9 +1127,13 @@ class B2PreoptController(ControllerProtocol):
                         new_events=new_events,
                         ledger=ledger,
                         config=self._config,
+                        live_belief=belief,
+                        estimator=self._estimator,
+                        planner_cfg=self._planner_cfg,
                         prefix="b2_preopt",
                     )
                     if self._settle_fsm.done:
+                        self._active_stopping = action.stopping_decision
                         self._stopped = True
                     return action
                 self._stopped = True
@@ -773,7 +1172,12 @@ class SnodgrassM2Controller(ControllerProtocol):
     ) -> None:
         self._planner_cfg = planner_config if planner_config is not None else PlannerConfig()
         self._enable_terminal_settle = bool(enable_terminal_settle)
-        self._settle_fsm = _TerminalZeroLoadSettleFSM()
+        self._settle_fsm = _TerminalZeroLoadSettleFSM(planner_config=self._planner_cfg)
+        self.protocol_profile: str = (
+            "comparator_with_terminal_settle"
+            if self._enable_terminal_settle
+            else "legacy_or_comparator"
+        )
         self._config = PlantConfig()
         self._estimator = SequentialBayesianEstimator(
             self._config,
@@ -810,19 +1214,26 @@ class SnodgrassM2Controller(ControllerProtocol):
         new_events: list[InputEvent],
         ledger: ObservationLedger,
     ) -> ControlAction:
+        self._settle_fsm.observe_events(new_events)
         if self._enable_terminal_settle and self._settle_fsm.phase in (
             "TERMINAL_RAMP_DOWN",
             "ZERO_LOAD_COOLDOWN_SETTLE",
+            "BASE_SETTLED",
         ):
             self._estimator.update(state, new_events, ledger)
+            live_belief = self._estimator.snapshot()
             action = self._settle_fsm.step_terminal(
                 state=state,
                 new_events=new_events,
                 ledger=ledger,
                 config=self._config,
+                live_belief=live_belief,
+                estimator=self._estimator,
+                planner_cfg=self._planner_cfg,
                 prefix="snodgrass_m2",
             )
             if self._settle_fsm.done:
+                self._active_stopping = action.stopping_decision
                 self._stopped = True
             return action
 
@@ -915,9 +1326,13 @@ class SnodgrassM2Controller(ControllerProtocol):
                         new_events=new_events,
                         ledger=ledger,
                         config=self._config,
+                        live_belief=belief,
+                        estimator=self._estimator,
+                        planner_cfg=self._planner_cfg,
                         prefix="snodgrass_m2",
                     )
                     if self._settle_fsm.done:
+                        self._active_stopping = action.stopping_decision
                         self._stopped = True
                     return action
                 self._stopped = True

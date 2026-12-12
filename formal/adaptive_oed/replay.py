@@ -26,6 +26,7 @@ import math
 import subprocess
 import sys
 import tempfile
+from bisect import bisect_left
 from dataclasses import asdict, dataclass, fields
 from datetime import UTC, datetime
 from pathlib import Path
@@ -44,9 +45,13 @@ from .contracts import (
 )
 from .evaluator import extract_assembly_parameter_summary
 from .inference import (
+    _HEATER_CU_KG,
+    IDX_LN_HEATER_G,
+    FastNode0EnthalpyTable,
     NoiseModelConfig,
     SequentialBayesianEstimator,
     build_default_prior,
+    propagate_cartridge_trajectory,
 )
 from .physics import specific_enthalpy_j_kg, specific_heat_j_kg_k
 from .planner import Oed2Planner, PlannerConfig
@@ -409,6 +414,34 @@ _C1_NOMINAL_CU_ZONE_FRACS: dict[str, float] = {
 }
 
 
+def _gap_expiry_sample_times(
+    t_prev: float,
+    t_next: float,
+    max_gap_s: float,
+    avail_prev: float,
+) -> list[tuple[float, float]]:
+    """Return strictly causal `(sample_time_s, available_time_s)` bad markers covering `(t_prev, t_next)`.
+
+    Every marker lies strictly inside `(t_prev, t_next)` (so clean windows ending at `t_prev` or
+    starting at `t_next` remain valid) and becomes causally available only at or after
+    `t_prev + max_gap_s`, preventing any window of length >= 1 s from bridging the gap.
+    """
+    gap = t_next - t_prev
+    if gap <= max_gap_s + 1e-9:
+        return []
+    eps = min(1e-3, 0.1 * gap)
+    t_lo = t_prev + eps
+    t_hi = t_next - eps
+    t_causal_min = max(t_prev + max_gap_s, avail_prev)
+    if t_hi <= t_lo + 1e-9:
+        t_mid = 0.5 * (t_prev + t_next)
+        return [(t_mid, max(t_mid, t_causal_min))]
+    step = min(max(0.5 * max_gap_s, 0.5), 1.0)
+    n_interior = max(1, min(64, math.ceil((t_hi - t_lo) / step)))
+    times = [t_lo + (t_hi - t_lo) * (k / n_interior) for k in range(n_interior + 1)]
+    return [(t_m, max(t_m, t_causal_min)) for t_m in times]
+
+
 def _reconstruct_branch_power_events(
     *,
     journal: dict[str, Any],
@@ -457,6 +490,9 @@ def _reconstruct_branch_power_events(
         cur_u: dict[str, Any] | None = None
         cur_i: dict[str, Any] | None = None
         first_seen_t: float | None = None
+        last_good_t: float | None = None
+        last_good_avail: float | None = None
+        had_bad_since_good: bool = False
         series: list[tuple[float, float, float, float, QualityFlag]] = []
 
         while u_idx < len(u_recs) or i_idx < len(i_recs):
@@ -479,6 +515,7 @@ def _reconstruct_branch_power_events(
                     avail_miss = max(t_now, float(present["available_at_s"]))
                     ap_miss = max(0.0, float(present["aperture_end_s"]) - float(present["aperture_start_s"]))
                     series.append((t_now, avail_miss, ap_miss, float("nan"), "bad"))
+                    had_bad_since_good = True
                 continue
 
             u_sample_t = float(cur_u["t_s"])
@@ -491,6 +528,20 @@ def _reconstruct_branch_power_events(
             ap_u = max(0.0, float(cur_u["aperture_end_s"]) - float(cur_u["aperture_start_s"]))
             ap_i = max(0.0, float(cur_i["aperture_end_s"]) - float(cur_i["aperture_start_s"]))
             ap_s = max(ap_u, ap_i)
+
+            # Simultaneous U+I pause exceeding branch_max_gap_s: emit causal expiry marker strictly
+            # inside (last_good_t, t_now) so no window bridges the missing power support.
+            if (
+                last_good_t is not None
+                and last_good_avail is not None
+                and not had_bad_since_good
+                and (t_now - last_good_t) > branch_max_gap_s + 1e-9
+            ):
+                for t_exp, avail_exp in _gap_expiry_sample_times(
+                    last_good_t, t_now, branch_max_gap_s, last_good_avail
+                ):
+                    series.append((t_exp, avail_exp, 0.0, float("nan"), "bad"))
+                had_bad_since_good = True
 
             u_fresh = abs(t_now - u_sample_t) <= u_max_gap_s + 1e-9
             i_fresh = abs(t_now - i_sample_t) <= i_max_gap_s + 1e-9
@@ -508,6 +559,7 @@ def _reconstruct_branch_power_events(
             )
             if not (u_ok and i_ok):
                 series.append((t_now, avail_t, ap_s, float("nan"), "bad"))
+                had_bad_since_good = True
                 continue
 
             p_w = float(sign) * float(cur_u["value"]) * float(cur_i["value"])
@@ -518,6 +570,9 @@ def _reconstruct_branch_power_events(
                 )
             p_w = max(0.0, p_w)
             series.append((t_now, avail_t, ap_s, p_w, "good"))
+            last_good_t = t_now
+            last_good_avail = avail_t
+            had_bad_since_good = False
 
         per_branch_series.append((str(br["id"]), branch_max_gap_s, series))
 
@@ -1046,6 +1101,28 @@ def _audit_channel_gaps_and_bads(
     return gaps, bads
 
 
+def _interp_linear_channel_with_gap(
+    times: list[float],
+    vals: list[float],
+    t_target: float,
+    max_gap_s: float,
+) -> float | None:
+    """Linearly interpolate a sorted good temperature series at `t_target` enforcing `max_gap_s`."""
+    if not times or t_target < times[0] - 1e-9 or t_target > times[-1] + 1e-9:
+        return None
+    idx = bisect_left(times, t_target)
+    if idx < len(times) and abs(times[idx] - t_target) <= 1e-9:
+        return float(vals[idx])
+    if idx == 0 or idx >= len(times):
+        return None
+    t0, t1 = times[idx - 1], times[idx]
+    dt = t1 - t0
+    if dt <= 0.0 or dt > max_gap_s + 1e-9:
+        return None
+    frac = (t_target - t0) / dt
+    return float(vals[idx - 1] + frac * (vals[idx] - vals[idx - 1]))
+
+
 def _render_shadow_markdown(summary: dict[str, Any]) -> str:
     """Render concise researcher shadow-mode Markdown report."""
     lines: list[str] = [
@@ -1185,10 +1262,11 @@ def _render_shadow_markdown(summary: dict[str, Any]) -> str:
         [
             "",
             "## 4. Side-by-Side `tools.contact_flow.analyze` Cross-Check (Exact Same-Window Only)",
+            f"- Comparison status: **`{cf.get('status', 'unknown')}`** | Boundary model: `{cf.get('boundary_model', '4node_full_fixture_E_minus_dH0_minus_dH123')}` | `model_assisted_node0`: `{cf.get('model_assisted_node0')}`",
             f"- `contact_flow` fixed-grid windows: **{cf.get('total_windows', 0)}** (determined: {cf.get('determined_windows', 0)}, with measurable combination `(E_h - dH_obj)/L`: {cf.get('measurable_combination_windows', 0)})",
-            f"- Exact same-window paired OED2 vs `contact_flow` windows: **{cf.get('n_exact_paired_windows', cf.get('paired_windows', 0))}** (unpaired excluded: {cf.get('n_unpaired_windows', 0)})",
-            f"- Median `|(q_c - B_obj)_OED2 - (E_h - dH_obj)/L_cf|` (exact windows only): **{cf.get('median_abs_diff_measurable_comb_w')}** W",
-            f"- Max `|(q_c - B_obj)_OED2 - (E_h - dH_obj)/L_cf|` (exact windows only): **{cf.get('max_abs_diff_measurable_comb_w')}** W",
+            f"- Exact same-window paired OED2 vs `contact_flow` windows: **{cf.get('n_exact_paired_windows', cf.get('paired_windows', 0))}** (unpaired: {cf.get('n_unpaired_windows', 0)}, unresolved: {cf.get('n_unresolved_windows', 0)})",
+            f"- Median `|(q_c - B_obj)_OED2 - (E_h - dH_obj)/L_cf|` (exact resolved windows only): **{cf.get('median_abs_diff_measurable_comb_w')}** W",
+            f"- Max `|(q_c - B_obj)_OED2 - (E_h - dH_obj)/L_cf|` (exact resolved windows only): **{cf.get('max_abs_diff_measurable_comb_w')}** W",
             "",
         ]
     )
@@ -1268,14 +1346,38 @@ def run_journal_shadow_replay_objects(
         journal, passport, filtered_records, channel_map, power_bad_times
     )
 
-    # T1 and P_vac regime diagnostics (without mutating theta)
+    # T1, P_vac, and optional measured T_heater diagnostics (without mutating theta)
     t1_ch_name = str(passport["temperatures"]["T1"])
     t1_vals: list[float] = []
     pvac_vals: list[float] = []
+    t_heater_good_pairs: list[tuple[float, float]] = []
+    t_heater_bad_times: list[float] = []
+    t_heater_max_gap_s: float = _DEFAULT_POWER_MAX_GAP_S
+    channels_meta = journal["channels"]
+
+    # Record per-channel max_gap_s for temperature & power sense channels
+    channel_max_gap_s: dict[str, float] = {}
+    req_temp_max_gaps: list[float] = []
+    for orig_ch, canon_ch in channel_map.items():
+        ch_info = channels_meta.get(orig_ch)
+        if ch_info is not None and ch_info.get("max_gap_s") is not None:
+            mg = float(ch_info["max_gap_s"])
+            channel_max_gap_s[orig_ch] = mg
+            if canon_ch in ("T2", "Tf_top", "Tf_mid", "Tf_bot"):
+                req_temp_max_gaps.append(mg)
+    for br in passport.get("branches", []) or []:
+        for sense_ch in (str(br["voltage_channel"]), str(br["current_channel"])):
+            ch_info = channels_meta.get(sense_ch)
+            if ch_info is not None and ch_info.get("max_gap_s") is not None:
+                channel_max_gap_s[sense_ch] = float(ch_info["max_gap_s"])
+
+    # Per-channel tracking for causal pre-sealing gap-expiry markers on required temp channels
+    last_good_temp: dict[str, tuple[float, float]] = {}
+    had_bad_temp_since_good: dict[str, bool] = {}
     temp_events: list[InputEvent] = []
     conv_counter: dict[str, int] = {}
 
-    for rec in filtered_records:
+    for rec in sorted(filtered_records, key=lambda r: (float(r["t_s"]), str(r["channel"]))):
         orig_ch = str(rec["channel"])
         t_s = float(rec["t_s"])
         avail_s = max(t_s, float(rec["available_at_s"]))
@@ -1287,10 +1389,50 @@ def run_journal_shadow_replay_objects(
             t1_vals.append(val)
         if orig_ch.strip().lower() == "p_vac" and qual == "good" and math.isfinite(val):
             pvac_vals.append(val)
+        if orig_ch.strip().lower() == "t_heater":
+            ch_info = channels_meta.get(orig_ch)
+            if ch_info is not None and ch_info.get("max_gap_s") is not None:
+                t_heater_max_gap_s = float(ch_info["max_gap_s"])
+            if qual == "good" and math.isfinite(val):
+                t_heater_good_pairs.append((t_s, val))
+            else:
+                t_heater_bad_times.append(t_s)
 
         canon_ch = channel_map.get(orig_ch)
         if canon_ch is None:
             continue
+
+        # Enforce channel-specific max_gap_s BEFORE window sealing on required temperature channels:
+        # if a gap exceeds this channel's declared max_gap_s, emit a causal `bad` expiry marker
+        # strictly inside (prev_good_t, t_s) so `_CausalWindowBuilder` never bridges the gap.
+        ch_mg = channel_max_gap_s.get(orig_ch)
+        if (
+            canon_ch in ("T2", "Tf_top", "Tf_mid", "Tf_bot")
+            and ch_mg is not None
+            and orig_ch in last_good_temp
+            and not had_bad_temp_since_good.get(orig_ch, False)
+        ):
+            prev_t, prev_avail = last_good_temp[orig_ch]
+            if (t_s - prev_t) > ch_mg + 1e-9:
+                for t_exp, avail_exp in _gap_expiry_sample_times(prev_t, t_s, ch_mg, prev_avail):
+                    cid_exp = conv_counter.get(canon_ch, 0)
+                    conv_counter[canon_ch] = cid_exp + 1
+                    temp_events.append(
+                        InputEvent(
+                            channel=canon_ch,
+                            conversion_id=cid_exp,
+                            sample_time_s=t_exp,
+                            available_time_s=avail_exp,
+                            aperture_s=0.0,
+                            value=float("nan"),
+                            unit=str(journal["channels"][orig_ch]["unit"]),
+                            quality="bad",
+                            calibration_id=f"journal:{orig_ch}",
+                            source_id=f"gap_expiry:{orig_ch}",
+                        )
+                    )
+                had_bad_temp_since_good[orig_ch] = True
+
         cid = conv_counter.get(canon_ch, 0)
         conv_counter[canon_ch] = cid + 1
         temp_events.append(
@@ -1307,6 +1449,15 @@ def run_journal_shadow_replay_objects(
                 source_id=f"journal:{journal['run_id']}",
             )
         )
+        if qual == "good" and math.isfinite(val):
+            last_good_temp[orig_ch] = (t_s, avail_s)
+            had_bad_temp_since_good[orig_ch] = False
+        else:
+            had_bad_temp_since_good[orig_ch] = True
+
+    t_heater_good_pairs.sort(key=lambda kv: kv[0])
+    t_heater_times = [kv[0] for kv in t_heater_good_pairs]
+    t_heater_vals = [kv[1] for kv in t_heater_good_pairs]
 
     # 5. Causal streaming through ObservationLedger + SequentialBayesianEstimator + retrospective_map
     bg_status = str(passport["background"]["status"])
@@ -1334,7 +1485,25 @@ def run_journal_shadow_replay_objects(
         assembly_prior=ap_spec,
     )
     prior = build_default_prior(assembly_prior=ap_spec)
-    noise = NoiseModelConfig(target_window_span_k=config.target_resolution_k)
+    default_noise_cfg = NoiseModelConfig()
+    # Forward tighter journal max_gap_s into NoiseModelConfig (using max across required temp
+    # channels so a tighter channel never falsely breaks a looser channel's cadence, while every
+    # tighter channel is also gated pre-sealing via causal gap-expiry events above).
+    effective_temp_max_gap_s = (
+        min(float(default_noise_cfg.max_gap_s), max(req_temp_max_gaps))
+        if req_temp_max_gaps
+        else float(default_noise_cfg.max_gap_s)
+    )
+    ss304_cfg_kg = (
+        float(inventory_translation["fixture_mass_ss304_kg"])
+        if provisional_stamp is None
+        else float(default_noise_cfg.ss304_fixture_kg)
+    )
+    noise = NoiseModelConfig(
+        target_window_span_k=config.target_resolution_k,
+        max_gap_s=effective_temp_max_gap_s,
+        ss304_fixture_kg=ss304_cfg_kg,
+    )
     estimator = SequentialBayesianEstimator(
         config,
         prior=prior,
@@ -1416,14 +1585,43 @@ def run_journal_shadow_replay_objects(
         cf_error = str(exc)
 
     # 7. Audit each OED2 sealed window for gaps/bads & cross-check contact_flow on IDENTICAL [a, b]
+    #    using the matched 4-node fixture boundary (E_abs - dH_0 - dH_123) / L.
+    fix_scale = max(m_fix_kg, 1e-6) / 0.972
+    m_cu_node0 = _HEATER_CU_KG * fix_scale
+    m_ss_node0 = float(noise.ss304_fixture_kg)
+    node0_table = FastNode0EnthalpyTable(
+        m_cu_kg=round(m_cu_node0, 8),
+        m_ss_kg=round(m_ss_node0, 8),
+    )
+    ln_gh_post = (
+        float(retro_res.theta_map[prior.n_knots + IDX_LN_HEATER_G])
+        if retro_res.theta_map.size > prior.n_knots + IDX_LN_HEATER_G
+        else math.log(max(float(ap_spec.heater_contact_w_per_k_mean), 1e-3))
+    )
+    cart_outputs = (
+        propagate_cartridge_trajectory(
+            estimator.windows,
+            s_cp=1.0,
+            ln_gh=ln_gh_post,
+            ln_pg=0.0,
+            table=node0_table,
+        )
+        if estimator.windows
+        else []
+    )
+    inventory_unsupported_or_unconfirmed = provisional_stamp is not None
+
     win_csv_rows: list[dict[str, Any]] = []
     abs_diffs_meas: list[float] = []
     clean_count = 0
     bad_or_gap_count = 0
     n_exact_paired = 0
     n_unpaired = 0
+    n_unresolved = 0
+    direct_measured_node0_windows = 0
+    model_assisted_node0_windows = 0
 
-    for w in estimator.windows:
+    for w_idx, w in enumerate(estimator.windows):
         reasons: list[str] = []
         for ch_name, g_a, g_b in gaps:
             if g_a < w.t_end_s and g_b > w.t_start_s:
@@ -1437,10 +1635,55 @@ def run_journal_shadow_replay_objects(
         else:
             clean_count += 1
 
-        oed2_meas_comb = float(w.power_avg_w - w.dh_fixture_rate_w)
+        # Compute Node-0 enthalpy rate dH_0 / L for full 4-node boundary parity (E_abs - dH_0 - dH_123)/L
+        dh_node0_inferred_w: float | None = None
+        dh_node0_measured_w: float | None = None
+        if not w.has_fixture_sensor:
+            # Single-node fallback already integrates all 4 nodes lumped at T2 inside w.dh_fixture_rate_w
+            dh_node0_used_w = 0.0
+            model_assisted_node0 = False
+            node0_source = "lumped_in_single_node_fixture"
+        else:
+            dh_node0_inferred_w = float(w.power_avg_w - cart_outputs[w_idx].q01_bar_w)
+            t_h_bad_in_win = any(
+                w.t_start_s - 1e-9 <= tb <= w.t_end_s + 1e-9 for tb in t_heater_bad_times
+            )
+            if t_heater_times and not t_h_bad_in_win and w.duration_s > 0.0:
+                th_a = _interp_linear_channel_with_gap(
+                    t_heater_times, t_heater_vals, float(w.t_start_s), t_heater_max_gap_s
+                )
+                th_b = _interp_linear_channel_with_gap(
+                    t_heater_times, t_heater_vals, float(w.t_end_s), t_heater_max_gap_s
+                )
+                if th_a is not None and th_b is not None:
+                    dh0_j = m_cu_node0 * (
+                        specific_enthalpy_j_kg("copper_ofhc", th_b)
+                        - specific_enthalpy_j_kg("copper_ofhc", th_a)
+                    ) + (
+                        m_ss_node0
+                        * (
+                            specific_enthalpy_j_kg("ss304", th_b)
+                            - specific_enthalpy_j_kg("ss304", th_a)
+                        )
+                        if m_ss_node0 > 0.0
+                        else 0.0
+                    )
+                    dh_node0_measured_w = float(dh0_j / float(w.duration_s))
+
+            if dh_node0_measured_w is not None:
+                dh_node0_used_w = dh_node0_measured_w
+                model_assisted_node0 = False
+                node0_source = "measured_t_heater"
+            else:
+                dh_node0_used_w = dh_node0_inferred_w
+                model_assisted_node0 = True
+                node0_source = "inferred_unified_cartridge"
+
+        oed2_meas_comb = float(w.power_avg_w - dh_node0_used_w - w.dh_fixture_rate_w)
+
         # Strict identical-window cross-check: use exact-endpoint grid row if present, else evaluate
         # contact_flow directly on the exact OED2 endpoints [w.t_start_s, w.t_end_s]. Never subtract
-        # averages across mismatched overlapping intervals.
+        # averages across mismatched overlapping intervals, and never mix unsupported inventories.
         exact_cf: dict[str, Any] | None = _match_exact_cf_row(
             cf_rows, float(w.t_start_s), float(w.t_end_s), tol_s=1e-6
         )
@@ -1459,11 +1702,23 @@ def run_journal_shadow_replay_objects(
             and abs(float(exact_cf["a_s"]) - float(w.t_start_s)) <= 1e-6
             and abs(float(exact_cf["b_s"]) - float(w.t_end_s)) <= 1e-6
         )
-        if endpoints_exact and cf_meas is not None and math.isfinite(float(cf_meas)):
+        if inventory_unsupported_or_unconfirmed:
+            pairing_status = "unresolved_unsupported_inventory"
+            resid_meas: float | None = None
+            n_unresolved += 1
+        elif spans_issue:
+            pairing_status = "unresolved_stale_inputs"
+            resid_meas = None
+            n_unresolved += 1
+        elif endpoints_exact and cf_meas is not None and math.isfinite(float(cf_meas)):
             pairing_status = "exact_same_window"
-            resid_meas: float | None = float(oed2_meas_comb - float(cf_meas))
+            resid_meas = float(oed2_meas_comb - float(cf_meas))
             abs_diffs_meas.append(abs(resid_meas))
             n_exact_paired += 1
+            if model_assisted_node0:
+                model_assisted_node0_windows += 1
+            elif node0_source == "measured_t_heater":
+                direct_measured_node0_windows += 1
         elif exact_cf is not None and endpoints_exact:
             pairing_status = "unpaired_contact_flow_not_determined"
             resid_meas = None
@@ -1481,6 +1736,11 @@ def run_journal_shadow_replay_objects(
                 "duration_s": float(w.duration_s),
                 "t2_mid_k": float(w.t2_mid_k),
                 "power_avg_w": float(w.power_avg_w),
+                "dh_node0_rate_w": float(dh_node0_used_w),
+                "dh_node0_measured_rate_w": dh_node0_measured_w,
+                "dh_node0_inferred_rate_w": dh_node0_inferred_w,
+                "model_assisted_node0": model_assisted_node0,
+                "node0_source": node0_source,
                 "dh_fixture_rate_w": float(w.dh_fixture_rate_w),
                 "dh_stage2_rate_w": float(w.dh_stage2_rate_w),
                 "oed2_qc_minus_b_obj_w": oed2_meas_comb,
@@ -1518,7 +1778,29 @@ def run_journal_shadow_replay_objects(
         if abs_diffs_sorted
         else None
     )
+    if inventory_unsupported_or_unconfirmed:
+        cf_status = "unresolved"
+        cf_unresolved_reason: str | None = "unsupported_or_unconfirmed_inventory"
+    elif n_exact_paired > 0:
+        cf_status = "resolved"
+        cf_unresolved_reason = None
+    elif n_unresolved > 0:
+        cf_status = "unresolved"
+        cf_unresolved_reason = "stale_or_bad_inputs"
+    elif not estimator.windows:
+        cf_status = "no_windows"
+        cf_unresolved_reason = None
+    else:
+        cf_status = "unresolved"
+        cf_unresolved_reason = "no_exact_determined_contact_flow_windows"
+
     cf_summary = {
+        "status": cf_status,
+        "unresolved_reason": cf_unresolved_reason,
+        "boundary_model": "4node_full_fixture_E_minus_dH0_minus_dH123",
+        "model_assisted_node0": bool(model_assisted_node0_windows > 0),
+        "direct_measured_node0_windows": direct_measured_node0_windows,
+        "model_assisted_node0_windows": model_assisted_node0_windows,
         "error": cf_error,
         "window_pairing_mode": "exact_same_window_only",
         "total_windows": len(cf_rows),
@@ -1529,6 +1811,7 @@ def run_journal_shadow_replay_objects(
         "paired_windows": n_exact_paired,
         "n_exact_paired_windows": n_exact_paired,
         "n_unpaired_windows": n_unpaired,
+        "n_unresolved_windows": n_unresolved,
         "median_abs_diff_measurable_comb_w": med_diff,
         "max_abs_diff_measurable_comb_w": max(abs_diffs_meas) if abs_diffs_meas else None,
     }
@@ -1548,6 +1831,8 @@ def run_journal_shadow_replay_objects(
         "fixture_mass_used_kg": m_fix_kg,
         "fixture_mass_cu_kg": float(inventory_translation["fixture_mass_cu_kg"]),
         "fixture_mass_ss304_kg": float(inventory_translation["fixture_mass_ss304_kg"]),
+        "effective_max_gap_s": float(effective_temp_max_gap_s),
+        "channel_max_gap_s": channel_max_gap_s,
         "inventory_translation": inventory_translation,
         "warnings": list(inventory_translation["warnings"]),
         "hardware_enabled": False,
@@ -1618,6 +1903,11 @@ def run_journal_shadow_replay_objects(
         "duration_s",
         "t2_mid_k",
         "power_avg_w",
+        "dh_node0_rate_w",
+        "dh_node0_measured_rate_w",
+        "dh_node0_inferred_rate_w",
+        "model_assisted_node0",
+        "node0_source",
         "dh_fixture_rate_w",
         "dh_stage2_rate_w",
         "oed2_qc_minus_b_obj_w",
