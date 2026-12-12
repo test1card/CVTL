@@ -55,7 +55,9 @@ from formal.adaptive_oed.certify_trace import (
     check_step_certificate,
     check_terminal_release,
     check_trace_chain,
+    has_cold_warm_and_interior_t2_support,
     has_cooling_direction,
+    is_valid_settlement_witness,
     load_trace_certificates,
     resolve_lean_toolchain,
     safe_fallback_power_rat,
@@ -81,6 +83,7 @@ from formal.adaptive_oed.contracts import (
     ObservationLedger,
     PlantConfig,
     SettlementWitness,
+    StoppingDecision,
 )
 from formal.adaptive_oed.inference import SequentialBayesianEstimator
 from formal.adaptive_oed.planner import Oed2Planner, PlannerConfig
@@ -1677,7 +1680,8 @@ def test_astra_discussion02_three_counterexamples_python_and_lean() -> None:
         slew_down=Fraction(2, 1),
         actuator_mode="TRIP",
         decision_kind="TRIP",
-        claimed_stop="continue",
+        claimed_stop="incomplete",
+        horizon_exhausted=False,
         allow_diminishing_stop=False,
         min_required_samples=10,
         window_cert=None,
@@ -1811,6 +1815,8 @@ def test_stage2c_nominal_6phase_lifecycle_release04_and_warming_python_and_lean(
         zero_load_duration_s=130.0,
         branch_a_off_confirmed=True,
         branch_b_off_confirmed=True,
+        t1_at_settle_k=40.0,
+        t_screen_at_settle_k=65.0,
     )
     trip_action = ControlAction(
         power_w=0.0,
@@ -3345,3 +3351,370 @@ def test_next63_chosen_id_and_shadow_aliases_fail_closed_and_preserve_tie() -> N
     bad_fb["fallback_used"] = not bool(last_act.fallback_used)
     with pytest.raises(ValueError, match="conflicting_decision_record_fallback_used"):
         _build_replan(bad_fb)
+
+
+# ---------------------------------------------------------------------------
+# 16. Lean <-> Python Seam S1, S3 (T2 > 0), and S4 (mid-run TRIP => incomplete)
+# ---------------------------------------------------------------------------
+
+
+def test_seam_s1_s3_s4_settlement_witness_negative_t2_and_midrun_trip_python_and_lean() -> None:
+    """Close Lean <-> Python seam gaps S1 (`check_settle84`), S3 (`T2 > 0`), and S4 (`TRIP => incomplete`)."""
+    use_lean = _has_lean_mathlib()
+
+    # ------------------------------------------------------------------
+    # Part A (Seam S3): T2 = -5.0 K rejected in BOTH Python and Lean
+    # ------------------------------------------------------------------
+    base = _make_valid_nominal_6phase_release_chain(core_bounds=False)
+    s3_neg = replace(
+        base[3],
+        now=Fraction(100, 1),
+        interval_start=Fraction(18, 1),
+        events=(
+            _mk_t2_ev(851, Fraction(40, 1), Fraction(60, 1)),
+            _mk_t2_ev(852, Fraction(80, 1), Fraction(20, 1)),
+        ),
+        prior_unique_count=6,
+        min_required_samples=16,
+    )
+    s4_neg = replace(
+        base[4],
+        now=Fraction(210, 1),
+        interval_start=Fraction(100, 1),
+        events=(
+            _mk_t2_ev(853, Fraction(110, 1), Fraction(-5, 1)),
+            _mk_t2_ev(854, Fraction(125, 1), Fraction(-5, 1)),
+            _mk_t2_ev(855, Fraction(140, 1), Fraction(-5, 1)),
+            _mk_t2_ev(856, Fraction(155, 1), Fraction(-5, 1)),
+            _mk_t2_ev(857, Fraction(170, 1), Fraction(-5, 1)),
+            _mk_t2_ev(858, Fraction(185, 1), Fraction(-5, 1)),
+            _mk_t2_ev(859, Fraction(200, 1), Fraction(-5, 1)),
+        ),
+        prior_unique_count=8,
+        min_required_samples=16,
+    )
+    s5_neg = replace(
+        base[5],
+        now=Fraction(220, 1),
+        interval_start=Fraction(210, 1),
+        events=(_mk_t2_ev(860, Fraction(215, 1), Fraction(-5, 1)),),
+        prior_unique_count=15,
+        min_required_samples=16,
+    )
+    neg_chain = [base[0], base[1], base[2], s3_neg, s4_neg, s5_neg]
+
+    ok_settle_neg, fails_settle_neg = check_settlement_evidence(
+        neg_chain, min_block_samples=4, max_gap_s=20, drift_tol_k=Fraction(1, 200)
+    )
+    assert ok_settle_neg is False
+    assert "settlement.block1_nonpositive_t2" in fails_settle_neg
+    assert "settlement.block2_nonpositive_t2" in fails_settle_neg
+
+    ok_sup_neg, fails_sup_neg = has_cold_warm_and_interior_t2_support(
+        neg_chain, t_cold_max_k=20.0, t_warm_min_k=200.0, max_allowed_temp_gap_k=30.0
+    )
+    assert ok_sup_neg is False
+    assert "release.nonpositive_t2_sample" in fails_sup_neg
+
+    ok_cool_neg, fails_cool_neg = has_cooling_direction(
+        neg_chain, t_cold_max_k=20.0, t_warm_min_k=200.0, cooling_noise_tol_k=1.0
+    )
+    assert ok_cool_neg is False
+    assert "cooling.nonpositive_t2_sample" in fails_cool_neg
+
+    ok_rel_neg_se, _ = check_terminal_release(
+        neg_chain,
+        t_cold_max_k=20.0,
+        t_warm_min_k=200.0,
+        max_allowed_temp_gap_k=30.0,
+        require_settlement_evidence=True,
+        settle_min_block_samples=4,
+        settle_max_gap_s=20,
+        settle_drift_tol_k=Fraction(1, 200),
+    )
+    assert ok_rel_neg_se is False
+    ok_rel_neg_no_se, _ = check_terminal_release(
+        neg_chain,
+        t_cold_max_k=20.0,
+        t_warm_min_k=200.0,
+        max_allowed_temp_gap_k=30.0,
+        require_settlement_evidence=False,
+    )
+    assert ok_rel_neg_no_se is False
+
+    if use_lean:
+        assert (
+            verify_settlement_evidence_in_lean(
+                neg_chain,
+                min_block_samples=4,
+                max_gap_s=20,
+                drift_tol_k=Fraction(1, 200),
+                expected=False,
+            ).passed
+            is True
+        )
+        assert (
+            verify_terminal_release_in_lean(
+                neg_chain,
+                t_cold_max_k=20.0,
+                t_warm_min_k=200.0,
+                max_allowed_temp_gap_k=30.0,
+                require_settlement_evidence=True,
+                settle_min_block_samples=4,
+                settle_max_gap_s=20,
+                settle_drift_tol_k=Fraction(1, 200),
+                expected=False,
+            ).passed
+            is True
+        )
+        assert (
+            verify_terminal_release_in_lean(
+                neg_chain,
+                t_cold_max_k=20.0,
+                t_warm_min_k=200.0,
+                max_allowed_temp_gap_k=30.0,
+                require_settlement_evidence=False,
+                expected=False,
+            ).passed
+            is True
+        )
+
+    # ------------------------------------------------------------------
+    # Part B (Seam S1): All 5 check_settle84 corruptions yield settlement_verified=False
+    # ------------------------------------------------------------------
+    cfg = PlantConfig()
+    plant_sw = CoupledCryoPlant(make_benchmark_scenarios()[0], cfg)
+    est_sw = SequentialBayesianEstimator(cfg)
+    st_sw = plant_sw.state()
+    ev_sw = plant_sw.observe()
+    bel_sw = est_sw.snapshot()
+
+    valid_sw = SettlementWitness(
+        settled=True,
+        status="settled",
+        t_min_initial_k=3.25,
+        t_min_initial_sd_k=0.002,
+        t_raw_min_k=3.24,
+        block_drift_k=0.001,
+        block_drift_upper_95_k=0.003,
+        env_displacement_upper_k=0.002,
+        zero_load_duration_s=130.0,
+        branch_a_off_confirmed=True,
+        branch_b_off_confirmed=True,
+        t1_at_settle_k=40.0,
+        t_screen_at_settle_k=65.0,
+    )
+    assert is_valid_settlement_witness(valid_sw, config=cfg) is True
+
+    def _cert_for_witness(sw_obj: SettlementWitness) -> StepCertificate:
+        act = ControlAction(
+            power_w=0.0,
+            mode="stop",
+            reason="run_complete",
+            menu_id="run_complete",
+            actuator_mode="TRACK",
+            lifecycle_phase="RUN_COMPLETE",
+            settlement_witness=sw_obj,
+        )
+        return build_step_certificate(
+            state=st_sw,
+            config=cfg,
+            action=act,
+            belief=bel_sw,
+            events=ev_sw,
+            frozen_before_post_heat=True,
+        )
+
+    assert _cert_for_witness(valid_sw).settlement_verified is True
+
+    corrupted_witnesses: list[tuple[str, SettlementWitness]] = [
+        ("status_unresolved", replace(valid_sw, status="unresolved_settlement")),
+        ("zero_load_duration_0", replace(valid_sw, zero_load_duration_s=0.0)),
+        ("zero_load_duration_119", replace(valid_sw, zero_load_duration_s=119.0)),
+        ("env_displacement_0.3", replace(valid_sw, env_displacement_upper_k=0.3)),
+        ("env_displacement_none", replace(valid_sw, env_displacement_upper_k=None)),
+        ("env_displacement_neg", replace(valid_sw, env_displacement_upper_k=-0.001)),
+        ("block_drift_u95_0.3", replace(valid_sw, block_drift_upper_95_k=0.3)),
+        ("block_drift_gt_u95", replace(valid_sw, block_drift_k=0.004, block_drift_upper_95_k=0.002)),
+        ("t_min_initial_neg5", replace(valid_sw, t_min_initial_k=-5.0)),
+        ("t_min_initial_1.5", replace(valid_sw, t_min_initial_k=1.5)),
+        ("t_min_initial_nan", replace(valid_sw, t_min_initial_k=float("nan"))),
+        ("t_min_sd_zero", replace(valid_sw, t_min_initial_sd_k=0.0)),
+        ("branch_a_unconfirmed", replace(valid_sw, branch_a_off_confirmed=False)),
+        ("branch_b_unconfirmed", replace(valid_sw, branch_b_off_confirmed=False)),
+        ("missing_t1", replace(valid_sw, t1_at_settle_k=None)),
+        ("nonpositive_t_screen", replace(valid_sw, t_screen_at_settle_k=0.0)),
+    ]
+    for label, bad_sw in corrupted_witnesses:
+        assert is_valid_settlement_witness(bad_sw, config=cfg) is False, label
+        assert _cert_for_witness(bad_sw).settlement_verified is False, label
+
+    # ------------------------------------------------------------------
+    # Part C (Seam S4): Mid-run TRIP with horizon_exhausted=False, applied_state=None
+    # ------------------------------------------------------------------
+    plant_trip = CoupledCryoPlant(make_benchmark_scenarios()[0], cfg)
+    ledger_trip = ObservationLedger()
+    est_trip = SequentialBayesianEstimator(cfg)
+
+    # Tick 0 ([0.0, 0.2)): PRE_ENGAGE at 0.0 W matching t=0.0 P_a=0, P_b=0 events
+    st0 = plant_trip.state()
+    ev0 = ledger_trip.ingest(plant_trip.observe(), st0.now_s)
+    bel0 = est_trip.update(st0, ev0, ledger_trip)
+    e0 = snapshot_plant_energy(plant_trip)
+    act0 = ControlAction(
+        power_w=0.0,
+        mode="free",
+        reason="pre_engage",
+        menu_id="pre_engage_free",
+        actuator_mode="TRACK",
+        lifecycle_phase="PRE_ENGAGE",
+    )
+    st1 = plant_trip.advance(0.0, dt_s=cfg.dt_control_s, actuator_mode="TRACK")
+    e1 = snapshot_plant_energy(plant_trip)
+    cert0 = build_step_certificate(
+        state=st0,
+        applied_state=st1,
+        config=cfg,
+        action=act0,
+        belief=bel0,
+        events=ev0,
+        prior_ledger_valid=True,
+        prior_unique_count=0,
+        min_required_samples=1,
+        decision_kind="HOLD",
+        thermal=ThermalStepLedger(
+            c_real_j_per_k=120.0,
+            c_virt_j_per_k=120.0,
+            d_h_real_j=e1[0] - e0[0],
+            e_in_j=e1[1] - e0[1],
+            e_out_j=e1[2] - e0[2],
+            energy_tol_j=1e-4,
+        ),
+    )
+    assert check_step_certificate(cert0).passed is True
+
+    # Tick 1 ([0.2, 0.4)): ACTIVE_CONTINUOUS_HEATING at 0.1 W -> nonzero 2:1 branch powers on st2
+    ev1 = ledger_trip.ingest(plant_trip.observe(), st1.now_s)
+    bel1 = est_trip.update(st1, ev1, ledger_trip)
+    act1 = ControlAction(
+        power_w=0.1,
+        mode="track_cvtl",
+        reason="active_pre_trip",
+        menu_id="nominal_smooth",
+        actuator_mode="TRACK",
+        lifecycle_phase="ACTIVE_CONTINUOUS_HEATING",
+    )
+    st2 = plant_trip.advance(0.1, dt_s=cfg.dt_control_s, actuator_mode="TRACK")
+    e2 = snapshot_plant_energy(plant_trip)
+    assert st2.power_a_w > 0.0 and st2.power_b_w > 0.0
+    n_good_0 = sum(1 for e in cert0.events if e.is_good)
+    cert1 = build_step_certificate(
+        state=st1,
+        applied_state=st2,
+        config=cfg,
+        action=act1,
+        belief=bel1,
+        events=ev1,
+        prior_ledger_valid=True,
+        prior_unique_count=n_good_0,
+        min_required_samples=1,
+        decision_kind="HOLD",
+        thermal=ThermalStepLedger(
+            c_real_j_per_k=120.0,
+            c_virt_j_per_k=120.0,
+            d_h_real_j=e2[0] - e1[0],
+            e_in_j=e2[1] - e1[1],
+            e_out_j=e2[2] - e1[2],
+            energy_tol_j=1e-4,
+        ),
+    )
+    assert check_step_certificate(cert1).passed is True
+
+    # Tick 2 ([0.4, 0.6)): Mid-run thermal TRIP tick where loop exits BEFORE plant.advance
+    # (so applied_state=None, st2 has nonzero pre-trip branch powers, and horizon_exhausted=False!)
+    ev2 = ledger_trip.ingest(plant_trip.observe(), st2.now_s)
+    bel2 = est_trip.update(st2, ev2, ledger_trip)
+    trip_stop = StoppingDecision(
+        status="incomplete",
+        reason="emergency_heater_thermal_trip",
+        achieved_max_sd_w=max(bel2.q2_sd_w),
+        achieved_rms_sd_w=max(bel2.q2_sd_w),
+        target_sd_w=cfg.target_sd_w,
+        domain_coverage_frac=0.1,
+        marginal_gain_w_per_hr=0.0,
+    )
+    trip_act = ControlAction(
+        power_w=0.0,
+        mode="stop",
+        reason="emergency_heater_thermal_trip",
+        menu_id="trip",
+        actuator_mode="TRIP",
+        lifecycle_phase="RUN_COMPLETE",
+        stopping_decision=trip_stop,
+    )
+    n_good_1 = n_good_0 + sum(1 for e in cert1.events if e.is_good)
+    trip_cert = build_step_certificate(
+        state=st2,
+        applied_state=None,
+        config=cfg,
+        action=trip_act,
+        belief=bel2,
+        events=ev2,
+        prior_ledger_valid=True,
+        prior_unique_count=n_good_1,
+        min_required_samples=1,
+        interval_start_s=st2.now_s,
+        decision_record={
+            "decision_kind": "trip",
+            "menu_id": "trip",
+            "actuator_mode": "TRIP",
+            "lifecycle_phase": "RUN_COMPLETE",
+            "fallback_used": False,
+            "power_a_w": st2.power_a_w,
+            "power_b_w": st2.power_b_w,
+            "applied_interval_s": [st2.now_s, st2.now_s + cfg.dt_control_s],
+        },
+        horizon_exhausted=None,
+    )
+    assert trip_cert.actuator_mode == "TRIP"
+    assert trip_cert.decision_kind == "TRIP"
+    assert trip_cert.power_w == Fraction(0)
+    assert trip_cert.power_a_w == Fraction(0)
+    assert trip_cert.power_b_w == Fraction(0)
+    assert trip_cert.horizon_exhausted is False
+    assert trip_cert.claimed_stop == "incomplete"
+
+    res_trip = check_step_certificate(trip_cert)
+    assert res_trip.passed is True, res_trip.failures
+    trip_chain = [cert0, cert1, trip_cert]
+    assert check_trace_chain(trip_chain) == (True, ())
+
+    # TRIP with claimed_stop="continue" MUST be rejected
+    bad_trip_cont = replace(trip_cert, claimed_stop="continue")
+    assert check_step_certificate(bad_trip_cont).passed is False
+
+    # TRIP chain MUST still be rejected by check_nominal_descent and check_terminal_release
+    assert check_nominal_descent(trip_chain)[0] is False
+    assert (
+        check_terminal_release(
+            trip_chain,
+            t_cold_max_k=20.0,
+            t_warm_min_k=200.0,
+            max_allowed_temp_gap_k=30.0,
+        )[0]
+        is False
+    )
+
+    if use_lean:
+        assert verify_trace_chain_in_lean(trip_chain, expected=True).passed is True
+        assert verify_certificates_in_lean([bad_trip_cont], expected=[False]).passed is True
+        assert (
+            verify_terminal_release_in_lean(
+                trip_chain,
+                t_cold_max_k=20.0,
+                t_warm_min_k=200.0,
+                max_allowed_temp_gap_k=30.0,
+                expected=False,
+            ).passed
+            is True
+        )

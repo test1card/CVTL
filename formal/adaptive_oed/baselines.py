@@ -512,6 +512,7 @@ def audit_continuous_heating(
     lifecycle_events: Sequence[tuple[float, str]] | None = None,
     branch_powers: Sequence[tuple[float, float, float]] | None = None,
     stop_tail_s: float | None = None,
+    require_branch_powers: bool = False,
 ) -> dict[str, Any]:
     """Audit a closed-loop `(time_s, power_w)` trace for smooth strictly-positive heating.
 
@@ -525,6 +526,9 @@ def audit_continuous_heating(
       `stop_tail_s > 0`), the active interval extends all the way to the VERY LAST sample.
     - When `branch_powers` (`(t, p_a, p_b)`) is supplied, BOTH `p_a > 0` and `p_b > 0`
       must hold throughout `ACTIVE_CONTINUOUS_HEATING`.
+    - When `require_branch_powers=True`, complete active-interval A/B branch evidence
+      (`branch_evidence_complete == True`) is mandatory; missing, empty, single-sample,
+      or truncated branch telemetry fails closed with `verdict = "insufficient_evidence"`.
     """
     nonfinite_power_count = 0
     pts: list[tuple[float, float]] = []
@@ -568,6 +572,8 @@ def audit_continuous_heating(
             "zero_drop_count": 0,
             "abrupt_step_count": 0,
             "branch_zero_count": 0,
+            "branch_evidence_complete": False,
+            "active_branch_sample_count": 0,
             "nonfinite_power_count": nonfinite_power_count,
             "max_abs_slew_w_per_s": 0.0,
             "evidence_status": "insufficient_evidence",
@@ -633,6 +639,8 @@ def audit_continuous_heating(
             "zero_drop_count": 0,
             "abrupt_step_count": 0,
             "branch_zero_count": 0,
+            "branch_evidence_complete": False,
+            "active_branch_sample_count": 0,
             "nonfinite_power_count": 0,
             "max_abs_slew_w_per_s": 0.0,
             "evidence_status": "sufficient",
@@ -680,19 +688,65 @@ def audit_continuous_heating(
         if dt > 1e-12:
             max_abs_slew = max(max_abs_slew, dp / dt)
 
+    t_hi_active = active[-1][0]
+    active_branches: list[tuple[float, float, float]] = []
     branch_zero_count = 0
+    branch_evidence_complete = False
     if branch_pts is not None:
-        t_hi_active = active[-1][0]
-        for t_b, pa_b, pb_b in branch_pts:
-            if (t_engage - 1e-12) <= t_b <= (t_hi_active + 1e-12) and (
-                pa_b <= 1e-9 or pb_b <= 1e-9
-            ):
+        active_branches = sorted(
+            (
+                pt
+                for pt in branch_pts
+                if (t_engage - 1e-12) <= pt[0] <= (t_hi_active + 1e-12)
+            ),
+            key=lambda x: x[0],
+        )
+        for _t_b, pa_b, pb_b in active_branches:
+            if pa_b <= 1e-9 or pb_b <= 1e-9:
                 branch_zero_count += 1
 
+        if (
+            len(active_branches) >= len(active)
+            and len(active_branches) > 0
+            and abs(active_branches[0][0] - t_engage) <= 1e-6
+            and abs(active_branches[-1][0] - t_hi_active) <= 1e-6
+        ):
+            active_dts = sorted(
+                active[k][0] - active[k - 1][0]
+                for k in range(1, len(active))
+                if active[k][0] - active[k - 1][0] > 1e-12
+            )
+            if active_dts:
+                mid_i = len(active_dts) // 2
+                active_median_dt = (
+                    active_dts[mid_i]
+                    if len(active_dts) % 2 == 1
+                    else 0.5 * (active_dts[mid_i - 1] + active_dts[mid_i])
+                )
+                match_tol = max(1e-6, 0.45 * active_median_dt)
+            else:
+                match_tol = 1e-6
+
+            branch_ts = [pt[0] for pt in active_branches]
+            n_b = len(branch_ts)
+            j_b = 0
+            all_matched = True
+            for t_a, _p_a in active:
+                while j_b + 1 < n_b and abs(branch_ts[j_b + 1] - t_a) <= abs(branch_ts[j_b] - t_a):
+                    j_b += 1
+                if abs(branch_ts[j_b] - t_a) > match_tol:
+                    all_matched = False
+                    break
+            branch_evidence_complete = all_matched
+
+    evidence_status = "sufficient"
     if had_trip:
         verdict: ContinuityVerdict = "emergency_trip"
     elif zero_drop_count > 0 or branch_zero_count > 0:
         verdict = "premature_zero_violation"
+    elif require_branch_powers and not branch_evidence_complete:
+        evidence_status = "insufficient_evidence"
+        verdict = "insufficient_evidence"
     elif abrupt_step_count > 0:
         verdict = "abrupt_step_violation"
     else:
@@ -708,9 +762,11 @@ def audit_continuous_heating(
         "zero_drop_count": zero_drop_count,
         "abrupt_step_count": abrupt_step_count,
         "branch_zero_count": branch_zero_count,
+        "branch_evidence_complete": bool(branch_evidence_complete),
+        "active_branch_sample_count": len(active_branches),
         "nonfinite_power_count": 0,
         "max_abs_slew_w_per_s": max_abs_slew,
-        "evidence_status": "sufficient",
+        "evidence_status": evidence_status,
         "verdict": verdict,
         "strictly_continuous_positive": (verdict == "nominal_continuous"),
     }

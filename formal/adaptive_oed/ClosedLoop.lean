@@ -629,38 +629,49 @@ def runCompleteGateOk (c : StepCertificate) : Bool :=
     - On legacy standalone non-zero-power `PreEngage` certificates (`powerW ≠ 0`), retains the
       exact standalone `OptimalStopping` hierarchy for per-step unit audits. -/
 def decideStopRat (c : StepCertificate) : StoppingStatus :=
-  match c.lifecyclePhase with
-  | LifecyclePhase.ActiveContinuousHeating
-  | LifecyclePhase.TerminalRampDown
-  | LifecyclePhase.ZeroLoadCooldownSettle
-  | LifecyclePhase.BaseSettled =>
-      if c.horizonExhausted || !c.feasibleMenuNonempty then
-        StoppingStatus.Incomplete
-      else
-        StoppingStatus.Continue
-  | LifecyclePhase.RunComplete =>
-      if targetPreconditionsMetRat c && runCompleteGateOk c then
-        StoppingStatus.TargetReached
-      else if c.horizonExhausted || !c.feasibleMenuNonempty then
-        StoppingStatus.Incomplete
-      else if runCompleteGateOk c then
-        StoppingStatus.DiminishingReturns
-      else
-        StoppingStatus.Continue
-  | LifecyclePhase.PreEngage =>
-      if decide (c.powerW = 0) && decide (c.powerAW = 0) && decide (c.powerBW = 0) then
+  if decide (c.actuatorMode = ActuatorMode.Trip) then
+    StoppingStatus.Incomplete
+  else
+    match c.lifecyclePhase with
+    | LifecyclePhase.ActiveContinuousHeating
+    | LifecyclePhase.TerminalRampDown
+    | LifecyclePhase.ZeroLoadCooldownSettle
+    | LifecyclePhase.BaseSettled =>
         if c.horizonExhausted || !c.feasibleMenuNonempty then
           StoppingStatus.Incomplete
         else
           StoppingStatus.Continue
-      else if targetPreconditionsMetRat c then
-        StoppingStatus.TargetReached
-      else if c.horizonExhausted || !c.feasibleMenuNonempty then
-        StoppingStatus.Incomplete
-      else if c.allowDiminishingStop && decide (c.bestMarginalGain < c.gainThreshold) then
-        StoppingStatus.DiminishingReturns
-      else
-        StoppingStatus.Continue
+    | LifecyclePhase.RunComplete =>
+        if targetPreconditionsMetRat c && runCompleteGateOk c then
+          StoppingStatus.TargetReached
+        else if c.horizonExhausted || !c.feasibleMenuNonempty then
+          StoppingStatus.Incomplete
+        else if runCompleteGateOk c then
+          StoppingStatus.DiminishingReturns
+        else
+          StoppingStatus.Continue
+    | LifecyclePhase.PreEngage =>
+        if decide (c.powerW = 0) && decide (c.powerAW = 0) && decide (c.powerBW = 0) then
+          if c.horizonExhausted || !c.feasibleMenuNonempty then
+            StoppingStatus.Incomplete
+          else
+            StoppingStatus.Continue
+        else if targetPreconditionsMetRat c then
+          StoppingStatus.TargetReached
+        else if c.horizonExhausted || !c.feasibleMenuNonempty then
+          StoppingStatus.Incomplete
+        else if c.allowDiminishingStop && decide (c.bestMarginalGain < c.gainThreshold) then
+          StoppingStatus.DiminishingReturns
+        else
+          StoppingStatus.Continue
+
+/-- Lemma: any step in `ActuatorMode.Trip` unambiguously certifies `StoppingStatus.Incomplete`,
+    even when `horizonExhausted = false` and `feasibleMenuNonempty = true`. -/
+lemma decideStopRat_trip_eq_incomplete (c : StepCertificate)
+    (htrip : c.actuatorMode = ActuatorMode.Trip) :
+    decideStopRat c = StoppingStatus.Incomplete := by
+  unfold decideStopRat
+  simp [htrip]
 
 /-- Lemma: whenever `decideStopRat c = TargetReached`, all five target preconditions hold. -/
 lemma decideStopRat_targetReached_implies (c : StepCertificate)
@@ -672,23 +683,26 @@ lemma decideStopRat_targetReached_implies (c : StepCertificate)
     c.minRequiredSamples ≤ c.priorUniqueCount + acceptedCount c := by
   have hpre : targetPreconditionsMetRat c = true := by
     unfold decideStopRat at h
-    cases hp : c.lifecyclePhase with
-    | ActiveContinuousHeating =>
-        rw [hp] at h; dsimp only at h; split_ifs at h
-    | TerminalRampDown =>
-        rw [hp] at h; dsimp only at h; split_ifs at h
-    | ZeroLoadCooldownSettle =>
-        rw [hp] at h; dsimp only at h; split_ifs at h
-    | BaseSettled =>
-        rw [hp] at h; dsimp only at h; split_ifs at h
-    | RunComplete =>
-        rw [hp] at h; dsimp only at h
-        split_ifs at h with h1
-        exact ((Bool.and_eq_true _ _).mp h1).1
-    | PreEngage =>
-        rw [hp] at h; dsimp only at h
-        split_ifs at h with h0 _ h1
-        exact h1
+    by_cases htrip : c.actuatorMode = ActuatorMode.Trip
+    · simp [htrip] at h
+    · simp only [htrip, decide_false, Bool.false_eq_true, ↓reduceIte] at h
+      cases hp : c.lifecyclePhase with
+      | ActiveContinuousHeating =>
+          rw [hp] at h; dsimp only at h; split_ifs at h
+      | TerminalRampDown =>
+          rw [hp] at h; dsimp only at h; split_ifs at h
+      | ZeroLoadCooldownSettle =>
+          rw [hp] at h; dsimp only at h; split_ifs at h
+      | BaseSettled =>
+          rw [hp] at h; dsimp only at h; split_ifs at h
+      | RunComplete =>
+          rw [hp] at h; dsimp only at h
+          split_ifs at h with h1
+          exact ((Bool.and_eq_true _ _).mp h1).1
+      | PreEngage =>
+          rw [hp] at h; dsimp only at h
+          split_ifs at h with h0 _ h1
+          exact h1
   unfold targetPreconditionsMetRat at hpre
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hpre
   exact ⟨hpre.1.1.1.1, hpre.1.1.1.2, hpre.1.1.2, hpre.1.2, hpre.2⟩
@@ -1370,7 +1384,8 @@ abbrev sampleTripStep1 : StepCertificate :=
     slewDown := 2
     actuatorMode := ActuatorMode.Trip
     decisionKind := DecisionKind.Trip
-    claimedStop := StoppingStatus.Continue
+    claimedStop := StoppingStatus.Incomplete
+    horizonExhausted := false
     allowDiminishingStop := false
     minRequiredSamples := 10
     windowCert := none
@@ -1707,12 +1722,14 @@ def consecutiveGapsBounded (maxGap : ℚ) : List ℚ → Bool
     for compositional chunk assembly. -/
 def hasColdWarmAndInteriorT2SupportFrom
     (pts : List (ℚ × ℚ)) (tColdMax tWarmMin maxAllowedGap : ℚ) : Bool :=
+  decide (0 < tColdMax) &&
   decide (tColdMax < tWarmMin) &&
   decide (0 < maxAllowedGap) &&
   let vals := pts.map (·.2)
   let interior := vals.filter fun t => decide (tColdMax ≤ t) && decide (t ≤ tWarmMin)
   let grid := [tColdMax] ++ sortRats interior ++ [tWarmMin]
-  vals.any (fun t => decide (t ≤ tColdMax)) &&
+  vals.all (fun t => decide (0 < t)) &&
+  vals.any (fun t => decide (0 < t) && decide (t ≤ tColdMax)) &&
   vals.any (fun t => decide (tWarmMin ≤ t)) &&
   consecutiveGapsBounded maxAllowedGap grid
 
@@ -1738,6 +1755,8 @@ def hasCoolingDirectionFrom
     (tColdMax tWarmMin : ℚ)
     (noiseTol : ℚ := 1) : Bool :=
   decide (0 ≤ noiseTol) &&
+  decide (0 < tColdMax) &&
+  pts.all (fun p => decide (0 < p.2)) &&
   match sortTimed pts with
   | [] => false
   | [_] => false
@@ -1920,6 +1939,8 @@ def checkSettlementEvidenceFrom
       decide (minBlockDur ≤ blockL) &&
       decide (minBlockSamples ≤ n1) &&
       decide (minBlockSamples ≤ n2) &&
+      b1.all (fun p => decide (0 < p.2)) &&
+      b2.all (fun p => decide (0 < p.2)) &&
       consecutiveGapsBounded maxGap ([b1Start] ++ b1.map (·.1) ++ [b1End]) &&
       consecutiveGapsBounded maxGap ([b1End] ++ b2.map (·.1) ++ [tEnd]) &&
       (match lastOption? pts with
@@ -1989,6 +2010,8 @@ theorem checkSettlementEvidence_sound
       2 * minBlockDur ≤ tEnd - tOff ∧
       minBlockSamples ≤ n1 ∧
       minBlockSamples ≤ n2 ∧
+      (∀ p ∈ b1, 0 < p.2) ∧
+      (∀ p ∈ b2, 0 < p.2) ∧
       consecutiveGapsBounded maxGap ([b1Start] ++ b1.map (·.1) ++ [b1End]) = true ∧
       consecutiveGapsBounded maxGap ([b1End] ++ b2.map (·.1) ++ [tEnd]) = true ∧
       (∃ tLast vLast, pts.getLast? = some (tLast, vLast) ∧
@@ -2014,8 +2037,8 @@ theorem checkSettlementEvidence_sound
             ring
           dsimp only at hbody
           rw [ratMin_eq_min, hhalfEq, lastOption?_eq_getLast?] at hbody
-          simp only [Bool.and_eq_true, decide_eq_true_eq] at hbody
-          obtain ⟨⟨⟨⟨⟨⟨⟨hL, hn1⟩, hn2⟩, hg1⟩, hg2⟩, hfresh⟩, hcrossLo⟩, hcrossHi⟩ := hbody
+          simp only [Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hbody
+          obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hL, hn1⟩, hn2⟩, hb1pos⟩, hb2pos⟩, hg1⟩, hg2⟩, hfresh⟩, hcrossLo⟩, hcrossHi⟩ := hbody
           set bL := min ((last.now - tOff) / 2) maxBlockDur
           set pts := sortTimed (chainGoodUniqueCausalT2Timed certs)
           set b1 := pts.filter fun p => decide (last.now - 2 * bL ≤ p.1) && decide (p.1 < last.now - bL)
@@ -2048,7 +2071,7 @@ theorem checkSettlementEvidence_sound
             rw [hcomm, hnum]
             exact hcross
           refine ⟨hminS, hgapPos, hdriftNN, hminDPos, hdurOrd, tOff, last, rfl, rfl,
-            hL, hdur2, hn1, hn2, hg1, hg2, ?_, hcross, hmean⟩
+            hL, hdur2, hn1, hn2, hb1pos, hb2pos, hg1, hg2, ?_, hcross, hmean⟩
           cases hgl : pts.getLast? with
           | none => rw [hgl] at hfresh; exact Bool.noConfusion hfresh
           | some p =>
@@ -2186,9 +2209,11 @@ theorem checkTerminalRelease_sound
       last.claimedStop = StoppingStatus.TargetReached ∧
       last.actuatorMode = ActuatorMode.Track ∧
       last.powerW = 0) ∧
+    0 < tColdMax ∧
     tColdMax < tWarmMin ∧
     0 < maxAllowedTempGap ∧
-    (∃ t ∈ chainGoodT2Values certs, t ≤ tColdMax) ∧
+    (∀ t ∈ chainGoodT2Values certs, 0 < t) ∧
+    (∃ t ∈ chainGoodT2Values certs, 0 < t ∧ t ≤ tColdMax) ∧
     (∃ t ∈ chainGoodT2Values certs, tWarmMin ≤ t) ∧
     consecutiveGapsBounded maxAllowedTempGap
       ([tColdMax] ++
@@ -2206,13 +2231,14 @@ theorem checkTerminalRelease_sound
     rfl
   rw [hvalEq] at hok
   simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
-    List.any_eq_true, decide_eq_true_eq] at hok
-  obtain ⟨⟨⟨⟨⟨⟨hchain, hterm⟩, ⟨hlt, hgapPos⟩, ⟨hcold, hwarm⟩, hgaps⟩, hcool⟩, hfinal⟩, hnom⟩, hsettle⟩ := hok
+    List.all_eq_true, List.any_eq_true, decide_eq_true_eq] at hok
+  obtain ⟨⟨⟨⟨⟨⟨hchain, hterm⟩, hsup⟩, hcool⟩, hfinal⟩, hnom⟩, hsettle⟩ := hok
+  obtain ⟨⟨⟨hcoldPos, hlt⟩, hgapPos⟩, ⟨⟨⟨hallPos, hcold⟩, hwarm⟩, hgaps⟩⟩ := hsup
   obtain ⟨last, hlast, htr⟩ := allPrefixStepsContinue_last certs hterm
   rw [hlast] at hfinal
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hfinal
-  refine ⟨hchain, ⟨last, hlast, htr, hfinal.1, hfinal.2⟩, hlt, hgapPos, hcold, hwarm, hgaps,
-    hcool, ?_, ?_⟩
+  refine ⟨hchain, ⟨last, hlast, htr, hfinal.1, hfinal.2⟩, hcoldPos, hlt, hgapPos, hallPos,
+    hcold, hwarm, hgaps, hcool, ?_, ?_⟩
   · intro hreq
     rcases hnom with hfalse | hnd
     · rw [hreq] at hfalse; exact Bool.noConfusion hfalse
@@ -3396,6 +3422,77 @@ theorem samplePhaseGatedStops_verified :
     checkStepCertificate s5TargetUnmet = true ∧
     checkPhysicalDescentCompletion unmetChain 20 200 30 true 1 false = true ∧
     checkTerminalRelease unmetChain 20 200 30 true true 1 false = false := by
+  decide +kernel
+
+/-- Seam S3 (`check_settle84` negative-temperature hardening, `decide +kernel`):
+    Unphysical negative temperatures (`T2 = -5 K`) in trailing settlement blocks (even with
+    exact zero drift `|m2 - m1| = 0 <= 5 mK`, full density, and valid duration) are STRICTLY
+    REJECTED by `checkSettlementEvidence`, `hasColdWarmAndInteriorT2Support`,
+    `hasCoolingDirection`, and `checkTerminalRelease`! -/
+theorem sampleNegativeT2SettlementAndRelease_rejected :
+    let s3 : StepCertificate :=
+      { sampleNominalStep3ZeroSettle with
+        now := 100, intervalStart := 18,
+        events := [mkT2Sample 851 40 60, mkT2Sample 852 80 20],
+        priorUniqueCount := 6, minRequiredSamples := 16 }
+    let s4Neg : StepCertificate :=
+      { sampleNominalStep4BaseSettled with
+        now := 210, intervalStart := 100,
+        events :=
+          [ mkT2Sample 853 110 (-5), mkT2Sample 854 125 (-5),
+            mkT2Sample 855 140 (-5), mkT2Sample 856 155 (-5),
+            mkT2Sample 857 170 (-5), mkT2Sample 858 185 (-5),
+            mkT2Sample 859 200 (-5) ],
+        priorUniqueCount := 8, minRequiredSamples := 16 }
+    let s5Neg : StepCertificate :=
+      { sampleNominalStep5RunComplete with
+        now := 220, intervalStart := 210,
+        events := [mkT2Sample 860 215 (-5)],
+        priorUniqueCount := 15, minRequiredSamples := 16 }
+    let negChain : List StepCertificate :=
+      [ sampleNominalStep0PreEngage, sampleNominalStep1Active, sampleNominalStep2RampDown,
+        s3, s4Neg, s5Neg ]
+    checkSettlementEvidence negChain 4 20 (mkRat 1 200) = false ∧
+    hasColdWarmAndInteriorT2Support negChain 20 200 30 = false ∧
+    hasCoolingDirection negChain 20 200 1 = false ∧
+    checkTerminalRelease negChain 20 200 30 true true 1 true 4 20 (mkRat 1 200) = false ∧
+    checkTerminalRelease negChain 20 200 30 true true 1 false = false := by
+  decide +kernel
+
+/-- Seam S4 (`Oed2Planner` mid-run thermal `TRIP` with `StoppingDecision(status="incomplete")`,
+    `decide +kernel`):
+    A mid-run `TRIP` step with `horizonExhausted = false`, `feasibleMenuNonempty = true`,
+    `lifecyclePhase = RunComplete`, `powerW = powerAW = powerBW = 0`, and `claimedStop = Incomplete`
+    PASSES `checkStepCertificate` and `checkTraceChain`, is STILL strictly REJECTED by
+    `checkNominalDescent` and `checkTerminalRelease`, and claiming `Continue` on a `Trip` step
+    is REJECTED by `checkStepCertificate`. -/
+theorem sampleMidRunTripIncompleteHorizonFalse_verified :
+    let midTrip : StepCertificate :=
+      { sampleNominalStep2RampDown with
+        now := 18
+        intervalStart := 15
+        pPrev := 3
+        powerW := 0
+        powerAW := 0
+        powerBW := 0
+        slewDown := 1
+        actuatorMode := ActuatorMode.Trip
+        decisionKind := DecisionKind.Trip
+        lifecyclePhase := LifecyclePhase.RunComplete
+        horizonExhausted := false
+        feasibleMenuNonempty := true
+        claimedStop := StoppingStatus.Incomplete
+        windowCert := none
+        menuCert := none }
+    let badTripContinue : StepCertificate :=
+      { midTrip with claimedStop := StoppingStatus.Continue }
+    let tripChain : List StepCertificate :=
+      [sampleNominalStep0PreEngage, sampleNominalStep1Active, midTrip]
+    checkStepCertificate midTrip = true ∧
+    checkStepCertificate badTripContinue = false ∧
+    checkTraceChain tripChain true = true ∧
+    checkNominalDescent tripChain = false ∧
+    checkTerminalRelease tripChain 20 200 30 true true 1 false = false := by
   decide +kernel
 
 end CVTL.AdaptiveOED.ClosedLoop

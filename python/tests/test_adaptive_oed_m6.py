@@ -62,6 +62,7 @@ from formal.adaptive_oed.evaluator import (
     serialize_control_action,
     serialize_input_event,
     serialize_plant_state,
+    validate_settlement_witness,
     verify_closed_loop_decisions_by_replay,
     verify_release_by_replay,
 )
@@ -284,6 +285,7 @@ def test_evaluator_exact_metrics_and_unified_external_certification() -> None:
         wall_time_s=1.2,
         decision_period_s=2.0,
         applied_powers=[(float(i), 1.0) for i in range(1, 31)],
+        branch_powers=[(float(i), 0.5, 0.5) for i in range(1, 31)],
     )
     assert math.isclose(out_ok.mae_q2_w, float(np.mean(np.abs(offsets))), rel_tol=1e-12)
     assert math.isclose(out_ok.rmse_q2_w, float(np.sqrt(np.mean(offsets**2))), rel_tol=1e-12)
@@ -644,6 +646,7 @@ def test_report_renders_full_assembly_prior_vs_posterior_section() -> None:
         wall_time_s=1.0,
         decision_period_s=2.0,
         applied_powers=[(float(i), 1.0) for i in range(1, 31)],
+        branch_powers=[(float(i), 0.5, 0.5) for i in range(1, 31)],
     )
     pareto, summary = build_benchmark_analytics([out], [0.20], bootstrap_samples=100)
     manifest = {
@@ -853,6 +856,7 @@ def test_evaluator_rejects_endpoint_only_and_interior_gap_belief_masks() -> None
         wall_time_s=1.0,
         decision_period_s=2.0,
         applied_powers=[(float(i), 1.0) for i in range(1, 31)],
+        branch_powers=[(float(i), 0.5, 0.5) for i in range(1, 31)],
     )
     assert out_ctrl.succeeded is True
     assert out_ctrl.extra["external_certified"] is True
@@ -1404,38 +1408,187 @@ def test_evaluator_continuity_audit_and_achievability_map() -> None:
     assert flat["abrupt_step_count"] == audit["abrupt_step_count"]
 
 
+def _build_producer_settled_six_phase_run(
+    scenario: Any | None = None,
+    *,
+    t_init_k: float = 3.2,
+    active_power_w: float = 0.6,
+    active_steps: int = 30,
+    ramp_steps: int = 15,
+    max_settle_ticks: int = 2500,
+    noiseless: bool = True,
+    match_env_t1_k: float | None = 40.0,
+    match_env_t_screen_k: float | None = 45.0,
+    mark_all_visited: bool = True,
+) -> dict[str, Any]:
+    """Generate a genuine producer-computed 6-phase settled run (`_TerminalZeroLoadSettleFSM`).
+
+    Produces self-consistent `plant`, `ledger`, `estimator`, `applied_powers`, `branch_powers`,
+    `lifecycle_events`, `settlement_witness`, `settlement_belief`, and `planner_cfg` with
+    zero hand-fabricated witness numbers.
+    """
+    base_sc = scenario if scenario is not None else make_benchmark_scenarios()[0]
+    if noiseless:
+        sc = replace(
+            base_sc,
+            white_noise_k=0.0,
+            ou_noise_k=0.0,
+            gm_ripple_amp_k=0.0,
+            screen_init_k=float(match_env_t_screen_k)
+            if match_env_t_screen_k is not None
+            else float(base_sc.screen_final_k),
+            screen_final_k=float(match_env_t_screen_k)
+            if match_env_t_screen_k is not None
+            else float(base_sc.screen_final_k),
+        )
+    else:
+        sc = base_sc
+
+    cfg = PlantConfig(t_init_k=float(t_init_k), dt_control_s=0.2, max_horizon_s=2000.0, target_sd_w=0.25)
+    raw_plant = CoupledCryoPlant()
+    st = raw_plant.reset(sc, cfg)
+    if match_env_t1_k is not None:
+        raw_plant._t1_k = float(match_env_t1_k)
+    if match_env_t_screen_k is not None:
+        raw_plant._t_screen_k = float(match_env_t_screen_k)
+
+    class _MatchedEnvPlant:
+        def __init__(self, inner: CoupledCryoPlant) -> None:
+            self._inner = inner
+            self.advance_powers: list[float] = []
+
+        def state(self) -> Any:
+            return self._inner.state()
+
+        def advance(self, power_w: float, **kwargs: Any) -> Any:
+            self.advance_powers.append(float(power_w))
+            return self._inner.advance(power_w, **kwargs)
+
+        def observe(self) -> list[Any]:
+            out = []
+            for ev in self._inner.observe():
+                val = float(ev.value)
+                if ev.channel == "T1" and match_env_t1_k is not None:
+                    val = float(match_env_t1_k)
+                elif ev.channel == "T_screen" and match_env_t_screen_k is not None:
+                    val = float(match_env_t_screen_k)
+                out.append(replace(ev, value=val) if val != ev.value else ev)
+            return out
+
+        def truth_for_evaluator(self) -> Any:
+            return self._inner.truth_for_evaluator()
+
+    proxy = _MatchedEnvPlant(raw_plant)
+    ledger = ObservationLedger()
+    est = SequentialBayesianEstimator(cfg)
+    fsm = _TerminalZeroLoadSettleFSM(off_threshold_w=1e-6)
+    pcfg = PlannerConfig()
+
+    applied_powers: list[tuple[float, float]] = []
+    branch_powers: list[tuple[float, float, float]] = []
+    phases_seen: list[str] = ["PRE_ENGAGE"]
+    engage_time_s: float | None = None
+    ramp_begin_s: float | None = None
+    zero_confirmed_s: float | None = None
+    base_settled_s: float | None = None
+    witness: SettlementWitness | None = None
+    settle_belief: BeliefSnapshot | None = None
+
+    total_pre = active_steps + ramp_steps
+    for step_idx in range(total_pre + max_settle_ticks):
+        evs = ledger.ingest(proxy.observe(), st.now_s)
+        est.update(st, evs, ledger)
+        fsm.observe_events(evs)
+        now_t = float(st.now_s)
+        applied_powers.append((now_t, float(st.last_applied_power_w)))
+        branch_powers.append((now_t, float(st.power_a_w), float(st.power_b_w)))
+
+        if step_idx < active_steps:
+            p_cmd = float(active_power_w)
+            if engage_time_s is None and float(st.last_applied_power_w) >= 0.05:
+                engage_time_s = now_t
+                phases_seen.append("ACTIVE_CONTINUOUS_HEATING")
+        elif step_idx < total_pre:
+            frac = 1.0 - float(step_idx - active_steps + 1) / float(max(ramp_steps, 1))
+            p_cmd = max(0.0, float(active_power_w) * frac)
+            if ramp_begin_s is None:
+                ramp_begin_s = now_t
+                phases_seen.append("TERMINAL_RAMP_DOWN")
+        else:
+            p_cmd = 0.0
+            a_off = abs(float(st.power_a_w)) <= 1e-6
+            b_off = abs(float(st.power_b_w)) <= 1e-6
+            p_off = abs(float(st.last_applied_power_w)) <= 1e-6
+            if zero_confirmed_s is None and a_off and b_off and p_off:
+                zero_confirmed_s = now_t
+                fsm.phase = "ZERO_LOAD_COOLDOWN_SETTLE"
+                fsm.zero_confirmed_at_s = now_t
+                fsm._clear_zl_buffers()
+                fsm._ingest_zl_events(evs)
+                phases_seen.append("ZERO_LOAD_COOLDOWN_SETTLE")
+            if zero_confirmed_s is not None:
+                w_now = fsm._evaluate_zero_load_settlement(
+                    state=st,
+                    live_belief=est.snapshot(),
+                    config=cfg,
+                    estimator=est,
+                    planner_cfg=pcfg,
+                )
+                if w_now.settled:
+                    witness = w_now
+                    settle_belief = est.snapshot()
+                    base_settled_s = now_t
+                    phases_seen.append("BASE_SETTLED")
+                    phases_seen.append("RUN_COMPLETE")
+                    break
+
+        st = proxy.advance(p_cmd, dt_s=cfg.dt_control_s, actuator_mode="TRACK")
+
+    assert witness is not None and witness.settled is True
+    assert settle_belief is not None
+    if mark_all_visited:
+        est._cached_snapshot = replace(est.snapshot(), visited_mask=(True,) * len(DEFAULT_T_GRID_K))
+        settle_belief = replace(settle_belief, visited_mask=(True,) * len(DEFAULT_T_GRID_K))
+
+    lifecycle_events = {
+        "phases_seen": phases_seen,
+        "engage_time_s": engage_time_s,
+        "ramp_begin_s": ramp_begin_s,
+        "zero_confirmed_s": zero_confirmed_s,
+        "base_settled_s": base_settled_s,
+        "trip_time_s": None,
+        "stop_time_s": float(st.now_s),
+        "trip_count": 0,
+        "uses_6phase_lifecycle": True,
+    }
+    return {
+        "scenario": sc,
+        "config": cfg,
+        "plant": proxy,
+        "raw_plant": raw_plant,
+        "ledger": ledger,
+        "estimator": est,
+        "applied_powers": applied_powers,
+        "branch_powers": branch_powers,
+        "lifecycle_events": lifecycle_events,
+        "witness": witness,
+        "settle_belief": settle_belief,
+        "planner_cfg": pcfg,
+        "state": st,
+    }
+
+
 def test_post_freeze_terminal_stationary_shelves_keeps_descent_immutable() -> None:
     """run_terminal_stationary_shelves_post_freeze freezes descent BEFORE shelves and returns 3 separate products."""
-    scenario = make_benchmark_scenarios()[0]
-    cfg = PlantConfig(dt_control_s=0.2, max_horizon_s=20.0, target_sd_w=0.25)
-    plant = CoupledCryoPlant(scenario, cfg)
-    ledger = ObservationLedger()
-    estimator = SequentialBayesianEstimator(cfg)
-
-    # Run a short descent segment first
-    st = plant.state()
-    for _ in range(40):
-        evs = ledger.ingest(plant.observe(), st.now_s)
-        estimator.update(st, evs, ledger)
-        st = plant.advance(1.0, dt_s=cfg.dt_control_s, actuator_mode="TRACK")
+    run = _build_producer_settled_six_phase_run()
+    cfg = run["config"]
+    plant = run["plant"]
+    ledger = run["ledger"]
+    estimator = run["estimator"]
+    witness = run["witness"]
 
     snap_before = estimator.snapshot()
     windows_before = len(estimator.windows)
-
-    witness = SettlementWitness(
-        settled=True,
-        status="settled",
-        t_min_initial_k=float(st.t2_latest_k or 280.0),
-        t_min_initial_sd_k=0.004,
-        t_raw_min_k=float(st.t2_latest_k or 280.0),
-        block_drift_k=0.001,
-        block_drift_upper_95_k=0.003,
-        env_displacement_upper_k=0.001,
-        zero_load_duration_s=120.0,
-        branch_a_off_confirmed=True,
-        branch_b_off_confirmed=True,
-        reason="test_settled_initial_witness",
-    )
 
     products = run_terminal_stationary_shelves_post_freeze(
         plant,
@@ -1444,10 +1597,15 @@ def test_post_freeze_terminal_stationary_shelves_keeps_descent_immutable() -> No
         cfg,
         shelf_powers_w=(0.8, 0.4),
         aba_return_check=True,
-        shelf_dwell_s=5.0,
-        max_shelf_s=10.0,
+        shelf_dwell_s=15.0,
+        max_shelf_s=120.0,
+        slope_limit_k_per_min=0.08,
         tol_w=0.05,
         settlement_witness=witness,
+        planner_config=run["planner_cfg"],
+        applied_powers=run["applied_powers"],
+        branch_powers=run["branch_powers"],
+        lifecycle_events=run["lifecycle_events"],
     )
 
     assert {
@@ -1639,93 +1797,85 @@ def test_regime_split_zero_on_static_and_positive_on_memory_t1() -> None:
 
 
 def test_higher_base_censoring_and_t_min_initial_vs_post_heat_separation() -> None:
-    """Higher-base (B0=0.18 W, T_screen=165 K -> ~3.098 K) flags censoring and separates T_min_initial vs post-heat."""
+    """Higher-base (B0=0.35 W -> ~3.10 K) flags censoring and separates T_min_initial vs post-heat."""
     base_sc = make_benchmark_scenarios()[0]
     sc_high_base = replace(
         base_sc,
         scenario_id="stress_high_base_test",
-        background_b0_w=0.18,
-        screen_final_k=165.0,
+        background_b0_w=0.35,
+        screen_init_k=45.0,
+        screen_final_k=45.0,
     )
-    cfg = PlantConfig(dt_control_s=0.2, max_horizon_s=20.0, target_sd_w=0.25)
-    truth, ledger = _make_full_truth_and_ledger(sc_high_base, t_min_reached_k=3.098, t_max_reached_k=290.0)
-    truth_hb = replace(truth, background_true_w=0.18, history_background_w=(0.18,))
-    witness = SettlementWitness(
-        settled=True,
-        status="settled",
-        t_min_initial_k=3.098,
-        t_min_initial_sd_k=0.004,
-        t_raw_min_k=3.091,
-        block_drift_k=-0.002,
-        block_drift_upper_95_k=0.006,
-        env_displacement_upper_k=0.001,
-        zero_load_duration_s=120.0,
-        branch_a_off_confirmed=True,
-        branch_b_off_confirmed=True,
-        t1_at_settle_k=48.0,
-        t_screen_at_settle_k=165.0,
-        reason="settled_above_3k",
+    run = _build_producer_settled_six_phase_run(
+        sc_high_base,
+        t_init_k=3.2,
+        match_env_t1_k=40.0,
+        match_env_t_screen_k=45.0,
     )
-    belief = _make_belief(
-        tuple(truth_hb.q2_true_w),
-        (0.10,) * len(DEFAULT_T_GRID_K),
-        with_assembly_params=True,
-    )
+    cfg = run["config"]
+    sc_eff = run["scenario"]
+    witness = run["witness"]
+    t_init_settled = float(witness.t_min_initial_k)
+    assert t_init_settled > 3.05
+
+    truth_hb = run["plant"].truth_for_evaluator()
     out = evaluate_belief_against_truth(
-        scenario=sc_high_base,
+        scenario=sc_eff,
         config=cfg,
         method="B3_oed2",
         stopping_status="target_reached",
         stopping_reason="ok",
-        total_time_s=2500.0,
-        belief=belief,
+        total_time_s=float(run["state"].now_s),
+        belief=run["settle_belief"],
         truth=truth_hb,
-        ledger=ledger,
+        ledger=run["ledger"],
         latencies_ms=[1.0],
         deadline_miss_count=0,
         fallback_count=0,
         wall_time_s=1.0,
+        applied_powers=run["applied_powers"],
+        branch_powers=run["branch_powers"],
+        lifecycle_events=run["lifecycle_events"],
         settlement_witness=witness,
+        planner_config=run["planner_cfg"],
+        noise_config=run["estimator"].noise,
+        settlement_belief=run["settle_belief"],
     )
     assert out.extra["higher_base_censored"] is True
     assert out.extra["higher_base_censoring_note"] is not None
-    assert out.extra["t_min_initial_k"] == pytest.approx(3.098)
+    assert out.extra["t_min_initial_k"] == pytest.approx(t_init_settled)
     assert out.extra["settlement_status"] == "settled"
     flat = outcome_to_flat_dict(out)
     assert flat["higher_base_censored"] is True
-    assert flat["t_min_initial_k"] == pytest.approx(3.098)
+    assert flat["t_min_initial_k"] == pytest.approx(t_init_settled)
 
     # Verify post-freeze terminal shelves NEVER overwrite t_min_initial_k and store t_min_post_heat_k separately
-    plant = CoupledCryoPlant()
-    st = plant.reset(sc_high_base, cfg)
-    ld = ObservationLedger()
-    est = SequentialBayesianEstimator(cfg)
-    for _ in range(25):
-        evs = ld.ingest(plant.observe(), st.now_s)
-        est.update(st, evs, ld)
-        st = plant.advance(0.0, dt_s=cfg.dt_control_s, actuator_mode="TRACK")
-
     products = run_terminal_stationary_shelves_post_freeze(
-        plant,
-        ld,
-        est,
+        run["plant"],
+        run["ledger"],
+        run["estimator"],
         cfg,
         shelf_powers_w=(1.0,),
         aba_return_check=True,
-        shelf_dwell_s=5.0,
-        max_shelf_s=8.0,
+        shelf_dwell_s=15.0,
+        max_shelf_s=180.0,
+        slope_limit_k_per_min=0.08,
         tol_w=0.05,
         settlement_witness=witness,
+        planner_config=run["planner_cfg"],
+        applied_powers=run["applied_powers"],
+        branch_powers=run["branch_powers"],
+        lifecycle_events=run["lifecycle_events"],
     )
-    assert products["t_min_initial_k"] == pytest.approx(3.098)
-    assert products["terminal_stationary_controls"]["t_min_initial_k"] == pytest.approx(3.098)
-    # Short max_shelf_s=8.0 s leaves 0_post unsettled -> settled t_min_post_heat_k & delta stay None,
-    # while raw post-heat observation diagnostic is strictly recorded separately!
+    assert products["t_min_initial_k"] == pytest.approx(t_init_settled)
+    assert products["terminal_stationary_controls"]["t_min_initial_k"] == pytest.approx(t_init_settled)
+    assert products["terminal_stationary_controls"]["control_heating_allowed"] is True
     assert products["t_min_post_heat_observed_k"] is not None
-    assert products["t_min_post_heat_observed_k"] != pytest.approx(3.098)
-    assert products["t_min_post_heat_k"] is None
-    assert products["t_min_post_heat_settled_k"] is None
-    assert products["delta_t_min_hysteresis_k"] is None
+    assert products["t_min_post_heat_k"] is not None
+    assert products["t_min_post_heat_settled_k"] == pytest.approx(products["t_min_post_heat_k"])
+    assert products["delta_t_min_hysteresis_k"] == pytest.approx(
+        float(products["t_min_post_heat_k"]) - t_init_settled
+    )
 
 
 def test_shared_terminal_zero_load_settle_and_lifecycle_adherence() -> None:
@@ -2263,8 +2413,9 @@ def test_protocol_adherence_profile_bound_catches_renamed_continuous_controller(
     assert outcome.succeeded is False
 
     # 3. Direct evaluate_belief_against_truth with explicit required_protocol_profile="continuous_six_phase"
-    # passes continuity on smooth positive powers, YET still fails when SettlementWitness is missing!
+    # passes continuity on smooth positive powers + complete A/B branch powers, YET still fails when SettlementWitness is missing!
     smooth_powers = [(float(i), 1.0) for i in range(1, 31)]
+    smooth_branches = [(float(i), 0.5, 0.5) for i in range(1, 31)]
     out_no_settle = evaluate_belief_against_truth(
         scenario=sc,
         config=PlantConfig(target_sd_w=0.15),
@@ -2280,6 +2431,7 @@ def test_protocol_adherence_profile_bound_catches_renamed_continuous_controller(
         fallback_count=0,
         wall_time_s=0.01,
         applied_powers=smooth_powers,
+        branch_powers=smooth_branches,
         required_protocol_profile="continuous_six_phase",
     )
     pa2 = out_no_settle.extra["protocol_adherence"]
@@ -2419,7 +2571,40 @@ def test_compute_achievability_map_forwards_config_to_cold_tail(
 
 
 def test_terminal_stationary_shelves_unsettled_forces_unresolved_verdict_and_aba() -> None:
-    """Unsettled shelves preserve diagnostics yet force `verdict == 'unresolved'` and unsettled A-B-A."""
+    """Unsettled 0_pre aborts before positive heating (even with valid witness); unsettled heated shelf stays unresolved."""
+    # (a) Valid producer witness + impossible 0_pre dwell (60s > 4s) -> Astra #10 §3 bypass #2 aborts before heating!
+    run = _build_producer_settled_six_phase_run()
+    run["plant"].advance_powers.clear()
+    res_aba = run_terminal_stationary_shelves_post_freeze(
+        plant=run["plant"],
+        ledger=run["ledger"],
+        estimator=run["estimator"],
+        config=run["config"],
+        shelf_powers_w=(1.2,),
+        aba_return_check=True,
+        max_shelf_s=4.0,
+        shelf_dwell_s=60.0,
+        tol_w=0.05,
+        settlement_witness=run["witness"],
+        planner_config=run["planner_cfg"],
+        applied_powers=run["applied_powers"],
+        branch_powers=run["branch_powers"],
+        lifecycle_events=run["lifecycle_events"],
+    )
+    ctrl_aba = res_aba["terminal_stationary_controls"]
+    assert ctrl_aba["control_heating_allowed"] is False
+    assert ctrl_aba["control_heating_blocked_reason"] == "pre_shelf_unsettled_blocks_control_heating"
+    assert all(p <= 0.0 for p in run["plant"].advance_powers)  # ZERO positive power applied!
+    assert len(ctrl_aba["shelves"]) == 1
+    assert ctrl_aba["shelves"][0]["label"] == "0_pre"
+    assert ctrl_aba["shelves"][0]["settled"] is False
+    aba = ctrl_aba["aba_return_check"]
+    assert aba is not None
+    assert aba["both_settled"] is False
+    assert aba["return_consistent"] is None
+    assert aba["status"] == "unresolved"
+
+    # (b) Direct unsettled heated shelf (`aba_return_check=False`) preserves diagnostics yet forces `unresolved`!
     sc = make_benchmark_scenarios()[0]
     cfg = PlantConfig(t_init_k=80.0, dt_control_s=0.2, max_horizon_s=600.0)
     plant = CoupledCryoPlant()
@@ -2430,50 +2615,27 @@ def test_terminal_stationary_shelves_unsettled_forces_unresolved_verdict_and_aba
         new_evs = ledger.ingest(plant.observe(), st.now_s)
         est.update(st, new_evs, ledger)
         st = plant.advance(0.0, dt_s=cfg.dt_control_s)
-    # Mark core grid knots visited so the ~6–8 K shelves are inside descent support while unsettled
     est._cached_snapshot = replace(est.snapshot(), visited_mask=(True,) * len(DEFAULT_T_GRID_K))
-
-    # Impossible dwell requirement (shelf_dwell_s=60s > max_shelf_s=4s) guarantees settled=False
-    witness = SettlementWitness(
-        settled=True,
-        status="settled",
-        t_min_initial_k=float(st.t2_latest_k or 75.0),
-        t_min_initial_sd_k=0.005,
-        t_raw_min_k=float(st.t2_latest_k or 75.0),
-        block_drift_k=0.001,
-        block_drift_upper_95_k=0.003,
-        env_displacement_upper_k=0.001,
-        zero_load_duration_s=120.0,
-        branch_a_off_confirmed=True,
-        branch_b_off_confirmed=True,
-        reason="test_settled_initial_witness",
-    )
     res = run_terminal_stationary_shelves_post_freeze(
         plant=plant,
         ledger=ledger,
         estimator=est,
         config=cfg,
         shelf_powers_w=(1.2,),
-        aba_return_check=True,
+        aba_return_check=False,
         max_shelf_s=4.0,
         shelf_dwell_s=60.0,
         tol_w=0.05,
-        settlement_witness=witness,
+        require_initial_settlement=False,
     )
     shelves = res["terminal_stationary_controls"]["shelves"]
-    assert len(shelves) == 3  # 0_pre, 1.2 W, 0_post
-    for sh in shelves:
-        assert sh["settled"] is False
-        assert sh["verdict"] == "unresolved"
-        assert sh["unresolved_reason"] == "shelf_not_settled"
-        assert sh["n_stationary_w"] is not None
-        assert sh["contrast_d_w"] is not None
-
-    aba = res["terminal_stationary_controls"]["aba_return_check"]
-    assert aba is not None
-    assert aba["both_settled"] is False
-    assert aba["return_consistent"] is None
-    assert aba["status"] == "unresolved"
+    assert len(shelves) == 1
+    sh = shelves[0]
+    assert sh["settled"] is False
+    assert sh["verdict"] == "unresolved"
+    assert sh["unresolved_reason"] == "shelf_not_settled"
+    assert sh["n_stationary_w"] is not None
+    assert sh["contrast_d_w"] is not None
 
 
 def test_higher_base_censored_uses_equilibrium_background_not_transient_warm_screen() -> None:
@@ -2543,59 +2705,19 @@ def test_higher_base_censored_uses_equilibrium_background_not_transient_warm_scr
 
 def test_evaluate_release_against_truth_forwards_terminal_evidence_for_six_phase_certification() -> None:
     """`evaluate_release_against_truth` forwards settlement_witness, lifecycle_events, and branch_powers."""
-    sc = make_benchmark_scenarios()[0]
-    cfg = PlantConfig(t_init_k=30.0, dt_control_s=0.2, max_horizon_s=40.0, target_sd_w=0.20)
-    plant = CoupledCryoPlant()
-    st = plant.reset(sc, cfg)
-    ledger = ObservationLedger()
-    est = SequentialBayesianEstimator(cfg)
-    applied_powers: list[tuple[float, float]] = []
-    branch_powers: list[tuple[float, float, float]] = []
+    run = _build_producer_settled_six_phase_run(mark_all_visited=False)
+    sc = run["scenario"]
+    cfg = run["config"]
+    ledger = run["ledger"]
+    est = run["estimator"]
+    applied_powers = run["applied_powers"]
+    branch_powers = run["branch_powers"]
+    lifecycle_events = run["lifecycle_events"]
+    witness = run["witness"]
+    st = run["state"]
 
-    for i in range(100):
-        new_evs = ledger.ingest(plant.observe(), st.now_s)
-        est.update(st, new_evs, ledger)
-        applied_powers.append((float(st.now_s), float(st.last_applied_power_w)))
-        branch_powers.append((float(st.now_s), float(st.power_a_w), float(st.power_b_w)))
-        p_cmd = 0.8 if i < 70 else max(0.0, 0.8 - 0.04 * (i - 70))
-        st = plant.advance(p_cmd, dt_s=cfg.dt_control_s)
-
-    truth = plant.truth_for_evaluator()
+    truth = run["plant"].truth_for_evaluator()
     belief = est.snapshot()
-    lifecycle_events = {
-        "phases_seen": [
-            "PRE_ENGAGE",
-            "ACTIVE_CONTINUOUS_HEATING",
-            "TERMINAL_RAMP_DOWN",
-            "ZERO_LOAD_COOLDOWN_SETTLE",
-            "BASE_SETTLED",
-            "RUN_COMPLETE",
-        ],
-        "engage_time_s": 0.2,
-        "ramp_begin_s": 14.0,
-        "zero_confirmed_s": 18.0,
-        "base_settled_s": 19.8,
-        "trip_time_s": None,
-        "stop_time_s": float(st.now_s),
-        "trip_count": 0,
-        "uses_6phase_lifecycle": True,
-    }
-    witness = SettlementWitness(
-        settled=True,
-        status="settled",
-        t_min_initial_k=2.890,
-        t_min_initial_sd_k=0.0012,
-        t_raw_min_k=2.875,
-        block_drift_k=0.0008,
-        block_drift_upper_95_k=0.0031,
-        env_displacement_upper_k=0.0014,
-        zero_load_duration_s=240.0,
-        branch_a_off_confirmed=True,
-        branch_b_off_confirmed=True,
-        t1_at_settle_k=45.0,
-        t_screen_at_settle_k=85.0,
-        reason="settled_within_bounds",
-    )
 
     out_without = evaluate_release_against_truth(
         scenario=sc,
@@ -2617,6 +2739,7 @@ def test_evaluate_release_against_truth_forwards_terminal_evidence_for_six_phase
     assert out_without.extra["provenance_replay"]["passed"] is True
     assert out_without.extra["protocol_adherence"]["settlement_verified"] is False
     assert "incomplete_terminal_zero_load_settle" in out_without.extra["protocol_adherence"]["violations"]
+    assert "missing_branch_powers_evidence" in out_without.extra["protocol_adherence"]["violations"]
 
     out_with = evaluate_release_against_truth(
         scenario=sc,
@@ -2637,10 +2760,14 @@ def test_evaluate_release_against_truth_forwards_terminal_evidence_for_six_phase
         lifecycle_events=lifecycle_events,
         settlement_witness=witness,
         required_protocol_profile="continuous_six_phase",
+        planner_config=run["planner_cfg"],
+        noise_config=est.noise,
+        settlement_belief=run["settle_belief"],
     )
     assert out_with.extra["provenance_replay"]["passed"] is True
     assert out_with.extra["settlement_status"] == "settled"
-    assert out_with.extra["t_min_initial_k"] == pytest.approx(2.890)
+    assert out_with.extra["t_min_initial_k"] == pytest.approx(float(witness.t_min_initial_k))
+    assert out_with.extra["protocol_adherence"]["continuity_passed"] is True
     assert out_with.extra["protocol_adherence"]["settlement_verified"] is True
     assert "incomplete_terminal_zero_load_settle" not in out_with.extra["protocol_adherence"]["violations"]
     assert "protocol_adherence_failed" not in out_with.extra["certification_failures"]
@@ -3077,21 +3204,8 @@ def test_terminal_stationary_shelves_out_of_support_2p9k_is_unresolved_not_exclu
     # Mark all core [4.5, 280 K] knots visited with realistic curve so 4.5+ K shelves ARE in support
     est._cached_snapshot = replace(est.snapshot(), visited_mask=(True,) * len(DEFAULT_T_GRID_K))
 
-    # Run A-B-A shelves: 0_pre (~2.9 K, < 4.5 K), 2.5 W (warms >= 4.5 K inside support), 0_post (~2.9 K)
-    witness = SettlementWitness(
-        settled=True,
-        status="settled",
-        t_min_initial_k=float(st.t2_latest_k or 2.86),
-        t_min_initial_sd_k=0.003,
-        t_raw_min_k=float(st.t2_latest_k or 2.86),
-        block_drift_k=0.0005,
-        block_drift_upper_95_k=0.002,
-        env_displacement_upper_k=0.0005,
-        zero_load_duration_s=120.0,
-        branch_a_off_confirmed=True,
-        branch_b_off_confirmed=True,
-        reason="test_settled_initial_witness",
-    )
+    # Diagnostic cold-start A-B-A shelves (t_init_k=3.2 -> T1 drifts ~5 K between endpoints)
+    # Run with require_initial_settlement=False so 0_pre settles genuinely before heating!
     res = run_terminal_stationary_shelves_post_freeze(
         plant=plant,
         ledger=ledger,
@@ -3103,7 +3217,7 @@ def test_terminal_stationary_shelves_out_of_support_2p9k_is_unresolved_not_exclu
         max_shelf_s=180.0,
         slope_limit_k_per_min=0.08,
         tol_w=0.05,
-        settlement_witness=witness,
+        require_initial_settlement=False,
     )
     shelves = res["terminal_stationary_controls"]["shelves"]
     assert len(shelves) == 3
@@ -3336,20 +3450,6 @@ def test_stationary_contrast_includes_radiative_background_at_165k_screen() -> N
     diag_vars = [0.005**2] * len(DEFAULT_T_GRID_K) + [s**2 for s in p_sd]
     tight_cov = np.diag(diag_vars[:dim])
 
-    witness = SettlementWitness(
-        settled=True,
-        status="settled",
-        t_min_initial_k=3.098,
-        t_min_initial_sd_k=0.003,
-        t_raw_min_k=3.095,
-        block_drift_k=0.0005,
-        block_drift_upper_95_k=0.002,
-        env_displacement_upper_k=0.0005,
-        zero_load_duration_s=120.0,
-        branch_a_off_confirmed=True,
-        branch_b_off_confirmed=True,
-        reason="test_settled_initial_witness",
-    )
     res = run_terminal_stationary_shelves_post_freeze(
         plant=plant,
         ledger=ledger,
@@ -3361,7 +3461,7 @@ def test_stationary_contrast_includes_radiative_background_at_165k_screen() -> N
         max_shelf_s=180.0,
         slope_limit_k_per_min=0.04,
         tol_w=0.05,
-        settlement_witness=witness,
+        require_initial_settlement=False,
         frozen_cov=tight_cov,
     )
     shelves = res["terminal_stationary_controls"]["shelves"]
@@ -3465,7 +3565,7 @@ def test_terminal_stationary_shelves_blocks_control_heating_without_settled_init
     assert ctrl_unsettled["control_heating_allowed"] is False
     assert (
         ctrl_unsettled["control_heating_blocked_reason"]
-        == "unsettled_or_incomplete_initial_settlement_witness"
+        == "witness_not_settled_or_bad_status"
     )
     assert len(proxy_unsettled.advance_powers) == 0
     assert ctrl_unsettled["aba_return_check"]["status"] == "unresolved"
@@ -3484,6 +3584,8 @@ def test_terminal_stationary_shelves_blocks_control_heating_without_settled_init
         zero_load_duration_s=120.0,
         branch_a_off_confirmed=True,
         branch_b_off_confirmed=True,
+        t1_at_settle_k=40.0,
+        t_screen_at_settle_k=45.0,
         reason="missing_sd",
     )
     res_no_sd = run_terminal_stationary_shelves_post_freeze(
@@ -3496,10 +3598,7 @@ def test_terminal_stationary_shelves_blocks_control_heating_without_settled_init
     )
     ctrl_no_sd = res_no_sd["terminal_stationary_controls"]
     assert ctrl_no_sd["control_heating_allowed"] is False
-    assert (
-        ctrl_no_sd["control_heating_blocked_reason"]
-        == "unsettled_or_incomplete_initial_settlement_witness"
-    )
+    assert ctrl_no_sd["control_heating_blocked_reason"] == "invalid_t_min_initial_sd_k"
     assert len(proxy_no_sd.advance_powers) == 0
 
     # (d) require_initial_settlement=False with unsettled 0_pre -> STILL blocks positive-power shelves!
@@ -3532,53 +3631,26 @@ def test_terminal_stationary_shelves_blocks_control_heating_without_settled_init
 
 def test_evaluate_belief_rejects_settled_witness_missing_t_min_initial_or_sd() -> None:
     """P2 regression: settlement certification gate rejects witness missing finite T_min_initial or positive SD."""
-    sc = make_benchmark_scenarios()[0]
-    cfg = PlantConfig(target_sd_w=0.20)
-    truth, ledger = _make_full_truth_and_ledger(sc, t_min_reached_k=4.5, t_max_reached_k=280.0)
-    belief = _make_belief(
-        tuple(float(v) for v in truth.q2_true_w),
-        (0.08,) * len(DEFAULT_T_GRID_K),
-        visited_mask=(True,) * len(DEFAULT_T_GRID_K),
-        with_assembly_params=True,
-    )
-    applied = [(float(i), 2.0) for i in range(1, 30)] + [(float(i), 0.0) for i in range(30, 60)]
-    lc = {
-        "phases_seen": [
-            "PRE_ENGAGE",
-            "ACTIVE_CONTINUOUS_HEATING",
-            "TERMINAL_RAMP_DOWN",
-            "ZERO_LOAD_COOLDOWN_SETTLE",
-            "BASE_SETTLED",
-            "RUN_COMPLETE",
-        ],
-        "engage_time_s": 1.0,
-        "ramp_begin_s": 29.0,
-        "stop_time_s": 59.0,
-        "trip_count": 0,
-    }
-    base_kw = {
-        "settled": True,
-        "status": "settled",
-        "t_raw_min_k": 2.875,
-        "block_drift_k": 0.0005,
-        "block_drift_upper_95_k": 0.0025,
-        "env_displacement_upper_k": 0.001,
-        "zero_load_duration_s": 240.0,
-        "branch_a_off_confirmed": True,
-        "branch_b_off_confirmed": True,
-        "t1_at_settle_k": 45.0,
-        "t_screen_at_settle_k": 85.0,
-        "reason": "settled_within_bounds",
-    }
+    run = _build_producer_settled_six_phase_run()
+    sc = run["scenario"]
+    cfg = run["config"]
+    truth = run["plant"].truth_for_evaluator()
+    ledger = run["ledger"]
+    belief = run["settle_belief"]
+    applied = run["applied_powers"]
+    branch = run["branch_powers"]
+    lc = run["lifecycle_events"]
+    good_witness = run["witness"]
+    total_t = float(run["state"].now_s)
 
-    # Positive control: finite t_min_initial_k and positive t_min_initial_sd_k passes settlement gate
+    # Positive control: genuine producer witness with finite t_min_initial_k & positive SD passes!
     out_ok = evaluate_belief_against_truth(
         scenario=sc,
         config=cfg,
         method="Arm_Valid_Witness",
         stopping_status="target_reached",
         stopping_reason="claimed",
-        total_time_s=1800.0,
+        total_time_s=total_t,
         belief=belief,
         truth=truth,
         ledger=ledger,
@@ -3587,26 +3659,26 @@ def test_evaluate_belief_rejects_settled_witness_missing_t_min_initial_or_sd() -
         fallback_count=0,
         wall_time_s=0.1,
         applied_powers=applied,
+        branch_powers=branch,
         lifecycle_events=lc,
-        settlement_witness=SettlementWitness(
-            t_min_initial_k=2.890,
-            t_min_initial_sd_k=0.001,
-            **base_kw,
-        ),
+        settlement_witness=good_witness,
         required_protocol_profile="continuous_six_phase",
+        planner_config=run["planner_cfg"],
+        noise_config=run["estimator"].noise,
+        settlement_belief=belief,
     )
     assert out_ok.extra["protocol_adherence"]["settlement_verified"] is True
     assert "incomplete_terminal_zero_load_settle" not in out_ok.extra["protocol_adherence"]["violations"]
 
     # Negative controls: missing t_min_initial_k or missing/non-positive t_min_initial_sd_k MUST fail!
-    for bad_tmin, bad_sd in ((None, None), (2.890, None), (2.890, 0.0), (None, 0.001)):
+    for bad_tmin, bad_sd in ((None, None), (good_witness.t_min_initial_k, None), (good_witness.t_min_initial_k, 0.0), (None, good_witness.t_min_initial_sd_k)):
         out_bad = evaluate_belief_against_truth(
             scenario=sc,
             config=cfg,
             method="Arm_Incomplete_Witness",
             stopping_status="target_reached",
             stopping_reason="claimed",
-            total_time_s=1800.0,
+            total_time_s=total_t,
             belief=belief,
             truth=truth,
             ledger=ledger,
@@ -3615,19 +3687,200 @@ def test_evaluate_belief_rejects_settled_witness_missing_t_min_initial_or_sd() -
             fallback_count=0,
             wall_time_s=0.1,
             applied_powers=applied,
+            branch_powers=branch,
             lifecycle_events=lc,
-            settlement_witness=SettlementWitness(
+            settlement_witness=replace(
+                good_witness,
                 t_min_initial_k=bad_tmin,
                 t_min_initial_sd_k=bad_sd,
-                **base_kw,
             ),
             required_protocol_profile="continuous_six_phase",
+            planner_config=run["planner_cfg"],
+            noise_config=run["estimator"].noise,
+            settlement_belief=belief,
         )
         assert out_bad.extra["protocol_adherence"]["settlement_verified"] is False
         assert out_bad.extra["protocol_adherence"]["passed"] is False
         assert out_bad.succeeded is False
         assert "incomplete_terminal_zero_load_settle" in out_bad.extra["protocol_adherence"]["violations"]
         assert "protocol_adherence_failed" in out_bad.extra["certification_failures"]
+
+
+def test_continuous_six_phase_rejects_missing_empty_and_single_sample_branch_powers() -> None:
+    """@codex P1 end-to-end: `continuous_six_phase` rejects branch_powers=None, [], and 1-sample traces."""
+    run = _build_producer_settled_six_phase_run()
+    sc = run["scenario"]
+    cfg = run["config"]
+    truth = run["plant"].truth_for_evaluator()
+    belief = run["settle_belief"]
+    total_t = float(run["state"].now_s)
+
+    # Positive control: complete applied_powers + branch_powers passes continuity & settlement
+    out_ok = evaluate_belief_against_truth(
+        scenario=sc,
+        config=cfg,
+        method="B3_branch_ok",
+        stopping_status="target_reached",
+        stopping_reason="claimed",
+        total_time_s=total_t,
+        belief=belief,
+        truth=truth,
+        ledger=run["ledger"],
+        latencies_ms=[1.0],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.05,
+        applied_powers=run["applied_powers"],
+        branch_powers=run["branch_powers"],
+        lifecycle_events=run["lifecycle_events"],
+        settlement_witness=run["witness"],
+        required_protocol_profile="continuous_six_phase",
+        planner_config=run["planner_cfg"],
+        noise_config=run["estimator"].noise,
+        settlement_belief=belief,
+    )
+    assert out_ok.extra["protocol_adherence"]["continuity_passed"] is True
+    assert out_ok.extra["protocol_adherence"]["settlement_verified"] is True
+    assert out_ok.extra["protocol_adherence"]["passed"] is True
+
+    # Negative controls: None, [], and single-sample branch_powers MUST fail closed!
+    for bad_branches in (None, [], [run["branch_powers"][0]]):
+        out_bad = evaluate_belief_against_truth(
+            scenario=sc,
+            config=cfg,
+            method="B3_branch_bad",
+            stopping_status="target_reached",
+            stopping_reason="claimed",
+            total_time_s=total_t,
+            belief=belief,
+            truth=truth,
+            ledger=run["ledger"],
+            latencies_ms=[1.0],
+            deadline_miss_count=0,
+            fallback_count=0,
+            wall_time_s=0.05,
+            applied_powers=run["applied_powers"],
+            branch_powers=bad_branches,
+            lifecycle_events=run["lifecycle_events"],
+            settlement_witness=run["witness"],
+            required_protocol_profile="continuous_six_phase",
+            planner_config=run["planner_cfg"],
+            noise_config=run["estimator"].noise,
+            settlement_belief=belief,
+        )
+        pa = out_bad.extra["protocol_adherence"]
+        assert pa["continuity_passed"] is False
+        assert pa["passed"] is False
+        assert "missing_branch_powers_evidence" in pa["violations"]
+        assert "protocol_adherence_failed" in out_bad.extra["certification_failures"]
+        assert out_bad.succeeded is False
+
+
+def test_validate_settlement_witness_rejects_check_settle84_corruptions_identically_at_both_gates() -> None:
+    """Astra #10 + check_settle84: identical rejection at BOTH certification & post-freeze shelf gates."""
+    run = _build_producer_settled_six_phase_run()
+    sc = run["scenario"]
+    cfg = run["config"]
+    truth = run["plant"].truth_for_evaluator()
+    belief = run["settle_belief"]
+    good_w = run["witness"]
+    total_t = float(run["state"].now_s)
+
+    # Positive control passes validate_settlement_witness directly with tail binding
+    ok_direct, reason_direct, vw_direct = validate_settlement_witness(
+        good_w,
+        config=cfg,
+        planner_config=run["planner_cfg"],
+        noise_config=run["estimator"].noise,
+        ledger=run["ledger"],
+        applied_powers=run["applied_powers"],
+        branch_powers=run["branch_powers"],
+        lifecycle_events=run["lifecycle_events"],
+        belief=belief,
+        total_time_s=total_t,
+        require_tail_binding=True,
+    )
+    assert ok_direct is True
+    assert reason_direct is None
+    assert vw_direct == good_w
+
+    # All 5 check_settle84 corruptions + bool-as-number + missing env fields MUST be rejected
+    # identically by BOTH `evaluate_belief_against_truth` AND `run_terminal_stationary_shelves_post_freeze`!
+    corruptions: list[tuple[dict[str, Any], str]] = [
+        ({"status": "unresolved_settlement"}, "witness_not_settled_or_bad_status"),
+        ({"zero_load_duration_s": 0.0}, "invalid_zero_load_duration_s"),
+        ({"env_displacement_upper_k": 0.3}, "invalid_or_excessive_env_displacement"),
+        ({"block_drift_upper_95_k": 0.3}, "invalid_or_excessive_block_drift"),
+        ({"t_min_initial_k": -5.0}, "invalid_t_min_initial_k"),
+        ({"t_min_initial_sd_k": True}, "invalid_t_min_initial_sd_k"),
+        ({"t1_at_settle_k": None}, "invalid_t1_at_settle_k"),
+        ({"t_screen_at_settle_k": None}, "invalid_t_screen_at_settle_k"),
+    ]
+    for mutation, expected_reason in corruptions:
+        bad_w = replace(good_w, **mutation)
+
+        # Gate 1: evaluate_belief_against_truth (both target_reached AND diminishing_returns!)
+        for stop_st in ("target_reached", "diminishing_returns"):
+            out = evaluate_belief_against_truth(
+                scenario=sc,
+                config=cfg,
+                method="B3_oed2",
+                stopping_status=stop_st,  # type: ignore[arg-type]
+                stopping_reason="claimed",
+                total_time_s=total_t,
+                belief=belief,
+                truth=truth,
+                ledger=run["ledger"],
+                latencies_ms=[1.0],
+                deadline_miss_count=0,
+                fallback_count=0,
+                wall_time_s=0.05,
+                applied_powers=run["applied_powers"],
+                branch_powers=run["branch_powers"],
+                lifecycle_events=run["lifecycle_events"],
+                settlement_witness=bad_w,
+                required_protocol_profile="continuous_six_phase",
+                planner_config=run["planner_cfg"],
+                noise_config=run["estimator"].noise,
+                settlement_belief=belief,
+            )
+            pa = out.extra["protocol_adherence"]
+            assert pa["settlement_verified"] is False
+            assert pa["settlement_failure_reason"] == expected_reason
+            assert "incomplete_terminal_zero_load_settle" in pa["violations"]
+            assert "protocol_adherence_failed" in out.extra["certification_failures"]
+            assert out.extra["t_min_initial_k"] is None  # NEVER export -5.0 K or unvalidated T_min!
+            assert out.extra["t_min_initial_sd_k"] is None
+            assert out.succeeded is False
+
+        # Gate 2: run_terminal_stationary_shelves_post_freeze (ZERO positive power!)
+        run["plant"].advance_powers.clear()
+        shelf_res = run_terminal_stationary_shelves_post_freeze(
+            run["plant"],
+            run["ledger"],
+            run["estimator"],
+            cfg,
+            shelf_powers_w=(2.5,),
+            aba_return_check=True,
+            shelf_dwell_s=15.0,
+            max_shelf_s=180.0,
+            tol_w=0.05,
+            settlement_witness=bad_w,
+            planner_config=run["planner_cfg"],
+            applied_powers=run["applied_powers"],
+            branch_powers=run["branch_powers"],
+            lifecycle_events=run["lifecycle_events"],
+        )
+        ctrl = shelf_res["terminal_stationary_controls"]
+        assert ctrl["control_heating_allowed"] is False
+        assert ctrl["control_heating_blocked_reason"] == expected_reason
+        assert len(run["plant"].advance_powers) == 0  # ZERO plant.advance calls!
+        assert ctrl["shelves"] == []
+        assert ctrl["aba_return_check"]["status"] == "unresolved"
+        assert ctrl["aba_return_check"]["return_consistent"] is None
+        assert shelf_res["t_min_initial_k"] is None
+        assert shelf_res["t_min_post_heat_k"] is None
+        assert shelf_res["delta_t_min_hysteresis_k"] is None
 
 
 def test_evaluate_release_against_truth_forwards_relin_every_windows(monkeypatch) -> None:

@@ -215,7 +215,7 @@ $$\texttt{PRE\_ENGAGE} \longrightarrow \texttt{ACTIVE\_CONTINUOUS\_HEATING} \lon
 Детальный реестр утверждений, формул, аксиом и остаточных границ доверия ведётся в [VERIFICATION.md](VERIFICATION.md) и [STATUS.md](../STATUS.md).
 
 ### Что фактически доказано и проверено (`650e25d` + закрытия `replay54` и `next63`)
-- **Модульная сборка ядра (`verify_lean.sh`):** **PASS (`9/9` модулей, `-DwarningAsError=true`)** — `ThermalState`, `ObservationLedger`, `PosteriorUpdate`, `PredictiveRisk`, `WindowOptimality`, `ControlPolicy`, `OptimalStopping`, `ClosedLoop`, `RepeatPass` (**`504` теоремы + `744` определения**). Аудит `Lean.collectAxioms` подтверждает только стандартные аксиомы `[Quot.sound, Classical.choice, propext]` (`0 sorry`, `0 admit`, `0 Lean.ofReduceBool/trustCompiler`).
+- **Модульная сборка ядра (`verify_lean.sh`):** **PASS (`9/9` модулей, `-DwarningAsError=true`)** — `ThermalState`, `ObservationLedger`, `PosteriorUpdate`, `PredictiveRisk`, `WindowOptimality`, `ControlPolicy`, `OptimalStopping`, `ClosedLoop`, `RepeatPass` (**`517` теорем + `745` определений**). Аудит `Lean.collectAxioms` подтверждает только стандартные аксиомы `[Quot.sound, Classical.choice, propext]` (`0 sorry`, `0 admit`, `0 Lean.ofReduceBool/trustCompiler`).
 - **Полный 5 Гц проход `dev_01_nominal` (`22 059` тиков, `4411,6 с`, `650e25d`):**
   - **Три раздельных вердикта:** `experiment_execution_ok = True` (**`22 059/22 059` тиков PASS**, включая `2` живых deadline-fallback), `descent_completion_ok = True`, `curve_validity_ok = True`, при честной классификации `target_sd_attained = False` (`completed_target_unmet`).
   - **Композиционная сборка чанков (`assemble_chunked_certificates`, `≤ 500` тиков/чанк):** **`45/45` чанков PASS**, `assembly_ok = True`, `0` ошибок (`28,14 с`).
@@ -270,7 +270,7 @@ $$\texttt{PRE\_ENGAGE} \longrightarrow \texttt{ACTIVE\_CONTINUOUS\_HEATING} \lon
 **Сохранённое особое мнение рецензента (GPT-6.3 Astra):** главный подтверждённый научный результат кампании — управляемое улучшение холодного температурного разрешения при непрерывном нагреве; кампания пока **не** доказала, что апостериорное планирование повышает общую точность реконструкции кривой.
 
 ### Явное разграничение границ PR (завершённый этап vs последующие PR)
-- **Завершённый контур `PR #26 → PR #25 → OED2`:** верифицированный 6-фазный непрерывный жизненный цикл, наблюдатель SDIRK2 + унифицированная трапецеидальная реконструкция мощности (`power_reconstruction = "trapezoidal"` по умолчанию с сохранённым режимом `"zoh"` для регрессии), Lean 4 (`9/9` модулей, `504` теоремы + `744` определения, `Lean.collectAxioms` чист), полное закрытие `splice43`, `replay54` и `next63` (`10/10` обходов источников/алиасов, `15/15` certify w/ Lean, `34/34` M6), задокументированные границы Консультаций Astra #7 (`CONDITIONAL PASS`) и #8.
+- **Завершённый контур `PR #26 → PR #25 → OED2`:** верифицированный 6-фазный непрерывный жизненный цикл, наблюдатель SDIRK2 + унифицированная трапецеидальная реконструкция мощности (`power_reconstruction = "trapezoidal"` по умолчанию с сохранённым режимом `"zoh"` для регрессии и явным `"zoh"` в `replay.py`), Lean 4 (`9/9` модулей, `517` теорем + `745` определений, `Lean.collectAxioms` чист), полное закрытие `splice43`, `replay54`, `next63` (`10/10` обходов), `aba74` (Консультация Astra #9: раздельные `power_return_check`/`temp_return_check`/`aba_return_check`, полная совместная ковариация замороженного спуска и гейт `require_initial_settlement=True`), и `check_settle84` + швов Lean S1/S3/S4/S5 (Консультация Astra #10: единый fail-closed `validate_settlement_witness` с проверкой 9 инвариантов, физическим `T2 > 0`, нулевой привязкой хвостовых мощностей A/B и мгновенным `TRIP → incomplete`, `16/16` certify w/ Lean, `44/44` M6), задокументированные границы Консультаций Astra #7 (`CONDITIONAL PASS`), #8, #9 и #10.
 - **Отдельные последующие PR (строго вне текущего слияния):**
   1. **PR мощностно-осведомлённого гейта входа в `TERMINAL_RAMP_DOWN` (Astra #8):** вето `t2_cur > 5.0 and v > 0.10 and p_available < n_guard` до шорткатов в `planner.py:1334–1337` (с отказом от чисто скоростного порога `|dT2/dt|`) и пререгистрированная валидационная панель `34` пары / `68` прогонов на свежих сидах (`810000+`), плюс статус `incomplete` на тике `23160`, запись `clock_s / fallback_triggered` и пред-обновляющий гейт конфликта для повторных прогонов.
   2. **PR калибровки 24-D SBC и перезапуска Step 3 / Task 4:** устранение провала совместной 24-D калибровки (`p = 0,00081`), 13-D радиальных рангов, физического хвоста $B_0$ / клипа `2,02 К`, выброса `dev_08/s3001` (`329 мВт`), подтверждающий SBC (`N ≥ 200`, непересекающиеся сиды) и полный 48-прогонный Step 3 + парный Task 4 на замороженном коде.
@@ -285,17 +285,17 @@ $$\texttt{PRE\_ENGAGE} \longrightarrow \texttt{ACTIVE\_CONTINUOUS\_HEATING} \lon
 | Модуль | SHA-256 (`650e25d`, исторический снимок) | SHA-256 (финальная рабочая ревизия) |
 |---|---|---|
 | [inference.py](inference.py) | `6d34be8efc381c341d9d020a3337e40ce14b8c2a734de340aab2518e7f22f814` | `0fbd6be611099a51e0f808d75fa5b8c33e0a6510abbf28029e939dde76e9cbc8` |
-| [planner.py](planner.py) | `0c60312c51edb81e66ffe5b5f0a9dff6ec413d14e20c764ec5ffad6f492a05fa` | `efa9a844f7895140b6ddfc57d1e9c9c4b817db8e09b58cf6014bfa130712b6c6` |
-| [evaluator.py](evaluator.py) | `313fd3247f44742772abf8bfed2f6323642d6f172c3562c4bfea93b609426d31` | `9ff9514e36982b0e7772de99c385ef70f491afa0fe93007f02bcdbfd6f5f463a` |
+| [planner.py](planner.py) | `0c60312c51edb81e66ffe5b5f0a9dff6ec413d14e20c764ec5ffad6f492a05fa` | `35c3011414824b4ed685a6b15251781ad29396fa1a220bebb47ebcae56e6f7c6` |
+| [evaluator.py](evaluator.py) | `313fd3247f44742772abf8bfed2f6323642d6f172c3562c4bfea93b609426d31` | `d3f51f3e7ff9de873000a424c556f154eace2490da180d2e15485b45608bb7b1` |
 | [benchmark.py](benchmark.py) | `04b4698c26d41043f2cf5e2f35b29f7c4ca3bc620a02ddf53d66c947625eb952` | `9fcc949e40812c06417d5b7db26729092a69d6cbe099c23a4d977ab93dd4ad9c` |
 | [replay.py](replay.py) | `2f6612a187b91091b24e957b397477446e59cdc1f9f3684da26d135ee6845a3f` | `e226c72434ff2060b5c158ca0232a972d47a0f95ab38205ae151251bb3c955b3` |
-| [certify_trace.py](certify_trace.py) | `2ad87dce516c1a18fe98718371988ce71529924675ff648d9bd2bd341beeec2a` | `dc250cc6586d365abdbe2f2d112eb13f6b2d2c231033e1cbfc6b03a8ec2d11ce` |
-| [ClosedLoop.lean](ClosedLoop.lean) | `995264d5647042b53e8bbc3f5eb2f99dbcc837830610fb0ce545dc320d1e749b` | `995264d5647042b53e8bbc3f5eb2f99dbcc837830610fb0ce545dc320d1e749b` |
+| [certify_trace.py](certify_trace.py) | `2ad87dce516c1a18fe98718371988ce71529924675ff648d9bd2bd341beeec2a` | `b2d27852119d136f1cdedfe895fad6739579351b7d8eb40484009312f6a53d29` |
+| [ClosedLoop.lean](ClosedLoop.lean) | `995264d5647042b53e8bbc3f5eb2f99dbcc837830610fb0ce545dc320d1e749b` | `9985ded84d6a33f9163b325108f4ae558f87992bc8d6dae4833604adc6efd523` |
 | [contracts.py](contracts.py) | `871d10f9e6a814ab8207edd17f03b796f9eb84fc939f32b9729ef65398e7539a` | `871d10f9e6a814ab8207edd17f03b796f9eb84fc939f32b9729ef65398e7539a` |
 | [plant.py](plant.py) | `ff72016ae0305f0c8e0988e723f12311c2c0c92616e102a20a2c45b1d9174ab2` | `ff72016ae0305f0c8e0988e723f12311c2c0c92616e102a20a2c45b1d9174ab2` |
 | [physics.py](physics.py) | `5abd1b0550e385258eaa2b3d8e93479d04a05a89930ea4a122ab6781948228b1` | `5abd1b0550e385258eaa2b3d8e93479d04a05a89930ea4a122ab6781948228b1` |
 | [windows.py](windows.py) | `cfac43bd924be673d826d7e65d67855e5f9e12cab867fef18c8be28c31a7486b` | `cfac43bd924be673d826d7e65d67855e5f9e12cab867fef18c8be28c31a7486b` |
-| [baselines.py](baselines.py) | `f1ad9b7b44797b91f796476dde15722f50b7b33cf449447f48de6ff1a9f309c0` | `f1ad9b7b44797b91f796476dde15722f50b7b33cf449447f48de6ff1a9f309c0` |
+| [baselines.py](baselines.py) | `f1ad9b7b44797b91f796476dde15722f50b7b33cf449447f48de6ff1a9f309c0` | `e9263862a62da10a864bbbc229529389a48ebc54e9b3ba52a407979a9f53b73c` |
 | [sbc_coupled.py](sbc_coupled.py) | `4696a03af04b0941c8756174190b49dcefbba177b232b925b69fe16a3c822e5d` | `4696a03af04b0941c8756174190b49dcefbba177b232b925b69fe16a3c822e5d` |
 
 #### SHA-256 архивированных артефактов результатов (вне репозитория)

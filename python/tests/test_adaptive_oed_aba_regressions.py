@@ -1,11 +1,18 @@
-"""Independent regression suite for Consultation #9 A-B-A return equivalence & frozen joint covariance.
+"""Independent regression suite for Consultation #9 & #10 A-B-A return, settlement binding & frozen joint covariance.
 
 Covers:
 1. All 4 `aba74.py` counterexamples (cold-start T1 drift, +150 mK shift, zero post-T2 samples,
-   and stale mid-dwell post-T2 halt).
-2. Matched-environment A-B-A controls (positive equivalence control, negative +150 mK shift
-   control with neutral attribution, and missing T1 / T_screen during `0_post`).
-3. Frozen joint spline + background + Watt-gain covariance & signed radiation regressions
+   and stale mid-dwell post-T2 halt) + default `require_initial_settlement=True` Bonney guard.
+2. Producer-generated matched-environment A-B-A controls (genuine `_TerminalZeroLoadSettleFSM`
+   settlement from `t=0`, passing `validate_settlement_witness`, `run_terminal_stationary_shelves_post_freeze`,
+   and `evaluate_belief_against_truth`; positive equivalence, negative +150 mK shift with neutral
+   attribution, and missing T1 / T_screen during `0_post`).
+3. All 5 `check_settle84.py` witness corruptions + 3 zero-load tail mismatches verified across
+   BOTH `run_terminal_stationary_shelves_post_freeze` and `evaluate_belief_against_truth` with
+   identical rejection reasons.
+4. Independent `continuous_six_phase` A/B branch completeness & `Oed2Planner` thermal `TRIP`
+   immediate-termination + `StepCertificate` / `check_terminal_release` regressions.
+5. Frozen joint spline + background + Watt-gain covariance & signed radiation regressions
    (rank-one `(Q2 + c, B0 + c)` gauge invariance off-knot, non-local off-grid cubic spline SD,
    `frozen_cov=None`, missing `T_screen`, non-clamped signed radiation, and bit-for-bit
    `frozen_descent` immutability).
@@ -13,11 +20,12 @@ Covers:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
 import sys
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -28,20 +36,31 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from formal.adaptive_oed.benchmark import _TerminalZeroLoadSettleFSM
+from formal.adaptive_oed.certify_trace import (
+    build_step_certificate,
+    check_step_certificate,
+    check_terminal_release,
+)
 from formal.adaptive_oed.contracts import (
     BeliefSnapshot,
+    BenchmarkScenario,
     InputEvent,
     ObservationLedger,
     PlantConfig,
     PlantState,
     SettlementWitness,
+    StoppingDecision,
 )
 from formal.adaptive_oed.evaluator import (
+    _execute_closed_loop_core,
     _interp_frozen_q2_and_sd,
     _predict_frozen_contrast_and_sd,
     _predict_frozen_net_cooling_and_sd,
     _signed_three_zone_rad_drive,
+    evaluate_belief_against_truth,
     run_terminal_stationary_shelves_post_freeze,
+    validate_settlement_witness,
 )
 from formal.adaptive_oed.inference import (
     IDX_B0,
@@ -49,6 +68,7 @@ from formal.adaptive_oed.inference import (
     SequentialBayesianEstimator,
 )
 from formal.adaptive_oed.physics import DEFAULT_T_GRID_K, SIGMA_SB
+from formal.adaptive_oed.planner import Oed2Planner, PlannerConfig
 from formal.adaptive_oed.plant import CoupledCryoPlant, make_benchmark_scenarios
 
 
@@ -119,6 +139,161 @@ class _AbaPlantProxy:
         return out
 
 
+@dataclass(frozen=True)
+class _ProducerSettledBundle:
+    """Immutable template of a genuine producer-settled matched-environment run."""
+
+    scenario: BenchmarkScenario
+    config: PlantConfig
+    planner_config: PlannerConfig
+    plant: CoupledCryoPlant
+    ledger: ObservationLedger
+    estimator: SequentialBayesianEstimator
+    witness: SettlementWitness
+    settlement_belief: BeliefSnapshot
+    applied_powers: tuple[tuple[float, float], ...]
+    branch_powers: tuple[tuple[float, float, float], ...]
+    lifecycle_events: dict[str, Any]
+    total_time_s: float
+
+
+def _build_producer_settled_matched_env_bundle() -> _ProducerSettledBundle:
+    """Run `_TerminalZeroLoadSettleFSM` from `t=0` on matched T1/T_screen until genuinely settled."""
+    cfg = PlantConfig(t_init_k=3.2, dt_control_s=0.2, max_horizon_s=2000.0)
+    scenario = make_benchmark_scenarios()[0]
+    raw_plant = CoupledCryoPlant()
+    st = raw_plant.reset(scenario, cfg)
+    env_proxy = _AbaPlantProxy(raw_plant, match_env_t1_k=40.0, match_env_t_screen_k=45.0)
+    ledger = ObservationLedger()
+    est = SequentialBayesianEstimator(cfg)
+    planner_cfg = PlannerConfig()
+    fsm = _TerminalZeroLoadSettleFSM(planner_config=planner_cfg)
+    fsm.start_terminal_ramp(
+        state=st,
+        stopping_decision=StoppingDecision(
+            status="target_reached",
+            reason="producer_settled_matched_env_fixture",
+            achieved_max_sd_w=0.10,
+            achieved_rms_sd_w=0.05,
+            target_sd_w=cfg.target_sd_w,
+            domain_coverage_frac=1.0,
+            marginal_gain_w_per_hr=0.0,
+        ),
+    )
+
+    applied_powers: list[tuple[float, float]] = []
+    branch_powers: list[tuple[float, float, float]] = []
+    witness: SettlementWitness | None = None
+    settlement_belief: BeliefSnapshot | None = None
+    lifecycle_events: dict[str, Any] | None = None
+
+    for _ in range(5000):
+        raw_ev = env_proxy.observe()
+        new_ev = ledger.ingest(raw_ev, st.now_s)
+        fsm.observe_events(new_ev)
+        live_belief = est.update(st, new_ev, ledger, target_window_s=30.0)
+        applied_powers.append((float(st.now_s), float(st.last_applied_power_w)))
+        branch_powers.append((float(st.now_s), float(st.power_a_w), float(st.power_b_w)))
+        action = fsm.step_terminal(
+            state=st,
+            new_events=new_ev,
+            ledger=ledger,
+            config=cfg,
+            live_belief=live_belief,
+            estimator=est,
+            planner_cfg=planner_cfg,
+            prefix="fixture",
+        )
+        if (
+            action.lifecycle_phase == "BASE_SETTLED"
+            and action.settlement_witness is not None
+            and action.settlement_witness.settled is True
+        ):
+            witness = action.settlement_witness
+            settlement_belief = est.snapshot()
+            lifecycle_events = {
+                "phases_seen": ["PRE_ENGAGE", "ZERO_LOAD_COOLDOWN_SETTLE", "BASE_SETTLED"],
+                "zero_confirmed_s": float(fsm.zero_confirmed_at_s or 0.0),
+                "base_settled_s": float(st.now_s),
+                "trip_count": 0,
+                "trip_time_s": None,
+                "uses_6phase_lifecycle": True,
+            }
+            break
+        st = env_proxy.advance(0.0, dt_s=cfg.dt_control_s, actuator_mode="TRACK")
+
+    assert witness is not None, "Producer matched-env fixture failed to settle within 1000 s"
+    assert settlement_belief is not None
+    assert lifecycle_events is not None
+    assert witness.zero_load_duration_s >= 120.0
+    assert witness.t1_at_settle_k is not None
+    assert witness.t_screen_at_settle_k is not None
+    assert witness.block_drift_upper_95_k is not None and witness.block_drift_upper_95_k <= 0.005
+    assert witness.env_displacement_upper_k is not None and witness.env_displacement_upper_k <= 0.005
+
+    return _ProducerSettledBundle(
+        scenario=scenario,
+        config=cfg,
+        planner_config=planner_cfg,
+        plant=raw_plant,
+        ledger=ledger,
+        estimator=est,
+        witness=witness,
+        settlement_belief=settlement_belief,
+        applied_powers=tuple(applied_powers),
+        branch_powers=tuple(branch_powers),
+        lifecycle_events=lifecycle_events,
+        total_time_s=float(st.now_s),
+    )
+
+
+@pytest.fixture(scope="module")
+def producer_settled_template() -> _ProducerSettledBundle:
+    """Module-scoped producer-settled template (cloned cleanly per test via deepcopy)."""
+    return _build_producer_settled_matched_env_bundle()
+
+
+def _clone_bundle(
+    template: _ProducerSettledBundle,
+    *,
+    mark_all_visited: bool = True,
+) -> tuple[
+    PlantConfig,
+    PlannerConfig,
+    CoupledCryoPlant,
+    ObservationLedger,
+    SequentialBayesianEstimator,
+    SettlementWitness,
+    BeliefSnapshot,
+    list[tuple[float, float]],
+    list[tuple[float, float, float]],
+    dict[str, Any],
+    float,
+]:
+    """Return an isolated deep copy of the producer-settled matched-env fixture."""
+    plant = copy.deepcopy(template.plant)
+    ledger = copy.deepcopy(template.ledger)
+    est = copy.deepcopy(template.estimator)
+    if mark_all_visited:
+        est._cached_snapshot = replace(
+            est.snapshot(),
+            visited_mask=(True,) * len(DEFAULT_T_GRID_K),
+        )
+    return (
+        template.config,
+        template.planner_config,
+        plant,
+        ledger,
+        est,
+        replace(template.witness),
+        template.settlement_belief,
+        list(template.applied_powers),
+        list(template.branch_powers),
+        copy.deepcopy(template.lifecycle_events),
+        template.total_time_s,
+    )
+
+
 def _prepare_aba74_cold_fixture(
     *,
     warmup_ticks: int = 300,
@@ -149,7 +324,7 @@ def _snapshot_canonical_digest(snap: BeliefSnapshot) -> str:
 
 
 # ===========================================================================
-# 1. All 4 `aba74.py` counterexamples
+# 1. All 4 `aba74.py` counterexamples + default Bonney guard
 # ===========================================================================
 
 
@@ -298,39 +473,85 @@ def test_default_require_initial_settlement_blocks_positive_power_shelves() -> N
 
 
 # ===========================================================================
-# 2. Matched-environment A-B-A controls (`b_env_k <= 0.005 K`)
+# 2. Producer-generated matched-environment A-B-A controls (Astra #10 §4)
 # ===========================================================================
 
 
-def _make_settled_initial_witness(t_min_k: float) -> SettlementWitness:
-    return SettlementWitness(
-        settled=True,
-        status="settled",
-        t_min_initial_k=float(t_min_k),
-        t_min_initial_sd_k=0.0015,
-        t_raw_min_k=float(t_min_k - 0.002),
-        block_drift_k=0.0005,
-        block_drift_upper_95_k=0.002,
-        env_displacement_upper_k=0.0005,
-        zero_load_duration_s=120.0,
-        branch_a_off_confirmed=True,
-        branch_b_off_confirmed=True,
-        reason="matched_env_settled_witness",
+def test_producer_settled_positive_control_passes_validator_shelves_and_evaluator(
+    producer_settled_template: _ProducerSettledBundle,
+) -> None:
+    """Producer-settled matched-env fixture (`shift=0.0`) passes validator, shelves (`equivalent`), and evaluator."""
+    (
+        cfg,
+        pcfg,
+        raw_plant,
+        ledger,
+        est,
+        witness,
+        settle_belief,
+        applied_powers,
+        branch_powers,
+        lifecycle_events,
+        total_time_s,
+    ) = _clone_bundle(producer_settled_template)
+
+    # 1) Strict fail-closed validator with full tail binding
+    valid, reason, validated_w = validate_settlement_witness(
+        witness,
+        config=cfg,
+        planner_config=pcfg,
+        noise_config=est.noise,
+        ledger=ledger,
+        applied_powers=applied_powers,
+        branch_powers=branch_powers,
+        lifecycle_events=lifecycle_events,
+        belief=settle_belief,
+        total_time_s=total_time_s,
+        require_tail_binding=True,
     )
+    assert valid is True
+    assert reason is None
+    assert validated_w is not None
 
+    # 2) External evaluator settlement verification on frozen pre-shelf prefix
+    truth = raw_plant.truth_for_evaluator()
+    outcome = evaluate_belief_against_truth(
+        scenario=producer_settled_template.scenario,
+        config=cfg,
+        method="B2_preopt",
+        stopping_status="target_reached",
+        stopping_reason="producer_settled_positive_control",
+        total_time_s=total_time_s,
+        belief=settle_belief,
+        truth=truth,
+        ledger=ledger,
+        latencies_ms=[0.5],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.1,
+        applied_powers=applied_powers,
+        branch_powers=branch_powers,
+        lifecycle_events=lifecycle_events,
+        settlement_witness=witness,
+        required_protocol_profile="comparator_with_terminal_settle",
+        planner_config=pcfg,
+        noise_config=est.noise,
+        settlement_belief=settle_belief,
+    )
+    pa = outcome.extra["protocol_adherence"]
+    assert pa["settlement_verified"] is True
+    assert pa["settlement_failure_reason"] is None
+    assert pa["passed"] is True
+    assert outcome.extra["settlement_status"] == "settled"
+    assert outcome.extra["t_min_initial_k"] == pytest.approx(witness.t_min_initial_k)
 
-def test_aba_matched_env_positive_control_equivalent() -> None:
-    """Matched T1 & T_screen (`b_env <= 5 mK`), shift=0.0, valid witness -> `equivalent` & small hysteresis."""
-    cfg, raw_plant, ledger, est = _prepare_aba74_cold_fixture()
-    t_init_est = float(raw_plant.state().t2_latest_k or 2.85)
-    witness = _make_settled_initial_witness(t_init_est)
+    # 3) Post-freeze matched-env A-B-A shelves (`shift=0.0` -> `equivalent`)
     proxy = _AbaPlantProxy(
         raw_plant,
         shift_post_t2_k=0.0,
         match_env_t1_k=40.0,
         match_env_t_screen_k=45.0,
     )
-
     result = run_terminal_stationary_shelves_post_freeze(
         proxy,  # type: ignore[arg-type]
         ledger,
@@ -342,11 +563,16 @@ def test_aba_matched_env_positive_control_equivalent() -> None:
         slope_limit_k_per_min=0.08,
         tol_w=0.05,
         settlement_witness=witness,
+        planner_config=pcfg,
+        applied_powers=applied_powers,
+        branch_powers=branch_powers,
+        lifecycle_events=lifecycle_events,
     )
     ctrl = result["terminal_stationary_controls"]
     temp = ctrl["temp_return_check"]
     aba = ctrl["aba_return_check"]
 
+    assert ctrl["control_heating_allowed"] is True
     assert temp["env_comparable"] is True
     assert temp["b_env_k"] is not None and temp["b_env_k"] <= 0.005
     assert temp["status"] == "equivalent"
@@ -358,10 +584,23 @@ def test_aba_matched_env_positive_control_equivalent() -> None:
     assert abs(result["delta_t_min_hysteresis_k"]) < 0.020
 
 
-def test_aba_matched_env_negative_control_shift_detected_neutral_label() -> None:
-    """Matched T1 & T_screen, shift=+0.15 K -> `shift_detected`, `return_consistent=False`, neutral label."""
-    cfg, raw_plant, ledger, est = _prepare_aba74_cold_fixture()
-    witness = _make_settled_initial_witness(float(raw_plant.state().t2_latest_k or 2.85))
+def test_aba_matched_env_negative_control_shift_detected_neutral_label(
+    producer_settled_template: _ProducerSettledBundle,
+) -> None:
+    """Producer-settled matched T1 & T_screen, shift=+0.15 K -> `shift_detected`, neutral label."""
+    (
+        cfg,
+        pcfg,
+        raw_plant,
+        ledger,
+        est,
+        witness,
+        _settle_belief,
+        applied_powers,
+        branch_powers,
+        lifecycle_events,
+        _total_time_s,
+    ) = _clone_bundle(producer_settled_template)
     proxy = _AbaPlantProxy(
         raw_plant,
         shift_post_t2_k=0.15,
@@ -380,11 +619,16 @@ def test_aba_matched_env_negative_control_shift_detected_neutral_label() -> None
         slope_limit_k_per_min=0.08,
         tol_w=0.05,
         settlement_witness=witness,
+        planner_config=pcfg,
+        applied_powers=applied_powers,
+        branch_powers=branch_powers,
+        lifecycle_events=lifecycle_events,
     )
     ctrl = result["terminal_stationary_controls"]
     temp = ctrl["temp_return_check"]
     aba = ctrl["aba_return_check"]
 
+    assert ctrl["control_heating_allowed"] is True
     assert temp["env_comparable"] is True
     assert temp["b_env_k"] is not None and temp["b_env_k"] <= 0.005
     assert temp["status"] == "shift_detected"
@@ -397,11 +641,23 @@ def test_aba_matched_env_negative_control_shift_detected_neutral_label() -> None
 
 @pytest.mark.parametrize("missing_channel", ["T1", "T_screen"])
 def test_aba_matched_env_missing_env_channel_during_post_unresolved(
+    producer_settled_template: _ProducerSettledBundle,
     missing_channel: str,
 ) -> None:
     """Missing T1 or T_screen during `0_post` -> `env_comparable=False`, `unresolved`, `return_consistent=None`."""
-    cfg, raw_plant, ledger, est = _prepare_aba74_cold_fixture()
-    witness = _make_settled_initial_witness(float(raw_plant.state().t2_latest_k or 2.85))
+    (
+        cfg,
+        pcfg,
+        raw_plant,
+        ledger,
+        est,
+        witness,
+        _settle_belief,
+        applied_powers,
+        branch_powers,
+        lifecycle_events,
+        _total_time_s,
+    ) = _clone_bundle(producer_settled_template)
     proxy = _AbaPlantProxy(
         raw_plant,
         shift_post_t2_k=0.0,
@@ -421,6 +677,10 @@ def test_aba_matched_env_missing_env_channel_during_post_unresolved(
         slope_limit_k_per_min=0.08,
         tol_w=0.05,
         settlement_witness=witness,
+        planner_config=pcfg,
+        applied_powers=applied_powers,
+        branch_powers=branch_powers,
+        lifecycle_events=lifecycle_events,
     )
     ctrl = result["terminal_stationary_controls"]
     temp = ctrl["temp_return_check"]
@@ -434,7 +694,329 @@ def test_aba_matched_env_missing_env_channel_during_post_unresolved(
 
 
 # ===========================================================================
-# 3. Frozen joint spline + background + Watt-gain covariance & signed radiation
+# 3. All 5 `check_settle84.py` corruptions + tail mismatches (both boundaries!)
+# ===========================================================================
+
+
+@pytest.mark.parametrize(
+    ("case_name", "witness_patch", "tail_mutation", "expected_reason"),
+    [
+        (
+            "bad_status",
+            {"status": "unresolved_settlement"},
+            None,
+            "witness_not_settled_or_bad_status",
+        ),
+        (
+            "zero_load_duration_zero",
+            {"zero_load_duration_s": 0.0},
+            None,
+            "invalid_zero_load_duration_s",
+        ),
+        (
+            "excessive_env_displacement",
+            {"env_displacement_upper_k": 0.3},
+            None,
+            "invalid_or_excessive_env_displacement",
+        ),
+        (
+            "excessive_block_drift",
+            {"block_drift_upper_95_k": 0.3},
+            None,
+            "invalid_or_excessive_block_drift",
+        ),
+        (
+            "negative_t_min_initial",
+            {"t_min_initial_k": -5.0},
+            None,
+            "invalid_t_min_initial_k",
+        ),
+        (
+            "tail_reheat_applied_powers",
+            {},
+            "reheat_applied",
+            "reheating_or_gap_in_zero_load_applied_powers",
+        ),
+        (
+            "tail_reheat_branch_powers",
+            {},
+            "reheat_branch",
+            "reheating_or_gap_in_zero_load_branch_powers",
+        ),
+        (
+            "tail_duration_exceeds_recorded_tail",
+            {},
+            "truncate_applied_tail",
+            "insufficient_zero_load_applied_power_tail",
+        ),
+    ],
+)
+def test_check_settle84_corruptions_and_tail_mismatch_fail_closed_identically(
+    producer_settled_template: _ProducerSettledBundle,
+    case_name: str,
+    witness_patch: dict[str, Any],
+    tail_mutation: str | None,
+    expected_reason: str,
+) -> None:
+    """Every `check_settle84` corruption & tail mismatch blocks heating & fails evaluator identically."""
+    (
+        cfg,
+        pcfg,
+        raw_plant,
+        ledger,
+        est,
+        witness,
+        settle_belief,
+        applied_powers,
+        branch_powers,
+        lifecycle_events,
+        total_time_s,
+    ) = _clone_bundle(producer_settled_template)
+
+    mut_witness = replace(witness, **witness_patch) if witness_patch else witness
+    mut_applied = list(applied_powers)
+    mut_branch = list(branch_powers)
+    mut_lc: dict[str, Any] | None = lifecycle_events
+
+    if tail_mutation == "reheat_applied":
+        t_last, _ = mut_applied[-5]
+        mut_applied[-5] = (t_last, 0.5)
+    elif tail_mutation == "reheat_branch":
+        t_last, _, _ = mut_branch[-5]
+        mut_branch[-5] = (t_last, 0.25, 0.25)
+    elif tail_mutation == "truncate_applied_tail":
+        # Keep only last 40 s of zero-load applied_powers while witness claims ~448 s
+        cutoff_s = total_time_s - 40.0
+        mut_applied = [(t, p) for t, p in mut_applied if t >= cutoff_s]
+        mut_lc = None
+
+    # Boundary A: `run_terminal_stationary_shelves_post_freeze` must apply ZERO heating
+    proxy = _AbaPlantProxy(
+        raw_plant,
+        shift_post_t2_k=0.0,
+        match_env_t1_k=40.0,
+        match_env_t_screen_k=45.0,
+    )
+    shelf_res = run_terminal_stationary_shelves_post_freeze(
+        proxy,  # type: ignore[arg-type]
+        ledger,
+        est,
+        cfg,
+        shelf_powers_w=(2.5,),
+        shelf_dwell_s=20.0,
+        max_shelf_s=180.0,
+        slope_limit_k_per_min=0.08,
+        tol_w=0.05,
+        settlement_witness=mut_witness,
+        planner_config=pcfg,
+        applied_powers=mut_applied,
+        branch_powers=mut_branch,
+        lifecycle_events=mut_lc,
+    )
+    shelf_ctrl = shelf_res["terminal_stationary_controls"]
+    shelf_reason = shelf_ctrl["control_heating_blocked_reason"]
+
+    assert proxy._heated is False, f"{case_name}: heating must be blocked!"
+    assert shelf_ctrl["control_heating_allowed"] is False
+    assert shelf_ctrl["shelves"] == []
+    assert shelf_res["t_min_initial_k"] is None
+    assert shelf_res["t_min_post_heat_k"] is None
+    assert shelf_ctrl["aba_return_check"]["status"] == "unresolved"
+    assert shelf_reason == expected_reason
+
+    # Boundary B: `evaluate_belief_against_truth` must fail settlement with identical reason
+    truth = raw_plant.truth_for_evaluator()
+    eval_outcome = evaluate_belief_against_truth(
+        scenario=producer_settled_template.scenario,
+        config=cfg,
+        method="B2_preopt",
+        stopping_status="target_reached",
+        stopping_reason=f"check_settle84_{case_name}",
+        total_time_s=total_time_s,
+        belief=settle_belief,
+        truth=truth,
+        ledger=ledger,
+        latencies_ms=[0.5],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.1,
+        applied_powers=mut_applied,
+        branch_powers=mut_branch,
+        lifecycle_events=mut_lc,
+        settlement_witness=mut_witness,
+        required_protocol_profile="comparator_with_terminal_settle",
+        planner_config=pcfg,
+        noise_config=est.noise,
+        settlement_belief=settle_belief,
+    )
+    pa = eval_outcome.extra["protocol_adherence"]
+    eval_reason = pa["settlement_failure_reason"]
+
+    assert pa["settlement_verified"] is False
+    assert eval_outcome.succeeded is False
+    assert eval_outcome.extra["t_min_initial_k"] is None
+    assert eval_reason == expected_reason
+    assert eval_reason == shelf_reason
+
+
+# ===========================================================================
+# 4. A/B branch completeness & `Oed2Planner` thermal `TRIP` regressions
+# ===========================================================================
+
+
+def _build_smooth_six_phase_power_traces() -> tuple[
+    list[tuple[float, float]],
+    list[tuple[float, float, float]],
+    dict[str, Any],
+]:
+    """Build a valid smooth 6-phase `(applied_powers, branch_powers, lifecycle_events)` trace."""
+    dt = 0.2
+    applied: list[tuple[float, float]] = []
+    branches: list[tuple[float, float, float]] = []
+    # Pre-engage (0..1 s), smooth ramp-up (1..4 s), active positive hold (4..14 s),
+    # smooth terminal ramp-down (14..17 s), zero-load settle (17..25 s)
+    n_ticks = round(25.0 / dt) + 1
+    for i in range(n_ticks):
+        t = round(i * dt, 6)
+        if t < 1.0:
+            p = 0.0
+        elif t < 4.0:
+            p = 0.06 + 0.54 * ((t - 1.0) / 3.0)
+        elif t < 14.0:
+            p = 0.60
+        elif t < 17.0:
+            p = max(0.0, 0.60 * (1.0 - (t - 14.0) / 3.0))
+        else:
+            p = 0.0
+        applied.append((t, p))
+        branches.append((t, (2.0 / 3.0) * p, (1.0 / 3.0) * p))
+
+    lc = {
+        "phases_seen": [
+            "PRE_ENGAGE",
+            "ACTIVE_CONTINUOUS_HEATING",
+            "TERMINAL_RAMP_DOWN",
+            "ZERO_LOAD_COOLDOWN_SETTLE",
+        ],
+        "engage_time_s": 1.0,
+        "ramp_begin_s": 14.0,
+        "zero_confirmed_s": 17.0,
+        "trip_count": 0,
+        "trip_time_s": None,
+        "uses_6phase_lifecycle": True,
+    }
+    return applied, branches, lc
+
+
+def test_continuous_six_phase_branch_powers_completeness_gate(
+    producer_settled_template: _ProducerSettledBundle,
+) -> None:
+    """`continuous_six_phase` rejects `None`, `[]`, and single-sample `branch_powers`; accepts complete A/B."""
+    cfg, pcfg, raw_plant, ledger, est, _w, settle_belief, _, _, _, _ = _clone_bundle(
+        producer_settled_template
+    )
+    truth = raw_plant.truth_for_evaluator()
+    applied, complete_branches, lc = _build_smooth_six_phase_power_traces()
+
+    def _eval_with_branches(bp: list[tuple[float, float, float]] | None) -> dict[str, Any]:
+        out = evaluate_belief_against_truth(
+            scenario=producer_settled_template.scenario,
+            config=cfg,
+            method="B3_oed2",
+            stopping_status="target_reached",
+            stopping_reason="branch_completeness_check",
+            total_time_s=applied[-1][0],
+            belief=settle_belief,
+            truth=truth,
+            ledger=ledger,
+            latencies_ms=[0.5],
+            deadline_miss_count=0,
+            fallback_count=0,
+            wall_time_s=0.1,
+            applied_powers=applied,
+            branch_powers=bp,
+            lifecycle_events=lc,
+            required_protocol_profile="continuous_six_phase",
+            planner_config=pcfg,
+            noise_config=est.noise,
+        )
+        return out.extra
+
+    for bad_bp in (None, [], [complete_branches[5]]):
+        extra = _eval_with_branches(bad_bp)
+        pa = extra["protocol_adherence"]
+        assert pa["continuity_passed"] is False
+        assert "missing_branch_powers_evidence" in pa["violations"]
+        assert pa["passed"] is False
+
+    extra_ok = _eval_with_branches(complete_branches)
+    pa_ok = extra_ok["protocol_adherence"]
+    ca_ok = extra_ok["continuity_audit"]
+    assert pa_ok["continuity_passed"] is True
+    assert ca_ok["branch_evidence_complete"] is True
+    assert "missing_branch_powers_evidence" not in pa_ok["violations"]
+
+
+def test_oed2_planner_thermal_trip_terminates_immediately_and_certifies_step_not_release() -> None:
+    """Thermal `TRIP` exits `_execute_closed_loop_core` immediately and passes step cert but fails release."""
+    scenario = make_benchmark_scenarios()[0]
+    cfg_trip = PlantConfig(
+        t_init_k=315.0,
+        t_heater_max_safe_k=315.0,
+        max_horizon_s=2000.0,
+        dt_control_s=0.2,
+    )
+    planner = Oed2Planner(clock_fn=lambda: 0.0)
+
+    outcome, trace, _ledger, _truth, _lat, _wall = _execute_closed_loop_core(
+        scenario,
+        cfg_trip,
+        planner,
+        record_trace=True,
+    )
+    assert outcome.total_time_s < 50.0
+    assert outcome.stopping_status == "incomplete"
+    assert outcome.succeeded is False
+    assert len(trace) >= 1
+    assert trace[-1]["action"]["actuator_mode"] == "TRIP"
+
+    # Independent single-tick StepCertificate check (`horizon_exhausted=False`, `applied_state=None`)
+    plant = CoupledCryoPlant()
+    st = plant.reset(scenario, cfg_trip)
+    ledger = ObservationLedger()
+    p2 = Oed2Planner(clock_fn=lambda: 0.0)
+    p2.reset(cfg_trip)
+    raw_ev = plant.observe()
+    accepted = ledger.ingest(raw_ev, st.now_s)
+    action = p2.step(st, accepted, ledger)
+    assert action.actuator_mode == "TRIP"
+    assert action.power_w == 0.0
+    assert action.stopping_decision is not None
+    assert action.stopping_decision.status == "incomplete"
+
+    cert = build_step_certificate(
+        state=st,
+        config=cfg_trip,
+        action=action,
+        belief=p2.belief(),
+        events=accepted,
+        decision_record=p2.last_decision_record,
+        applied_state=None,
+        horizon_exhausted=False,
+        prior_ledger_valid=True,
+        prior_unique_count=0,
+        min_required_samples=1,
+    )
+    step_res = check_step_certificate(cert)
+    assert step_res.passed is True, f"Expected valid TRIP step cert, got {step_res.failures}"
+
+    release_ok, release_failures = check_terminal_release([cert])
+    assert release_ok is False
+    assert any("trip" in f.lower() or "target_reached" in f.lower() for f in release_failures)
+
+
+# ===========================================================================
+# 5. Frozen joint spline + background + Watt-gain covariance & signed radiation
 # ===========================================================================
 
 
@@ -525,10 +1107,23 @@ def test_frozen_off_grid_spline_covariance_nonlocal_knot_influence() -> None:
     assert n_sd >= 0.09
 
 
-def test_missing_frozen_cov_forces_unresolved_missing_joint_covariance() -> None:
+def test_missing_frozen_cov_forces_unresolved_missing_joint_covariance(
+    producer_settled_template: _ProducerSettledBundle,
+) -> None:
     """`frozen_cov=None` on an in-support shelf forces `verdict='unresolved'` + `missing_joint_covariance`."""
-    cfg, raw_plant, ledger, est = _prepare_aba74_cold_fixture()
-    witness = _make_settled_initial_witness(float(raw_plant.state().t2_latest_k or 2.85))
+    (
+        cfg,
+        pcfg,
+        raw_plant,
+        ledger,
+        est,
+        witness,
+        _settle_belief,
+        applied_powers,
+        branch_powers,
+        lifecycle_events,
+        _total_time_s,
+    ) = _clone_bundle(producer_settled_template)
     proxy = _AbaPlantProxy(
         raw_plant,
         match_env_t1_k=40.0,
@@ -547,6 +1142,10 @@ def test_missing_frozen_cov_forces_unresolved_missing_joint_covariance() -> None
         slope_limit_k_per_min=0.08,
         tol_w=0.05,
         settlement_witness=witness,
+        planner_config=pcfg,
+        applied_powers=applied_powers,
+        branch_powers=branch_powers,
+        lifecycle_events=lifecycle_events,
         frozen_cov=None,
     )
     shelves = result["terminal_stationary_controls"]["shelves"]
@@ -559,10 +1158,23 @@ def test_missing_frozen_cov_forces_unresolved_missing_joint_covariance() -> None
     assert shelf["contrast_sd_w"] is None
 
 
-def test_missing_screen_temperature_forces_unresolved() -> None:
+def test_missing_screen_temperature_forces_unresolved(
+    producer_settled_template: _ProducerSettledBundle,
+) -> None:
     """Missing `T_screen` on an in-support shelf forces `verdict='unresolved'` + `missing_screen_temperature`."""
-    cfg, raw_plant, ledger, est = _prepare_aba74_cold_fixture()
-    witness = _make_settled_initial_witness(float(raw_plant.state().t2_latest_k or 2.85))
+    (
+        cfg,
+        pcfg,
+        raw_plant,
+        ledger,
+        est,
+        witness,
+        _settle_belief,
+        applied_powers,
+        branch_powers,
+        lifecycle_events,
+        _total_time_s,
+    ) = _clone_bundle(producer_settled_template)
     proxy = _AbaPlantProxy(
         raw_plant,
         match_env_t1_k=40.0,
@@ -581,6 +1193,10 @@ def test_missing_screen_temperature_forces_unresolved() -> None:
         slope_limit_k_per_min=0.08,
         tol_w=0.05,
         settlement_witness=witness,
+        planner_config=pcfg,
+        applied_powers=applied_powers,
+        branch_powers=branch_powers,
+        lifecycle_events=lifecycle_events,
     )
     shelves = result["terminal_stationary_controls"]["shelves"]
     assert len(shelves) == 1
@@ -642,10 +1258,23 @@ def test_signed_radiation_not_clamped_when_screen_colder_than_fixture() -> None:
     assert n_cold_scr > n_eq_scr
 
 
-def test_frozen_descent_curve_bit_for_bit_immutable_after_shelves() -> None:
+def test_frozen_descent_curve_bit_for_bit_immutable_after_shelves(
+    producer_settled_template: _ProducerSettledBundle,
+) -> None:
     """`frozen_descent` mean, SD, and SHA-256 digest before vs after shelves are bit-for-bit identical."""
-    cfg, raw_plant, ledger, est = _prepare_aba74_cold_fixture()
-    witness = _make_settled_initial_witness(float(raw_plant.state().t2_latest_k or 2.85))
+    (
+        cfg,
+        pcfg,
+        raw_plant,
+        ledger,
+        est,
+        witness,
+        _settle_belief,
+        applied_powers,
+        branch_powers,
+        lifecycle_events,
+        _total_time_s,
+    ) = _clone_bundle(producer_settled_template)
     snap_before = est.snapshot()
     q2_mean_before = tuple(snap_before.q2_mean_w)
     q2_sd_before = tuple(snap_before.q2_sd_w)
@@ -667,6 +1296,10 @@ def test_frozen_descent_curve_bit_for_bit_immutable_after_shelves() -> None:
         slope_limit_k_per_min=0.08,
         tol_w=0.05,
         settlement_witness=witness,
+        planner_config=pcfg,
+        applied_powers=applied_powers,
+        branch_powers=branch_powers,
+        lifecycle_events=lifecycle_events,
     )
 
     frozen_after = result["frozen_descent"]

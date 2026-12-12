@@ -3006,6 +3006,152 @@ def test_bg_fix_frac_quadrature_resolves_narrow_posterior() -> None:
     )
 
 
+def test_trip_emits_incomplete_stopping_and_terminates_closed_loop_immediately() -> None:
+    """@codex [P2]: latched TRIP emits StoppingDecision('incomplete') and stops run_closed_loop immediately."""
+    from formal.adaptive_oed.evaluator import run_closed_loop
+
+    sc = make_benchmark_scenarios()[0]
+    cfg = PlantConfig(
+        dt_control_s=0.2,
+        t_init_k=303.0,  # exceeds t_heater_max_safe_k (305 K) - HEATER_TRIP_MARGIN_K (3 K) = 302 K
+        max_horizon_s=600.0,
+        target_sd_w=50.0,  # intentionally huge so target_reached must still NEVER override TRIP!
+    )
+
+    for ctrl_cls in (Oed2Planner, B3FrozenPlanner):
+        ctrl = ctrl_cls(clock_fn=lambda: 0.0)
+        outcome, eval_trace = run_closed_loop(sc, cfg, ctrl, record_trace=True)
+
+        assert outcome.total_time_s < 50.0, (
+            f"{ctrl_cls.__name__} failed to terminate immediately on TRIP: t={outcome.total_time_s}s"
+        )
+        assert outcome.stopping_status == "incomplete"
+        assert outcome.succeeded is False
+        assert len(eval_trace) >= 1
+        last_act = eval_trace[-1]["action"]
+        assert last_act["actuator_mode"] == "TRIP"
+        assert last_act["power_w"] == 0.0
+        assert last_act["lifecycle_phase"] == "RUN_COMPLETE"
+        assert last_act["stopping_status"] == "incomplete"
+        assert ctrl.last_decision_record["decision_kind"] == "trip"
+        assert ctrl.last_decision_record["stopping_status"] == "incomplete"
+
+        # Calling step() again after TRIP with a tight belief MUST stay latched at TRIP + incomplete
+        ctrl.estimator._visited_mask = tuple(True for _ in DEFAULT_T_GRID_K)
+        ctrl.estimator._unique_count = 100
+        ctrl.estimator._cached_snapshot = ctrl.estimator._build_snapshot()
+        st_cool = PlantState(
+            now_s=10.0,
+            last_applied_power_w=0.0,
+            power_a_w=0.0,
+            power_b_w=0.0,
+            t2_latest_k=50.0,
+            t1_latest_k=90.0,
+            tf_top_latest_k=52.0,
+            tf_mid_latest_k=51.0,
+            tf_bot_latest_k=50.5,
+            t_screen_latest_k=95.0,
+            heater_temp_est_k=53.0,
+        )
+        act_post = ctrl.step(st_cool, [], ObservationLedger())
+        assert act_post.actuator_mode == "TRIP"
+        assert act_post.power_w == 0.0
+        assert act_post.stopping_decision is not None
+        assert act_post.stopping_decision.status == "incomplete"
+
+
+def test_settlement_live_witness_forwarding_and_unresolved_hit_cap_incomplete() -> None:
+    """Seam §6.3: live ZERO_LOAD_COOLDOWN_SETTLE forwards witness; unresolved hit_cap emits incomplete."""
+    cfg = PlantConfig(dt_control_s=0.2, target_sd_w=50.0, max_horizon_s=9000.0)
+    pl = Oed2Planner(
+        planner_config=PlannerConfig(
+            max_settle_s=1200.0,
+            require_warm_end=False,
+            require_cold_end=False,
+            target_coverage_frac=0.05,
+        ),
+        clock_fn=lambda: 0.0,
+    )
+    pl.reset(cfg)
+    # Give belief full coverage & tiny SD vs target_sd_w=50 so evaluate_stopping_rule WOULD say target_reached
+    pl.estimator._visited_mask = tuple(True for _ in DEFAULT_T_GRID_K)
+    pl.estimator._unique_count = 100
+    pl.estimator._cached_snapshot = pl.estimator._build_snapshot()
+
+    # 1. Entry tick TERMINAL_RAMP_DOWN -> ZERO_LOAD_COOLDOWN_SETTLE forwards live witness (A/B OFF)
+    pl._engaged = True
+    pl._lifecycle_phase = "TERMINAL_RAMP_DOWN"
+    pl._ramp_start_s = 100.0
+    pl._ramp_start_power_w = 1.0
+    pl._ramp_duration_s = 120.0
+    st_entry = PlantState(
+        now_s=220.0,
+        last_applied_power_w=0.0,
+        power_a_w=0.0,
+        power_b_w=0.0,
+        t2_latest_k=3.0,
+        t1_latest_k=48.0,
+        tf_top_latest_k=3.1,
+        tf_mid_latest_k=3.1,
+        tf_bot_latest_k=3.05,
+        t_screen_latest_k=58.0,
+        heater_temp_est_k=3.1,
+    )
+    act_entry = pl.step(st_entry, [], ObservationLedger())
+    assert act_entry.lifecycle_phase == "ZERO_LOAD_COOLDOWN_SETTLE"
+    assert act_entry.settlement_witness is not None
+    assert act_entry.settlement_witness.settled is False
+    assert act_entry.settlement_witness.branch_a_off_confirmed is True
+    assert act_entry.settlement_witness.branch_b_off_confirmed is True
+    assert act_entry.stopping_decision is None
+
+    # 2. Waiting tick during ZERO_LOAD_COOLDOWN_SETTLE also forwards live witness (settled=False, A/B OFF)
+    st_wait = PlantState(
+        now_s=300.0,
+        last_applied_power_w=0.0,
+        power_a_w=0.0,
+        power_b_w=0.0,
+        t2_latest_k=2.95,
+        t1_latest_k=48.0,
+        tf_top_latest_k=3.0,
+        tf_mid_latest_k=3.0,
+        tf_bot_latest_k=2.98,
+        t_screen_latest_k=58.0,
+        heater_temp_est_k=3.0,
+    )
+    act_wait = pl.step(st_wait, [], ObservationLedger())
+    assert act_wait.lifecycle_phase == "ZERO_LOAD_COOLDOWN_SETTLE"
+    assert act_wait.settlement_witness is not None
+    assert act_wait.settlement_witness.settled is False
+    assert act_wait.settlement_witness.branch_a_off_confirmed is True
+    assert act_wait.settlement_witness.branch_b_off_confirmed is True
+    assert act_wait.stopping_decision is None
+
+    # 3. Hitting max_settle_s (1200 s) unresolved MUST emit StoppingDecision(status="incomplete"),
+    #    NEVER target_reached or diminishing_returns!
+    st_cap = PlantState(
+        now_s=220.0 + 1200.0,
+        last_applied_power_w=0.0,
+        power_a_w=0.0,
+        power_b_w=0.0,
+        t2_latest_k=2.95,
+        t1_latest_k=48.0,
+        tf_top_latest_k=3.0,
+        tf_mid_latest_k=3.0,
+        tf_bot_latest_k=2.98,
+        t_screen_latest_k=58.0,
+        heater_temp_est_k=3.0,
+    )
+    act_cap = pl.step(st_cap, [], ObservationLedger())
+    assert act_cap.lifecycle_phase == "RUN_COMPLETE"
+    assert act_cap.settlement_witness is not None
+    assert act_cap.settlement_witness.settled is False
+    assert act_cap.settlement_witness.status == "unresolved_settlement"
+    assert act_cap.stopping_decision is not None
+    assert act_cap.stopping_decision.status == "incomplete"
+    assert "settle_cap_or_horizon_reached" in act_cap.stopping_decision.reason
+
+
 def test_settlement_requires_t1_evidence_even_when_t1_never_reported() -> None:
     """P1 regression: missing T1 (`t1_latest_k=None` and `_zl_t1=[]`) fails closed in planner & comparator FSM."""
     from formal.adaptive_oed.benchmark import _TerminalZeroLoadSettleFSM

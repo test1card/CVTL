@@ -907,6 +907,63 @@ class Oed2Planner(ControllerProtocol):
         if not self._lifecycle_events or self._lifecycle_events[-1][1] != label:
             self._lifecycle_events.append((float(now_s), str(label)))
 
+    def _build_incomplete_stopping(
+        self,
+        belief: BeliefSnapshot,
+        reason: str,
+    ) -> StoppingDecision:
+        """Construct an explicit `incomplete` StoppingDecision from current belief diagnostics."""
+        sds = [float(s) for s in belief.q2_sd_w]
+        max_sd = max(sds) if sds else math.inf
+        rms_sd = float(math.sqrt(sum(s * s for s in sds) / len(sds))) if sds else math.inf
+        cov_frac = continuous_domain_coverage_frac(belief.t_grid_k, belief.visited_mask)
+        return StoppingDecision(
+            status="incomplete",
+            reason=reason,
+            achieved_max_sd_w=max_sd,
+            achieved_rms_sd_w=rms_sd,
+            target_sd_w=float(self._config.target_sd_w),
+            domain_coverage_frac=cov_frac,
+            marginal_gain_w_per_hr=0.0,
+        )
+
+    def _latch_trip(
+        self,
+        *,
+        state: PlantState,
+        belief: BeliefSnapshot,
+        reason: str,
+    ) -> StoppingDecision:
+        """Latch unconditional safety `TRIP` with explicit `incomplete` StoppingDecision.
+
+        Ensures `_execute_closed_loop_core` terminates immediately at the trip tick
+        (never coasting to `max_horizon_s`) and never overwrites a tripped run to
+        `target_reached` or `diminishing_returns`.
+        """
+        was_tripped = self._tripped
+        self._tripped = True
+        self._lifecycle_phase = "RUN_COMPLETE"
+        if not was_tripped:
+            self._record_lifecycle_event(state.now_s, "TRIP")
+        if self._settlement_witness is None:
+            self._settlement_witness = SettlementWitness(
+                settled=False,
+                status="not_reached",
+                t_min_initial_k=None,
+                t_min_initial_sd_k=None,
+                t_raw_min_k=float(self._t2_raw_min_k) if math.isfinite(self._t2_raw_min_k) else None,
+                block_drift_k=None,
+                block_drift_upper_95_k=None,
+                env_displacement_upper_k=None,
+                zero_load_duration_s=0.0,
+                branch_a_off_confirmed=math.isfinite(state.power_a_w) and abs(state.power_a_w) <= 1e-6,
+                branch_b_off_confirmed=math.isfinite(state.power_b_w) and abs(state.power_b_w) <= 1e-6,
+                reason=reason,
+            )
+        if self._active_stopping is None or self._active_stopping.status != "incomplete":
+            self._active_stopping = self._build_incomplete_stopping(belief, reason)
+        return self._active_stopping
+
     def _design_belief_and_posterior(
         self,
         live_belief: BeliefSnapshot,
@@ -1699,8 +1756,11 @@ class Oed2Planner(ControllerProtocol):
             self._cmd_power_w = next_cmd_power
             self._cmd_rate_w_per_s = next_cmd_rate
             if guard.actuator_mode == "TRIP":
-                self._tripped = True
-                self._record_lifecycle_event(state.now_s, "TRIP")
+                self._latch_trip(
+                    state=state,
+                    belief=live_belief,
+                    reason=f"guard_trip:{guard.reason}",
+                )
             if self._lifecycle_phase == "TERMINAL_RAMP_DOWN":
                 self._ramp_power_ceiling_w = min(self._ramp_power_ceiling_w, guard.power_w)
             # Prevent tracker windup whenever hardware/thermal/no-reversal caps clamp output
@@ -2159,9 +2219,11 @@ class Oed2Planner(ControllerProtocol):
             latched_trip=self._tripped,
         )
         if guard.actuator_mode == "TRIP":
-            self._tripped = True
-            self._lifecycle_phase = "RUN_COMPLETE"
-            self._record_lifecycle_event(state.now_s, "TRIP")
+            self._latch_trip(
+                state=state,
+                belief=belief,
+                reason=f"deadline_fallback_trip:{guard.reason}",
+            )
 
         self._last_safe_power_w = guard.power_w
         self._cmd_power_w = guard.power_w
@@ -2188,7 +2250,7 @@ class Oed2Planner(ControllerProtocol):
             no_reversal_capped=guard.no_reversal_capped,
             fallback_used=True,
             window_decision=None,
-            stopping_decision=self._active_stopping,
+            stopping_decision=self._active_stopping if self._tripped else None,
             evidence_event_count=ledger.unique_count,
             actuator_mode=guard.actuator_mode,
             lifecycle_phase=self._lifecycle_phase,
@@ -2288,26 +2350,19 @@ class Oed2Planner(ControllerProtocol):
         # 3. Unconditional hardware thermal TRIP check (dominates ALL lifecycle phases!)
         _, thermal_trip = _warm_heater_safe_cap_w(state, self._config)
         if thermal_trip and not self._tripped:
-            self._tripped = True
-            self._lifecycle_phase = "RUN_COMPLETE"
-            self._record_lifecycle_event(state.now_s, "TRIP")
-            if self._settlement_witness is None:
-                self._settlement_witness = SettlementWitness(
-                    settled=False,
-                    status="not_reached",
-                    t_min_initial_k=None,
-                    t_min_initial_sd_k=None,
-                    t_raw_min_k=float(self._t2_raw_min_k) if math.isfinite(self._t2_raw_min_k) else None,
-                    block_drift_k=None,
-                    block_drift_upper_95_k=None,
-                    env_displacement_upper_k=None,
-                    zero_load_duration_s=0.0,
-                    branch_a_off_confirmed=abs(state.power_a_w) <= 1e-6,
-                    branch_b_off_confirmed=abs(state.power_b_w) <= 1e-6,
-                    reason="emergency_heater_thermal_trip",
-                )
+            self._latch_trip(
+                state=state,
+                belief=belief,
+                reason="emergency_heater_thermal_trip",
+            )
 
         if self._tripped or self._stopped:
+            if self._tripped:
+                self._latch_trip(
+                    state=state,
+                    belief=belief,
+                    reason="heater_thermal_trip_latched",
+                )
             stop_guard = apply_physical_guards(
                 raw_power_w=0.0,
                 state=state,
@@ -2458,15 +2513,9 @@ class Oed2Planner(ControllerProtocol):
                 self._active_mode = "stop"
                 self._active_menu_id = "run_complete"
                 self._record_lifecycle_event(state.now_s, "RUN_COMPLETE")
-                stop_dec = evaluate_stopping_rule(
-                    state=state,
-                    belief=belief,
-                    config=self._config,
-                    planner_cfg=self._planner_cfg,
-                    best_marginal_gain_w_per_hr=0.0,
-                    has_improving_action=False,
-                    observed_cooling_rate_k_per_s=obs_cool_rate,
-                )
+                # Unresolved settlement at max_settle_s / horizon -> NEVER emit target_reached or
+                # diminishing_returns (would contradict ClosedLoop.lean runCompleteGateOk = False!).
+                stop_dec = self._build_incomplete_stopping(belief, cap_witness.reason)
                 self._active_stopping = stop_dec
                 self._active_reason = f"run_complete:unresolved_settlement:{cap_witness.reason}"
                 action = ControlAction(
@@ -2508,7 +2557,7 @@ class Oed2Planner(ControllerProtocol):
                 evidence_event_count=ledger.unique_count,
                 actuator_mode="TRACK",
                 lifecycle_phase="ZERO_LOAD_COOLDOWN_SETTLE",
-                settlement_witness=None,
+                settlement_witness=witness,
             )
             self._record_trace(
                 state,
@@ -2543,6 +2592,7 @@ class Oed2Planner(ControllerProtocol):
                 self._zl_tf_top = []
                 self._record_lifecycle_event(state.now_s, "ZERO_LOAD_COOLDOWN_SETTLE")
                 self._last_safe_power_w = 0.0
+                entry_witness = self._evaluate_zero_load_settlement(state, belief)
                 action = ControlAction(
                     power_w=0.0,
                     mode="zero_load_settle",
@@ -2555,7 +2605,7 @@ class Oed2Planner(ControllerProtocol):
                     evidence_event_count=ledger.unique_count,
                     actuator_mode="TRACK",
                     lifecycle_phase="ZERO_LOAD_COOLDOWN_SETTLE",
-                    settlement_witness=None,
+                    settlement_witness=entry_witness,
                 )
                 self._record_trace(
                     state,
@@ -2588,15 +2638,9 @@ class Oed2Planner(ControllerProtocol):
                     reason="horizon_reached_during_terminal_ramp",
                 )
                 self._settlement_witness = witness
-                stop_dec = evaluate_stopping_rule(
-                    state=state,
-                    belief=belief,
-                    config=self._config,
-                    planner_cfg=self._planner_cfg,
-                    best_marginal_gain_w_per_hr=0.0,
-                    has_improving_action=False,
-                    observed_cooling_rate_k_per_s=obs_cool_rate,
-                )
+                # Unresolved settlement at max_settle_s / horizon -> NEVER emit target_reached or
+                # diminishing_returns (would contradict ClosedLoop.lean runCompleteGateOk = False!).
+                stop_dec = self._build_incomplete_stopping(belief, cap_witness.reason)
                 self._active_stopping = stop_dec
                 action = ControlAction(
                     power_w=0.0,
@@ -2884,7 +2928,7 @@ class Oed2Planner(ControllerProtocol):
                 no_reversal_capped=exec_guard.no_reversal_capped,
                 fallback_used=False,
                 window_decision=self._active_window,
-                stopping_decision=None,
+                stopping_decision=self._active_stopping if self._tripped else None,
                 evidence_event_count=ledger.unique_count,
                 actuator_mode=exec_guard.actuator_mode,
                 lifecycle_phase="RUN_COMPLETE" if self._tripped else self._lifecycle_phase,
@@ -2930,7 +2974,7 @@ class Oed2Planner(ControllerProtocol):
             no_reversal_capped=guard.no_reversal_capped,
             fallback_used=False,
             window_decision=self._active_window,
-            stopping_decision=None,
+            stopping_decision=self._active_stopping if self._tripped else None,
             evidence_event_count=ledger.unique_count,
             actuator_mode=guard.actuator_mode,
             lifecycle_phase="RUN_COMPLETE" if self._tripped else self._lifecycle_phase,

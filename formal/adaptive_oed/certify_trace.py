@@ -1303,6 +1303,74 @@ def nominal_real_heat_capacity_j_per_k(temp_k: float, config: PlantConfig) -> fl
     )
 
 
+def _is_finite_nonbool_float(val: Any) -> float | None:
+    """Return finite float if `val` is a finite non-bool number, else `None`."""
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def is_valid_settlement_witness(
+    sw: Any,
+    *,
+    config: PlantConfig | None = None,
+    min_zero_load_duration_s: float = 120.0,
+    drift_tol_k: float = 0.005,
+    env_tol_k: float = 0.005,
+) -> bool:
+    """Strict field-level validator for `SettlementWitness` (closes Seam S1 / `check_settle84.py`).
+
+    Never blindly trusts `bool(sw.settled)`! Requires:
+    - `sw.settled is True` and `sw.status == "settled"`;
+    - `sw.branch_a_off_confirmed is True` and `sw.branch_b_off_confirmed is True`;
+    - finite non-bool `2.0 <= t_min_initial_k <= t_max_safe_k` and `t_min_initial_sd_k > 0`;
+    - finite non-bool `zero_load_duration_s >= min_zero_load_duration_s` (`120.0 s` default);
+    - finite non-bool `0 <= block_drift_k <= block_drift_upper_95_k <= drift_tol_k` (`5 mK`);
+    - finite non-bool `0 <= env_displacement_upper_k <= env_tol_k` (`5 mK`);
+    - finite non-bool `t1_at_settle_k > 0` and `t_screen_at_settle_k > 0`.
+    """
+    if sw is None:
+        return False
+    if getattr(sw, "settled", None) is not True:
+        return False
+    if getattr(sw, "status", None) != "settled":
+        return False
+    if getattr(sw, "branch_a_off_confirmed", None) is not True:
+        return False
+    if getattr(sw, "branch_b_off_confirmed", None) is not True:
+        return False
+
+    t_max_safe = float(config.t_max_safe_k) if config is not None else 325.0
+    t_min = _is_finite_nonbool_float(getattr(sw, "t_min_initial_k", None))
+    t_sd = _is_finite_nonbool_float(getattr(sw, "t_min_initial_sd_k", None))
+    zl_dur = _is_finite_nonbool_float(getattr(sw, "zero_load_duration_s", None))
+    b_drift = _is_finite_nonbool_float(getattr(sw, "block_drift_k", None))
+    b_u95 = _is_finite_nonbool_float(getattr(sw, "block_drift_upper_95_k", None))
+    env_u = _is_finite_nonbool_float(getattr(sw, "env_displacement_upper_k", None))
+    t1_val = _is_finite_nonbool_float(getattr(sw, "t1_at_settle_k", None))
+    tscr_val = _is_finite_nonbool_float(getattr(sw, "t_screen_at_settle_k", None))
+
+    if t_min is None or not (2.0 <= t_min <= t_max_safe):
+        return False
+    if t_sd is None or not (t_sd > 0.0):
+        return False
+    if zl_dur is None or zl_dur < float(min_zero_load_duration_s) - 1e-9:
+        return False
+    if b_drift is None or b_u95 is None:
+        return False
+    if not (0.0 <= b_drift <= b_u95 + 1e-12 and b_u95 <= float(drift_tol_k) + 1e-12):
+        return False
+    if env_u is None or not (0.0 <= env_u <= float(env_tol_k) + 1e-12):
+        return False
+    if t1_val is None or not (t1_val > 0.0):
+        return False
+    return tscr_val is not None and tscr_val > 0.0
+
+
 def build_step_certificate(
     *,
     state: PlantState,
@@ -1455,6 +1523,8 @@ def build_step_certificate(
         p_a_val = float(power_a_w_override)
     elif applied_state is not None:
         p_a_val = float(applied_state.power_a_w)
+    elif eff_actuator_mode == "TRIP":
+        p_a_val = 0.0
     elif rec is not None and rec.get("power_a_w") is not None:
         p_a_val = float(rec["power_a_w"])
     else:
@@ -1463,6 +1533,8 @@ def build_step_certificate(
         p_b_val = float(power_b_w_override)
     elif applied_state is not None:
         p_b_val = float(applied_state.power_b_w)
+    elif eff_actuator_mode == "TRIP":
+        p_b_val = 0.0
     elif rec is not None and rec.get("power_b_w") is not None:
         p_b_val = float(rec["power_b_w"])
     else:
@@ -1480,7 +1552,7 @@ def build_step_certificate(
         else bool(branch_b_off_confirmed)
     )
     eff_settled = (
-        bool(sw.settled)
+        is_valid_settlement_witness(sw, config=config)
         if settlement_verified is None and sw is not None
         else bool(settlement_verified)
     )
@@ -1528,7 +1600,11 @@ def build_step_certificate(
         else bool(
             state.done
             or state.now_s >= config.max_horizon_s - config.dt_control_s
-            or (action.mode == "stop" and claimed_stop == "incomplete")
+            or (
+                eff_actuator_mode != "TRIP"
+                and action.mode == "stop"
+                and claimed_stop == "incomplete"
+            )
         )
     )
 
@@ -1681,7 +1757,9 @@ def run_complete_gate_ok(cert: StepCertificate) -> bool:
 
 
 def decide_stop_rat(cert: StepCertificate) -> StoppingStatus:
-    """Phase-gated mirror of `ClosedLoop.decideStopRat` (Astra Consultation #6 §4)."""
+    """Phase-gated mirror of `ClosedLoop.decideStopRat` (Astra Consultation #6 §4 + Seam S4)."""
+    if cert.actuator_mode == "TRIP":
+        return "incomplete"
     phase = cert.lifecycle_phase
     if phase in (
         "ACTIVE_CONTINUOUS_HEATING",
@@ -3493,6 +3571,48 @@ def check_nominal_descent(certs: Sequence[StepCertificate]) -> tuple[bool, tuple
 
 
 
+def has_cold_warm_and_interior_t2_support(
+    certs: Sequence[StepCertificate],
+    *,
+    t_cold_max_k: float | Fraction = CORE_T_COLD_MAX_K,
+    t_warm_min_k: float | Fraction = CORE_T_WARM_MIN_K,
+    max_allowed_temp_gap_k: float | Fraction = CORE_MAX_TEMP_GAP_K,
+    failure_prefix: str = "release",
+) -> tuple[bool, tuple[str, ...]]:
+    """Mirror of `ClosedLoop.hasColdWarmAndInteriorT2Support` (enforces strictly positive `T2 > 0`)."""
+    t_cold_q = to_rational(t_cold_max_k)
+    t_warm_q = to_rational(t_warm_min_k)
+    max_gap_q = to_rational(max_allowed_temp_gap_k)
+    failures: list[str] = []
+    if not (t_cold_q > 0) or not (t_cold_q < t_warm_q):
+        return False, (f"{failure_prefix}.invalid_temperature_support_bounds",)
+    if not (max_gap_q > 0):
+        return False, (f"{failure_prefix}.nonpositive_max_allowed_temp_gap",)
+
+    t2_vals = [
+        ev.value
+        for c in certs
+        for ev in c.events
+        if ev.channel == "T2" and ev.is_good
+    ]
+    if any(t <= 0 for t in t2_vals):
+        failures.append(f"{failure_prefix}.nonpositive_t2_sample")
+    if not any(0 < t <= t_cold_q for t in t2_vals):
+        failures.append(f"{failure_prefix}.missing_cold_t2_support_le_{fraction_to_json(t_cold_q)}K")
+    if not any(t >= t_warm_q for t in t2_vals):
+        failures.append(f"{failure_prefix}.missing_warm_t2_support_ge_{fraction_to_json(t_warm_q)}K")
+    interior = sorted(t for t in t2_vals if t_cold_q <= t <= t_warm_q)
+    grid = [t_cold_q, *interior, t_warm_q]
+    max_observed_gap = max(grid[i + 1] - grid[i] for i in range(len(grid) - 1))
+    if max_observed_gap > max_gap_q:
+        failures.append(
+            f"{failure_prefix}.interior_temperature_gap_exceeded:"
+            f"max_gap={fraction_to_json(max_observed_gap)}K>"
+            f"limit={fraction_to_json(max_gap_q)}K"
+        )
+    return (len(failures) == 0), tuple(failures)
+
+
 def has_cooling_direction(
     certs: Sequence[StepCertificate],
     *,
@@ -3500,13 +3620,15 @@ def has_cooling_direction(
     t_warm_min_k: float | Fraction = CORE_T_WARM_MIN_K,
     cooling_noise_tol_k: float | Fraction = CORE_COOLING_NOISE_TOL_K,
 ) -> tuple[bool, tuple[str, ...]]:
-    """Mirror of `ClosedLoop.hasCoolingDirection`: rejects warming trajectories & sustained reversals."""
+    """Mirror of `ClosedLoop.hasCoolingDirection`: rejects warming trajectories, reversals & `T2 <= 0`."""
     t_cold_q = to_rational(t_cold_max_k)
     t_warm_q = to_rational(t_warm_min_k)
     noise_q = to_rational(cooling_noise_tol_k)
     failures: list[str] = []
     if noise_q < 0:
         return False, ("cooling.negative_noise_tol",)
+    if not (t_cold_q > 0):
+        return False, ("cooling.nonpositive_t_cold_max",)
 
     timed = sorted(
         [
@@ -3517,6 +3639,8 @@ def has_cooling_direction(
         ],
         key=lambda p: p[0],
     )
+    if any(p[1] <= 0 for p in timed):
+        return False, ("cooling.nonpositive_t2_sample",)
     if len(timed) < 2:
         return False, ("cooling.insufficient_t2_samples_lt_2",)
 
@@ -3652,6 +3776,10 @@ def check_settlement_evidence(
         failures.append(f"settlement.block1_insufficient_samples:got={n1}<min={min_block_samples}")
     if n2 < min_block_samples:
         failures.append(f"settlement.block2_insufficient_samples:got={n2}<min={min_block_samples}")
+    if any(p[1] <= 0 for p in b1):
+        failures.append("settlement.block1_nonpositive_t2")
+    if any(p[1] <= 0 for p in b2):
+        failures.append("settlement.block2_nonpositive_t2")
 
     g1 = [b1_start, *(p[0] for p in b1), b1_end]
     max_g1 = max(g1[i + 1] - g1[i] for i in range(len(g1) - 1))
@@ -4391,33 +4519,15 @@ def check_physical_descent_completion(
             f"descent.terminal_step_not_completed_status:got={last.claimed_stop}"
         )
 
-    t_cold_q = to_rational(t_cold_max_k)
-    t_warm_q = to_rational(t_warm_min_k)
-    max_gap_q = to_rational(max_allowed_temp_gap_k)
-    if not (t_cold_q < t_warm_q):
-        failures.append("descent.invalid_temperature_support_bounds")
-    elif not (max_gap_q > 0):
-        failures.append("descent.nonpositive_max_allowed_temp_gap")
-    else:
-        t2_vals = [
-            ev.value
-            for c in certs
-            for ev in c.events
-            if ev.channel == "T2" and ev.is_good
-        ]
-        if not any(t <= t_cold_q for t in t2_vals):
-            failures.append(f"descent.missing_cold_t2_support_le_{fraction_to_json(t_cold_q)}K")
-        if not any(t >= t_warm_q for t in t2_vals):
-            failures.append(f"descent.missing_warm_t2_support_ge_{fraction_to_json(t_warm_q)}K")
-        interior = sorted(t for t in t2_vals if t_cold_q <= t <= t_warm_q)
-        grid = [t_cold_q, *interior, t_warm_q]
-        max_observed_gap = max(grid[i + 1] - grid[i] for i in range(len(grid) - 1))
-        if max_observed_gap > max_gap_q:
-            failures.append(
-                f"descent.interior_temperature_gap_exceeded:"
-                f"max_gap={fraction_to_json(max_observed_gap)}K>"
-                f"limit={fraction_to_json(max_gap_q)}K"
-            )
+    sup_ok, sup_failures = has_cold_warm_and_interior_t2_support(
+        certs,
+        t_cold_max_k=t_cold_max_k,
+        t_warm_min_k=t_warm_min_k,
+        max_allowed_temp_gap_k=max_allowed_temp_gap_k,
+        failure_prefix="descent",
+    )
+    if not sup_ok:
+        failures.extend(sup_failures)
 
     cool_ok, cool_failures = has_cooling_direction(
         certs,
@@ -4740,10 +4850,12 @@ def check_chunk_assembly(
         max_gap_q = to_rational(max_allowed_temp_gap_k)
         noise_q = to_rational(cooling_noise_tol_k)
         t2_vals = [v for _, v in all_good_t2]
-        if not (t_cold_q < t_warm_q) or not (max_gap_q > 0):
+        if not (t_cold_q > 0) or not (t_cold_q < t_warm_q) or not (max_gap_q > 0):
             failures.append("assembly.invalid_temperature_support_bounds")
         else:
-            if not any(t <= t_cold_q for t in t2_vals):
+            if any(t <= 0 for t in t2_vals):
+                failures.append("assembly.nonpositive_t2_sample")
+            if not any(0 < t <= t_cold_q for t in t2_vals):
                 failures.append("assembly.missing_cold_t2_support")
             if not any(t >= t_warm_q for t in t2_vals):
                 failures.append("assembly.missing_warm_t2_support")
@@ -4754,8 +4866,8 @@ def check_chunk_assembly(
 
         # Global chronological cooling direction over concatenated good_t2
         timed = sorted(all_good_t2, key=lambda p: p[0])
-        if noise_q < 0 or len(timed) < 2:
-            failures.append("assembly.cooling.insufficient_t2_samples")
+        if noise_q < 0 or not (t_cold_q > 0) or any(p[1] <= 0 for p in timed) or len(timed) < 2:
+            failures.append("assembly.cooling.insufficient_or_nonpositive_t2_samples")
         else:
             warm_ev = [p for p in timed if p[1] >= t_warm_q]
             cold_ev = [p for p in timed if p[1] <= t_cold_q]
@@ -4802,6 +4914,10 @@ def check_chunk_assembly(
                     failures.append("assembly.settlement.block1_insufficient_samples")
                 if n2 < settle_min_block_samples:
                     failures.append("assembly.settlement.block2_insufficient_samples")
+                if any(p[1] <= 0 for p in b1):
+                    failures.append("assembly.settlement.block1_nonpositive_t2")
+                if any(p[1] <= 0 for p in b2):
+                    failures.append("assembly.settlement.block2_nonpositive_t2")
                 g1 = [b1_start, *(p[0] for p in b1), b1_end]
                 g2 = [b1_end, *(p[0] for p in b2), t_end]
                 if max(g1[i + 1] - g1[i] for i in range(len(g1) - 1)) > max_gap_s_q:
@@ -5032,33 +5148,15 @@ def check_terminal_release(
             f"release.terminal_step_nonzero_power:got={fraction_to_json(last.power_w)}W"
         )
 
-    t_cold_q = to_rational(t_cold_max_k)
-    t_warm_q = to_rational(t_warm_min_k)
-    max_gap_q = to_rational(max_allowed_temp_gap_k)
-    if not (t_cold_q < t_warm_q):
-        failures.append("release.invalid_temperature_support_bounds")
-    elif not (max_gap_q > 0):
-        failures.append("release.nonpositive_max_allowed_temp_gap")
-    else:
-        t2_vals = [
-            ev.value
-            for c in certs
-            for ev in c.events
-            if ev.channel == "T2" and ev.is_good
-        ]
-        if not any(t <= t_cold_q for t in t2_vals):
-            failures.append(f"release.missing_cold_t2_support_le_{fraction_to_json(t_cold_q)}K")
-        if not any(t >= t_warm_q for t in t2_vals):
-            failures.append(f"release.missing_warm_t2_support_ge_{fraction_to_json(t_warm_q)}K")
-        interior = sorted(t for t in t2_vals if t_cold_q <= t <= t_warm_q)
-        grid = [t_cold_q, *interior, t_warm_q]
-        max_observed_gap = max(grid[i + 1] - grid[i] for i in range(len(grid) - 1))
-        if max_observed_gap > max_gap_q:
-            failures.append(
-                f"release.interior_temperature_gap_exceeded:"
-                f"max_gap={fraction_to_json(max_observed_gap)}K>"
-                f"limit={fraction_to_json(max_gap_q)}K"
-            )
+    sup_ok, sup_failures = has_cold_warm_and_interior_t2_support(
+        certs,
+        t_cold_max_k=t_cold_max_k,
+        t_warm_min_k=t_warm_min_k,
+        max_allowed_temp_gap_k=max_allowed_temp_gap_k,
+        failure_prefix="release",
+    )
+    if not sup_ok:
+        failures.extend(sup_failures)
 
     cool_ok, cool_failures = has_cooling_direction(
         certs,
@@ -6039,11 +6137,13 @@ __all__ = [
     "generate_lean_settlement_evidence_witness_source",
     "generate_lean_terminal_release_witness_source",
     "generate_lean_witness_source",
+    "has_cold_warm_and_interior_t2_support",
     "has_cooling_direction",
     "has_invalid_power_evidence",
     "has_invalid_t2_evidence",
     "has_verified_base_settled_to_run_complete_edge",
     "is_admissible_power_rat",
+    "is_valid_settlement_witness",
     "load_trace_bundle",
     "load_trace_certificates",
     "main",
