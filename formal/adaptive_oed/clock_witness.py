@@ -129,6 +129,8 @@ def _canonicalize_for_digest(val: Any, *, field: str) -> Any:
     if is_dataclass(val) and not isinstance(val, type):
         encoded_fields: dict[str, Any] = {}
         for f in fields(val):
+            if f.name == "__nonfinite__":
+                raise ClockWitnessError("reserved_sentinel_key:__nonfinite__")
             fv = getattr(val, f.name)
             if isinstance(fv, (bool, np.bool_)):
                 default_is_numeric = (
@@ -160,10 +162,13 @@ def _canonicalize_for_digest(val: Any, *, field: str) -> Any:
             encoded_fields[f.name] = _canonicalize_for_digest(fv, field=field_path)
         return encoded_fields
     if isinstance(val, Mapping):
-        return {
-            str(k): _canonicalize_for_digest(v, field=f"{field}.{k}")
-            for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
-        }
+        encoded_mapping: dict[str, Any] = {}
+        for k, v in sorted(val.items(), key=lambda kv: str(kv[0])):
+            key = str(k)
+            if key == "__nonfinite__":
+                raise ClockWitnessError("reserved_sentinel_key:__nonfinite__")
+            encoded_mapping[key] = _canonicalize_for_digest(v, field=f"{field}.{key}")
+        return encoded_mapping
     if isinstance(val, (list, tuple)):
         return [
             _canonicalize_for_digest(item, field=f"{field}[{idx}]")

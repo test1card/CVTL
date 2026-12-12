@@ -316,6 +316,22 @@ def test_clock_config_digest_preserves_disabled_speed_veto_sentinel() -> None:
         compute_clock_config_digest(config, other_config(math.inf))
 
 
+def test_clock_config_digest_rejects_reserved_sentinel_key_in_user_config() -> None:
+    config = PlantConfig()
+    planner = PlannerConfig()
+    fake_tag = {"__nonfinite__": "+inf"}
+    fake_tag_type = make_dataclass("FakeTag", [("__nonfinite__", str)])
+
+    with pytest.raises(ClockWitnessError, match="^reserved_sentinel_key:__nonfinite__$"):
+        compute_clock_config_digest(
+            config, replace(planner, engagement_mode=fake_tag)  # type: ignore[arg-type]
+        )
+
+    for probe in (fake_tag, [fake_tag], fake_tag_type("+inf")):
+        with pytest.raises(ClockWitnessError, match="^reserved_sentinel_key:__nonfinite__$"):
+            compute_clock_config_digest(config, planner, extra_config={"probe": probe})
+
+
 @pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
 def test_clock_publication_still_rejects_nonfinite_state_and_good_event(value: float) -> None:
     state = _sample_state()
