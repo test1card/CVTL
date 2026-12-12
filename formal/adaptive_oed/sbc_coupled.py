@@ -54,7 +54,7 @@ from typing import Any, Literal
 
 import numpy as np
 from scipy.linalg import cho_factor, cho_solve
-from scipy.special import logsumexp, ndtr, ndtri
+from scipy.special import erfcx, log_ndtr, logsumexp, ndtr, ndtri, ndtri_exp
 from scipy.stats import beta as beta_dist
 from scipy.stats import chi2 as chi2_dist
 from scipy.stats import chisquare, kstest
@@ -79,9 +79,11 @@ from .inference import (
     PriorSpec,
     QuadratureMixtureComponents,
     SequentialBayesianEstimator,
+    WindowSummary,
     build_prior_from_assembly,
     predict_information_gain,
     q2_basis_weights,
+    solve_map_laplace,
 )
 from .physics import (
     B2A_NAT17_MID_T_GRID_K,
@@ -1224,39 +1226,236 @@ def _mahalanobis_chi2_rank(
     return (d2, float(chi2_dist.cdf(d2, df=df)), df)
 
 
-def _f_bg_trapezoidal_cdf(
+MATCHED_TAPER_SAFE_TF_MIN_K = 3.6
+
+
+def _window_min_observed_temp_k(win: WindowSummary) -> float:
+    """Strictly causal lower bound of observed fixture & Stage-2 temperatures in `win`."""
+    vals = [
+        float(win.tf_top_mid_k),
+        float(win.tf_mid_k),
+        float(win.tf_bot_mid_k),
+        float(win.t2_start_k),
+        float(win.t2_end_k),
+        float(win.t2_mid_k),
+    ]
+    if win.tf_top_start_k > 0.0:
+        vals.append(float(win.tf_top_start_k))
+    if win.tf_top_end_k > 0.0:
+        vals.append(float(win.tf_top_end_k))
+    if win.contact_t2_temps is not None and win.contact_t2_temps.size > 0:
+        vals.append(float(np.min(win.contact_t2_temps)))
+    return min(vals)
+
+
+def filter_matched_taper_safe_windows(
+    windows: Sequence[WindowSummary],
+    *,
+    min_tf_k: float = MATCHED_TAPER_SAFE_TF_MIN_K,
+) -> list[WindowSummary]:
+    """Causally exclude windows below `min_tf_k` (3.6 K > 3.5 K negative-B0 taper onset).
+
+    Depends strictly on observed window temperatures (zero truth or parameter dependence),
+    preventing untapered `fix`/`grad` residuals below 3.5 K from mismatching the energy-conserving
+    fixture floor taper in `PriorPredictivePlant` when `B0 < 0`.
+    """
+    thresh = float(min_tf_k)
+    return [w for w in windows if _window_min_observed_temp_k(w) >= thresh]
+
+
+def relinearize_matched_estimator(
+    est: SequentialBayesianEstimator,
+    *,
+    now_s: float,
+    t_screen_ref_k: float = _SCREEN_REF_K,
+    min_tf_k: float = MATCHED_TAPER_SAFE_TF_MIN_K,
+) -> tuple[BeliefSnapshot, np.ndarray, np.ndarray, QuadratureMixtureComponents | None, int]:
+    """Run freeze-grid MAP/Laplace + 1D mixture export on causally taper-safe matched windows.
+
+    Returns `(snapshot, theta_map, cov, mixture_components, n_filtered_windows)`.
+    """
+    all_wins = est.windows
+    safe_wins = filter_matched_taper_safe_windows(all_wins, min_tf_k=min_tf_k)
+    n_filtered = len(all_wins) - len(safe_wins)
+    if not safe_wins:
+        return (
+            est.snapshot(now_s=now_s),
+            est.posterior_mean.copy(),
+            est.posterior_cov.copy(),
+            None,
+            n_filtered,
+        )
+    res = solve_map_laplace(
+        windows=safe_wins,
+        prior=est.prior,
+        noise=est._noise,
+        t2_samples_k=est._builder.all_t2_values,
+        target_resolution_k=est._config.target_resolution_k,
+        now_s=float(now_s),
+        unique_conversions=est._unique_count,
+        theta_init=None,
+        max_iters=12,
+        tol=1e-6,
+        n_outer_var_iters=4,
+        grid_profile="freeze",
+        compute_mixture_summary=True,
+        t_screen_ref_k=t_screen_ref_k,
+        return_mixture_components=True,
+    )
+    return (
+        res.snapshot,
+        res.theta_map.copy(),
+        res.cov.copy(),
+        res.mixture_components,
+        n_filtered,
+    )
+
+
+def _fit_edge_tail_params(
+    h1: float,
+    h2: float | None,
+    l0: float,
+    l1: float,
+    l2: float | None,
+) -> tuple[float, float, float]:
+    """Fit outward log-density `q(u) = l0 - g * u - 0.5 * a * u^2` (`u >= 0`) from inward nodes."""
+    d1 = (l1 - l0) / h1
+    if h2 is not None and l2 is not None and h2 > 1e-12:
+        d2 = (l2 - l1) / h2
+        a = -2.0 * (d2 - d1) / (h1 + h2)
+        if a > 1e-12:
+            g = d1 + 0.5 * a * h1
+            return (l0, g, a)
+    return (l0, d1, 0.0)
+
+
+def _tail_log_integral(u0: float, params: tuple[float, float, float]) -> float:
+    """Exact log of `int_{u0}^{inf} exp(l0 - g*u - 0.5*a*u^2) du` with zero overflow/cancellation."""
+    l0, g, a = params
+    if a > 1e-12:
+        sqrt_a = math.sqrt(a)
+        sigma = 1.0 / sqrt_a
+        z = -(u0 * sqrt_a + g / sqrt_a)
+        if z <= 0.0:
+            erfcx_val = float(erfcx(-z / math.sqrt(2.0)))
+            if erfcx_val <= 0.0 or not math.isfinite(erfcx_val):
+                return float("-inf")
+            return (
+                l0
+                - g * u0
+                - 0.5 * a * u0 * u0
+                + 0.5 * math.log(0.5 * math.pi)
+                + math.log(sigma)
+                + math.log(erfcx_val)
+            )
+        return (
+            l0
+            + 0.5 * (g * g) / a
+            + 0.5 * math.log(2.0 * math.pi)
+            + math.log(sigma)
+            + float(log_ndtr(z))
+        )
+    if g > 1e-12:
+        return l0 - g * u0 - math.log(g)
+    return float("-inf")
+
+
+def _f_bg_trapezoidal_cdf_and_z(
     f_val: float,
     f_nodes: np.ndarray,
     log_dens_arr: np.ndarray,
-) -> float:
-    """Exact continuous piecewise-linear trapezoidal CDF matching `inference.py:5779-5801`."""
-    f = np.asarray(f_nodes, dtype=np.float64)
-    finite = np.isfinite(log_dens_arr)
+) -> tuple[float, float]:
+    """Continuous piecewise-linear trapezoidal CDF + exact Gaussian/exponential tail continuation.
+
+    Returns `(cdf, z_f)` where `z_f = Phi^{-1}(cdf)` stays strictly monotonic and unbounded
+    beyond `[f_nodes[0], f_nodes[-1]]` via `erfcx` + `ndtri_exp` (no flat `0/1` or `1e-12` clamp).
+    """
+    f_all = np.asarray(f_nodes, dtype=np.float64)
+    ld_all = np.asarray(log_dens_arr, dtype=np.float64)
+    finite = np.isfinite(ld_all)
     if np.count_nonzero(finite) < 2:
-        return 0.5
-    ml = float(np.max(log_dens_arr[finite]))
-    p_raw = np.where(finite, np.exp(np.clip(log_dens_arr - ml, -700.0, 0.0)), 0.0)
+        return (0.5, 0.0)
+    f = f_all[finite]
+    ld = ld_all[finite]
+    ml = float(np.max(ld))
+    log_p = ld - ml
+    p_raw = np.exp(np.clip(log_p, -700.0, 0.0))
     dx = np.diff(f)
     seg_area = 0.5 * (p_raw[:-1] + p_raw[1:]) * dx
-    tot_area = float(np.sum(seg_area))
-    if tot_area <= 1e-30:
-        return 0.5
-    if f_val <= f[0]:
-        return 0.0
-    if f_val >= f[-1]:
-        return 1.0
+    int_area = float(np.sum(seg_area))
+    if int_area <= 1e-300:
+        return (0.5, 0.0)
+
+    h1_l = float(f[1] - f[0])
+    h2_l = float(f[2] - f[1]) if f.size >= 3 else None
+    left_params = _fit_edge_tail_params(
+        h1_l,
+        h2_l,
+        float(log_p[0]),
+        float(log_p[1]),
+        float(log_p[2]) if f.size >= 3 else None,
+    )
+    h1_r = float(f[-1] - f[-2])
+    h2_r = float(f[-2] - f[-3]) if f.size >= 3 else None
+    right_params = _fit_edge_tail_params(
+        h1_r,
+        h2_r,
+        float(log_p[-1]),
+        float(log_p[-2]),
+        float(log_p[-3]) if f.size >= 3 else None,
+    )
+    log_mass_l = _tail_log_integral(0.0, left_params)
+    log_mass_r = _tail_log_integral(0.0, right_params)
+    log_mass_int = math.log(int_area)
+    log_tot = float(logsumexp(np.array([log_mass_l, log_mass_int, log_mass_r], dtype=np.float64)))
+
+    if f_val <= float(f[0]):
+        log_cdf = _tail_log_integral(float(f[0]) - float(f_val), left_params) - log_tot
+        if not math.isfinite(log_cdf):
+            return (0.0, float(ndtri(1e-15)))
+        log_cdf = min(log_cdf, -1e-16)
+        return (float(math.exp(log_cdf)), float(ndtri_exp(log_cdf)))
+
+    if f_val >= float(f[-1]):
+        log_sf = _tail_log_integral(float(f_val) - float(f[-1]), right_params) - log_tot
+        if not math.isfinite(log_sf):
+            return (1.0, float(-ndtri(1e-15)))
+        log_sf = min(log_sf, -1e-16)
+        return (float(-math.expm1(log_sf)), float(-ndtri_exp(log_sf)))
+
     idx = int(np.searchsorted(f, f_val, side="right")) - 1
     idx = max(0, min(idx, f.size - 2))
     cum_before = float(np.sum(seg_area[:idx]))
     d_seg = float(f[idx + 1] - f[idx])
     if d_seg <= 1e-18:
-        return float(np.clip(cum_before / tot_area, 0.0, 1.0))
-    frac = (f_val - float(f[idx])) / d_seg
-    p0 = float(p_raw[idx])
-    p1 = float(p_raw[idx + 1])
-    p_at = p0 + frac * (p1 - p0)
-    partial = 0.5 * (p0 + p_at) * (f_val - float(f[idx]))
-    return float(np.clip((cum_before + partial) / tot_area, 0.0, 1.0))
+        a_left_int = cum_before
+    else:
+        frac = (float(f_val) - float(f[idx])) / d_seg
+        p0 = float(p_raw[idx])
+        p1 = float(p_raw[idx + 1])
+        p_at = p0 + frac * (p1 - p0)
+        a_left_int = cum_before + 0.5 * (p0 + p_at) * (float(f_val) - float(f[idx]))
+    a_right_int = max(int_area - a_left_int, 0.0)
+
+    log_a_l = math.log(a_left_int) if a_left_int > 0.0 else float("-inf")
+    log_a_r = math.log(a_right_int) if a_right_int > 0.0 else float("-inf")
+    log_cdf = float(logsumexp(np.array([log_mass_l, log_a_l], dtype=np.float64))) - log_tot
+    log_sf = float(logsumexp(np.array([log_mass_r, log_a_r], dtype=np.float64))) - log_tot
+    if log_cdf <= log_sf:
+        log_cdf = min(log_cdf, -1e-16)
+        return (float(math.exp(log_cdf)), float(ndtri_exp(log_cdf)))
+    log_sf = min(log_sf, -1e-16)
+    return (float(-math.expm1(log_sf)), float(-ndtri_exp(log_sf)))
+
+
+def _f_bg_trapezoidal_cdf(
+    f_val: float,
+    f_nodes: np.ndarray,
+    log_dens_arr: np.ndarray,
+) -> float:
+    """Exact continuous piecewise-linear trapezoidal CDF with analytic tail continuation."""
+    cdf, _ = _f_bg_trapezoidal_cdf_and_z(f_val, f_nodes, log_dens_arr)
+    return cdf
 
 
 def _mixture_hpd_rank_subspace(
@@ -1335,9 +1534,10 @@ def evaluate_mixture_sbc_diagnostics(
 
     # 1. Exact marginal mixture PITs for all coordinates
     pit_mix = np.empty(dim, dtype=np.float64)
-    pit_mix[f_idx] = _f_bg_trapezoidal_cdf(
+    cdf_f, z_f = _f_bg_trapezoidal_cdf_and_z(
         float(theta_true[f_idx]), components.f_nodes, components.log_dens_arr
     )
+    pit_mix[f_idx] = cdf_f
     for full_i in eta_idx.tolist():
         loc_i = eta_pos[full_i]
         sds_q = np.sqrt(np.maximum(cov_b[:, loc_i, loc_i], 1e-18))
@@ -1351,8 +1551,6 @@ def evaluate_mixture_sbc_diagnostics(
     asm_hit90_mix = (asm_rank_mix >= 0.05) & (asm_rank_mix <= 0.95)
 
     # 2. Exact Rosenblatt joint chi^2 diagnostics: Z_f^2 + D^2_{eta | f_true}
-    u_f = float(np.clip(pit_mix[f_idx], 1e-12, 1.0 - 1e-12))
-    z_f = float(ndtri(u_f))
     mu_eta_at_f, cov_eta_at_f = components.conditional_eta(float(theta_true[f_idx]))
     diff_eta = theta_true[eta_idx] - mu_eta_at_f
 
@@ -1660,7 +1858,12 @@ def _run_single_trial(spec: TrialSpec) -> dict[str, Any]:
         action = controller.step(state, new_events, ledger)
 
         if checkpoint_snap is None and state.now_s >= spec.checkpoint_s - 1e-9:
-            if do_relin and est.windows:
+            if spec.mode == "matched" and est.windows:
+                ckpt_b, ckpt_m, ckpt_c, ckpt_comp, _ = relinearize_matched_estimator(
+                    est, now_s=state.now_s, t_screen_ref_k=_SCREEN_REF_K
+                )
+                checkpoint_snap = (ckpt_b, ckpt_m, ckpt_c, ckpt_comp)
+            elif do_relin and est.windows:
                 est_ckpt = copy.deepcopy(est)
                 ckpt_belief = est_ckpt.relinearize(
                     now_s=state.now_s,
@@ -1693,7 +1896,14 @@ def _run_single_trial(spec: TrialSpec) -> dict[str, Any]:
 
     wall_s = time.perf_counter() - t0
     stop_mix_comp: QuadratureMixtureComponents | None = None
-    if do_relin and est.windows:
+    n_taper_filtered = 0
+    if spec.mode == "matched" and est.windows:
+        final_belief, final_mean, final_cov, stop_mix_comp, n_taper_filtered = (
+            relinearize_matched_estimator(
+                est, now_s=state.now_s, t_screen_ref_k=_SCREEN_REF_K
+            )
+        )
+    elif do_relin and est.windows:
         final_belief = est.relinearize(
             now_s=state.now_s,
             compute_mixture_summary=True,
@@ -1701,10 +1911,12 @@ def _run_single_trial(spec: TrialSpec) -> dict[str, Any]:
             return_mixture_components=True,
         )
         stop_mix_comp = est.latest_mixture_components
+        final_mean = est.posterior_mean.copy()
+        final_cov = est.posterior_cov.copy()
     else:
         final_belief = controller.belief()
-    final_mean = est.posterior_mean.copy()
-    final_cov = est.posterior_cov.copy()
+        final_mean = est.posterior_mean.copy()
+        final_cov = est.posterior_cov.copy()
 
     # Strictly post-hoc SBC evaluation (zero truth exposure inside the loop!).
     # NEVER backfill an unreached fixed checkpoint with the early-stop final snapshot.
@@ -1757,6 +1969,7 @@ def _run_single_trial(spec: TrialSpec) -> dict[str, Any]:
         "reached_2400s": reached_2400s,
         "energy_ledger_max_uW": float(truth.energy_ledger_max_residual_w * 1e6),
         "n_windows": len(est.windows),
+        "n_taper_filtered_windows": int(n_taper_filtered),
         "unique_conversions": ledger.unique_count,
         "wall_time_s": float(wall_s),
         "checkpoint": eval_ckpt,
@@ -2714,6 +2927,7 @@ if __name__ == "__main__":
 
 
 __all__ = [
+    "MATCHED_TAPER_SAFE_TF_MIN_K",
     "VALID_POLICIES",
     "MatchedPriorPredictivePlant",
     "PriorDrawRecord",
@@ -2724,6 +2938,8 @@ __all__ = [
     "draw_prior_theta",
     "draw_prior_theta_matched",
     "evaluate_mixture_sbc_diagnostics",
+    "filter_matched_taper_safe_windows",
     "main",
+    "relinearize_matched_estimator",
     "run_sbc_campaign",
 ]

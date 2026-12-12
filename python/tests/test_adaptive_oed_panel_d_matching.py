@@ -7,9 +7,16 @@ Never touches sealed confirmation seeds (`810000+`, `820000+`, `20261001+`, or p
 from __future__ import annotations
 
 import math
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 from formal.adaptive_oed.contracts import (
     AssemblyPriorSpec,
     BenchmarkScenario,
@@ -37,14 +44,18 @@ from formal.adaptive_oed.inference import (
 )
 from formal.adaptive_oed.physics import T_MIN_K
 from formal.adaptive_oed.sbc_coupled import (
+    MATCHED_TAPER_SAFE_TF_MIN_K,
     MatchedPriorPredictivePlant,
     PriorDrawRecord,
     PriorPredictivePlant,
     _evaluate_snapshot_sbc,
+    _f_bg_trapezoidal_cdf,
+    _f_bg_trapezoidal_cdf_and_z,
     _neg_b0_fixture_taper,
     build_matched_sbc_configs,
     draw_prior_theta_matched,
     evaluate_mixture_sbc_diagnostics,
+    relinearize_matched_estimator,
 )
 
 
@@ -328,16 +339,41 @@ def test_seed_20260814_negative_b0_energy_ledger_under_1uW(grid: tuple[float, ..
     plant = MatchedPriorPredictivePlant(
         draw=draw, scenario=sc, config=cfg, t_grid_k=prior.t_grid_k
     )
+    ledger = ObservationLedger()
+    est = SequentialBayesianEstimator(cfg, prior=prior, noise=noise, relin_every_windows=10_000)
+    st = plant.state()
     min_nodes = [999.0] * 5
     for _ in range(round(3200.0 / cfg.dt_control_s)):
         for i in range(5):
             min_nodes[i] = min(min_nodes[i], float(plant._temps[i]))
-        plant.advance(0.0, cfg.dt_control_s)
+        ev = ledger.ingest(plant.observe(), st.now_s)
+        est.update(st, ev, target_window_s=15.0)
+        st = plant.advance(0.0, cfg.dt_control_s)
 
     truth = plant.truth_for_evaluator()
     ledger_uW = float(truth.energy_ledger_max_residual_w * 1e6)
     assert ledger_uW <= 1.0, f"Expected <= 1.0 uW, got {ledger_uW:.4f} uW"
     assert min(min_nodes) > T_MIN_K + 0.25
+
+    # Matched causal taper-safe window filter (< 3.6 K) eliminates fix/grad mismatch below 3.5 K
+    snap, _mu, _cov, comp, n_filtered = relinearize_matched_estimator(
+        est,
+        now_s=float(st.now_s),
+        t_screen_ref_k=82.0,
+        min_tf_k=MATCHED_TAPER_SAFE_TF_MIN_K,
+    )
+    assert n_filtered >= 20, f"Expected cold taper windows (<3.6 K) filtered, got {n_filtered}"
+    assert comp is not None
+    diag = evaluate_mixture_sbc_diagnostics(
+        draw=draw,
+        components=comp,
+        t_grid_k=prior.t_grid_k,
+        hpd_seed=20260814,
+    )
+    assert snap.nis_chi2 < 2.5, f"Expected NIS < 2.5 on 20260814, got {snap.nis_chi2:.3f}"
+    assert diag["maha_full_mix_d2"] < 100.0, (
+        f"Expected maha_full_mix_d2 < 100 on 20260814, got {diag['maha_full_mix_d2']:.2f}"
+    )
 
 
 @pytest.mark.parametrize(
@@ -374,6 +410,21 @@ def test_return_mixture_components_exact_parity_and_backward_compat(
     assert est.latest_map_result.mixture_components is comp
     assert est.latest_mixture_summary is not None
     assert est.latest_mixture_summary.components is comp
+
+    # Strict read-only immutability on every exported NumPy array
+    w0_before = float(comp.w_norm[0])
+    for arr in (
+        comp.f_nodes,
+        comp.w_norm,
+        comp.log_dens_arr,
+        comp.mu_mat,
+        comp.cov_eta_batch,
+        comp.eta_idx,
+    ):
+        assert arr.flags.writeable is False
+    with pytest.raises(ValueError, match="read-only"):
+        comp.w_norm[0] = 999.0
+    assert float(est.latest_mixture_components.w_norm[0]) == w0_before
 
     # Exact law-of-total-covariance parity (< 1e-12)
     theta_rec = comp.mu_mat @ comp.w_norm
@@ -483,3 +534,39 @@ def test_unconstrained_bg_fix_frac_not_flagged_and_matched_rejection() -> None:
     assert p_stock._q2_effective(4.5, 50.0, 0.0, sc) == pytest.approx(0.0)
     assert p_matched._m_cu[4] == pytest.approx(0.03)
     assert float(prior13.mean[prior13.n_knots + IDX_STAGE2_MASS]) > 0.02
+
+
+def test_f_bg_trapezoidal_cdf_analytic_tail_continuation() -> None:
+    """Out-of-grid f_true uses analytic Gaussian/exponential tails with unbounded monotonic z_f."""
+    mu, sigma = 0.45, 0.15
+    f_nodes = np.linspace(mu - 6.0 * sigma, mu + 6.0 * sigma, 123, dtype=np.float64)
+    log_dens = -0.5 * ((f_nodes - mu) / sigma) ** 2
+
+    # Exact Gaussian tail recovery strictly beyond [f_nodes[0], f_nodes[-1]]
+    cdf_m7, z_m7 = _f_bg_trapezoidal_cdf_and_z(mu - 7.0 * sigma, f_nodes, log_dens)
+    cdf_m10, z_m10 = _f_bg_trapezoidal_cdf_and_z(mu - 10.0 * sigma, f_nodes, log_dens)
+    cdf_p7, z_p7 = _f_bg_trapezoidal_cdf_and_z(mu + 7.0 * sigma, f_nodes, log_dens)
+    cdf_p10, z_p10 = _f_bg_trapezoidal_cdf_and_z(mu + 10.0 * sigma, f_nodes, log_dens)
+
+    assert z_m7 == pytest.approx(-7.0, abs=5e-3)
+    assert z_m10 == pytest.approx(-10.0, abs=5e-3)
+    assert z_p7 == pytest.approx(7.0, abs=5e-3)
+    assert z_p10 == pytest.approx(10.0, abs=5e-3)
+    assert z_m10 < z_m7 < 0.0 < z_p7 < z_p10
+    assert z_m10 * z_m10 > 80.0 and z_p10 * z_p10 > 80.0
+    assert 0.0 < cdf_m10 < cdf_m7 < 1e-10
+    assert 1.0 - 1e-10 < cdf_p7 < cdf_p10 <= 1.0
+    assert _f_bg_trapezoidal_cdf(mu - 7.0 * sigma, f_nodes, log_dens) == pytest.approx(cdf_m7)
+    assert _f_bg_trapezoidal_cdf(mu + 7.0 * sigma, f_nodes, log_dens) == pytest.approx(cdf_p7)
+
+    # Exponential (Laplace) tail fallback when edge curvature a == 0
+    f_lap = np.linspace(-2.0, 2.0, 81, dtype=np.float64)
+    ld_lap = -3.0 * np.abs(f_lap)
+    cdf_l1, z_l1 = _f_bg_trapezoidal_cdf_and_z(-3.0, f_lap, ld_lap)
+    cdf_l2, z_l2 = _f_bg_trapezoidal_cdf_and_z(-6.0, f_lap, ld_lap)
+    cdf_r1, z_r1 = _f_bg_trapezoidal_cdf_and_z(3.0, f_lap, ld_lap)
+    cdf_r2, z_r2 = _f_bg_trapezoidal_cdf_and_z(6.0, f_lap, ld_lap)
+    assert 0.0 < cdf_l2 < cdf_l1 < 0.01
+    assert 0.99 < cdf_r1 < cdf_r2 < 1.0
+    assert z_l2 < z_l1 < 0.0 < z_r1 < z_r2
+    assert z_l2 == pytest.approx(-z_r2, abs=1e-9)

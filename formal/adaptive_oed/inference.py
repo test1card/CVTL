@@ -1644,6 +1644,19 @@ class QuadratureMixtureComponents:
         default=None, repr=False, compare=False
     )
 
+    def __post_init__(self) -> None:
+        for attr in (
+            "f_nodes",
+            "w_norm",
+            "log_dens_arr",
+            "mu_mat",
+            "cov_eta_batch",
+            "eta_idx",
+        ):
+            arr = np.array(getattr(self, attr), copy=True)
+            arr.setflags(write=False)
+            object.__setattr__(self, attr, arr)
+
     def conditional_eta(self, f_val: float) -> tuple[np.ndarray, np.ndarray]:
         """Evaluate exact conditional Gaussian `(mu_eta(f_val), cov_eta(f_val))` at `f_val`."""
         if self._cond_eval_fn is None:
