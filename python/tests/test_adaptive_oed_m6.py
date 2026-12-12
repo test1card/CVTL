@@ -1504,7 +1504,8 @@ def _build_producer_settled_six_phase_run(
         branch_powers.append((now_t, float(st.power_a_w), float(st.power_b_w)))
 
         if step_idx < active_steps:
-            p_cmd = float(active_power_w)
+            frac_up = float(step_idx + 1) / float(max(active_steps, 1))
+            p_cmd = float(active_power_w) * (0.25 + 0.75 * frac_up)
             if engage_time_s is None and float(st.last_applied_power_w) >= 0.05:
                 engage_time_s = now_t
                 phases_seen.append("ACTIVE_CONTINUOUS_HEATING")

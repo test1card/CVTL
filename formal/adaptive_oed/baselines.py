@@ -654,19 +654,17 @@ def audit_continuous_heating(
     )
     i_eng: int | None = None
     if t_lc_engage is not None:
+        # When explicit lifecycle engagement (`ACTIVE_CONTINUOUS_HEATING`) is provided, bind
+        # directly to the first active sample at `t_lc_engage` (if already >= 1e-3 W, covering
+        # smooth 0.02 W starts below `engagement_threshold_w = 0.05 W`), or to the first sample
+        # strictly after `t_lc_engage` under the start-of-step acquisition convention (where
+        # `t == t_lc_engage` still records pre-advance `0.0 W`). Never skip sub-0.05 W active ticks!
         for idx, (t_s, p_w) in enumerate(pts):
             if upper_eng_search is not None and t_s > upper_eng_search + 1e-12:
                 break
-            if t_s >= t_lc_engage - 1e-12 and p_w >= thresh - 1e-9:
+            if (t_s >= t_lc_engage - 1e-12 and p_w >= 1e-3) or (t_s > t_lc_engage + 1e-12):
                 i_eng = idx
                 break
-        if i_eng is None:
-            for idx, (t_s, _p_w) in enumerate(pts):
-                if upper_eng_search is not None and t_s > upper_eng_search + 1e-12:
-                    break
-                if t_s > t_lc_engage + 1e-12:
-                    i_eng = idx
-                    break
     else:
         for idx, (t_s, p_w) in enumerate(pts):
             if upper_eng_search is not None and t_s > upper_eng_search + 1e-12:

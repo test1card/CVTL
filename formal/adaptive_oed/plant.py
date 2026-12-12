@@ -14,6 +14,7 @@ Anti-leakage boundary:
 from __future__ import annotations
 
 import math
+import uuid
 from bisect import bisect_right
 
 import numpy as np
@@ -142,6 +143,8 @@ class CoupledCryoPlant:
         self._power_b_w: float = 0.0
         self._energy_delivered_j: float = 0.0
         self._tripped: bool = False
+        self._plant_run_id: str = ""
+        self._plant_step_index: int = 0
 
         # Optional per-scenario bumped Cu enthalpy quadrature cache (used only when cp_bump_amp != 0)
         self._cu_bump_amp: float = 0.0
@@ -254,6 +257,8 @@ class CoupledCryoPlant:
         self._power_b_w = 0.0
         self._energy_delivered_j = 0.0
         self._tripped = False
+        self._plant_run_id = f"plant_run_{uuid.uuid4().hex}"
+        self._plant_step_index = 0
 
         self._h_init_total_j = sum(self._enthalpies)
         self._cum_e_in_j = 0.0
@@ -947,6 +952,7 @@ class CoupledCryoPlant:
         self._power_a_w = p_a
         self._power_b_w = p_b
         self._energy_delivered_j += p_applied * step_dt
+        self._plant_step_index += 1
 
         # Deliver frozen events whose available_time_s <= now_s
         self._release_ready_events(self._now_s)
@@ -964,6 +970,11 @@ class CoupledCryoPlant:
             self._last_hist_record_s = self._now_s
 
         return self.state()
+
+    def effective_power_gain(self) -> float:
+        """Auditor-only effective thermal power gain (`dE_absorbed / dE_AB`) from generator config."""
+        sc = self._require_scenario()
+        return max(0.1, float(sc.power_gain_true))
 
     def observe(self) -> list[InputEvent]:
         """Return currently observable instrument events.

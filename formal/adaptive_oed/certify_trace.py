@@ -502,6 +502,187 @@ class ThermalStepLedger:
     energy_tol_j: float = 1e-6
 
 
+STRICT_ENERGY_TOL_W_PER_S: Fraction = Fraction(1, 1_000_000)
+STRICT_SYNTHETIC_MAX_ENERGY_TOL_J: Fraction = Fraction(1, 100)
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, (int, np.integer)) and not isinstance(val, (bool, np.bool_))
+
+
+@dataclass(frozen=True, slots=True)
+class ThermalEnergySnapshot:
+    """Immutable provenance-bound thermal/energy snapshot from `CoupledCryoPlant` (Astra #40 §2).
+
+    Separates electrical heater input (`e_heater_ab_j`), absorbed heater energy
+    (`e_heater_absorbed_j = g_eff * e_heater_ab_j`), signed radiative/parasitic background
+    (`e_bg_signed_j`), and cryocooler cooling (`e_cool_j`) while binding every snapshot to a
+    unique plant run instance (`plant_run_id`), exact physical step counter (`plant_step_index`),
+    and timestamp (`now_s`).
+    """
+
+    plant_run_id: str
+    plant_step_index: int
+    now_s: float
+
+    h_total_j: float
+    e_heater_ab_j: float
+    e_heater_absorbed_j: float
+    e_bg_signed_j: float
+    e_cool_j: float
+
+    t2_latest_k: float | None
+    t2_model_k: float
+
+    def is_valid(self) -> tuple[bool, str | None]:
+        if not isinstance(self.plant_run_id, str) or not self.plant_run_id.strip():
+            return False, "invalid_plant_run_id"
+        if not _is_strict_int(self.plant_step_index) or int(self.plant_step_index) < 0:
+            return False, "invalid_plant_step_index"
+        for fname in (
+            "now_s",
+            "h_total_j",
+            "e_heater_ab_j",
+            "e_heater_absorbed_j",
+            "e_bg_signed_j",
+            "e_cool_j",
+            "t2_model_k",
+        ):
+            if _is_finite_nonbool_float(getattr(self, fname)) is None:
+                return False, f"nonfinite_or_invalid_{fname}"
+        if float(self.now_s) < 0.0:
+            return False, "negative_now_s"
+        if self.t2_latest_k is not None and _is_finite_nonbool_float(self.t2_latest_k) is None:
+            return False, "nonfinite_or_invalid_t2_latest_k"
+        return True, None
+
+    def canonical_dict(self) -> dict[str, Any]:
+        """Lossless binary64 canonical dict (`float.hex()`) for SHA-256 provenance hashing."""
+        return {
+            "plant_run_id": str(self.plant_run_id),
+            "plant_step_index": int(self.plant_step_index),
+            "now_s_hex": float(self.now_s).hex(),
+            "h_total_j_hex": float(self.h_total_j).hex(),
+            "e_heater_ab_j_hex": float(self.e_heater_ab_j).hex(),
+            "e_heater_absorbed_j_hex": float(self.e_heater_absorbed_j).hex(),
+            "e_bg_signed_j_hex": float(self.e_bg_signed_j).hex(),
+            "e_cool_j_hex": float(self.e_cool_j).hex(),
+            "t2_latest_k_hex": (
+                float(self.t2_latest_k).hex() if self.t2_latest_k is not None else None
+            ),
+            "t2_model_k_hex": float(self.t2_model_k).hex(),
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "plant_run_id": str(self.plant_run_id),
+            "plant_step_index": int(self.plant_step_index),
+            "now_s": float(self.now_s),
+            "h_total_j": float(self.h_total_j),
+            "e_heater_ab_j": float(self.e_heater_ab_j),
+            "e_heater_absorbed_j": float(self.e_heater_absorbed_j),
+            "e_bg_signed_j": float(self.e_bg_signed_j),
+            "e_cool_j": float(self.e_cool_j),
+            "t2_latest_k": float(self.t2_latest_k) if self.t2_latest_k is not None else None,
+            "t2_model_k": float(self.t2_model_k),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> ThermalEnergySnapshot:
+        if not isinstance(data, dict):
+            raise TypeError("ThermalEnergySnapshot must be a dict")
+        required = (
+            "plant_run_id",
+            "plant_step_index",
+            "now_s",
+            "h_total_j",
+            "e_heater_ab_j",
+            "e_heater_absorbed_j",
+            "e_bg_signed_j",
+            "e_cool_j",
+            "t2_model_k",
+        )
+        missing = [k for k in required if k not in data]
+        if missing:
+            raise ValueError(f"ThermalEnergySnapshot missing keys: {missing}")
+        run_id = data["plant_run_id"]
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError("invalid plant_run_id")
+        step_idx = data["plant_step_index"]
+        if not _is_strict_int(step_idx) or int(step_idx) < 0:
+            raise ValueError("invalid plant_step_index")
+        parsed: dict[str, float] = {}
+        for k in (
+            "now_s",
+            "h_total_j",
+            "e_heater_ab_j",
+            "e_heater_absorbed_j",
+            "e_bg_signed_j",
+            "e_cool_j",
+            "t2_model_k",
+        ):
+            v = _is_finite_nonbool_float(data[k])
+            if v is None:
+                raise ValueError(f"nonfinite or non-numeric {k}")
+            parsed[k] = v
+        raw_t2_lat = data.get("t2_latest_k")
+        if raw_t2_lat is None:
+            t2_lat_val: float | None = None
+        else:
+            t2_lat_val = _is_finite_nonbool_float(raw_t2_lat)
+            if t2_lat_val is None:
+                raise ValueError("nonfinite or non-numeric t2_latest_k")
+        snap = cls(
+            plant_run_id=run_id,
+            plant_step_index=int(step_idx),
+            now_s=parsed["now_s"],
+            h_total_j=parsed["h_total_j"],
+            e_heater_ab_j=parsed["e_heater_ab_j"],
+            e_heater_absorbed_j=parsed["e_heater_absorbed_j"],
+            e_bg_signed_j=parsed["e_bg_signed_j"],
+            e_cool_j=parsed["e_cool_j"],
+            t2_latest_k=t2_lat_val,
+            t2_model_k=parsed["t2_model_k"],
+        )
+        ok, reason = snap.is_valid()
+        if not ok:
+            raise ValueError(f"invalid ThermalEnergySnapshot: {reason}")
+        return snap
+
+
+def compute_thermal_snapshot_digest(snap: ThermalEnergySnapshot) -> str:
+    """Compute canonical SHA-256 digest of a `ThermalEnergySnapshot` using exact binary64 hex."""
+    return _canonical_sha256({"schema": "oed2_thermal_snapshot_v1", **snap.canonical_dict()})
+
+
+def compute_plant_generator_config_digest(plant: Any) -> str:
+    """Compute canonical SHA-256 digest binding the trusted emulator configuration & power gain."""
+    sc = getattr(plant, "_scenario", None)
+    cfg = getattr(plant, "_config", None)
+    g_eff = (
+        float(plant.effective_power_gain())
+        if hasattr(plant, "effective_power_gain") and callable(plant.effective_power_gain)
+        else max(0.1, float(getattr(sc, "power_gain_true", 1.0)))
+    )
+    payload = {
+        "schema": "oed2_plant_generator_config_v1",
+        "plant_class": type(plant).__name__,
+        "scenario_id": str(getattr(sc, "scenario_id", "")),
+        "seed": int(getattr(sc, "seed", 0)) if sc is not None else 0,
+        "power_gain_true_hex": float(getattr(sc, "power_gain_true", 1.0)).hex(),
+        "effective_power_gain_hex": g_eff.hex(),
+        "dt_control_s_hex": float(getattr(cfg, "dt_control_s", 0.0)).hex(),
+        "t_init_k_hex": float(getattr(cfg, "t_init_k", 0.0)).hex(),
+        "nominal_fixture_mass_cu_kg_hex": float(
+            getattr(cfg, "nominal_fixture_mass_cu_kg", 0.0)
+        ).hex(),
+        "nominal_stage2_mass_cu_kg_hex": float(
+            getattr(cfg, "nominal_stage2_mass_cu_kg", 0.0)
+        ).hex(),
+    }
+    return _canonical_sha256(payload)
+
+
 def _heated_step_energy_violation(
     *,
     d_h_real: Fraction,
@@ -511,31 +692,71 @@ def _heated_step_energy_violation(
     interval_start: Fraction,
     now: Fraction,
 ) -> str | None:
-    """Return a failure tag when a positive-duration heated step carries fabricated/missing energy."""
+    """Return a failure tag when a positive-duration heated step carries all-zero fabricated energy.
+
+    Note: does NOT impose a heater-only lower bound on signed `e_in = dE_abs + dE_bg`, because
+    valid cold-screen / warm-fixture runs (e.g. `stress_11b_adr0020_contact` at 297 K -> 78 K)
+    have strongly negative radiative background (`~ -1.7 W`). Heater electrical/absorbed energy
+    is verified separately from `ThermalEnergySnapshot` accumulators!
+    """
     dt_q = now - interval_start
-    if dt_q > Fraction(1, 10**9) and power_w > Fraction(1, 10**6):
-        if d_h_real == 0 and e_in == 0 and e_out == 0:
-            return "mismatched_zero_energy_on_heated_step"
-        if power_w * dt_q > Fraction(1, 50) and e_in < (
-            Fraction(1, 2) * power_w * dt_q - Fraction(1, 10) * dt_q
-        ):
-            return "mismatched_e_in_below_applied_heater_energy"
+    if (
+        dt_q > Fraction(1, 10**9)
+        and power_w > Fraction(1, 10**6)
+        and d_h_real == 0
+        and e_in == 0
+        and e_out == 0
+    ):
+        return "mismatched_zero_energy_on_heated_step"
     return None
 
 
-def _step_thermal_evidence_failure(cert: StepCertificate) -> str | None:
-    """Return `None` iff `cert` carries complete, verified, physically consistent thermal evidence."""
+def _validate_step_thermal_evidence(
+    cert: StepCertificate,
+    *,
+    require_snapshot_provenance: bool = False,
+) -> tuple[bool, bool, tuple[str, ...]]:
+    """Single source of truth for step thermal evidence, balance, tolerance, and snapshot provenance.
+
+    Returns `(thermal_ok, python_thermal_binding_verified, failures)`:
+    - Never trusts JSON flags (`thermal_evidence_present`, `"verified"`) without verifying units,
+      heat capacities, exact rational energy balance, tolerance profile, and (when snapshots are
+      present) re-deriving every energy delta directly from `thermal_before`/`thermal_after`.
+    - `python_thermal_binding_verified` is `True` ONLY when complete `ThermalEnergySnapshot`
+      provenance (`plant_run_id`, consecutive `plant_step_index`, `now_s`, `executed_dt_s`,
+      `dE_AB == P_applied * dt`, `dE_abs == g_eff * P_applied * dt`, binary64 + rational balance,
+      and strict `0 <= energy_tol <= 1e-6 * dt` profile) is verified.
+    """
+    failures: list[str] = []
+
     if cert.nonthermal_audit or cert.thermal_evidence_status == "nonthermal_audit":
-        return "thermal.nonthermal_audit_no_thermal_evidence"
-    if (
+        failures.append("thermal.nonthermal_audit_no_thermal_evidence")
+    elif (
         (not isinstance(cert.thermal_evidence_present, bool))
         or (not cert.thermal_evidence_present)
         or cert.thermal_evidence_status != "verified"
     ):
         tag = cert.thermal_evidence_status or "missing"
-        return f"thermal.missing_or_invalid_evidence:{tag}"
+        failures.append(f"thermal.missing_or_invalid_evidence:{tag}")
+
+    if cert.time_unit != "s":
+        failures.append(f"thermal.invalid_time_unit:{cert.time_unit}")
+    if cert.power_unit != "W":
+        failures.append(f"thermal.invalid_power_unit:{cert.power_unit}")
+    if cert.energy_unit != "J":
+        failures.append(f"thermal.invalid_energy_unit:{cert.energy_unit}")
+
+    if not (cert.c_real > 0):
+        failures.append("thermal.c_real_nonpositive")
+    if not (cert.c_virt > 0):
+        failures.append("thermal.c_virt_nonpositive")
     if cert.energy_tol < 0:
-        return "thermal.energy_tol_negative"
+        failures.append("thermal.energy_tol_negative")
+
+    residual = cert.d_h_real - (cert.e_in - cert.e_out)
+    if cert.energy_tol >= 0 and (residual < -cert.energy_tol or residual > cert.energy_tol):
+        failures.append("thermal.energy_balance_exceeds_tol")
+
     heated_err = _heated_step_energy_violation(
         d_h_real=cert.d_h_real,
         e_in=cert.e_in,
@@ -544,9 +765,207 @@ def _step_thermal_evidence_failure(cert: StepCertificate) -> str | None:
         interval_start=cert.interval_start,
         now=cert.now,
     )
-    if heated_err is not None:
-        return f"thermal.{heated_err}"
-    return None
+    if heated_err is not None and not cert.nonthermal_audit:
+        failures.append(f"thermal.{heated_err}")
+
+    has_any_snap = (
+        cert.thermal_before is not None
+        or cert.thermal_after is not None
+        or cert.thermal_evidence_mode == "snapshot_v2"
+        or bool(cert.plant_run_id)
+        or cert.plant_step_index_before is not None
+        or cert.plant_step_index_after is not None
+    )
+
+    if has_any_snap:
+        binding_failures: list[str] = []
+        sb = cert.thermal_before
+        sa = cert.thermal_after
+        if not isinstance(sb, ThermalEnergySnapshot) or not isinstance(sa, ThermalEnergySnapshot):
+            binding_failures.append("thermal.missing_thermal_snapshots")
+        else:
+            ok_b, r_b = sb.is_valid()
+            ok_a, r_a = sa.is_valid()
+            if not ok_b:
+                binding_failures.append(f"thermal.invalid_before_snapshot:{r_b}")
+            if not ok_a:
+                binding_failures.append(f"thermal.invalid_after_snapshot:{r_a}")
+            if ok_b and ok_a:
+                if (
+                    not cert.plant_run_id
+                    or sb.plant_run_id != cert.plant_run_id
+                    or sa.plant_run_id != cert.plant_run_id
+                ):
+                    binding_failures.append("thermal.plant_run_id_mismatch")
+                if sa.plant_step_index != sb.plant_step_index + 1:
+                    binding_failures.append(
+                        f"thermal.nonconsecutive_plant_step_index:{sb.plant_step_index}->{sa.plant_step_index}"
+                    )
+                if (
+                    cert.plant_step_index_before is None
+                    or not _is_strict_int(cert.plant_step_index_before)
+                    or int(cert.plant_step_index_before) != sb.plant_step_index
+                ):
+                    binding_failures.append("thermal.plant_step_index_before_mismatch")
+                if (
+                    cert.plant_step_index_after is None
+                    or not _is_strict_int(cert.plant_step_index_after)
+                    or int(cert.plant_step_index_after) != sa.plant_step_index
+                ):
+                    binding_failures.append("thermal.plant_step_index_after_mismatch")
+                if cert.interval_start == 0 and sb.plant_step_index != 0:
+                    binding_failures.append(
+                        f"thermal.fresh_t0_nonzero_plant_step_index:{sb.plant_step_index}"
+                    )
+
+                dt_exec = _is_finite_nonbool_float(cert.executed_dt_s)
+                if dt_exec is None or dt_exec <= 0.0:
+                    binding_failures.append("thermal.invalid_executed_dt_s")
+                else:
+                    t_add_tol = max(1e-12, 1e-12 * max(1.0, abs(sa.now_s)))
+                    if abs(sa.now_s - (sb.now_s + dt_exec)) > t_add_tol:
+                        binding_failures.append("thermal.snapshot_now_s_dt_mismatch")
+                    q_tol_s = 1e-9 + 1e-12 * max(1.0, abs(sa.now_s))
+                    if abs(float(cert.interval_start) - sb.now_s) > q_tol_s:
+                        binding_failures.append("thermal.interval_start_snapshot_mismatch")
+                    if abs(float(cert.now) - sa.now_s) > q_tol_s:
+                        binding_failures.append("thermal.now_snapshot_mismatch")
+                    dt_rat_f = float(cert.now - cert.interval_start)
+                    if abs(dt_rat_f - dt_exec) > q_tol_s:
+                        binding_failures.append("thermal.rational_dt_exceeds_quantization_bound")
+
+                    p_ab_sum = float(cert.power_a_w + cert.power_b_w)
+                    p_app_f = float(cert.power_w)
+                    if abs(p_app_f - p_ab_sum) > max(1e-6, float(max(cert.energy_tol, Fraction(0)))):
+                        binding_failures.append("thermal.power_w_branch_sum_mismatch")
+                    de_ab = sa.e_heater_ab_j - sb.e_heater_ab_j
+                    if de_ab < -1e-12:
+                        binding_failures.append("thermal.e_heater_ab_reversed")
+                    exp_de_ab = p_ab_sum * dt_exec
+                    ab_tol = max(1e-7, 1e-5 * abs(exp_de_ab))
+                    if abs(de_ab - exp_de_ab) > ab_tol:
+                        binding_failures.append("thermal.e_heater_ab_mismatch_with_applied_power")
+
+                    g_eff = _is_finite_nonbool_float(cert.expected_power_gain)
+                    if g_eff is None or g_eff <= 0.0:
+                        binding_failures.append("thermal.missing_or_invalid_expected_power_gain")
+                    else:
+                        de_abs = sa.e_heater_absorbed_j - sb.e_heater_absorbed_j
+                        if de_abs < -1e-12:
+                            binding_failures.append("thermal.e_heater_absorbed_reversed")
+                        exp_de_abs = g_eff * p_ab_sum * dt_exec
+                        abs_tol = max(1e-7, 1e-5 * abs(exp_de_abs))
+                        if abs(de_abs - exp_de_abs) > abs_tol:
+                            binding_failures.append("thermal.e_heater_absorbed_mismatch_with_power_gain")
+
+                        dh_snap = sa.h_total_j - sb.h_total_j
+                        de_bg = sa.e_bg_signed_j - sb.e_bg_signed_j
+                        ein_snap = de_abs + de_bg
+                        eout_snap = sa.e_cool_j - sb.e_cool_j
+                        snap_q_tol = max(5e-9, 5.0 / float(RATIONAL_SCALE))
+                        if abs(float(cert.d_h_real) - dh_snap) > snap_q_tol:
+                            binding_failures.append("thermal.d_h_real_diverges_from_snapshots")
+                        if abs(float(cert.e_in) - ein_snap) > snap_q_tol:
+                            binding_failures.append("thermal.e_in_diverges_from_snapshots")
+                        if abs(float(cert.e_out) - eout_snap) > snap_q_tol:
+                            binding_failures.append("thermal.e_out_diverges_from_snapshots")
+
+                        strict_max_tol = (
+                            STRICT_ENERGY_TOL_W_PER_S * to_rational(dt_exec, rounding="ceil")
+                            + Fraction(2, RATIONAL_SCALE)
+                        )
+                        if cert.energy_tol > strict_max_tol:
+                            binding_failures.append("thermal.energy_tol_exceeds_strict_profile")
+                        raw_resid_j = abs(dh_snap - (ein_snap - eout_snap))
+                        if raw_resid_j > 1e-6 * dt_exec + 1e-12:
+                            binding_failures.append("thermal.binary64_energy_balance_exceeds_strict_profile")
+
+        failures.extend(binding_failures)
+        thermal_ok = len(failures) == 0
+        python_binding_ok = thermal_ok
+        return thermal_ok, python_binding_ok, tuple(failures)
+
+    if cert.energy_tol > STRICT_SYNTHETIC_MAX_ENERGY_TOL_J:
+        failures.append("thermal.energy_tol_exceeds_max_profile")
+    if require_snapshot_provenance:
+        failures.append("thermal.missing_snapshot_provenance")
+    thermal_ok = len(failures) == 0
+    return thermal_ok, False, tuple(failures)
+
+
+def _step_thermal_evidence_failure(
+    cert: StepCertificate,
+    *,
+    require_snapshot_provenance: bool = False,
+) -> str | None:
+    """Return the first thermal failure tag, or `None` iff `cert` passes `_validate_step_thermal_evidence`."""
+    ok, _binding_ok, fails = _validate_step_thermal_evidence(
+        cert,
+        require_snapshot_provenance=require_snapshot_provenance,
+    )
+    return None if ok else (fails[0] if fails else "thermal.invalid_evidence")
+
+
+def _check_chain_thermal_provenance(
+    certs: Sequence[StepCertificate],
+    *,
+    require_snapshot_provenance: bool = False,
+) -> tuple[bool, bool, tuple[str, ...], set[int]]:
+    """Verify per-step thermal evidence AND inter-step snapshot seam continuity across a chain."""
+    failures: list[str] = []
+    failing_indices: set[int] = set()
+    all_binding = len(certs) > 0
+    for idx, c in enumerate(certs):
+        th_ok, bind_ok, th_fails = _validate_step_thermal_evidence(
+            c,
+            require_snapshot_provenance=require_snapshot_provenance,
+        )
+        if not th_ok:
+            failing_indices.add(idx)
+            for f in th_fails:
+                failures.append(f"thermal_chain.step_{idx}:{f}")
+        if not bind_ok:
+            all_binding = False
+        if idx > 0:
+            prev = certs[idx - 1]
+            prev_has = (
+                prev.thermal_before is not None
+                or prev.thermal_after is not None
+                or prev.thermal_evidence_mode == "snapshot_v2"
+                or bool(prev.plant_run_id)
+            )
+            curr_has = (
+                c.thermal_before is not None
+                or c.thermal_after is not None
+                or c.thermal_evidence_mode == "snapshot_v2"
+                or bool(c.plant_run_id)
+            )
+            if prev_has or curr_has:
+                if not (prev_has and curr_has):
+                    failing_indices.add(idx)
+                    failures.append(f"thermal_chain.step_{idx}:mixed_snapshot_and_nonsnapshot_chain")
+                else:
+                    if prev.plant_run_id != c.plant_run_id or not c.plant_run_id:
+                        failing_indices.add(idx)
+                        failures.append(f"thermal_chain.step_{idx}:plant_run_id_changed_mid_chain")
+                    if prev.plant_step_index_after != c.plant_step_index_before:
+                        failing_indices.add(idx)
+                        failures.append(
+                            f"thermal_chain.step_{idx}:plant_step_index_discontinuity:"
+                            f"{prev.plant_step_index_after}->{c.plant_step_index_before}"
+                        )
+                    if prev.thermal_after != c.thermal_before:
+                        failing_indices.add(idx)
+                        failures.append(f"thermal_chain.step_{idx}:thermal_snapshot_seam_mismatch")
+                    if (
+                        prev.generator_config_digest
+                        and c.generator_config_digest
+                        and prev.generator_config_digest != c.generator_config_digest
+                    ):
+                        failing_indices.add(idx)
+                        failures.append(f"thermal_chain.step_{idx}:generator_config_digest_changed")
+    all_ok = len(failures) == 0
+    return all_ok, (all_ok and all_binding), tuple(failures), failing_indices
 
 
 @dataclass(frozen=True)
@@ -617,9 +1036,20 @@ class StepCertificate:
     thermal_evidence_status: str = "verified"
     thermal_evidence_reason: str = ""
     nonthermal_audit: bool = False
+    thermal_evidence_mode: str = "synthetic_algebraic"
+    thermal_schema_version: str = "oed2_step_certificates_v2"
+    thermal_before: ThermalEnergySnapshot | None = None
+    thermal_after: ThermalEnergySnapshot | None = None
+    plant_run_id: str = ""
+    plant_step_index_before: int | None = None
+    plant_step_index_after: int | None = None
+    expected_power_gain: float | None = None
+    generator_config_digest: str = ""
+    executed_dt_s: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "thermal_schema_version": self.thermal_schema_version,
             "step_index": self.step_index,
             "label": self.label,
             "units": {
@@ -677,6 +1107,15 @@ class StepCertificate:
             "thermal_evidence_status": str(self.thermal_evidence_status),
             "thermal_evidence_reason": str(self.thermal_evidence_reason),
             "nonthermal_audit": bool(self.nonthermal_audit),
+            "thermal_evidence_mode": str(self.thermal_evidence_mode),
+            "thermal_before": self.thermal_before.to_dict() if self.thermal_before is not None else None,
+            "thermal_after": self.thermal_after.to_dict() if self.thermal_after is not None else None,
+            "plant_run_id": str(self.plant_run_id),
+            "plant_step_index_before": self.plant_step_index_before,
+            "plant_step_index_after": self.plant_step_index_after,
+            "expected_power_gain": self.expected_power_gain,
+            "generator_config_digest": str(self.generator_config_digest),
+            "executed_dt_s": self.executed_dt_s,
             "window_cert": self.window_cert.to_dict() if self.window_cert is not None else None,
             "menu_cert": self.menu_cert.to_dict() if self.menu_cert is not None else None,
         }
@@ -725,30 +1164,45 @@ class StepCertificate:
                 else "invalid_in_receipt"
             )
 
+        raw_mode = str(data.get("thermal_evidence_mode", "synthetic_algebraic"))
+        raw_schema = str(data.get("thermal_schema_version", "oed2_step_certificates_v2"))
+        raw_run_id = str(data.get("plant_run_id", ""))
+        raw_gen_digest = str(data.get("generator_config_digest", ""))
+
+        raw_idx_b = data.get("plant_step_index_before")
+        parsed_idx_b = int(raw_idx_b) if _is_strict_int(raw_idx_b) else None
+        raw_idx_a = data.get("plant_step_index_after")
+        parsed_idx_a = int(raw_idx_a) if _is_strict_int(raw_idx_a) else None
+        parsed_gain = _is_finite_nonbool_float(data.get("expected_power_gain"))
+        parsed_dt = _is_finite_nonbool_float(data.get("executed_dt_s"))
+
+        snap_before: ThermalEnergySnapshot | None = None
+        snap_after: ThermalEnergySnapshot | None = None
+        snap_parse_err: str | None = None
+        if data.get("thermal_before") is not None:
+            try:
+                snap_before = ThermalEnergySnapshot.from_dict(data["thermal_before"])
+            except (TypeError, ValueError) as exc:
+                snap_parse_err = f"invalid_thermal_before_receipt:{exc}"
+        if data.get("thermal_after") is not None:
+            try:
+                snap_after = ThermalEnergySnapshot.from_dict(data["thermal_after"])
+            except (TypeError, ValueError) as exc:
+                snap_parse_err = snap_parse_err or f"invalid_thermal_after_receipt:{exc}"
+        if snap_parse_err is not None:
+            raw_th_present = False
+            raw_th_status = "invalid_snapshot_in_receipt"
+            raw_th_reason = raw_th_reason or snap_parse_err
+
         if raw_etol < 0:
             raw_th_present = False
             if raw_th_status == "verified":
                 raw_th_status = "missing_or_negative_energy_tol"
 
-        if raw_th_present and raw_th_status == "verified" and not raw_nonthermal:
-            heated_err = _heated_step_energy_violation(
-                d_h_real=raw_d_h,
-                e_in=raw_e_in,
-                e_out=raw_e_out,
-                power_w=raw_power,
-                interval_start=raw_int_start,
-                now=raw_now,
-            )
-            if heated_err is not None:
-                raw_th_present = False
-                raw_th_status = heated_err
-                if not raw_th_reason:
-                    raw_th_reason = heated_err
-
         if (not raw_th_present) or raw_th_status != "verified" or raw_nonthermal:
             # Fail-closed invariant: unverified / nonthermal receipts MUST NEVER pass Lean energyTol >= 0!
             raw_etol = min(raw_etol, Fraction(-1, 1))
-        return cls(
+        cert = cls(
             c_real=fraction_from_json(data["c_real"]),
             c_virt=fraction_from_json(data["c_virt"]),
             d_h_real=raw_d_h,
@@ -808,9 +1262,35 @@ class StepCertificate:
             thermal_evidence_status=raw_th_status,
             thermal_evidence_reason=raw_th_reason,
             nonthermal_audit=raw_nonthermal,
+            thermal_evidence_mode=raw_mode,
+            thermal_schema_version=raw_schema,
+            thermal_before=snap_before,
+            thermal_after=snap_after,
+            plant_run_id=raw_run_id,
+            plant_step_index_before=parsed_idx_b,
+            plant_step_index_after=parsed_idx_a,
+            expected_power_gain=parsed_gain,
+            generator_config_digest=raw_gen_digest,
+            executed_dt_s=parsed_dt,
         )
+        # Re-validate through the single unified thermal validator on load (never trust JSON flags!)
+        th_ok, _bind_ok, th_fails = _validate_step_thermal_evidence(cert)
+        if not th_ok and not cert.nonthermal_audit:
+            fail_tag = th_fails[0].removeprefix("thermal.") if th_fails else "invalid_in_receipt"
+            cert = replace(
+                cert,
+                energy_tol=min(cert.energy_tol, Fraction(-1, 1)),
+                thermal_evidence_present=False,
+                thermal_evidence_status=(
+                    cert.thermal_evidence_status
+                    if cert.thermal_evidence_status not in ("", "verified")
+                    else fail_tag
+                ),
+                thermal_evidence_reason=cert.thermal_evidence_reason or fail_tag,
+            )
+        return cert
 
-    def to_lean(self) -> str:
+    def to_lean(self, *, force_fail_thermal: bool = False) -> str:
         ev_block = (
             "[\n      " + ",\n      ".join(e.to_lean() for e in self.events) + "\n    ]"
             if self.events
@@ -828,7 +1308,7 @@ class StepCertificate:
         lean_dk = _DECISION_KIND_TO_LEAN[self.decision_kind]
         eff_lean_energy_tol = (
             self.energy_tol
-            if _step_thermal_evidence_failure(self) is None
+            if (not force_fail_thermal and _step_thermal_evidence_failure(self) is None)
             else min(self.energy_tol, Fraction(-1, 1))
         )
         return (
@@ -1419,12 +1899,26 @@ def build_window_certificate(
     )
 
 
-def snapshot_plant_energy(plant: Any) -> tuple[float, float, float]:
-    """Auditor-only snapshot of `(sum_enthalpies_j, cum_e_in_plus_bg_j, cum_e_cool_j)` from `CoupledCryoPlant`."""
-    h_tot = float(sum(plant._enthalpies))
-    e_in_tot = float(plant._cum_e_in_j + plant._cum_e_bg_j)
-    e_cool_tot = float(plant._cum_e_cool_j)
-    return h_tot, e_in_tot, e_cool_tot
+def snapshot_plant_energy(plant: Any) -> ThermalEnergySnapshot:
+    """Auditor-only provenance-bound `ThermalEnergySnapshot` from `CoupledCryoPlant`."""
+    st = plant.state() if hasattr(plant, "state") and callable(plant.state) else None
+    t2_latest = (
+        float(st.t2_latest_k)
+        if st is not None and st.t2_latest_k is not None and math.isfinite(float(st.t2_latest_k))
+        else None
+    )
+    return ThermalEnergySnapshot(
+        plant_run_id=str(getattr(plant, "_plant_run_id", "")),
+        plant_step_index=int(getattr(plant, "_plant_step_index", 0)),
+        now_s=float(getattr(plant, "_now_s", 0.0)),
+        h_total_j=float(sum(plant._enthalpies)),
+        e_heater_ab_j=float(getattr(plant, "_energy_delivered_j", 0.0)),
+        e_heater_absorbed_j=float(plant._cum_e_in_j),
+        e_bg_signed_j=float(plant._cum_e_bg_j),
+        e_cool_j=float(plant._cum_e_cool_j),
+        t2_latest_k=t2_latest,
+        t2_model_k=float(plant._temps[4]),
+    )
 
 
 def nominal_real_heat_capacity_j_per_k(temp_k: float, config: PlantConfig) -> float:
@@ -1553,6 +2047,14 @@ def build_step_certificate(
     observed_min_t2_k: float | None = None,
     frozen_before_post_heat: bool = False,
     thermal: ThermalStepLedger | None = None,
+    energy_before: ThermalEnergySnapshot | Any | None = None,
+    energy_after: ThermalEnergySnapshot | Any | None = None,
+    plant: Any | None = None,
+    expected_plant_run_id: str | None = None,
+    expected_power_gain: float | None = None,
+    generator_config_digest: str = "",
+    energy_tol_w: float = 1e-6,
+    c_real_j_per_k: float | None = None,
     nonthermal_audit: bool = False,
     thermal_evidence_status: str | None = None,
     thermal_evidence_reason: str = "",
@@ -1583,20 +2085,36 @@ def build_step_certificate(
         else float(config.t_init_k)
     )
 
-    # 1. Thermal capacity & signed energy balance (FAIL-CLOSED on missing/invalid/nonthermal evidence)
-    if nonthermal_audit and thermal is not None:
+    # 1. Thermal capacity & signed energy balance (FAIL-CLOSED on missing/invalid/nonthermal/unprovenanced evidence)
+    if nonthermal_audit and (
+        thermal is not None or energy_before is not None or energy_after is not None
+    ):
         raise ValueError(
-            "nonthermal_audit=True is strictly mutually exclusive with thermal evidence"
+            "nonthermal_audit=True is strictly mutually exclusive with thermal/snapshot evidence"
         )
 
     c_real_fallback = (
-        window_decision.local_c_j_per_k
-        if (window_decision is not None and window_decision.local_c_j_per_k > 0.0)
-        else nominal_real_heat_capacity_j_per_k(t2_ref, config)
+        float(c_real_j_per_k)
+        if c_real_j_per_k is not None and _is_finite_nonbool_float(c_real_j_per_k) is not None
+        else (
+            window_decision.local_c_j_per_k
+            if (window_decision is not None and window_decision.local_c_j_per_k > 0.0)
+            else nominal_real_heat_capacity_j_per_k(t2_ref, config)
+        )
     )
     thermal_present = False
     th_status = str(thermal_evidence_status) if thermal_evidence_status is not None else ""
     th_reason = str(thermal_evidence_reason)
+    th_mode = "synthetic_algebraic"
+    snap_before_obj: ThermalEnergySnapshot | None = None
+    snap_after_obj: ThermalEnergySnapshot | None = None
+    bound_run_id = ""
+    bound_idx_b: int | None = None
+    bound_idx_a: int | None = None
+    bound_gain: float | None = None
+    bound_gen_digest = str(generator_config_digest)
+    bound_exec_dt: float | None = None
+    live_binding_failure: str | None = None
 
     if nonthermal_audit:
         c_real_q = to_rational(c_real_fallback, scale=scale)
@@ -1610,13 +2128,170 @@ def build_step_certificate(
         thermal_present = False
         th_status = "nonthermal_audit"
         th_reason = th_reason or "explicit_nonthermal_audit_mode"
+        th_mode = "nonthermal_audit"
+    elif energy_before is not None or energy_after is not None:
+        c_real_q = to_rational(c_real_fallback, scale=scale)
+        c_virt_q = to_rational(c_virt_j_per_k, scale=scale)
+        th_mode = "snapshot_v2"
+        if energy_before is None or energy_after is None:
+            dh_q = Fraction(0)
+            e_in_q = Fraction(0)
+            e_out_q = Fraction(0)
+            e_tol_q = Fraction(-1, 1)
+            thermal_present = False
+            th_status = th_status or "partial"
+            th_reason = th_reason or "partial_energy_snapshot_missing_endpoint"
+        elif not isinstance(energy_before, ThermalEnergySnapshot) or not isinstance(
+            energy_after, ThermalEnergySnapshot
+        ):
+            dh_q = Fraction(0)
+            e_in_q = Fraction(0)
+            e_out_q = Fraction(0)
+            e_tol_q = Fraction(-1, 1)
+            thermal_present = False
+            is_tuple_like = isinstance(energy_before, (tuple, list)) or isinstance(
+                energy_after, (tuple, list)
+            )
+            th_status = th_status or (
+                "unprovenanced_legacy_tuple" if is_tuple_like else "invalid_snapshot"
+            )
+            th_reason = th_reason or "strict_thermal_certification_requires_ThermalEnergySnapshot"
+        else:
+            snap_before_obj = energy_before
+            snap_after_obj = energy_after
+            ok_b, r_b = energy_before.is_valid()
+            ok_a, r_a = energy_after.is_valid()
+            etol_w_f = _is_finite_nonbool_float(energy_tol_w)
+            step_dt_f = _is_finite_nonbool_float(step_dt)
+            if (
+                not ok_b
+                or not ok_a
+                or etol_w_f is None
+                or step_dt_f is None
+                or step_dt_f <= 0.0
+            ):
+                dh_q = Fraction(0)
+                e_in_q = Fraction(0)
+                e_out_q = Fraction(0)
+                e_tol_q = Fraction(-1, 1)
+                thermal_present = False
+                th_status = th_status or "invalid"
+                th_reason = th_reason or f"invalid_snapshot_or_dt:{r_b or r_a or 'bad_dt_or_tol'}"
+            else:
+                if plant is not None:
+                    bound_run_id = str(getattr(plant, "_plant_run_id", ""))
+                    bound_gain = (
+                        float(plant.effective_power_gain())
+                        if hasattr(plant, "effective_power_gain")
+                        and callable(plant.effective_power_gain)
+                        else max(0.1, float(getattr(getattr(plant, "_scenario", None), "power_gain_true", 1.0)))
+                    )
+                    if not bound_gen_digest:
+                        bound_gen_digest = compute_plant_generator_config_digest(plant)
+                else:
+                    bound_run_id = (
+                        str(expected_plant_run_id)
+                        if expected_plant_run_id is not None
+                        else str(energy_before.plant_run_id)
+                    )
+                    bound_gain = (
+                        _is_finite_nonbool_float(expected_power_gain)
+                        if expected_power_gain is not None
+                        else 1.0
+                    )
+                bound_idx_b = int(energy_before.plant_step_index)
+                bound_idx_a = int(energy_after.plant_step_index)
+                bound_exec_dt = float(step_dt_f)
+
+                dh_f = float(energy_after.h_total_j) - float(energy_before.h_total_j)
+                de_abs_f = float(energy_after.e_heater_absorbed_j) - float(
+                    energy_before.e_heater_absorbed_j
+                )
+                de_bg_f = float(energy_after.e_bg_signed_j) - float(energy_before.e_bg_signed_j)
+                ein_f = de_abs_f + de_bg_f
+                eout_f = float(energy_after.e_cool_j) - float(energy_before.e_cool_j)
+
+                dh_q = to_rational(dh_f, scale=scale)
+                e_in_q = to_rational(ein_f, scale=scale)
+                e_out_q = to_rational(eout_f, scale=scale)
+                if etol_w_f < 0.0:
+                    e_tol_q = Fraction(-1, 1)
+                    live_binding_failure = "invalid_negative_energy_tol_w"
+                elif etol_w_f > 1e-6 + 1e-15:
+                    e_tol_q = Fraction(-1, 1)
+                    live_binding_failure = "energy_tol_exceeds_strict_profile"
+                else:
+                    e_tol_q = to_rational(etol_w_f * step_dt_f, scale=scale, rounding="ceil")
+
+                # Live state bindings against state_before / applied_state (Astra #40 §3)
+                if live_binding_failure is None:
+                    if not bound_run_id or energy_before.plant_run_id != bound_run_id or energy_after.plant_run_id != bound_run_id:
+                        live_binding_failure = "plant_run_id_mismatch"
+                    elif abs(energy_before.now_s - float(state.now_s)) > 1e-12 * max(1.0, abs(float(state.now_s))):
+                        live_binding_failure = "before_now_s_state_mismatch"
+                    elif abs(energy_before.e_heater_ab_j - float(state.energy_delivered_j)) > max(
+                        1e-9, 1e-9 * abs(float(state.energy_delivered_j))
+                    ):
+                        live_binding_failure = "before_e_heater_ab_state_mismatch"
+                    elif (
+                        state.t2_latest_k is not None
+                        and energy_before.t2_latest_k is not None
+                        and math.isfinite(float(state.t2_latest_k))
+                        and abs(energy_before.t2_latest_k - float(state.t2_latest_k)) > 1e-9
+                    ):
+                        live_binding_failure = "before_t2_latest_state_mismatch"
+                    elif applied_state is not None:
+                        if abs(energy_after.now_s - float(applied_state.now_s)) > 1e-12 * max(
+                            1.0, abs(float(applied_state.now_s))
+                        ):
+                            live_binding_failure = "after_now_s_applied_state_mismatch"
+                        elif abs(
+                            energy_after.e_heater_ab_j - float(applied_state.energy_delivered_j)
+                        ) > max(1e-9, 1e-9 * abs(float(applied_state.energy_delivered_j))):
+                            live_binding_failure = "after_e_heater_ab_applied_state_mismatch"
+                        elif (
+                            applied_state.t2_latest_k is not None
+                            and energy_after.t2_latest_k is not None
+                            and math.isfinite(float(applied_state.t2_latest_k))
+                            and abs(energy_after.t2_latest_k - float(applied_state.t2_latest_k)) > 1e-9
+                        ):
+                            live_binding_failure = "after_t2_latest_applied_state_mismatch"
+                        elif (
+                            power_w_override is not None
+                            and abs(float(power_w_override) - float(applied_state.last_applied_power_w)) > 1e-6
+                        ):
+                            live_binding_failure = "power_override_mismatch_with_applied_state"
+                        elif (
+                            power_a_w_override is not None
+                            and abs(float(power_a_w_override) - float(applied_state.power_a_w)) > 1e-6
+                        ):
+                            live_binding_failure = "power_a_override_mismatch_with_applied_state"
+                        elif (
+                            power_b_w_override is not None
+                            and abs(float(power_b_w_override) - float(applied_state.power_b_w)) > 1e-6
+                        ):
+                            live_binding_failure = "power_b_override_mismatch_with_applied_state"
+
+                if th_status and th_status != "verified":
+                    e_tol_q = Fraction(-1, 1)
+                    thermal_present = False
+                elif live_binding_failure is not None:
+                    e_tol_q = Fraction(-1, 1)
+                    thermal_present = False
+                    th_status = live_binding_failure
+                    th_reason = th_reason or live_binding_failure
+                else:
+                    thermal_present = e_tol_q >= 0
+                    th_status = "verified" if thermal_present else "invalid_negative_tol"
     elif thermal is not None:
+        # Manual ThermalStepLedger without ThermalEnergySnapshot provenance: NEVER strictly certified!
         c_real_f = _is_finite_nonbool_float(thermal.c_real_j_per_k)
         c_virt_f = _is_finite_nonbool_float(thermal.c_virt_j_per_k)
         dh_f = _is_finite_nonbool_float(thermal.d_h_real_j)
         ein_f = _is_finite_nonbool_float(thermal.e_in_j)
         eout_f = _is_finite_nonbool_float(thermal.e_out_j)
         etol_f = _is_finite_nonbool_float(thermal.energy_tol_j)
+        th_mode = "manual_ledger_unprovenanced"
         if None in (c_real_f, c_virt_f, dh_f, ein_f, eout_f, etol_f):
             c_real_q = to_rational(c_real_fallback, scale=scale)
             c_virt_q = to_rational(c_virt_j_per_k, scale=scale)
@@ -1636,13 +2311,13 @@ def build_step_certificate(
             dh_q = to_rational(dh_f, scale=scale)
             e_in_q = to_rational(ein_f, scale=scale)
             e_out_q = to_rational(eout_f, scale=scale)
-            if th_status and th_status != "verified":
-                e_tol_q = Fraction(-1, 1)
-                thermal_present = False
-            else:
-                e_tol_q = to_rational(etol_f, scale=scale, rounding="ceil")
-                thermal_present = e_tol_q >= 0
-                th_status = "verified" if thermal_present else "invalid_negative_tol"
+            e_tol_q = Fraction(-1, 1)
+            thermal_present = False
+            th_status = th_status or "unprovenanced_manual_ledger"
+            th_reason = (
+                th_reason
+                or "manual_ThermalStepLedger_lacks_ThermalEnergySnapshot_provenance"
+            )
     else:
         c_real_q = to_rational(c_real_fallback, scale=scale)
         c_virt_q = to_rational(c_virt_j_per_k, scale=scale)
@@ -1654,6 +2329,7 @@ def build_step_certificate(
         thermal_present = False
         th_status = th_status or "missing"
         th_reason = th_reason or "missing_thermal_snapshot"
+        th_mode = "missing"
 
     # 2. Events, bad/dropped events, & half-open application interval `[interval_start, now)`
     rat_events = tuple(RationalEvent.from_input_event(ev, scale=scale) for ev in events)
@@ -1889,32 +2565,39 @@ def build_step_certificate(
         )
     )
 
-    # 1b. Cross-check verified thermal energy against applied heating on positive-duration steps
-    eff_dt_thermal = max(0.0, float(eff_now_s) - float(eff_int_start_s))
-    if thermal_present and thermal is not None and eff_dt_thermal > 1e-9 and p_cmd_val > 1e-6:
-        if (
-            abs(float(thermal.d_h_real_j)) == 0.0
-            and abs(float(thermal.e_in_j)) == 0.0
-            and abs(float(thermal.e_out_j)) == 0.0
-        ):
+    # 1b. Cross-check decision_record.applied_interval_s against snapshot endpoints & run unified validator
+    if (
+        thermal_present
+        and snap_before_obj is not None
+        and snap_after_obj is not None
+        and isinstance(rec_interval, (list, tuple))
+        and len(rec_interval) == 2
+    ):
+        ri0 = _is_finite_nonbool_float(rec_interval[0])
+        ri1 = _is_finite_nonbool_float(rec_interval[1])
+        tol_ri = 1e-9 + 1e-12 * max(1.0, abs(snap_after_obj.now_s))
+        matches_executed_step = (
+            ri0 is not None
+            and ri1 is not None
+            and abs(ri0 - snap_before_obj.now_s) <= tol_ri
+            and abs(ri1 - snap_after_obj.now_s) <= tol_ri
+        )
+        # Live planner.step(state_before) emits applied_interval_s = (t_prev, state_before.now_s)
+        # BEFORE plant.advance() executes [state_before.now_s, applied_state.now_s].
+        matches_pre_step_decision = (
+            applied_state is not None
+            and ri0 is not None
+            and ri1 is not None
+            and ri0 <= ri1 + tol_ri
+            and abs(ri1 - snap_before_obj.now_s) <= tol_ri
+        )
+        if not (matches_executed_step or matches_pre_step_decision):
             thermal_present = False
-            th_status = "mismatched_zero_energy_on_heated_step"
-            th_reason = (
-                f"zero_energy_terms_with_applied_power={p_cmd_val:.6f}W_dt={eff_dt_thermal:.6f}s"
-            )
-            e_tol_q = Fraction(-1, 1)
-        elif p_cmd_val * eff_dt_thermal > 0.02 and float(thermal.e_in_j) < (
-            0.5 * p_cmd_val * eff_dt_thermal - 0.1 * eff_dt_thermal
-        ):
-            thermal_present = False
-            th_status = "mismatched_e_in_below_applied_heater_energy"
-            th_reason = (
-                f"e_in={float(thermal.e_in_j):.6f}J_below_applied="
-                f"{p_cmd_val * eff_dt_thermal:.6f}J"
-            )
+            th_status = "decision_record_interval_mismatch"
+            th_reason = th_reason or "applied_interval_s_diverges_from_thermal_snapshots"
             e_tol_q = Fraction(-1, 1)
 
-    return StepCertificate(
+    cert_built = StepCertificate(
         c_real=c_real_q,
         c_virt=c_virt_q,
         d_h_real=dh_q,
@@ -1967,7 +2650,34 @@ def build_step_certificate(
         thermal_evidence_status=th_status,
         thermal_evidence_reason=th_reason,
         nonthermal_audit=bool(nonthermal_audit),
+        thermal_evidence_mode=th_mode,
+        thermal_before=snap_before_obj,
+        thermal_after=snap_after_obj,
+        plant_run_id=bound_run_id,
+        plant_step_index_before=bound_idx_b,
+        plant_step_index_after=bound_idx_a,
+        expected_power_gain=bound_gain,
+        generator_config_digest=bound_gen_digest,
+        executed_dt_s=bound_exec_dt,
     )
+    if not nonthermal_audit:
+        th_ok_built, _bind_built, th_fails_built = _validate_step_thermal_evidence(cert_built)
+        if not th_ok_built:
+            fail_tag = (
+                th_fails_built[0].removeprefix("thermal.") if th_fails_built else "invalid_thermal"
+            )
+            cert_built = replace(
+                cert_built,
+                energy_tol=min(cert_built.energy_tol, Fraction(-1, 1)),
+                thermal_evidence_present=False,
+                thermal_evidence_status=(
+                    cert_built.thermal_evidence_status
+                    if cert_built.thermal_evidence_status not in ("", "verified")
+                    else fail_tag
+                ),
+                thermal_evidence_reason=cert_built.thermal_evidence_reason or fail_tag,
+            )
+    return cert_built
 
 
 # ---------------------------------------------------------------------------
@@ -2315,12 +3025,14 @@ class PythonCheckResult:
     expected_stop: StoppingStatus
     failures: tuple[str, ...]
     thermal_certified: bool = False
+    python_thermal_binding_verified: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "passed": self.passed,
             "thermal_ok": self.thermal_ok,
             "thermal_certified": self.thermal_certified,
+            "python_thermal_binding_verified": self.python_thermal_binding_verified,
             "range_ok": self.range_ok,
             "ledger_ok": self.ledger_ok,
             "control_ok": self.control_ok,
@@ -2336,50 +3048,24 @@ def check_step_certificate(
     cert: StepCertificate,
     *,
     allow_nonthermal_audit: bool = False,
+    require_snapshot_provenance: bool = False,
 ) -> PythonCheckResult:
     """Fast exact rational validator mirroring `ClosedLoop.lean::checkStepCertificate`.
 
-    Missing, partial, stale, mismatched, or `nonthermal_audit` thermal evidence ALWAYS fails
-    `thermal_ok` and `thermal_certified`. Structural-only checking requires BOTH
-    `cert.nonthermal_audit == True` AND explicit `allow_nonthermal_audit=True` (and STILL
-    reports `thermal_ok=False` and `thermal_certified=False`).
+    Uses the single unified thermal validator `_validate_step_thermal_evidence`.
+    `thermal_certified` is `True` ONLY when BOTH exact thermal balance AND full
+    `ThermalEnergySnapshot` provenance (`python_thermal_binding_verified=True`) pass.
+    Structural-only checking requires BOTH `cert.nonthermal_audit == True` AND explicit
+    `allow_nonthermal_audit=True` (still reporting `thermal_ok=False`, `thermal_certified=False`).
     """
     failures: list[str] = []
 
-    # 1. Thermal invariants & explicit thermal evidence provenance
-    thermal_failures: list[str] = []
-    if cert.nonthermal_audit or cert.thermal_evidence_status == "nonthermal_audit":
-        thermal_failures.append("thermal.nonthermal_audit_no_thermal_evidence")
-    elif (not cert.thermal_evidence_present) or cert.thermal_evidence_status != "verified":
-        tag = cert.thermal_evidence_status or "missing"
-        thermal_failures.append(f"thermal.missing_or_invalid_evidence:{tag}")
-    else:
-        heated_err = _heated_step_energy_violation(
-            d_h_real=cert.d_h_real,
-            e_in=cert.e_in,
-            e_out=cert.e_out,
-            power_w=cert.power_w,
-            interval_start=cert.interval_start,
-            now=cert.now,
-        )
-        if heated_err is not None:
-            thermal_failures.append(f"thermal.{heated_err}")
-    if not (cert.c_real > 0):
-        thermal_failures.append("thermal.c_real_nonpositive")
-    if not (cert.c_virt > 0):
-        thermal_failures.append("thermal.c_virt_nonpositive")
-    if cert.energy_tol < 0:
-        thermal_failures.append("thermal.energy_tol_negative")
-    residual = cert.d_h_real - (cert.e_in - cert.e_out)
-    if residual < -cert.energy_tol or residual > cert.energy_tol:
-        thermal_failures.append("thermal.energy_balance_exceeds_tol")
-    thermal_ok = len(thermal_failures) == 0
-    thermal_certified = bool(
-        thermal_ok
-        and cert.thermal_evidence_present
-        and cert.thermal_evidence_status == "verified"
-        and not cert.nonthermal_audit
+    # 1. Unified thermal invariants, balance, tolerance profile, & snapshot provenance
+    thermal_ok, python_binding_ok, thermal_failures = _validate_step_thermal_evidence(
+        cert,
+        require_snapshot_provenance=require_snapshot_provenance,
     )
+    thermal_certified = bool(thermal_ok and python_binding_ok)
     failures.extend(thermal_failures)
 
     # 2. Explicit physical/statistical range invariants
@@ -2520,6 +3206,7 @@ def check_step_certificate(
         passed=passed,
         thermal_ok=thermal_ok,
         thermal_certified=thermal_certified,
+        python_thermal_binding_verified=python_binding_ok,
         range_ok=range_ok,
         ledger_ok=ledger_ok,
         control_ok=control_ok,
@@ -2967,6 +3654,7 @@ def generate_lean_chain_witness_source(
     expected: bool = True,
     use_fast_equivalence: bool = True,
     max_heartbeats: int | None = None,
+    force_fail_indices: set[int] | None = None,
 ) -> str:
     """Generate a Lean 4 witness module proving `ClosedLoop.checkTraceChain` via `decide +kernel`.
 
@@ -2990,12 +3678,13 @@ def generate_lean_chain_witness_source(
         *opens,
         "",
     ]
+    bad_idx_set = force_fail_indices or set()
     names: list[str] = []
     for idx, cert in enumerate(certs):
         name = f"cert_{idx}"
         names.append(name)
         lines.append(f"def {name} : StepCertificate :=")
-        lines.append(f"  {cert.to_lean()}")
+        lines.append(f"  {cert.to_lean(force_fail_thermal=(idx in bad_idx_set))}")
         lines.append("")
 
     blk_lines, _ = _emit_lean_blocked_list_defs("chainCerts", "StepCertificate", names, block_size=60)
@@ -3044,6 +3733,19 @@ def verify_trace_chain_in_lean(
 ) -> LeanVerificationResult:
     """Verify whole-trace chain invariants via Lean 4 `ClosedLoop.checkTraceChain` (`decide +kernel`)."""
     t0 = time.monotonic()
+    th_ok, _bind_ok, th_fails, bad_th_idxs = _check_chain_thermal_provenance(certs)
+    if expected and not th_ok:
+        return LeanVerificationResult(
+            passed=False,
+            exit_code=1,
+            checked_count=len(certs),
+            lean_version="",
+            elapsed_s=time.monotonic() - t0,
+            witness_path=None,
+            stdout="",
+            stderr="python_thermal_binding_failed: " + "; ".join(th_fails),
+            per_step_expected=(True,),
+        )
     src_dir, m_root, l_bin = resolve_lean_toolchain(
         formal_dir=formal_dir,
         mathlib_root=mathlib_root,
@@ -3062,6 +3764,7 @@ def verify_trace_chain_in_lean(
         expected=expected,
         use_fast_equivalence=use_fast_equivalence,
         max_heartbeats=max_heartbeats,
+        force_fail_indices=bad_th_idxs,
     )
     saved_witness: str | None = None
 
@@ -3143,9 +3846,13 @@ class PriorChainWitness:
     seen_event_ids: tuple[tuple[str, int], ...] = ()
     seen_event_ids_digest: str = ""
     first_zero_load_settle_time_s: Fraction | None = None
+    final_plant_run_id: str = ""
+    final_plant_step_index: int | None = None
+    final_thermal_snapshot_digest: str = ""
+    final_generator_config_digest: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "digest": self.digest,
             "prefix_sha256": self.prefix_sha256,
             "final_unique_count": self.final_unique_count,
@@ -3166,12 +3873,25 @@ class PriorChainWitness:
                 else None
             ),
         }
+        if (
+            self.final_plant_run_id
+            or self.final_plant_step_index is not None
+            or self.final_thermal_snapshot_digest
+            or self.final_generator_config_digest
+        ):
+            out["final_plant_run_id"] = str(self.final_plant_run_id)
+            out["final_plant_step_index"] = self.final_plant_step_index
+            out["final_thermal_snapshot_digest"] = str(self.final_thermal_snapshot_digest)
+            out["final_generator_config_digest"] = str(self.final_generator_config_digest)
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PriorChainWitness:
         raw_seen = data.get("seen_event_ids", ())
         seen_ids = tuple((str(pair[0]), int(pair[1])) for pair in raw_seen)
         raw_off = data.get("first_zero_load_settle_time_s")
+        raw_pidx = data.get("final_plant_step_index")
+        parsed_pidx = int(raw_pidx) if _is_strict_int(raw_pidx) else None
         return cls(
             digest=str(data["digest"]),
             prefix_sha256=str(data["prefix_sha256"]),
@@ -3190,6 +3910,10 @@ class PriorChainWitness:
             first_zero_load_settle_time_s=(
                 fraction_from_json(raw_off) if raw_off is not None else None
             ),
+            final_plant_run_id=str(data.get("final_plant_run_id", "")),
+            final_plant_step_index=parsed_pidx,
+            final_thermal_snapshot_digest=str(data.get("final_thermal_snapshot_digest", "")),
+            final_generator_config_digest=str(data.get("final_generator_config_digest", "")),
         )
 
 
@@ -3213,30 +3937,44 @@ def compute_prior_witness_digest(
     tripped_so_far: bool = False,
     seen_event_ids_digest: str = "",
     first_zero_load_settle_time_s: Fraction | None = None,
+    final_plant_run_id: str = "",
+    final_plant_step_index: int | None = None,
+    final_thermal_snapshot_digest: str = "",
+    final_generator_config_digest: str = "",
 ) -> str:
     """Compute canonical SHA-256 digest binding all cumulative fields of a `PriorChainWitness`."""
-    return _canonical_sha256(
-        {
-            "schema": "oed2_prior_chain_witness_v3",
-            "prefix_sha256": prefix_sha256,
-            "final_unique_count": int(final_unique_count),
-            "final_now_s": fraction_to_json(final_now_s),
-            "total_steps": int(total_steps),
-            "chain_ok": bool(chain_ok),
-            "final_power_w": fraction_to_json(final_power_w),
-            "final_actuator_mode": final_actuator_mode,
-            "final_power_a_w": fraction_to_json(final_power_a_w),
-            "final_power_b_w": fraction_to_json(final_power_b_w),
-            "final_lifecycle_phase": final_lifecycle_phase,
-            "tripped_so_far": bool(tripped_so_far),
-            "seen_event_ids_digest": seen_event_ids_digest,
-            "first_zero_load_settle_time_s": (
-                fraction_to_json(first_zero_load_settle_time_s)
-                if first_zero_load_settle_time_s is not None
-                else None
-            ),
-        }
-    )
+    payload: dict[str, Any] = {
+        "schema": "oed2_prior_chain_witness_v3",
+        "prefix_sha256": prefix_sha256,
+        "final_unique_count": int(final_unique_count),
+        "final_now_s": fraction_to_json(final_now_s),
+        "total_steps": int(total_steps),
+        "chain_ok": bool(chain_ok),
+        "final_power_w": fraction_to_json(final_power_w),
+        "final_actuator_mode": final_actuator_mode,
+        "final_power_a_w": fraction_to_json(final_power_a_w),
+        "final_power_b_w": fraction_to_json(final_power_b_w),
+        "final_lifecycle_phase": final_lifecycle_phase,
+        "tripped_so_far": bool(tripped_so_far),
+        "seen_event_ids_digest": seen_event_ids_digest,
+        "first_zero_load_settle_time_s": (
+            fraction_to_json(first_zero_load_settle_time_s)
+            if first_zero_load_settle_time_s is not None
+            else None
+        ),
+    }
+    if (
+        final_plant_run_id
+        or final_plant_step_index is not None
+        or final_thermal_snapshot_digest
+        or final_generator_config_digest
+    ):
+        payload["schema"] = "oed2_prior_chain_witness_v4"
+        payload["final_plant_run_id"] = str(final_plant_run_id)
+        payload["final_plant_step_index"] = final_plant_step_index
+        payload["final_thermal_snapshot_digest"] = str(final_thermal_snapshot_digest)
+        payload["final_generator_config_digest"] = str(final_generator_config_digest)
+    return _canonical_sha256(payload)
 
 
 def build_prior_chain_witness(
@@ -3297,6 +4035,14 @@ def build_prior_chain_witness(
     final_pa = last.power_a_w
     final_pb = last.power_b_w
     final_phase = last.lifecycle_phase
+    final_run_id = str(last.plant_run_id)
+    final_pidx = last.plant_step_index_after
+    final_snap_digest = (
+        compute_thermal_snapshot_digest(last.thermal_after)
+        if last.thermal_after is not None
+        else ""
+    )
+    final_gen_digest = str(last.generator_config_digest)
     digest = compute_prior_witness_digest(
         prefix_sha256=prefix_sha,
         final_unique_count=final_count,
@@ -3311,6 +4057,10 @@ def build_prior_chain_witness(
         tripped_so_far=tripped,
         seen_event_ids_digest=seen_digest,
         first_zero_load_settle_time_s=first_off,
+        final_plant_run_id=final_run_id,
+        final_plant_step_index=final_pidx,
+        final_thermal_snapshot_digest=final_snap_digest,
+        final_generator_config_digest=final_gen_digest,
     )
     return PriorChainWitness(
         digest=digest,
@@ -3328,6 +4078,10 @@ def build_prior_chain_witness(
         seen_event_ids=all_seen_ids,
         seen_event_ids_digest=seen_digest,
         first_zero_load_settle_time_s=first_off,
+        final_plant_run_id=final_run_id,
+        final_plant_step_index=final_pidx,
+        final_thermal_snapshot_digest=final_snap_digest,
+        final_generator_config_digest=final_gen_digest,
     )
 
 
@@ -3394,6 +4148,10 @@ def verify_prior_chain_witness(
             tripped_so_far=w.tripped_so_far,
             seen_event_ids_digest=w.seen_event_ids_digest,
             first_zero_load_settle_time_s=w.first_zero_load_settle_time_s,
+            final_plant_run_id=w.final_plant_run_id,
+            final_plant_step_index=w.final_plant_step_index,
+            final_thermal_snapshot_digest=w.final_thermal_snapshot_digest,
+            final_generator_config_digest=w.final_generator_config_digest,
         )
         if w.digest != expected_digest:
             failures.append("chain.prior_witness_digest_mismatch")
@@ -3464,6 +4222,54 @@ def compute_decisions_digest(certs: Sequence[StepCertificate]) -> str:
     return _canonical_sha256(rows)
 
 
+def compute_thermal_digest(certs: Sequence[StepCertificate]) -> str:
+    """Compute canonical SHA-256 digest binding EVERY step's thermal snapshots, indices, energies,
+    tolerance, units, and generator configuration (closes Astra #40 §1 post-seal thermal tampering)."""
+    rows = [
+        {
+            "step": idx,
+            "step_index": int(c.step_index),
+            "plant_run_id": str(c.plant_run_id),
+            "plant_step_index_before": c.plant_step_index_before,
+            "plant_step_index_after": c.plant_step_index_after,
+            "interval_start": fraction_to_json(c.interval_start),
+            "now": fraction_to_json(c.now),
+            "executed_dt_s_hex": (
+                float(c.executed_dt_s).hex() if c.executed_dt_s is not None else None
+            ),
+            "power_w": fraction_to_json(c.power_w),
+            "power_a_w": fraction_to_json(c.power_a_w),
+            "power_b_w": fraction_to_json(c.power_b_w),
+            "c_real": fraction_to_json(c.c_real),
+            "c_virt": fraction_to_json(c.c_virt),
+            "d_h_real": fraction_to_json(c.d_h_real),
+            "e_in": fraction_to_json(c.e_in),
+            "e_out": fraction_to_json(c.e_out),
+            "energy_tol": fraction_to_json(c.energy_tol),
+            "units": {
+                "time": c.time_unit,
+                "power": c.power_unit,
+                "energy": c.energy_unit,
+            },
+            "expected_power_gain_hex": (
+                float(c.expected_power_gain).hex()
+                if c.expected_power_gain is not None
+                else None
+            ),
+            "generator_config_digest": str(c.generator_config_digest),
+            "thermal_evidence_mode": str(c.thermal_evidence_mode),
+            "thermal_before": (
+                c.thermal_before.canonical_dict() if c.thermal_before is not None else None
+            ),
+            "thermal_after": (
+                c.thermal_after.canonical_dict() if c.thermal_after is not None else None
+            ),
+        }
+        for idx, c in enumerate(certs)
+    ]
+    return _canonical_sha256({"schema": "oed2_thermal_digest_v1", "steps": rows})
+
+
 def compute_publication_binding_sha256(
     publication: dict[str, Any],
     *,
@@ -3472,9 +4278,9 @@ def compute_publication_binding_sha256(
     """Compute canonical SHA-256 binding digest for a publication payload + optional trace decisions.
 
     When `certs` is supplied (default inside `seal_publication_bundle` & `verify_publication_bundle`),
-    cryptographically binds `power_a_w`, `power_b_w`, `lifecycle_phase`, `decision_kind`,
-    `window_cert`, and `menu_cert` of EVERY step so post-hoc tampering of any step certificate
-    invalidates `publication_binding_sha256` immediately!
+    cryptographically binds `ledger_digest`, `applied_powers_digest`, `decisions_digest`, AND
+    `thermal_digest` (`schema = oed2_publication_v3`) of EVERY step so post-hoc tampering of ANY
+    thermal energy, tolerance, snapshot, or step index invalidates the seal immediately!
     """
     if not isinstance(publication, dict):
         raise TypeError("publication must be a JSON object (dict)")
@@ -3482,11 +4288,12 @@ def compute_publication_binding_sha256(
         return _canonical_sha256({"schema": "oed2_publication_v1", "publication": publication})
     return _canonical_sha256(
         {
-            "schema": "oed2_publication_v2",
+            "schema": "oed2_publication_v3",
             "publication": publication,
             "ledger_digest": compute_ledger_digest(certs),
             "applied_powers_digest": compute_applied_powers_digest(certs),
             "decisions_digest": compute_decisions_digest(certs),
+            "thermal_digest": compute_thermal_digest(certs),
         }
     )
 
@@ -3494,20 +4301,25 @@ def compute_publication_binding_sha256(
 def seal_publication_bundle(
     certs: Sequence[StepCertificate],
     publication: dict[str, Any],
+    *,
+    require_snapshot_provenance: bool = False,
 ) -> tuple[list[StepCertificate], dict[str, Any]]:
     """Bind a publication payload to a thermally verified trace chain via `publication_binding_sha256` on `certs[-1]`."""
     if not certs:
         raise ValueError("cannot seal publication onto empty certificate chain")
-    for idx, c in enumerate(certs):
-        th_err = _step_thermal_evidence_failure(c)
-        if th_err is not None:
-            raise ValueError(
-                f"cannot seal publication onto unverified/nonthermal certificate chain at step {idx}: {th_err}"
-            )
+    th_ok, _bind_ok, th_fails, _bad_idxs = _check_chain_thermal_provenance(
+        certs,
+        require_snapshot_provenance=require_snapshot_provenance,
+    )
+    if not th_ok:
+        raise ValueError(
+            f"cannot seal publication onto unverified/nonthermal certificate chain: {th_fails[0]}"
+        )
     sealed_pub = dict(publication)
     sealed_pub.setdefault("ledger_digest", compute_ledger_digest(certs))
     sealed_pub.setdefault("applied_powers_digest", compute_applied_powers_digest(certs))
     sealed_pub.setdefault("decisions_digest", compute_decisions_digest(certs))
+    sealed_pub.setdefault("thermal_digest", compute_thermal_digest(certs))
     binding = compute_publication_binding_sha256(sealed_pub, certs=certs)
     sealed_certs = list(certs)
     sealed_certs[-1] = replace(sealed_certs[-1], publication_binding_sha256=binding)
@@ -3519,14 +4331,15 @@ def verify_publication_bundle(
     publication: dict[str, Any],
     *,
     require_replay_verified: bool = False,
+    require_snapshot_provenance: bool = False,
     replay_tol_w: float = DEFAULT_REPLAY_TOL_W,
     replay_sd_rel_tol: float = DEFAULT_REPLAY_SD_REL_TOL,
     t_cold_max_k: float | Fraction = CORE_T_COLD_MAX_K,
     t_warm_min_k: float | Fraction = CORE_T_WARM_MIN_K,
     max_allowed_log_ratio: float = DEFAULT_CURVE_MAX_LOG_RATIO,
 ) -> tuple[bool, tuple[str, ...]]:
-    """Verify cryptographic publication binding, finiteness, knot domain/resolution, SD gates,
-    recovered_mask / t_grid_k consistency, and replay parity tolerances.
+    """Verify cryptographic publication binding, thermal evidence & digest, finiteness, knot domain/resolution,
+    SD gates, recovered_mask / t_grid_k consistency, and replay parity tolerances.
 
     Never raises `ZeroDivisionError` on empty arrays; always returns structured refusals.
     """
@@ -3536,10 +4349,13 @@ def verify_publication_bundle(
         return False, ("publication.invalid_payload_type",)
 
     failures: list[str] = []
-    for idx, c in enumerate(certs):
-        th_err = _step_thermal_evidence_failure(c)
-        if th_err is not None:
-            failures.append(f"publication.unverified_thermal_evidence_at_{idx}:{th_err}")
+    th_ok, _bind_ok, th_fails, _bad_idxs = _check_chain_thermal_provenance(
+        certs,
+        require_snapshot_provenance=require_snapshot_provenance,
+    )
+    if not th_ok:
+        for tf in th_fails:
+            failures.append(f"publication.unverified_thermal_evidence:{tf}")
     terminal = certs[-1]
     is_release = terminal.claimed_stop == "target_reached"
 
@@ -3791,6 +4607,10 @@ def verify_publication_bundle(
         expected_decisions = compute_decisions_digest(certs)
         if publication["decisions_digest"] != expected_decisions:
             failures.append("publication.decisions_digest_mismatch")
+    if "thermal_digest" in publication:
+        expected_thermal = compute_thermal_digest(certs)
+        if publication["thermal_digest"] != expected_thermal:
+            failures.append("publication.thermal_digest_mismatch")
 
     if not terminal.publication_binding_sha256:
         failures.append("publication.missing_terminal_binding_sha256")
@@ -4809,6 +5629,37 @@ def check_link_ok(
         curr.actuator_mode != "TRIP" or curr.power_w != Fraction(0)
     ):
         failures.append(f"{prefix}.trip_latch_violated")
+    prev_has_snap = (
+        prev.thermal_before is not None
+        or prev.thermal_after is not None
+        or prev.thermal_evidence_mode == "snapshot_v2"
+        or bool(prev.plant_run_id)
+    )
+    curr_has_snap = (
+        curr.thermal_before is not None
+        or curr.thermal_after is not None
+        or curr.thermal_evidence_mode == "snapshot_v2"
+        or bool(curr.plant_run_id)
+    )
+    if prev_has_snap or curr_has_snap:
+        if not (prev_has_snap and curr_has_snap):
+            failures.append(f"{prefix}.mixed_snapshot_and_nonsnapshot_seam")
+        else:
+            if prev.plant_run_id != curr.plant_run_id or not curr.plant_run_id:
+                failures.append(f"{prefix}.plant_run_id_seam_mismatch")
+            if prev.plant_step_index_after != curr.plant_step_index_before:
+                failures.append(
+                    f"{prefix}.plant_step_index_seam_mismatch:"
+                    f"{prev.plant_step_index_after}->{curr.plant_step_index_before}"
+                )
+            if prev.thermal_after != curr.thermal_before:
+                failures.append(f"{prefix}.thermal_snapshot_seam_mismatch")
+            if (
+                prev.generator_config_digest
+                and curr.generator_config_digest
+                and prev.generator_config_digest != curr.generator_config_digest
+            ):
+                failures.append(f"{prefix}.generator_config_digest_seam_mismatch")
     return (len(failures) == 0), tuple(failures)
 
 
@@ -4922,6 +5773,37 @@ def check_trace_chain(
             if not ph_ok:
                 for pf in ph_fails:
                     failures.append(f"chain.continuation_phase_boundary.{pf}")
+            # Thermal snapshot seam binding across continuation PriorChainWitness (Astra #40 §5)
+            w_has_th = bool(
+                verified_w.final_plant_run_id
+                or verified_w.final_plant_step_index is not None
+                or verified_w.final_thermal_snapshot_digest
+            )
+            c0_has_th = (
+                certs[0].thermal_before is not None
+                or certs[0].thermal_evidence_mode == "snapshot_v2"
+                or bool(certs[0].plant_run_id)
+            )
+            if w_has_th or c0_has_th:
+                if not (w_has_th and c0_has_th) or certs[0].thermal_before is None:
+                    failures.append("chain.continuation_thermal_snapshot_missing")
+                else:
+                    if certs[0].plant_run_id != verified_w.final_plant_run_id:
+                        failures.append("chain.continuation_plant_run_id_mismatch")
+                    if certs[0].plant_step_index_before != verified_w.final_plant_step_index:
+                        failures.append(
+                            f"chain.continuation_plant_step_index_mismatch:"
+                            f"expected={verified_w.final_plant_step_index},got={certs[0].plant_step_index_before}"
+                        )
+                    c0_digest = compute_thermal_snapshot_digest(certs[0].thermal_before)
+                    if c0_digest != verified_w.final_thermal_snapshot_digest:
+                        failures.append("chain.continuation_thermal_snapshot_seam_mismatch")
+                    if (
+                        verified_w.final_generator_config_digest
+                        and certs[0].generator_config_digest
+                        and certs[0].generator_config_digest != verified_w.final_generator_config_digest
+                    ):
+                        failures.append("chain.continuation_generator_config_digest_mismatch")
             if (
                 expected_initial_prior_count is not None
                 and certs[0].prior_unique_count != expected_initial_prior_count
@@ -5946,6 +6828,20 @@ def verify_chunked_trace_in_lean(
         raise ValueError("chunks must be non-empty and contain only non-empty chunks")
 
     t0 = time.monotonic()
+    flat_all = [c for ch in chunks for c in ch]
+    th_ok_all, _bind_all, th_fails_all, _bad_all = _check_chain_thermal_provenance(flat_all)
+    if not th_ok_all:
+        return LeanVerificationResult(
+            passed=False,
+            exit_code=1,
+            checked_count=len(flat_all),
+            lean_version="",
+            elapsed_s=time.monotonic() - t0,
+            witness_path=None,
+            stdout="",
+            stderr="python_thermal_binding_failed: " + "; ".join(th_fails_all),
+            per_step_expected=(True,),
+        )
     src_dir, m_root, l_bin = resolve_lean_toolchain(
         formal_dir=formal_dir,
         mathlib_root=mathlib_root,
@@ -6199,6 +7095,10 @@ class TraceCertificateCollector:
         default_c_virt_j_per_k: float = 120.0,
         energy_tol_w: float = 1e-6,
         window_physics: WindowPhysicsConfig | None = None,
+        plant: Any | None = None,
+        expected_plant_run_id: str | None = None,
+        expected_power_gain: float | None = None,
+        generator_config_digest: str = "",
     ) -> None:
         self._config = config
         self._min_coverage = float(min_coverage)
@@ -6208,13 +7108,38 @@ class TraceCertificateCollector:
         self._default_c_virt = float(default_c_virt_j_per_k)
         self._energy_tol_w = float(energy_tol_w)
         self._window_physics = window_physics
+        self._bound_plant = plant
+        if plant is not None:
+            self._expected_plant_run_id: str | None = str(getattr(plant, "_plant_run_id", ""))
+            self._expected_power_gain: float = (
+                float(plant.effective_power_gain())
+                if hasattr(plant, "effective_power_gain") and callable(plant.effective_power_gain)
+                else max(
+                    0.1,
+                    float(getattr(getattr(plant, "_scenario", None), "power_gain_true", 1.0)),
+                )
+            )
+            self._generator_config_digest: str = (
+                str(generator_config_digest)
+                if generator_config_digest
+                else compute_plant_generator_config_digest(plant)
+            )
+        else:
+            self._expected_plant_run_id = (
+                str(expected_plant_run_id) if expected_plant_run_id is not None else None
+            )
+            self._expected_power_gain = (
+                float(expected_power_gain) if expected_power_gain is not None else 1.0
+            )
+            self._generator_config_digest = str(generator_config_digest)
         self._certs: list[StepCertificate] = []
         self._prior_ledger_valid: bool = True
         self._prior_unique_count: int = 0
         self._history_ids: list[tuple[str, int]] = []
         self._min_observed_t2_k: float | None = None
         self._settled_min_t2_k: float | None = None
-        self._last_energy_after: tuple[float, float, float] | None = None
+        self._last_thermal_snapshot: ThermalEnergySnapshot | None = None
+        self._expected_plant_step_index: int | None = None
 
     @property
     def certificates(self) -> tuple[StepCertificate, ...]:
@@ -6233,8 +7158,8 @@ class TraceCertificateCollector:
         applied_state: PlantState | None = None,
         decision_record: dict[str, Any] | None = None,
         decision_kind: DecisionKind | None = None,
-        energy_before: tuple[float, float, float] | None = None,
-        energy_after: tuple[float, float, float] | None = None,
+        energy_before: ThermalEnergySnapshot | tuple[float, float, float] | None = None,
+        energy_after: ThermalEnergySnapshot | tuple[float, float, float] | None = None,
         nonthermal_audit: bool = False,
         applied_power_w: float | None = None,
         power_a_w: float | None = None,
@@ -6258,13 +7183,7 @@ class TraceCertificateCollector:
     ) -> StepCertificate:
         """Record one verified step certificate and advance accumulated ledger history."""
         step_dt = float(self._config.dt_control_s if dt_s is None else dt_s)
-        t2_ref = (
-            float(state_before.t2_latest_k)
-            if state_before.t2_latest_k is not None and math.isfinite(state_before.t2_latest_k)
-            else float(self._config.t_init_k)
-        )
         c_virt = self._default_c_virt if c_virt_j_per_k is None else float(c_virt_j_per_k)
-        thermal: ThermalStepLedger | None = None
         th_status: str | None = None
         th_reason = ""
         if nonthermal_audit:
@@ -6280,48 +7199,62 @@ class TraceCertificateCollector:
         elif energy_before is None or energy_after is None:
             th_status = "partial"
             th_reason = "partial_energy_snapshot_missing_endpoint"
+        elif not isinstance(energy_before, ThermalEnergySnapshot) or not isinstance(
+            energy_after, ThermalEnergySnapshot
+        ):
+            is_tuple_like = isinstance(energy_before, (tuple, list)) or isinstance(
+                energy_after, (tuple, list)
+            )
+            th_status = "unprovenanced_legacy_tuple" if is_tuple_like else "invalid"
+            th_reason = "strict_thermal_certification_requires_ThermalEnergySnapshot"
         else:
-            def _parse_energy_triple(raw_snap: Any) -> tuple[float, float, float] | None:
-                if not isinstance(raw_snap, (tuple, list)) or len(raw_snap) != 3:
-                    return None
-                vals = tuple(_is_finite_nonbool_float(x) for x in raw_snap)
-                if any(v is None for v in vals):
-                    return None
-                return (float(vals[0]), float(vals[1]), float(vals[2]))  # type: ignore[arg-type]
-
-            parsed_b = _parse_energy_triple(energy_before)
-            parsed_a = _parse_energy_triple(energy_after)
-            if parsed_b is None or parsed_a is None:
+            ok_b, r_b = energy_before.is_valid()
+            ok_a, r_a = energy_after.is_valid()
+            if not ok_b or not ok_a:
                 th_status = "invalid"
-                th_reason = "nonfinite_or_malformed_energy_snapshot"
+                th_reason = f"invalid_thermal_snapshot:{r_b or r_a}"
             else:
-                h0, ein0, eout0 = parsed_b
-                h1, ein1, eout1 = parsed_a
-                if self._last_energy_after is not None:
-                    lh, lein, leout = self._last_energy_after
-                    if max(abs(h0 - lh), abs(ein0 - lein), abs(eout0 - leout)) > 1e-6:
-                        th_status = "stale_or_mismatched_seam"
-                        th_reason = "energy_before_diverges_from_prior_energy_after"
-                if th_status is None and (
-                    (eout1 < eout0 - 1e-9) or (ein1 < ein0 - max(0.5 * step_dt, 1e-6))
+                if self._expected_plant_run_id is None:
+                    self._expected_plant_run_id = str(energy_before.plant_run_id)
+                if (
+                    energy_before.plant_run_id != self._expected_plant_run_id
+                    or energy_after.plant_run_id != self._expected_plant_run_id
+                ):
+                    th_status = "plant_run_id_mismatch"
+                    th_reason = "snapshot_plant_run_id_diverges_from_bound_plant"
+                elif (
+                    self._expected_plant_step_index is not None
+                    and energy_before.plant_step_index != self._expected_plant_step_index
+                ):
+                    th_status = "plant_step_index_mismatch"
+                    th_reason = (
+                        f"expected_plant_step_index={self._expected_plant_step_index},"
+                        f"got={energy_before.plant_step_index}"
+                    )
+                elif (
+                    self._last_thermal_snapshot is not None
+                    and energy_before != self._last_thermal_snapshot
+                ):
+                    th_status = "stale_or_mismatched_seam"
+                    th_reason = "energy_before_diverges_from_prior_energy_after"
+                elif energy_after.plant_step_index != energy_before.plant_step_index + 1:
+                    th_status = "nonconsecutive_plant_step_index"
+                    th_reason = (
+                        f"nonconsecutive_plant_step_index:"
+                        f"{energy_before.plant_step_index}->{energy_after.plant_step_index}"
+                    )
+                elif energy_after.e_heater_ab_j < energy_before.e_heater_ab_j - 1e-12:
+                    th_status = "stale_or_reversed"
+                    th_reason = "e_heater_ab_j_went_backwards"
+                elif (
+                    self._expected_power_gain > 0.0
+                    and energy_after.e_heater_absorbed_j
+                    < energy_before.e_heater_absorbed_j - 1e-12
                 ):
                     th_status = "stale_or_reversed"
-                    th_reason = "cumulative_energy_went_backwards"
-                if th_status is None and step_dt > 1e-9 and h1 == h0 and ein1 == ein0 and eout1 == eout0:
-                    th_status = "stale"
-                    th_reason = "identical_energy_before_and_after_on_positive_dt"
-                if th_status is None:
+                    th_reason = "e_heater_absorbed_j_went_backwards"
+                else:
                     th_status = "verified"
-                thermal = ThermalStepLedger(
-                    c_real_j_per_k=nominal_real_heat_capacity_j_per_k(t2_ref, self._config),
-                    c_virt_j_per_k=c_virt,
-                    d_h_real_j=h1 - h0,
-                    e_in_j=ein1 - ein0,
-                    e_out_j=eout1 - eout0,
-                    energy_tol_j=self._energy_tol_w * max(step_dt, 1e-6),
-                )
-                if th_status == "verified":
-                    self._last_energy_after = (h1, ein1, eout1)
 
         prior_valid = self._prior_ledger_valid
         prior_count = self._prior_unique_count
@@ -6385,7 +7318,12 @@ class TraceCertificateCollector:
             settlement_verified=settlement_verified,
             observed_min_t2_k=witness_min_t2_k,
             frozen_before_post_heat=frozen_before_post_heat,
-            thermal=thermal,
+            energy_before=energy_before,
+            energy_after=energy_after,
+            expected_plant_run_id=self._expected_plant_run_id,
+            expected_power_gain=self._expected_power_gain,
+            generator_config_digest=self._generator_config_digest,
+            energy_tol_w=self._energy_tol_w,
             nonthermal_audit=bool(nonthermal_audit),
             thermal_evidence_status=th_status,
             thermal_evidence_reason=th_reason,
@@ -6406,6 +7344,12 @@ class TraceCertificateCollector:
 
         # Advance accumulated history state using Python check result
         py_res = check_step_certificate(cert)
+        if (
+            py_res.thermal_certified
+            and isinstance(energy_after, ThermalEnergySnapshot)
+        ):
+            self._last_thermal_snapshot = energy_after
+            self._expected_plant_step_index = int(energy_after.plant_step_index)
         self._prior_ledger_valid = prior_valid and py_res.ledger_ok
         for ev in accepted_events:
             if ev.quality == "good" and math.isfinite(ev.value):
@@ -6415,7 +7359,7 @@ class TraceCertificateCollector:
 
     def to_trace_payload(self, *, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
         return {
-            "schema_version": "oed2_step_certificates_v1",
+            "schema_version": "oed2_step_certificates_v2",
             "metadata": metadata or {},
             "certificates": [c.to_dict() for c in self._certs],
         }
@@ -6485,6 +7429,10 @@ class TraceAuditReport:
     thermal_certified: bool = False
     thermal_certification_failures: tuple[str, ...] = ()
     nonthermal_audit_mode: bool = False
+    lean_energy_balance_verified: bool | None = None
+    python_thermal_binding_verified: bool = False
+    thermal_publication_binding_verified: bool | None = None
+    plant_physics_validation: str = "external_emulator_assumed"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -6493,12 +7441,20 @@ class TraceAuditReport:
             "thermal_certified": self.thermal_certified,
             "thermal_certification_failures": list(self.thermal_certification_failures),
             "nonthermal_audit_mode": self.nonthermal_audit_mode,
+            "lean_energy_balance_verified": self.lean_energy_balance_verified,
+            "python_thermal_binding_verified": self.python_thermal_binding_verified,
+            "thermal_publication_binding_verified": self.thermal_publication_binding_verified,
+            "plant_physics_validation": self.plant_physics_validation,
             "verdicts": {
                 "experiment_execution_ok": self.experiment_execution_ok,
                 "experiment_execution_failures": list(self.experiment_execution_failures),
                 "thermal_certified": self.thermal_certified,
                 "thermal_certification_failures": list(self.thermal_certification_failures),
                 "nonthermal_audit_mode": self.nonthermal_audit_mode,
+                "lean_energy_balance_verified": self.lean_energy_balance_verified,
+                "python_thermal_binding_verified": self.python_thermal_binding_verified,
+                "thermal_publication_binding_verified": self.thermal_publication_binding_verified,
+                "plant_physics_validation": self.plant_physics_validation,
                 "descent_completion_ok": self.descent_completion_ok,
                 "descent_completion_failures": list(self.descent_completion_failures),
                 "target_sd_attained": self.target_sd_attained,
@@ -6791,13 +7747,35 @@ def audit_certificates(
         lean_ver = lean_res.lean_version
         lean_stderr = lean_res.stderr
 
-    thermal_certified = (n_total > 0) and (len(thermal_cert_failures) == 0)
-    if run_lean and not thermal_certified:
+    chain_th_ok, python_binding_ok, chain_th_fails, _ = _check_chain_thermal_provenance(certs)
+    if not chain_th_ok:
+        for ctf in chain_th_fails:
+            if ctf not in thermal_cert_failures:
+                thermal_cert_failures.append(ctf)
+
+    thermal_pub_binding_ok: bool | None = None
+    if pub_checked:
+        thermal_pub_binding_ok = bool(pub_ok) and not any(
+            "thermal" in pf or "binding_sha256_mismatch" in pf for pf in pub_failures
+        )
+
+    lean_energy_bal_ok: bool | None = lean_passed if run_lean else None
+    if run_lean and not chain_th_ok:
         # Lean `ClosedLoop.checkStepCertificate` requires `0 <= energyTol` and verified thermal
         # balance; never issue a passing Lean thermal certificate on nonthermal/unverified steps!
         if lean_passed is True:
             lean_passed = False
+        lean_energy_bal_ok = False
         thermal_cert_failures.append("lean.thermal_evidence_required_for_lean_certification")
+
+    thermal_certified = bool(
+        n_total > 0
+        and chain_th_ok
+        and python_binding_ok
+        and (len(thermal_cert_failures) == 0)
+        and (thermal_pub_binding_ok is not False)
+        and (lean_energy_bal_ok is not False)
+    )
 
     # 3 distinct verdicts
     exec_failures: list[str] = list(chain_failures)
@@ -6818,14 +7796,14 @@ def audit_certificates(
 
     overall_passed = (
         experiment_execution_ok
-        and (thermal_certified or bool(allow_nonthermal_audit))
+        and (chain_th_ok or bool(allow_nonthermal_audit))
         and ((terminal_ok is not False) if require_target_sd_attained else True)
         and (descent_completion_ok is not False)
         and (curve_validity_ok is not False)
         and (lean_passed is not False)
     )
     sealed_witness: PriorChainWitness | None = None
-    if overall_passed and chain_ok and n_total > 0 and thermal_certified:
+    if overall_passed and chain_ok and n_total > 0 and chain_th_ok:
         sealed_witness = build_prior_chain_witness(certs, prior_chain_witness=prior_chain_witness)
 
     return TraceAuditReport(
@@ -6864,6 +7842,10 @@ def audit_certificates(
         thermal_certified=thermal_certified,
         thermal_certification_failures=tuple(thermal_cert_failures),
         nonthermal_audit_mode=bool(allow_nonthermal_audit),
+        lean_energy_balance_verified=lean_energy_bal_ok,
+        python_thermal_binding_verified=python_binding_ok,
+        thermal_publication_binding_verified=thermal_pub_binding_ok,
+        plant_physics_validation="external_emulator_assumed",
     )
 
 
@@ -7303,6 +8285,7 @@ __all__ = [
     "DEFAULT_SETTLE_OFF_POWER_TOL_W",
     "LEAN_MODULES",
     "RATIONAL_SCALE",
+    "STRICT_ENERGY_TOL_W_PER_S",
     "ActuatorMode",
     "ChunkSummary",
     "ChunkedAssemblyReport",
@@ -7315,6 +8298,7 @@ __all__ = [
     "PythonCheckResult",
     "RationalEvent",
     "StepCertificate",
+    "ThermalEnergySnapshot",
     "ThermalStepLedger",
     "TraceAuditReport",
     "TraceCertificateCollector",
@@ -7346,10 +8330,13 @@ __all__ = [
     "compute_applied_powers_digest",
     "compute_decisions_digest",
     "compute_ledger_digest",
+    "compute_plant_generator_config_digest",
     "compute_possible_winners",
     "compute_prior_witness_digest",
     "compute_publication_binding_sha256",
     "compute_seen_event_ids_digest",
+    "compute_thermal_digest",
+    "compute_thermal_snapshot_digest",
     "decide_stop_rat",
     "ensure_compiled_oleans",
     "fraction_from_json",
