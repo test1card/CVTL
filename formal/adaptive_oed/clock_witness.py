@@ -145,7 +145,19 @@ def _canonicalize_for_digest(val: Any, *, field: str) -> Any:
                     raise ClockWitnessError(
                         f"bool_not_allowed_for_numeric_field:{field}.{f.name}"
                     )
-            encoded_fields[f.name] = _canonicalize_for_digest(fv, field=f"{field}.{f.name}")
+            field_path = f"{field}.{f.name}"
+            if field == "planner_config" and f.name == "terminal_ramp_veto_v_guard_k_per_s":
+                # Reject values that could serialize to the same payload as the sentinel.
+                if not isinstance(fv, (int, float, np.integer, np.floating)):
+                    raise ClockWitnessError(f"invalid_type:{field_path}:{type(fv).__name__}")
+                if isinstance(fv, (float, np.floating)) and fv == math.inf:
+                    # Import lazily because planner imports the witness machinery.
+                    from .planner import PlannerConfig
+
+                    if isinstance(val, PlannerConfig):
+                        encoded_fields[f.name] = {"__nonfinite__": "+inf"}
+                        continue
+            encoded_fields[f.name] = _canonicalize_for_digest(fv, field=field_path)
         return encoded_fields
     if isinstance(val, Mapping):
         return {

@@ -9,7 +9,7 @@ import math
 import os
 import sys
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import make_dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 
@@ -291,6 +291,44 @@ def test_clock_witness_rejects_nonfinite_and_bool_as_number() -> None:
             state=_sample_state(),
             new_events=(replace(_sample_events()[0], quality="bad", value=True),),  # type: ignore[arg-type]
             ledger_unique_count=2,
+        )
+
+
+def test_clock_config_digest_preserves_disabled_speed_veto_sentinel() -> None:
+    config = PlantConfig()
+    planner = PlannerConfig()
+    disabled = replace(planner, terminal_ramp_veto_v_guard_k_per_s=math.inf)
+    digest = compute_clock_config_digest(config, disabled)
+    assert digest == compute_clock_config_digest(config, disabled)
+    for value in (0.0, planner.terminal_ramp_veto_v_guard_k_per_s, sys.float_info.max):
+        finite = replace(planner, terminal_ramp_veto_v_guard_k_per_s=value)
+        assert compute_clock_config_digest(config, finite) != digest
+
+    for value in (math.nan, -math.inf, True, np.bool_(False), {"__nonfinite__": "+inf"}):
+        invalid = replace(planner, terminal_ramp_veto_v_guard_k_per_s=value)
+        with pytest.raises(ClockWitnessError, match="planner_config.terminal_ramp_veto_v_guard_k_per_s"):
+            compute_clock_config_digest(config, invalid)
+    with pytest.raises(ClockWitnessError, match="planner_config.deadline_ms"):
+        compute_clock_config_digest(config, replace(planner, deadline_ms=math.inf))
+
+    other_config = make_dataclass("OtherConfig", [("terminal_ramp_veto_v_guard_k_per_s", float)])
+    with pytest.raises(ClockWitnessError, match="planner_config.terminal_ramp_veto_v_guard_k_per_s"):
+        compute_clock_config_digest(config, other_config(math.inf))
+
+
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
+def test_clock_publication_still_rejects_nonfinite_state_and_good_event(value: float) -> None:
+    state = _sample_state()
+    event = _sample_events()[0]
+    with pytest.raises(ClockWitnessError, match="state.t2_latest_k"):
+        compute_tick_publication_digest(
+            tick_index=0, state=replace(state, t2_latest_k=value),
+            new_events=(event,), ledger_unique_count=1,
+        )
+    with pytest.raises(ClockWitnessError, match="value"):
+        compute_tick_publication_digest(
+            tick_index=0, state=state,
+            new_events=(replace(event, value=value),), ledger_unique_count=1,
         )
 
 
@@ -883,11 +921,73 @@ def test_snapshot_power_sum_tolerance_is_independent_of_energy_tolerance() -> No
     for tol_j in (Fraction(1, 1_000_000), Fraction(2, 1_000_000)):
         for delta_w, passes in ((Fraction(1, 1_000_000), True), (Fraction(3, 2_000_000), False)):
             modified = replace(
-                cert, energy_tol=tol_j, power_w=cert.power_a_w + cert.power_b_w + delta_w
+                cert, energy_tol=tol_j, power_a_w=cert.power_w - cert.power_b_w + delta_w
             )
             result = check_step_certificate(modified, require_snapshot_provenance=True)
             assert result.thermal_certified is passes, result.failures
             assert ("thermal.power_w_branch_sum_mismatch" in result.failures) == (not passes)
+
+
+def test_independent_replay_uses_bound_binary64_applied_power() -> None:
+    power_w = 0.12345678949
+    sc, cfg, plant, manifest, certs, pub = _run_short_certified_trace(
+        n_steps=32, powers_w=(0.0,) + (power_w,) * 31,
+    )
+    sealed, publication = seal_publication_bundle(certs, pub, require_snapshot_provenance=True)
+    # Exercise the serialized certificate path and the rational representation retained for Lean.
+    chain = [StepCertificate.from_dict(c.to_dict()) for c in sealed]
+    actual_power_w = plant.state().last_applied_power_w
+    assert abs(actual_power_w - power_w) <= math.ulp(power_w)
+    assert chain[-1].applied_power_w_exact_hex == actual_power_w.hex()
+    assert chain[-1].power_w == Fraction(123456789, 1_000_000_000)
+
+    verifier = CoupledCryoPlant(sc, cfg)
+    verifier.reset(sc)
+    exact = verify_thermal_provenance_against_root(
+        chain, expected_manifest=manifest, publication=publication,
+        independent_replay_plant=verifier, replay_energy_tol_j=math.nextafter(1e-12, 0.0),
+    )
+    assert exact["passed"] is True, exact["failures"]
+    assert exact["independent_plant_replay_verified"] is True
+
+    # Legacy receipts without the optional field still use the rational value.
+    legacy = [replace(c, applied_power_w_exact_hex=None) for c in chain]
+    verifier.reset(sc)
+    quantized = verify_thermal_provenance_against_root(
+        legacy, expected_manifest=manifest, independent_replay_plant=verifier,
+        replay_energy_tol_j=1e-12,
+    )
+    assert quantized["passed"] is False
+    assert quantized["independent_plant_replay_verified"] is False
+    assert any("independent_replay.step_" in failure for failure in quantized["failures"])
+
+    # Even a compatible alternative binary64 value changes the sealed publication binding.
+    compatible_hex = math.nextafter(actual_power_w, math.inf).hex()
+    compatible = [*chain[:-1], replace(chain[-1], applied_power_w_exact_hex=compatible_hex)]
+    assert check_step_certificate(compatible[-1], require_snapshot_provenance=True).thermal_certified
+    bound, failures = verify_publication_bundle(compatible, publication, require_snapshot_provenance=True)
+    assert bound is False
+    assert "publication.applied_powers_digest_mismatch" in failures
+    assert "publication.binding_sha256_mismatch" in failures
+
+    inconsistent_hex = (float(chain[-1].power_w) + 2e-9).hex()
+    inconsistent = [*chain[:-1], replace(chain[-1], applied_power_w_exact_hex=inconsistent_hex)]
+    verifier.reset(sc)
+    rejected = verify_thermal_provenance_against_root(
+        inconsistent, expected_manifest=manifest, independent_replay_plant=verifier,
+    )
+    assert rejected["passed"] is rejected["thermal_certified"] is False
+    assert rejected["independent_plant_replay_verified"] is False
+    assert "independent_replay.step_31:applied_power_w_exact_mismatch" in rejected["failures"]
+
+    for malformed in (True, "nan", "inf", "0x1p+1024"):
+        invalid = [*chain[:-1], replace(chain[-1], applied_power_w_exact_hex=malformed)]
+        verifier.reset(sc)
+        verdict = verify_thermal_provenance_against_root(
+            invalid, expected_manifest=manifest, independent_replay_plant=verifier,
+        )
+        assert verdict["passed"] is verdict["independent_plant_replay_verified"] is False
+        assert "independent_replay.step_31:invalid_applied_power_w_exact_hex" in verdict["failures"]
 
 
 def test_root_provenance_checks_manifest_code_digest() -> None:

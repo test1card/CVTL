@@ -820,6 +820,23 @@ def _heated_step_energy_violation(
     return None
 
 
+def _validated_replay_power_w(cert: StepCertificate) -> float:
+    encoded = cert.applied_power_w_exact_hex
+    if encoded is None:
+        return float(cert.power_w)  # Legacy receipts carry only the Lean rational.
+    if not isinstance(encoded, str):
+        raise TypeError("invalid_applied_power_w_exact_hex")
+    try:
+        power_w = float.fromhex(encoded)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError("invalid_applied_power_w_exact_hex") from exc
+    if not math.isfinite(power_w) or power_w.hex() != encoded:
+        raise ValueError("invalid_applied_power_w_exact_hex")
+    if abs(Fraction.from_float(power_w) - cert.power_w) > Fraction(1, RATIONAL_SCALE):
+        raise ValueError("applied_power_w_exact_mismatch")
+    return power_w
+
+
 def _validate_step_thermal_evidence(
     cert: StepCertificate,
     *,
@@ -837,6 +854,12 @@ def _validate_step_thermal_evidence(
       and strict `0 <= energy_tol <= 1e-6 * dt` profile) is verified.
     """
     failures: list[str] = []
+
+    if cert.applied_power_w_exact_hex is not None:
+        try:
+            _validated_replay_power_w(cert)
+        except (TypeError, ValueError) as exc:
+            failures.append(f"thermal.{exc}")
 
     if cert.nonthermal_audit or cert.thermal_evidence_status == "nonthermal_audit":
         failures.append("thermal.nonthermal_audit_no_thermal_evidence")
@@ -1260,6 +1283,7 @@ class StepCertificate:
     expected_power_gain: float | None = None
     generator_config_digest: str = ""
     executed_dt_s: float | None = None
+    applied_power_w_exact_hex: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1330,6 +1354,7 @@ class StepCertificate:
             "expected_power_gain": self.expected_power_gain,
             "generator_config_digest": str(self.generator_config_digest),
             "executed_dt_s": self.executed_dt_s,
+            "applied_power_w_exact_hex": self.applied_power_w_exact_hex,
             "window_cert": self.window_cert.to_dict() if self.window_cert is not None else None,
             "menu_cert": self.menu_cert.to_dict() if self.menu_cert is not None else None,
         }
@@ -1486,6 +1511,7 @@ class StepCertificate:
             expected_power_gain=parsed_gain,
             generator_config_digest=raw_gen_digest,
             executed_dt_s=parsed_dt,
+            applied_power_w_exact_hex=data.get("applied_power_w_exact_hex"),
         )
         # Re-validate through the single unified thermal validator on load (never trust JSON flags!)
         th_ok, _bind_ok, th_fails = _validate_step_thermal_evidence(cert)
@@ -2814,6 +2840,11 @@ def build_step_certificate(
             th_reason = th_reason or "applied_interval_s_diverges_from_thermal_snapshots"
             e_tol_q = Fraction(-1, 1)
 
+    exact_power_hex = None
+    if bound_exec_dt is not None:
+        applied_power = float(applied_state.last_applied_power_w) if applied_state is not None else p_cmd_val
+        exact_power_hex = applied_power.hex()
+
     cert_built = StepCertificate(
         c_real=c_real_q,
         c_virt=c_virt_q,
@@ -2876,6 +2907,7 @@ def build_step_certificate(
         expected_power_gain=bound_gain,
         generator_config_digest=bound_gen_digest,
         executed_dt_s=bound_exec_dt,
+        applied_power_w_exact_hex=exact_power_hex,
     )
     if not nonthermal_audit:
         th_ok_built, _bind_built, th_fails_built = _validate_step_thermal_evidence(cert_built)
@@ -4392,7 +4424,7 @@ def compute_ledger_digest(certs: Sequence[StepCertificate]) -> str:
 
 
 def compute_applied_powers_digest(certs: Sequence[StepCertificate]) -> str:
-    """Compute canonical SHA-256 digest over applied powers, A/B branches, phases, and deadlines."""
+    """Bind applied powers, including binary64 replay power when present, and their control context."""
     rows = [
         {
             "step": idx,
@@ -4401,6 +4433,11 @@ def compute_applied_powers_digest(certs: Sequence[StepCertificate]) -> str:
             "power_w": fraction_to_json(c.power_w),
             "power_a_w": fraction_to_json(c.power_a_w),
             "power_b_w": fraction_to_json(c.power_b_w),
+            **(
+                {"applied_power_w_exact_hex": c.applied_power_w_exact_hex}
+                if c.applied_power_w_exact_hex is not None
+                else {}
+            ),
             "p_prev": fraction_to_json(c.p_prev),
             "actuator_mode": c.actuator_mode,
             "decision_kind": c.decision_kind,
@@ -5356,8 +5393,13 @@ def verify_thermal_provenance_against_root(
                         if c.executed_dt_s is not None
                         else float(c.now - c.interval_start)
                     )
+                    try:
+                        applied_power = _validated_replay_power_w(c)
+                    except (TypeError, ValueError, OverflowError) as exc:
+                        replay_fails.append(f"independent_replay.step_{idx}:{exc}")
+                        break
                     independent_replay_plant.advance(
-                        float(c.power_w),
+                        applied_power,
                         dt_s=dt_exec,
                         actuator_mode=c.actuator_mode,
                     )
