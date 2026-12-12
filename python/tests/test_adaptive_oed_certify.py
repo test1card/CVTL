@@ -1264,9 +1264,14 @@ def _make_valid_nominal_6phase_release_chain(*, core_bounds: bool = False) -> li
             lbl,
         ) = spec
         base = step1_base if idx == len(specs) - 1 else step0_base
+        step_dt_q = now_q - prev_now
+        e_in_step = max(base.e_in, p_w_q * step_dt_q)
+        e_out_step = e_in_step - base.d_h_real
         certs.append(
             replace(
                 base,
+                e_in=e_in_step,
+                e_out=e_out_step,
                 now=now_q,
                 interval_start=prev_now,
                 events=evs,

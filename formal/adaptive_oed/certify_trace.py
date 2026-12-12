@@ -52,6 +52,8 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Literal
 
+import numpy as np
+
 from .contracts import (
     ActuatorMode,
     BeliefSnapshot,
@@ -500,6 +502,53 @@ class ThermalStepLedger:
     energy_tol_j: float = 1e-6
 
 
+def _heated_step_energy_violation(
+    *,
+    d_h_real: Fraction,
+    e_in: Fraction,
+    e_out: Fraction,
+    power_w: Fraction,
+    interval_start: Fraction,
+    now: Fraction,
+) -> str | None:
+    """Return a failure tag when a positive-duration heated step carries fabricated/missing energy."""
+    dt_q = now - interval_start
+    if dt_q > Fraction(1, 10**9) and power_w > Fraction(1, 10**6):
+        if d_h_real == 0 and e_in == 0 and e_out == 0:
+            return "mismatched_zero_energy_on_heated_step"
+        if power_w * dt_q > Fraction(1, 50) and e_in < (
+            Fraction(1, 2) * power_w * dt_q - Fraction(1, 10) * dt_q
+        ):
+            return "mismatched_e_in_below_applied_heater_energy"
+    return None
+
+
+def _step_thermal_evidence_failure(cert: StepCertificate) -> str | None:
+    """Return `None` iff `cert` carries complete, verified, physically consistent thermal evidence."""
+    if cert.nonthermal_audit or cert.thermal_evidence_status == "nonthermal_audit":
+        return "thermal.nonthermal_audit_no_thermal_evidence"
+    if (
+        (not isinstance(cert.thermal_evidence_present, bool))
+        or (not cert.thermal_evidence_present)
+        or cert.thermal_evidence_status != "verified"
+    ):
+        tag = cert.thermal_evidence_status or "missing"
+        return f"thermal.missing_or_invalid_evidence:{tag}"
+    if cert.energy_tol < 0:
+        return "thermal.energy_tol_negative"
+    heated_err = _heated_step_energy_violation(
+        d_h_real=cert.d_h_real,
+        e_in=cert.e_in,
+        e_out=cert.e_out,
+        power_w=cert.power_w,
+        interval_start=cert.interval_start,
+        now=cert.now,
+    )
+    if heated_err is not None:
+        return f"thermal.{heated_err}"
+    return None
+
+
 @dataclass(frozen=True)
 class StepCertificate:
     """Exact rational closed-loop step certificate mirroring `ClosedLoop.StepCertificate`."""
@@ -639,44 +688,82 @@ class StepCertificate:
         menu_raw = data.get("menu_cert")
         hist_raw = data.get("history_event_ids", ())
         raw_etol = fraction_from_json(data["energy_tol"])
-        raw_nonthermal = bool(data.get("nonthermal_audit", False))
-        raw_th_present_val = data.get("thermal_evidence_present", raw_etol >= 0 and not raw_nonthermal)
-        raw_th_present = isinstance(raw_th_present_val, bool) and raw_th_present_val
-        raw_th_status = str(
-            data.get(
-                "thermal_evidence_status",
-                "nonthermal_audit"
-                if raw_nonthermal
-                else ("verified" if raw_th_present and raw_etol >= 0 else "missing"),
-            )
+        raw_d_h = fraction_from_json(data["d_h_real"])
+        raw_e_in = fraction_from_json(data["e_in"])
+        raw_e_out = fraction_from_json(data["e_out"])
+        raw_now = fraction_from_json(data["now"])
+        raw_int_start = fraction_from_json(data.get("interval_start", 0))
+        raw_power = fraction_from_json(data["power_w"])
+
+        raw_nonthermal_val = data.get("nonthermal_audit", False)
+        raw_nonthermal = isinstance(raw_nonthermal_val, bool) and raw_nonthermal_val
+        raw_nonthermal_bad_type = (
+            "nonthermal_audit" in data and not isinstance(raw_nonthermal_val, bool)
         )
+
+        # Fail-closed on missing thermal provenance keys in serialized receipts:
+        # NEVER infer `thermal_evidence_present=True` or `"verified"` from `energy_tol >= 0`!
+        has_present_key = "thermal_evidence_present" in data
+        has_status_key = "thermal_evidence_status" in data
         raw_th_reason = str(data.get("thermal_evidence_reason", ""))
+
         if raw_nonthermal:
             raw_th_present = False
             raw_th_status = "nonthermal_audit"
+        elif raw_nonthermal_bad_type or (not has_present_key) or (not has_status_key):
+            raw_th_present = False
+            raw_th_status = "missing_in_receipt"
+            if not raw_th_reason:
+                raw_th_reason = "missing_thermal_evidence_fields_in_receipt"
+        else:
+            raw_th_present_val = data["thermal_evidence_present"]
+            raw_th_present = isinstance(raw_th_present_val, bool) and raw_th_present_val
+            raw_th_status_val = data["thermal_evidence_status"]
+            raw_th_status = (
+                raw_th_status_val
+                if isinstance(raw_th_status_val, str) and raw_th_status_val
+                else "invalid_in_receipt"
+            )
+
         if raw_etol < 0:
             raw_th_present = False
             if raw_th_status == "verified":
                 raw_th_status = "missing_or_negative_energy_tol"
+
+        if raw_th_present and raw_th_status == "verified" and not raw_nonthermal:
+            heated_err = _heated_step_energy_violation(
+                d_h_real=raw_d_h,
+                e_in=raw_e_in,
+                e_out=raw_e_out,
+                power_w=raw_power,
+                interval_start=raw_int_start,
+                now=raw_now,
+            )
+            if heated_err is not None:
+                raw_th_present = False
+                raw_th_status = heated_err
+                if not raw_th_reason:
+                    raw_th_reason = heated_err
+
         if (not raw_th_present) or raw_th_status != "verified" or raw_nonthermal:
             # Fail-closed invariant: unverified / nonthermal receipts MUST NEVER pass Lean energyTol >= 0!
             raw_etol = min(raw_etol, Fraction(-1, 1))
         return cls(
             c_real=fraction_from_json(data["c_real"]),
             c_virt=fraction_from_json(data["c_virt"]),
-            d_h_real=fraction_from_json(data["d_h_real"]),
-            e_in=fraction_from_json(data["e_in"]),
-            e_out=fraction_from_json(data["e_out"]),
+            d_h_real=raw_d_h,
+            e_in=raw_e_in,
+            e_out=raw_e_out,
             energy_tol=raw_etol,
-            now=fraction_from_json(data["now"]),
-            interval_start=fraction_from_json(data.get("interval_start", 0)),
+            now=raw_now,
+            interval_start=raw_int_start,
             max_step_dt=fraction_from_json(data.get("max_step_dt", 0)),
             events=tuple(RationalEvent.from_dict(e) for e in data.get("events", ())),
             bad_events=tuple(RationalEvent.from_dict(e) for e in data.get("bad_events", ())),
             prior_ledger_valid=bool(data.get("prior_ledger_valid", True)),
             prior_unique_count=int(data.get("prior_unique_count", 0)),
             min_required_samples=int(data.get("min_required_samples", 1)),
-            power_w=fraction_from_json(data["power_w"]),
+            power_w=raw_power,
             p_env=fraction_from_json(data["p_env"]),
             p_prev=fraction_from_json(data["p_prev"]),
             slew_up=fraction_from_json(data["slew_up"]),
@@ -741,11 +828,7 @@ class StepCertificate:
         lean_dk = _DECISION_KIND_TO_LEAN[self.decision_kind]
         eff_lean_energy_tol = (
             self.energy_tol
-            if (
-                self.thermal_evidence_present
-                and self.thermal_evidence_status == "verified"
-                and not self.nonthermal_audit
-            )
+            if _step_thermal_evidence_failure(self) is None
             else min(self.energy_tol, Fraction(-1, 1))
         )
         return (
@@ -1355,13 +1438,12 @@ def nominal_real_heat_capacity_j_per_k(temp_k: float, config: PlantConfig) -> fl
 
 
 def _is_finite_nonbool_float(val: Any) -> float | None:
-    """Return finite float if `val` is a finite non-bool number, else `None`."""
-    if isinstance(val, bool) or val is None:
+    """Return finite float if `val` is a finite non-bool real scalar, else `None`."""
+    if isinstance(val, (bool, np.bool_)) or not isinstance(
+        val, (int, float, Fraction, np.integer, np.floating)
+    ):
         return None
-    try:
-        out = float(val)
-    except (TypeError, ValueError):
-        return None
+    out = float(val)
     return out if math.isfinite(out) else None
 
 
@@ -2271,6 +2353,17 @@ def check_step_certificate(
     elif (not cert.thermal_evidence_present) or cert.thermal_evidence_status != "verified":
         tag = cert.thermal_evidence_status or "missing"
         thermal_failures.append(f"thermal.missing_or_invalid_evidence:{tag}")
+    else:
+        heated_err = _heated_step_energy_violation(
+            d_h_real=cert.d_h_real,
+            e_in=cert.e_in,
+            e_out=cert.e_out,
+            power_w=cert.power_w,
+            interval_start=cert.interval_start,
+            now=cert.now,
+        )
+        if heated_err is not None:
+            thermal_failures.append(f"thermal.{heated_err}")
     if not (cert.c_real > 0):
         thermal_failures.append("thermal.c_real_nonpositive")
     if not (cert.c_virt > 0):
@@ -3402,9 +3495,15 @@ def seal_publication_bundle(
     certs: Sequence[StepCertificate],
     publication: dict[str, Any],
 ) -> tuple[list[StepCertificate], dict[str, Any]]:
-    """Bind a publication payload to a trace chain via `publication_binding_sha256` on `certs[-1]`."""
+    """Bind a publication payload to a thermally verified trace chain via `publication_binding_sha256` on `certs[-1]`."""
     if not certs:
         raise ValueError("cannot seal publication onto empty certificate chain")
+    for idx, c in enumerate(certs):
+        th_err = _step_thermal_evidence_failure(c)
+        if th_err is not None:
+            raise ValueError(
+                f"cannot seal publication onto unverified/nonthermal certificate chain at step {idx}: {th_err}"
+            )
     sealed_pub = dict(publication)
     sealed_pub.setdefault("ledger_digest", compute_ledger_digest(certs))
     sealed_pub.setdefault("applied_powers_digest", compute_applied_powers_digest(certs))
@@ -3437,6 +3536,10 @@ def verify_publication_bundle(
         return False, ("publication.invalid_payload_type",)
 
     failures: list[str] = []
+    for idx, c in enumerate(certs):
+        th_err = _step_thermal_evidence_failure(c)
+        if th_err is not None:
+            failures.append(f"publication.unverified_thermal_evidence_at_{idx}:{th_err}")
     terminal = certs[-1]
     is_release = terminal.claimed_stop == "target_reached"
 

@@ -5806,8 +5806,19 @@ def evaluate_release_against_truth(
     planner_config: Any | None = None,
     noise_config: NoiseModelConfig | None = None,
     settlement_belief: BeliefSnapshot | None = None,
+    enforce_no_flat_plateau: bool | None = None,
 ) -> BenchmarkOutcome:
     """Release-grade certification entry point: verifies strict replay provenance BEFORE evaluating truth."""
+    effective_profile = resolve_controller_protocol_profile(
+        None,
+        method,
+        required_protocol_profile=required_protocol_profile,
+    )
+    eff_enforce_flat = (
+        bool(effective_profile in CONTINUOUS_PROTOCOL_PROFILES)
+        if enforce_no_flat_plateau is None
+        else bool(enforce_no_flat_plateau)
+    )
     replay_check = verify_release_by_replay(
         ledger=ledger,
         applied_powers=applied_powers,
@@ -5871,6 +5882,7 @@ def evaluate_release_against_truth(
         tol_w=tol_w,
         sd_rel_tol=sd_rel_tol,
         grid_tol_k=grid_tol_k,
+        enforce_no_flat_plateau=eff_enforce_flat,
     )
     outcome.extra["provenance_replay"] = replay_check
     return outcome
