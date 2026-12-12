@@ -3225,11 +3225,10 @@ def evaluate_belief_against_truth(
         if continuity_audit is not None
         else None
     )
+    initial_witness_valid, _, _, _ = _validate_initial_settlement_witness(settlement_witness)
     settlement_verified = bool(
-        settlement_witness is not None
-        and bool(settlement_witness.settled)
-        and bool(settlement_witness.branch_a_off_confirmed)
-        and bool(settlement_witness.branch_b_off_confirmed)
+        initial_witness_valid
+        and settlement_witness is not None
         and settlement_witness.env_displacement_upper_k is not None
         and math.isfinite(float(settlement_witness.env_displacement_upper_k))
     )

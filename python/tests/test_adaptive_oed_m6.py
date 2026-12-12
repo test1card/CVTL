@@ -3528,3 +3528,103 @@ def test_terminal_stationary_shelves_blocks_control_heating_without_settled_init
     assert ctrl_pre["aba_return_check"]["return_consistent"] is None
     assert res_pre_unsettled["t_min_post_heat_k"] is None
     assert res_pre_unsettled["t_min_post_heat_observed_k"] is None
+
+
+def test_evaluate_belief_rejects_settled_witness_missing_t_min_initial_or_sd() -> None:
+    """P2 regression: settlement certification gate rejects witness missing finite T_min_initial or positive SD."""
+    sc = make_benchmark_scenarios()[0]
+    cfg = PlantConfig(target_sd_w=0.20)
+    truth, ledger = _make_full_truth_and_ledger(sc, t_min_reached_k=4.5, t_max_reached_k=280.0)
+    belief = _make_belief(
+        tuple(float(v) for v in truth.q2_true_w),
+        (0.08,) * len(DEFAULT_T_GRID_K),
+        visited_mask=(True,) * len(DEFAULT_T_GRID_K),
+        with_assembly_params=True,
+    )
+    applied = [(float(i), 2.0) for i in range(1, 30)] + [(float(i), 0.0) for i in range(30, 60)]
+    lc = {
+        "phases_seen": [
+            "PRE_ENGAGE",
+            "ACTIVE_CONTINUOUS_HEATING",
+            "TERMINAL_RAMP_DOWN",
+            "ZERO_LOAD_COOLDOWN_SETTLE",
+            "BASE_SETTLED",
+            "RUN_COMPLETE",
+        ],
+        "engage_time_s": 1.0,
+        "ramp_begin_s": 29.0,
+        "stop_time_s": 59.0,
+        "trip_count": 0,
+    }
+    base_kw = {
+        "settled": True,
+        "status": "settled",
+        "t_raw_min_k": 2.875,
+        "block_drift_k": 0.0005,
+        "block_drift_upper_95_k": 0.0025,
+        "env_displacement_upper_k": 0.001,
+        "zero_load_duration_s": 240.0,
+        "branch_a_off_confirmed": True,
+        "branch_b_off_confirmed": True,
+        "t1_at_settle_k": 45.0,
+        "t_screen_at_settle_k": 85.0,
+        "reason": "settled_within_bounds",
+    }
+
+    # Positive control: finite t_min_initial_k and positive t_min_initial_sd_k passes settlement gate
+    out_ok = evaluate_belief_against_truth(
+        scenario=sc,
+        config=cfg,
+        method="Arm_Valid_Witness",
+        stopping_status="target_reached",
+        stopping_reason="claimed",
+        total_time_s=1800.0,
+        belief=belief,
+        truth=truth,
+        ledger=ledger,
+        latencies_ms=[1.0],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.1,
+        applied_powers=applied,
+        lifecycle_events=lc,
+        settlement_witness=SettlementWitness(
+            t_min_initial_k=2.890,
+            t_min_initial_sd_k=0.001,
+            **base_kw,
+        ),
+        required_protocol_profile="continuous_six_phase",
+    )
+    assert out_ok.extra["protocol_adherence"]["settlement_verified"] is True
+    assert "incomplete_terminal_zero_load_settle" not in out_ok.extra["protocol_adherence"]["violations"]
+
+    # Negative controls: missing t_min_initial_k or missing/non-positive t_min_initial_sd_k MUST fail!
+    for bad_tmin, bad_sd in ((None, None), (2.890, None), (2.890, 0.0), (None, 0.001)):
+        out_bad = evaluate_belief_against_truth(
+            scenario=sc,
+            config=cfg,
+            method="Arm_Incomplete_Witness",
+            stopping_status="target_reached",
+            stopping_reason="claimed",
+            total_time_s=1800.0,
+            belief=belief,
+            truth=truth,
+            ledger=ledger,
+            latencies_ms=[1.0],
+            deadline_miss_count=0,
+            fallback_count=0,
+            wall_time_s=0.1,
+            applied_powers=applied,
+            lifecycle_events=lc,
+            settlement_witness=SettlementWitness(
+                t_min_initial_k=bad_tmin,
+                t_min_initial_sd_k=bad_sd,
+                **base_kw,
+            ),
+            required_protocol_profile="continuous_six_phase",
+        )
+        assert out_bad.extra["protocol_adherence"]["settlement_verified"] is False
+        assert out_bad.extra["protocol_adherence"]["passed"] is False
+        assert out_bad.succeeded is False
+        assert "incomplete_terminal_zero_load_settle" in out_bad.extra["protocol_adherence"]["violations"]
+        assert "protocol_adherence_failed" in out_bad.extra["certification_failures"]
