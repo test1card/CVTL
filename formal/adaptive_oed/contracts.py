@@ -12,7 +12,9 @@ Strict anti-leakage boundary:
 from __future__ import annotations
 
 import math
+import numbers
 from dataclasses import dataclass, field
+from itertools import pairwise
 from typing import Any, Literal, Protocol
 
 QualityFlag = Literal["good", "suspect", "bad"]
@@ -533,3 +535,236 @@ class ControllerProtocol(Protocol):
 
     def belief(self) -> BeliefSnapshot:
         ...
+
+
+# ---------------------------------------------------------------------------
+# Fail-closed external actuator permission & dual-branch OFF witness contracts
+# ---------------------------------------------------------------------------
+
+DEFAULT_OFF_READBACK_TOL_W: float = 1e-3  # 1 mW metrological readback bound (matches ClosedLoop.lean)
+DEFAULT_SIM_ZERO_POWER_TOL_W: float = 1e-6  # 1 uW simulator applied/branch array bound
+DEFAULT_SETTLE_COLD_MAX_K: float = 20.0  # Cold-domain ceiling for initial base settlement
+
+
+def _is_strict_finite_real(val: Any) -> bool:
+    if isinstance(val, bool) or type(val).__name__ == "bool_":
+        return False
+    if not isinstance(val, numbers.Real):
+        return False
+    return math.isfinite(float(val))
+
+
+@dataclass(frozen=True)
+class ExternalActuatorPermission:
+    """Single fail-closed permission decision over public `PlantState` actuator status.
+
+    Never relies on private attributes or wrapper internals.
+    - `TRIP` / `tripped is True` (including inconsistent pairs) -> `latch_trip=True`,
+      `heat_allowed=False`, `nominal_completion_allowed=False`.
+    - `UNKNOWN` / `tripped is None` / invalid external mode (including raw `"HOLD"`,
+      normalized to `"UNKNOWN"`) / non-bool `done` / non-finite clock -> `inhibit=True`,
+      `heat_allowed=False`, `nominal_completion_allowed=False`.
+    - Valid `("TRACK", False, done=True)` -> `heat_allowed=False`, `nominal_completion_allowed=True`.
+    - Valid `("TRACK", False, done=False)` with finite `now_s` -> `heat_allowed=True`,
+      `nominal_completion_allowed=True`.
+    """
+
+    heat_allowed: bool
+    latch_trip: bool
+    inhibit: bool
+    nominal_completion_allowed: bool
+    normalized_mode: PlantActuatorStatus
+    reason: str | None = None
+
+
+def validate_external_actuator_permission(state: Any) -> ExternalActuatorPermission:
+    """Fail-closed validator for external actuator status prior to every control decision."""
+    if state is None:
+        return ExternalActuatorPermission(
+            heat_allowed=False,
+            latch_trip=False,
+            inhibit=True,
+            nominal_completion_allowed=False,
+            normalized_mode="UNKNOWN",
+            reason="live_plant_actuator_status_unknown",
+        )
+
+    mode_raw = getattr(state, "actuator_mode", None)
+    tripped_raw = getattr(state, "tripped", None)
+    done_raw = getattr(state, "done", None)
+    now_raw = getattr(state, "now_s", None)
+
+    is_trip_mode = type(mode_raw) is str and mode_raw == "TRIP"
+    is_tripped_true = type(tripped_raw) is bool and tripped_raw is True
+    if is_trip_mode or is_tripped_true:
+        reason = (
+            "live_plant_tripped"
+            if (is_trip_mode and is_tripped_true)
+            else "inconsistent_external_trip_status"
+        )
+        return ExternalActuatorPermission(
+            heat_allowed=False,
+            latch_trip=True,
+            inhibit=False,
+            nominal_completion_allowed=False,
+            normalized_mode="TRIP",
+            reason=reason,
+        )
+
+    is_track_mode = type(mode_raw) is str and mode_raw == "TRACK"
+    is_tripped_false = type(tripped_raw) is bool and tripped_raw is False
+    is_done_bool = type(done_raw) is bool
+    now_ok = _is_strict_finite_real(now_raw)
+
+    if not (is_track_mode and is_tripped_false and is_done_bool and now_ok):
+        return ExternalActuatorPermission(
+            heat_allowed=False,
+            latch_trip=False,
+            inhibit=True,
+            nominal_completion_allowed=False,
+            normalized_mode="UNKNOWN",
+            reason="live_plant_actuator_status_unknown",
+        )
+
+    if done_raw is True:
+        return ExternalActuatorPermission(
+            heat_allowed=False,
+            latch_trip=False,
+            inhibit=False,
+            nominal_completion_allowed=True,
+            normalized_mode="TRACK",
+            reason="live_plant_done",
+        )
+
+    return ExternalActuatorPermission(
+        heat_allowed=True,
+        latch_trip=False,
+        inhibit=False,
+        nominal_completion_allowed=True,
+        normalized_mode="TRACK",
+        reason=None,
+    )
+
+
+def normalize_branch_power_channel(channel: str) -> Literal["P_a", "P_b"] | None:
+    """Normalize branch power measurement channel aliases to canonical `'P_a'` / `'P_b'`."""
+    ch = str(channel).strip().lower()
+    if ch in ("p_a", "pa", "power_a", "power_a_w", "branch_a_w"):
+        return "P_a"
+    if ch in ("p_b", "pb", "power_b", "power_b_w", "branch_b_w"):
+        return "P_b"
+    return None
+
+
+@dataclass(frozen=True)
+class DualBranchOffWitness:
+    """Independent A/B conversions supporting continuous OFF in the simulator."""
+
+    branch_a: tuple[InputEvent, ...]
+    branch_b: tuple[InputEvent, ...]
+    reason_a: str | None
+    reason_b: str | None
+
+    @property
+    def branch_a_confirmed(self) -> bool:
+        return self.reason_a is None
+
+    @property
+    def branch_b_confirmed(self) -> bool:
+        return self.reason_b is None
+
+    @property
+    def confirmed(self) -> bool:
+        return self.branch_a_confirmed and self.branch_b_confirmed
+
+    @property
+    def reason(self) -> str:
+        return self.reason_a or self.reason_b or "dual_branch_off_confirmed"
+
+
+def verify_dual_branch_off(
+    ledger: ObservationLedger,
+    *,
+    t_off_s: float,
+    t_end_s: float,
+    max_gap_s: float,
+    block_s: float | None = None,
+    require_continuous: bool = True,
+    block_end_s: float | None = None,
+) -> DualBranchOffWitness:
+    """Check branch readbacks over the command-OFF interval with causal availability.
+
+    The simulator's applied-power arrays have a separate, tighter threshold.
+    Two trailing settlement blocks each require ten distinct readings per branch.
+    """
+    if not (
+        all(_is_strict_finite_real(x) for x in (t_off_s, t_end_s, max_gap_s))
+        and t_end_s >= t_off_s
+        and max_gap_s > 0.0
+    ):
+        return DualBranchOffWitness((), (), "invalid_off_witness_bounds", "invalid_off_witness_bounds")
+
+    eps = 1e-9
+    branches: dict[str, list[InputEvent]] = {"P_a": [], "P_b": []}
+    bad_channels = {
+        normalize_branch_power_channel(channel)
+        for channel, ts, ta in ledger.bad_event_records
+        if t_off_s - eps <= ts <= t_end_s + eps and ta <= t_end_s + eps
+    }
+    for event in ledger.events:
+        ts, ta, aperture = event.sample_time_s, event.available_time_s, event.aperture_s
+        if ts - 0.5 * aperture < t_off_s - eps or ta > t_end_s + eps:
+            continue
+        channel = normalize_branch_power_channel(event.channel)
+        if channel is None:
+            continue
+        if (
+            ts + 0.5 * aperture > ta + eps
+            or event.unit != "W"
+            or not event.source_id.strip()
+            or not event.calibration_id.strip()
+        ):
+            bad_channels.add(channel)
+        else:
+            branches[channel].append(event)
+
+    def branch_reason(channel: str, events: tuple[InputEvent, ...]) -> str | None:
+        if channel in bad_channels:
+            return f"bad_branch_power_event_in_zero_load:{channel}"
+        if not events:
+            return f"missing_branch_off_measurements:{channel}"
+        if any(abs(event.value) > DEFAULT_OFF_READBACK_TOL_W + 1e-12 for event in events):
+            return f"branch_off_readback_exceeds_tol:{channel}"
+        if not require_continuous:
+            if t_end_s - events[-1].sample_time_s > max_gap_s + eps:
+                return f"stale_branch_off_measurement:{channel}"
+            return None
+
+        def has_gap(start: float, times: list[float], end: float) -> bool:
+            edges = [start, *times, end]
+            return any(b - a > max_gap_s + eps for a, b in pairwise(edges))
+
+        # Alias names and repeated timestamps cannot manufacture independent conversions.
+        seen_ids: set[tuple[str, int]] = set()
+        times: list[float] = []
+        for event in events:
+            key = (event.source_id, event.conversion_id)
+            if key not in seen_ids and (not times or event.sample_time_s > times[-1] + eps):
+                times.append(event.sample_time_s)
+            seen_ids.add(key)
+        if has_gap(t_off_s, times, t_end_s):
+            return f"branch_off_measurement_gap:{channel}"
+        if block_s is not None:
+            end = t_end_s if block_end_s is None else block_end_s
+            mid = end - block_s
+            start = mid - block_s
+            first = [t for t in times if start - eps <= t < mid - eps]
+            second = [t for t in times if mid - eps <= t <= end + eps]
+            if min(len(first), len(second)) < 10:
+                return f"branch_off_block_sparsity:{channel}"
+            if has_gap(start, first, mid) or has_gap(mid, second, end):
+                return f"branch_off_block_gap:{channel}"
+        return None
+
+    a, b = (tuple(sorted(branches[channel], key=lambda event: event.sample_time_s)) for channel in branches)
+    return DualBranchOffWitness(a, b, branch_reason("P_a", a), branch_reason("P_b", b))

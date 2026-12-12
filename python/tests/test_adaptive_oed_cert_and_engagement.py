@@ -479,10 +479,8 @@ def test_smooth_engagement_eliminates_21_tick_0p05w_plateau_and_continuity_audit
         st = st_next
 
     assert len(active_powers_first_50) == 50
-    # First engaged tick starts at the 0.02 W active floor (both branches strictly positive),
-    # and the VERY NEXT tick rises strictly above 0.02 W (0 flat ticks, no 21-tick 0.05 W shelf!).
-    assert active_powers_first_50[0] == pytest.approx(0.02, abs=1e-6)
-    assert active_powers_first_50[1] > 0.020001
+    # Include the two preceding zero commands in the turn-on curvature check.
+    assert 0.0 < active_powers_first_50[0] <= PlannerConfig().max_power_accel_w_per_s2 * cfg.dt_control_s**2 + 1e-12
     # Strictly increasing across the entire first 40 engagement ticks (no 0.05 W shelf, no 0.15 W jump!)
     for i in range(1, 40):
         assert active_powers_first_50[i] > active_powers_first_50[i - 1] + 1e-6, (

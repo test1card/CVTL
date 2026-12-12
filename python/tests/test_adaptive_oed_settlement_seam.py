@@ -3,8 +3,9 @@
 Covers Astra Consultation #22 §2:
 1. Positive control: `Oed2Planner.settlement_belief` (frozen at `BASE_SETTLED`, 55 windows)
    passed into `run_terminal_stationary_shelves_post_freeze(..., settlement_belief=ctrl.settlement_belief)`
-   certifies initial settlement and runs A-B-A post-freeze shelves on `seed 41003` while preserving
-   `RUN_COMPLETE` (`t_B + dt = 784.0 s`), strict `1e-9 / 1e-12` recomputation tolerances, and
+   certifies initial settlement and runs A-B-A post-freeze shelves on `seed 41003` with a
+   fixture-specific minimum engagement time, preserving `RUN_COMPLETE` one tick after `BASE_SETTLED`,
+   strict `1e-9 / 1e-12` recomputation tolerances, and
    unmutated `frozen_descent`.
 2. Negative control A: omitting `settlement_belief` (`settlement_belief=None`) on the `55 -> 56`
    seam fails closed with `witness_env_displacement_mismatch_recomputation` and executes `0` shelf
@@ -14,6 +15,8 @@ Covers Astra Consultation #22 §2:
    `validate_settlement_witness` off-seam `belief.now_s`) fails closed with
    `settlement_belief_clock_mismatch` and executes `0` shelf commands.
 4. `B3FrozenPlanner` inherits the read-only `settlement_belief` property cleanly.
+5. The original seed 41003 settings exercise the curvature-limited ramp join and confirmed OFF
+   with no additional window between `BASE_SETTLED` and `RUN_COMPLETE`.
 """
 
 from __future__ import annotations
@@ -33,12 +36,15 @@ for _p in (str(ROOT), str(ROOT / "python" / "src")):
         sys.path.insert(0, _p)
 
 from formal.adaptive_oed.contracts import (
+    DEFAULT_SIM_ZERO_POWER_TOL_W,
     BeliefSnapshot,
     BenchmarkScenario,
+    ControlAction,
     ObservationLedger,
     PlantConfig,
     PlantState,
     SettlementWitness,
+    verify_dual_branch_off,
 )
 from formal.adaptive_oed.evaluator import (
     _extract_causal_channel_samples,
@@ -167,9 +173,46 @@ class _CountingPlantProxy:
         return self._inner.advance(power_cmd_w, dt_s=dt_s, **kwargs)
 
 
-@pytest.fixture(scope="module")
-def seed_41003_seam_run() -> dict[str, Any]:
-    """Run deterministic `seed 41003` once up to `RUN_COMPLETE`, verifying the `55 -> 56` seam."""
+def _assert_applied_curvature(
+    applied_powers: list[tuple[float, float]],
+    branch_powers: list[tuple[float, float, float]],
+    commands: list[tuple[ControlAction, float]],
+    dt_s: float,
+) -> None:
+    """Audit the applied trajectory, including causally attributable safety excursions."""
+    dt_squared = dt_s**2
+    recovering = False
+    for i in range(2, len(applied_powers)):
+        time_s, power = applied_powers[i]
+        _, previous = applied_powers[i - 1]
+        _, before = applied_powers[i - 2]
+        command, limit = commands[i - 1]
+        assert not command.fallback_used
+        assert power == pytest.approx(command.power_w, abs=1e-12)
+        delta = power - 2.0 * previous + before
+        bound = limit * dt_squared
+        if abs(delta) <= bound + 1e-12:
+            for branch, share in ((1, 2 / 3), (2, 1 / 3)):
+                a, b, c = (branch_powers[j][branch] for j in (i - 2, i - 1, i))
+                assert abs(c - 2.0 * b + a) <= share * bound + 1e-12
+            recovering = False
+        elif "+safety_cap_nominal_w=" in command.reason:
+            nominal_power = float(command.reason.rsplit("+safety_cap_nominal_w=", 1)[1])
+            # The cap must force a reduction and the uncapped command must have been feasible.
+            assert abs(nominal_power - 2.0 * previous + before) <= bound + 1e-12
+            assert delta < -bound and power < nominal_power
+            assert command.no_reversal_capped
+            recovering = True
+        else:
+            # An immediately preceding safety cut may leave even the highest
+            # curvature-feasible next power below zero, until the slope reaches zero.
+            assert recovering and "+curvature_infeasible_at_zero" in command.reason, (time_s, command)
+            assert 2.0 * previous - before + bound < 0.0
+            assert power == 0.0
+
+
+def _run_seed_41003(planner_config: PlannerConfig) -> dict[str, Any]:
+    """Run the synthetic descent to completion and retain both sides of the settlement seam."""
     base_sc = next(s for s in make_benchmark_scenarios() if s.scenario_id == "dev_01_nominal")
     sc = replace(
         base_sc,
@@ -184,17 +227,16 @@ def seed_41003_seam_run() -> dict[str, Any]:
     plant = _FixedScreenSeed41003Plant(fixed_screen_k=float(base_sc.screen_final_k), t1_init_k=48.0)
     st = plant.reset(sc, cfg)
     ledger = ObservationLedger()
-    # Pin pre-V3 terminal ramp onset when P1's veto field is present so the historical
-    # seed 41003 55 -> 56 window-sealing seam is reproduced both before and after PR #28.
-    planner_cfg_kwargs: dict[str, Any] = {}
+    # Preserve the PR #28 fixture's pre-V3 terminal ramp selection for both trajectories.
     if "terminal_ramp_veto_v_guard_k_per_s" in {f.name for f in fields(PlannerConfig)}:
-        planner_cfg_kwargs["terminal_ramp_veto_v_guard_k_per_s"] = math.inf
-    ctrl = Oed2Planner(planner_config=PlannerConfig(**planner_cfg_kwargs), clock_fn=lambda: 0.0)
+        planner_config = replace(planner_config, terminal_ramp_veto_v_guard_k_per_s=math.inf)
+    ctrl = Oed2Planner(planner_config=planner_config, clock_fn=lambda: 0.0)
     ctrl.reset(cfg)
     assert ctrl.settlement_belief is None
 
     applied_powers: list[tuple[float, float]] = []
     branch_powers: list[tuple[float, float, float]] = []
+    commands: list[tuple[ControlAction, float]] = []
     phases_seen: list[str] = []
     lc: dict[str, Any] = {
         "phases_seen": phases_seen,
@@ -218,6 +260,7 @@ def seed_41003_seam_run() -> dict[str, Any]:
         now_t = float(st.now_s)
         applied_powers.append((now_t, float(st.last_applied_power_w)))
         branch_powers.append((now_t, float(st.power_a_w), float(st.power_b_w)))
+        commands.append((act, 0.15 if st.t2_latest_k is not None and st.t2_latest_k <= 22.0 else 0.05))
         ph = str(act.lifecycle_phase)
         if not phases_seen or phases_seen[-1] != ph:
             phases_seen.append(ph)
@@ -249,15 +292,32 @@ def seed_41003_seam_run() -> dict[str, Any]:
     b_complete = ctrl.belief()
     n_win_complete = len(ctrl.estimator.windows)
 
-    # Confirm exact seed 41003 seam invariants: window 55 -> 56 between BASE_SETTLED and RUN_COMPLETE
     assert sw_final is not None and sw_final.settled is True
     assert b_settled is not None
     assert ctrl.settlement_belief == b_settled
     assert lc["base_settled_s"] is not None and lc["stop_time_s"] is not None
     assert float(lc["stop_time_s"]) - float(lc["base_settled_s"]) == pytest.approx(cfg.dt_control_s, abs=1e-9)
-    assert n_win_settled == 55 and n_win_complete == 56
     assert b_complete.now_s - b_settled.now_s == pytest.approx(cfg.dt_control_s, abs=1e-9)
     assert phases_seen[-2:] == ["BASE_SETTLED", "RUN_COMPLETE"]
+
+    ramp_tick = next(k for k, (t_s, _) in enumerate(applied_powers) if t_s == lc["ramp_begin_s"])
+    p_before, p_join, p_ramp = (p for _, p in applied_powers[ramp_tick - 1 : ramp_tick + 2])
+    assert 0.0 < p_ramp <= p_join
+    curvature = (p_ramp - 2.0 * p_join + p_before) / cfg.dt_control_s**2
+    assert abs(curvature) <= 0.15 + 1e-12
+    _assert_applied_curvature(applied_powers, branch_powers, commands, cfg.dt_control_s)
+    assert [p for _, p in applied_powers] == pytest.approx([pa + pb for _, pa, pb in branch_powers], abs=1e-12)
+    zero_s = lc["zero_confirmed_s"]
+    assert zero_s is not None
+    assert max(abs(p) for t_s, p in applied_powers if t_s >= zero_s) <= DEFAULT_SIM_ZERO_POWER_TOL_W
+    assert max(max(abs(pa), abs(pb)) for t_s, pa, pb in branch_powers if t_s >= zero_s) <= DEFAULT_SIM_ZERO_POWER_TOL_W
+    off = verify_dual_branch_off(
+        ledger, t_off_s=zero_s, t_end_s=lc["stop_time_s"],
+        max_gap_s=max(2.0, 4.0 * cfg.keithley_poll_interval_s),
+    )
+    assert off.confirmed, off.reason
+    assert sw_final.branch_a_off_confirmed and sw_final.branch_b_off_confirmed
+    assert all(tick["actuator_mode"] == "TRACK" for tick in ctrl.trace)
 
     return {
         "cfg": cfg,
@@ -270,7 +330,23 @@ def seed_41003_seam_run() -> dict[str, Any]:
         "witness": sw_final,
         "b_settled": b_settled,
         "b_complete": b_complete,
+        "window_counts": (n_win_settled, n_win_complete),
     }
+
+
+@pytest.fixture(scope="module")
+def seed_41003_seam_run() -> dict[str, Any]:
+    # The curvature-limited join shifts the original window schedule. In this synthetic
+    # variant, the 9 s engagement gate puts window 56's causal closure on RUN_COMPLETE.
+    run = _run_seed_41003(PlannerConfig(engage_min_time_s=9.0))
+    n_win_settled, n_win_complete = run["window_counts"]
+    assert n_win_settled == 55 and n_win_complete == 56
+    return run
+
+
+def test_original_seed_41003_completes_smoothly_without_additional_window() -> None:
+    run = _run_seed_41003(PlannerConfig())
+    assert run["window_counts"] == (56, 56)
 
 
 def test_seed_41003_settlement_belief_positive_control(seed_41003_seam_run: dict[str, Any]) -> None:

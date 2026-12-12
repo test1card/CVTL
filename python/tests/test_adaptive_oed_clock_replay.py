@@ -324,12 +324,23 @@ def test_live_multiphase_deadline_and_defer_replay_zero_mismatches_and_active_ze
     """
     # Tick 49 (~9.8s, ACTIVE): post-plan 250 ms -> fallback (drives small active power -> 0 W!)
     # Tick 79 (~15.8s, ACTIVE): budget check 120 ms -> defer_for_budget (hold!)
-    # Tick 120 (~24.0s, TERMINAL_RAMP or ACTIVE): post-infer 240 ms -> fallback
     schedule = {
         49: {3: 0.250},
         79: {2: 0.120},
-        120: {1: 0.240},
     }
+    # Find the ramp entry after both active-phase injections, then trigger a
+    # post-infer miss on the next tick, when the ramp is already committed.
+    _, _, reference, _, _ = _run_scripted_closed_loop(
+        schedule=schedule,
+        max_horizon_s=35.0,
+        t_init_k=30.0,
+    )
+    ramp_start = next(
+        i for i, decision in enumerate(reference)
+        if decision["lifecycle_phase"] == "TERMINAL_RAMP_DOWN"
+    )
+    ramp_fallback_tick = ramp_start + 1
+    schedule[ramp_fallback_tick] = {1: 0.240}
     cfg, trace, dec, ctrl, _ = _run_scripted_closed_loop(
         schedule=schedule,
         max_horizon_s=35.0,
@@ -342,9 +353,11 @@ def test_live_multiphase_deadline_and_defer_replay_zero_mismatches_and_active_ze
     assert dec[79]["lifecycle_phase"] == "ACTIVE_CONTINUOUS_HEATING"
     assert dec[79]["deferred_for_budget"] is True
     assert dec[79]["decision_kind"] == "hold"
-    assert dec[120]["lifecycle_phase"] == "TERMINAL_RAMP_DOWN"
-    assert dec[120]["decision_kind"] == "fallback"
-    assert dec[120]["deadline_fallback_triggered"] is True
+    assert dec[ramp_start - 1]["lifecycle_phase"] == "ACTIVE_CONTINUOUS_HEATING"
+    assert dec[ramp_start]["decision_kind"] == "terminal_ramp"
+    assert dec[ramp_fallback_tick]["lifecycle_phase"] == "TERMINAL_RAMP_DOWN"
+    assert dec[ramp_fallback_tick]["decision_kind"] == "fallback"
+    assert dec[ramp_fallback_tick]["deadline_fallback_triggered"] is True
 
     # Without RecordedClock -> diverges!
     res_no_clk = verify_closed_loop_decisions_by_replay(

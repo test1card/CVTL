@@ -654,7 +654,11 @@ def test_audit_p1_p2_seam_rebind_stress14_int_float_digest_and_nonfinite_cf_diff
                     quality="good",
                 ),
             ]
-            cid += 4
+            evs.extend(
+                InputEvent(channel, cid + offset, tk, tk, 0.0, value, "W")
+                for channel, offset, value in (("P_a", 4, 1e-5), ("P_b", 5, -1e-5))
+            )
+            cid += 6
             ledger14.ingest(evs, tk)
 
     # Set plant clock cleanly to t_stop = 240.2 s without mutating ledger
