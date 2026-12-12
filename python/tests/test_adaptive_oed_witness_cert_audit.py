@@ -19,6 +19,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from formal.adaptive_oed import certify_trace
 from formal.adaptive_oed.baselines import (
     SnodgrassDerivController,
     audit_continuous_heating,
@@ -591,7 +592,9 @@ def test_preseal_paired_plus_1j_accumulator_shift_and_index_shift_blocked() -> N
         assert lean_res.passed, lean_res.stderr
 
 
-def test_preseal_generator_manifest_and_independent_plant_replay_catch_preseal_fabrication() -> None:
+def test_preseal_generator_manifest_and_independent_plant_replay_catch_preseal_fabrication(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     sc, cfg, _plant, manifest, certs, pub = _run_short_certified_trace()
 
     # Manifest hiding salt & self-verification
@@ -691,6 +694,43 @@ def test_preseal_generator_manifest_and_independent_plant_replay_catch_preseal_f
     assert verdict_forged["plant_physics_validation"] == "unverified"
     assert any("independent_replay.step_0:" in f for f in verdict_forged["failures"])
 
+    invalid_tolerances = (
+        True,
+        False,
+        np.bool_(True),
+        np.bool_(False),
+        math.nan,
+        math.inf,
+        -math.inf,
+        -1e-9,
+        0.5,
+        2e-6,
+        "1e-7",
+        None,
+    )
+    verifier_plant_2.reset(sc)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            certify_trace,
+            "snapshot_plant_energy",
+            lambda _plant: pytest.fail("replay started with an invalid tolerance"),
+        )
+        for field in ("replay_energy_tol_j", "replay_temp_tol_k"):
+            for value in invalid_tolerances:
+                verdict = verify_thermal_provenance_against_root(
+                    forged_sealed,
+                    expected_manifest=manifest,
+                    publication=forged_pub,
+                    independent_replay_plant=verifier_plant_2,
+                    **{field: value},
+                )
+                assert verdict["passed"] is False
+                assert verdict["thermal_certified"] is False
+                assert verdict["independent_plant_replay_verified"] is False
+                assert verdict["plant_physics_validation"] == "unverified"
+                assert verdict["failures"] == [f"independent_replay.invalid_{field}"]
+                assert verdict[f"effective_{field}"] is None
+
     # Swapping scenario parameter (+1 W background_b0_w) is caught by PreSealGeneratorManifest alone!
     sc_alt = replace(sc, background_b0_w=sc.background_b0_w + 1.0)
     _, _, _, _, alt_certs, alt_pub = _run_short_certified_trace(scenario=sc_alt)
@@ -704,6 +744,113 @@ def test_preseal_generator_manifest_and_independent_plant_replay_catch_preseal_f
     )
     assert verdict_alt["passed"] is False
     assert any("generator_config_digest_mismatch_with_root" in f for f in verdict_alt["failures"])
+
+
+@pytest.mark.parametrize("step_index", [0, 1], ids=["initial", "after-step"])
+@pytest.mark.parametrize(
+    ("field", "energy_tol_j", "temp_tol_k"),
+    [("t2_model_k", 1e-6, 1e-7), ("h_total_j", 1e-7, 1e-6)],
+)
+def test_independent_replay_tolerances_match_snapshot_units(
+    monkeypatch: pytest.MonkeyPatch,
+    step_index: int,
+    field: str,
+    energy_tol_j: float,
+    temp_tol_k: float,
+) -> None:
+    sc, cfg, _, manifest, certs, _ = _run_short_certified_trace()
+    verifier = CoupledCryoPlant(sc, cfg)
+    verifier.reset(sc)
+
+    def offset_snapshot(plant: CoupledCryoPlant) -> ThermalEnergySnapshot:
+        snapshot = snapshot_plant_energy(plant)
+        if snapshot.plant_step_index == step_index:
+            return replace(snapshot, **{field: getattr(snapshot, field) + 5e-7})
+        return snapshot
+
+    monkeypatch.setattr(certify_trace, "snapshot_plant_energy", offset_snapshot)
+    verdict = verify_thermal_provenance_against_root(
+        certs,
+        expected_manifest=manifest,
+        independent_replay_plant=verifier,
+        replay_energy_tol_j=energy_tol_j,
+        replay_temp_tol_k=temp_tol_k,
+    )
+    assert verdict["passed"] is False
+    assert verdict["independent_plant_replay_verified"] is False
+    prefix = "initial_" if step_index == 0 else "step_0:"
+    assert any(f.startswith(f"independent_replay.{prefix}{field}_mismatch:") for f in verdict["failures"])
+
+
+@pytest.mark.parametrize("field", ["t2_model_k", "h_total_j"])
+@pytest.mark.parametrize("step_index", [0, 1], ids=["initial", "after-step"])
+def test_independent_replay_rejects_nonfinite_snapshot_values(
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    step_index: int,
+) -> None:
+    sc, cfg, _, manifest, certs, _ = _run_short_certified_trace(n_steps=1)
+    verifier = CoupledCryoPlant(sc, cfg)
+    snapshot_field = "thermal_before" if step_index == 0 else "thermal_after"
+    snapshot = getattr(certs[0], snapshot_field)
+    assert snapshot is not None
+    prefix = "initial_" if step_index == 0 else "step_0:"
+
+    def nonfinite_replay_snapshot(plant: CoupledCryoPlant) -> ThermalEnergySnapshot:
+        actual = snapshot_plant_energy(plant)
+        if actual.plant_step_index == step_index:
+            return replace(actual, **{field: math.nan})
+        return actual
+
+    for corrupt_replay in (False, True):
+        verifier.reset(sc)
+        checked_certs = certs
+        with monkeypatch.context() as patch:
+            if corrupt_replay:
+                patch.setattr(certify_trace, "snapshot_plant_energy", nonfinite_replay_snapshot)
+            else:
+                corrupt = replace(snapshot, **{field: math.nan})
+                checked_certs = [replace(certs[0], **{snapshot_field: corrupt})]
+            verdict = verify_thermal_provenance_against_root(
+                checked_certs, expected_manifest=manifest, independent_replay_plant=verifier
+            )
+        assert verdict["passed"] is False
+        assert verdict["independent_plant_replay_verified"] is False
+        assert any(
+            f.startswith(f"independent_replay.{prefix}{field}_mismatch:") for f in verdict["failures"]
+        )
+
+
+@pytest.mark.parametrize("tolerance", [0.0, 5e-7])
+def test_independent_replay_accepts_stricter_tolerances_on_identical_trace(tolerance: float) -> None:
+    sc, cfg, _, manifest, certs, _ = _run_short_certified_trace(n_steps=1)
+    verifier = CoupledCryoPlant(sc, cfg)
+    verifier.reset(sc)
+    verdict = verify_thermal_provenance_against_root(
+        certs,
+        expected_manifest=manifest,
+        independent_replay_plant=verifier,
+        replay_energy_tol_j=tolerance,
+        replay_temp_tol_k=tolerance,
+    )
+    assert verdict["passed"] is True, verdict["failures"]
+    assert verdict["independent_plant_replay_verified"] is True
+    assert verdict["effective_replay_energy_tol_j"] == tolerance
+    assert verdict["effective_replay_temp_tol_k"] == tolerance
+    assert verdict["replay_tolerance_policy_version"] == "oed2_replay_tol_v1"
+
+
+def test_snapshot_power_sum_tolerance_is_independent_of_energy_tolerance() -> None:
+    _, _, _, _, certs, _ = _run_short_certified_trace(dt_s=2.0)
+    cert = certs[1]
+    for tol_j in (Fraction(1, 1_000_000), Fraction(2, 1_000_000)):
+        for delta_w, passes in ((Fraction(1, 1_000_000), True), (Fraction(3, 2_000_000), False)):
+            modified = replace(
+                cert, energy_tol=tol_j, power_w=cert.power_a_w + cert.power_b_w + delta_w
+            )
+            result = check_step_certificate(modified, require_snapshot_provenance=True)
+            assert result.thermal_certified is passes, result.failures
+            assert ("thermal.power_w_branch_sum_mismatch" in result.failures) == (not passes)
 
 
 def test_root_provenance_checks_manifest_code_digest() -> None:

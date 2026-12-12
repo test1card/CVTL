@@ -142,6 +142,10 @@ _DECISION_KIND_TO_LEAN: dict[DecisionKind, str] = {
 }
 
 DEFAULT_BRANCH_RATIO_TOL: Fraction = Fraction(1, 20)  # 5% relative + 1 uW floor
+DEFAULT_REPLAY_ENERGY_TOL_J: float = 1e-6
+MAX_CERTIFIED_REPLAY_ENERGY_TOL_J: float = 1e-6
+DEFAULT_REPLAY_TEMP_TOL_K: float = 1e-6
+MAX_CERTIFIED_REPLAY_TEMP_TOL_K: float = 1e-6
 DEFAULT_REPLAY_TOL_W: float = 1e-4  # 0.1 mW matching evaluator.verify_release_by_replay
 DEFAULT_REPLAY_SD_REL_TOL: float = 1e-3  # [0.999, 1.001] matching evaluator.verify_release_by_replay
 DEFAULT_CURVE_MAX_LOG_RATIO: float = 0.70  # passes 13-knot [4.5..280] K grid (max ln=0.470), rejects 2-knot [4.5,280] (ln=4.13)
@@ -947,10 +951,11 @@ def _validate_step_thermal_evidence(
                     if abs(dt_rat_f - dt_exec) > q_tol_s:
                         binding_failures.append("thermal.rational_dt_exceeds_quantization_bound")
 
-                    p_ab_sum = float(cert.power_a_w + cert.power_b_w)
-                    p_app_f = float(cert.power_w)
-                    if abs(p_app_f - p_ab_sum) > max(1e-6, float(max(cert.energy_tol, Fraction(0)))):
+                    p_ab_sum_w = cert.power_a_w + cert.power_b_w
+                    power_tol_w = Fraction(1, 1_000_000)
+                    if abs(cert.power_w - p_ab_sum_w) > power_tol_w:
                         binding_failures.append("thermal.power_w_branch_sum_mismatch")
+                    p_ab_sum = float(p_ab_sum_w)
                     de_ab = sa.e_heater_ab_j - sb.e_heater_ab_j
                     if de_ab < -1e-12:
                         binding_failures.append("thermal.e_heater_ab_reversed")
@@ -5085,7 +5090,8 @@ def verify_thermal_provenance_against_root(
     prior_chain_witness: PriorChainWitness | TraceAuditReport | dict[str, Any] | None = None,
     publication: dict[str, Any] | None = None,
     independent_replay_plant: Any | None = None,
-    replay_energy_tol_j: float = 1e-6,
+    replay_energy_tol_j: float = DEFAULT_REPLAY_ENERGY_TOL_J,
+    replay_temp_tol_k: float = DEFAULT_REPLAY_TEMP_TOL_K,
     run_lean: bool = False,
     require_replay_verified: bool = False,
     formal_dir: Path | None = None,
@@ -5098,6 +5104,7 @@ def verify_thermal_provenance_against_root(
     out-of-band root (`PreSealGeneratorManifest`, pinned digests, and/or an independent reset
     `independent_replay_plant` re-executed step-by-step on the certified applied powers and dt).
     Any supplied manifest or explicit code pin must match the local certifier code digest.
+    Replay energy and temperature tolerances may be tightened down to zero independently.
     Explicitly separates all verification scopes in the returned verdict dictionary.
     """
     failures: list[str] = []
@@ -5108,7 +5115,22 @@ def verify_thermal_provenance_against_root(
         or expected_code_digest != compute_certifier_code_digest()
     ):
         failures.append(code_digest_failure)
-    if not certs:
+    energy_tol_j = _is_finite_nonbool_float(replay_energy_tol_j)
+    if energy_tol_j is None or not 0.0 <= energy_tol_j <= MAX_CERTIFIED_REPLAY_ENERGY_TOL_J:
+        failures.append("independent_replay.invalid_replay_energy_tol_j")
+        energy_tol_j = None
+    temp_tol_k = _is_finite_nonbool_float(replay_temp_tol_k)
+    if temp_tol_k is None or not 0.0 <= temp_tol_k <= MAX_CERTIFIED_REPLAY_TEMP_TOL_K:
+        failures.append("independent_replay.invalid_replay_temp_tol_k")
+        temp_tol_k = None
+    tolerance_receipt = {
+        "effective_replay_energy_tol_j": energy_tol_j,
+        "effective_replay_temp_tol_k": temp_tol_k,
+        "replay_tolerance_policy_version": "oed2_replay_tol_v1",
+    }
+    if not certs or energy_tol_j is None or temp_tol_k is None:
+        if not certs:
+            failures.insert(0, "root_provenance.empty_certificate_chain")
         return {
             "passed": False,
             "thermal_certified": False,
@@ -5116,9 +5138,14 @@ def verify_thermal_provenance_against_root(
             "python_thermal_binding_verified": False,
             "thermal_publication_binding_verified": False if publication is not None else None,
             "root_provenance_verified": False,
-            "independent_plant_replay_verified": False if independent_replay_plant is not None else None,
+            "independent_plant_replay_verified": (
+                False
+                if independent_replay_plant is not None or energy_tol_j is None or temp_tol_k is None
+                else None
+            ),
             "plant_physics_validation": "unverified",
-            "failures": ["root_provenance.empty_certificate_chain", *failures],
+            **tolerance_receipt,
+            "failures": failures,
         }
 
     manifest_obj: PreSealGeneratorManifest | None = None
@@ -5291,22 +5318,26 @@ def verify_thermal_provenance_against_root(
                 )
             for fname, r_val, c_val, tol in (
                 ("now_s", r_snap0.now_s, c_snap0.now_s, 1e-9),
-                ("h_total_j", r_snap0.h_total_j, c_snap0.h_total_j, replay_energy_tol_j),
-                ("e_heater_ab_j", r_snap0.e_heater_ab_j, c_snap0.e_heater_ab_j, replay_energy_tol_j),
+                ("h_total_j", r_snap0.h_total_j, c_snap0.h_total_j, energy_tol_j),
+                ("e_heater_ab_j", r_snap0.e_heater_ab_j, c_snap0.e_heater_ab_j, energy_tol_j),
                 (
                     "e_heater_absorbed_j",
                     r_snap0.e_heater_absorbed_j,
                     c_snap0.e_heater_absorbed_j,
-                    replay_energy_tol_j,
+                    energy_tol_j,
                 ),
-                ("e_bg_signed_j", r_snap0.e_bg_signed_j, c_snap0.e_bg_signed_j, replay_energy_tol_j),
-                ("e_cool_j", r_snap0.e_cool_j, c_snap0.e_cool_j, replay_energy_tol_j),
-                ("t2_model_k", r_snap0.t2_model_k, c_snap0.t2_model_k, max(1e-6, replay_energy_tol_j)),
+                ("e_bg_signed_j", r_snap0.e_bg_signed_j, c_snap0.e_bg_signed_j, energy_tol_j),
+                ("e_cool_j", r_snap0.e_cool_j, c_snap0.e_cool_j, energy_tol_j),
+                ("t2_model_k", r_snap0.t2_model_k, c_snap0.t2_model_k, temp_tol_k),
             ):
-                if abs(r_val - c_val) > tol:
+                if not (
+                    math.isfinite(r_val)
+                    and math.isfinite(c_val)
+                    and math.isclose(r_val, c_val, rel_tol=0.0, abs_tol=tol)
+                ):
                     replay_fails.append(
                         f"independent_replay.initial_{fname}_mismatch:"
-                        f"diff={abs(r_val - c_val):.3e}>tol={tol:.3e}"
+                        f"replay={r_val:.17g},cert={c_val:.17g},tol={tol:.3e}"
                     )
 
             if not replay_fails:
@@ -5335,37 +5366,36 @@ def verify_thermal_provenance_against_root(
                     t_tol = max(1e-9, 1e-12 * max(1.0, abs(r_after.now_s)))
                     for fname, r_val, c_val, tol in (
                         ("now_s", r_after.now_s, c_after.now_s, t_tol),
-                        ("h_total_j", r_after.h_total_j, c_after.h_total_j, replay_energy_tol_j),
+                        ("h_total_j", r_after.h_total_j, c_after.h_total_j, energy_tol_j),
                         (
                             "e_heater_ab_j",
                             r_after.e_heater_ab_j,
                             c_after.e_heater_ab_j,
-                            replay_energy_tol_j,
+                            energy_tol_j,
                         ),
                         (
                             "e_heater_absorbed_j",
                             r_after.e_heater_absorbed_j,
                             c_after.e_heater_absorbed_j,
-                            replay_energy_tol_j,
+                            energy_tol_j,
                         ),
                         (
                             "e_bg_signed_j",
                             r_after.e_bg_signed_j,
                             c_after.e_bg_signed_j,
-                            replay_energy_tol_j,
+                            energy_tol_j,
                         ),
-                        ("e_cool_j", r_after.e_cool_j, c_after.e_cool_j, replay_energy_tol_j),
-                        (
-                            "t2_model_k",
-                            r_after.t2_model_k,
-                            c_after.t2_model_k,
-                            max(1e-6, replay_energy_tol_j),
-                        ),
+                        ("e_cool_j", r_after.e_cool_j, c_after.e_cool_j, energy_tol_j),
+                        ("t2_model_k", r_after.t2_model_k, c_after.t2_model_k, temp_tol_k),
                     ):
-                        if abs(r_val - c_val) > tol:
+                        if not (
+                            math.isfinite(r_val)
+                            and math.isfinite(c_val)
+                            and math.isclose(r_val, c_val, rel_tol=0.0, abs_tol=tol)
+                        ):
                             replay_fails.append(
                                 f"independent_replay.step_{idx}:{fname}_mismatch:"
-                                f"diff={abs(r_val - c_val):.3e}>tol={tol:.3e}"
+                                f"replay={r_val:.17g},cert={c_val:.17g},tol={tol:.3e}"
                             )
                             break
                     if replay_fails:
@@ -5398,6 +5428,7 @@ def verify_thermal_provenance_against_root(
         "root_provenance_verified": root_ok,
         "independent_plant_replay_verified": replay_ok,
         "plant_physics_validation": physics_scope,
+        **tolerance_receipt,
         "failures": failures,
     }
 
@@ -9038,7 +9069,9 @@ __all__ = [
     "CORE_T_WARM_MIN_K",
     "DEFAULT_BRANCH_RATIO_TOL",
     "DEFAULT_CURVE_MAX_LOG_RATIO",
+    "DEFAULT_REPLAY_ENERGY_TOL_J",
     "DEFAULT_REPLAY_SD_REL_TOL",
+    "DEFAULT_REPLAY_TEMP_TOL_K",
     "DEFAULT_REPLAY_TOL_W",
     "DEFAULT_SETTLE_DRIFT_TOL_K",
     "DEFAULT_SETTLE_MAX_BLOCK_DUR_S",
@@ -9047,6 +9080,8 @@ __all__ = [
     "DEFAULT_SETTLE_MIN_BLOCK_SAMPLES",
     "DEFAULT_SETTLE_OFF_POWER_TOL_W",
     "LEAN_MODULES",
+    "MAX_CERTIFIED_REPLAY_ENERGY_TOL_J",
+    "MAX_CERTIFIED_REPLAY_TEMP_TOL_K",
     "RATIONAL_SCALE",
     "STRICT_ENERGY_TOL_W_PER_S",
     "ActuatorMode",
