@@ -3628,3 +3628,52 @@ def test_evaluate_belief_rejects_settled_witness_missing_t_min_initial_or_sd() -
         assert out_bad.succeeded is False
         assert "incomplete_terminal_zero_load_settle" in out_bad.extra["protocol_adherence"]["violations"]
         assert "protocol_adherence_failed" in out_bad.extra["certification_failures"]
+
+
+def test_evaluate_release_against_truth_forwards_relin_every_windows(monkeypatch) -> None:
+    """P2 regression: `evaluate_release_against_truth` accepts and forwards `relin_every_windows` to replay."""
+    import formal.adaptive_oed.evaluator as ev_mod
+
+    sc = make_benchmark_scenarios()[0]
+    cfg = PlantConfig(target_sd_w=0.20)
+    truth, ledger = _make_full_truth_and_ledger(sc, t_min_reached_k=4.5, t_max_reached_k=280.0)
+    belief = _make_belief(
+        tuple(float(v) for v in truth.q2_true_w),
+        (0.08,) * len(DEFAULT_T_GRID_K),
+        visited_mask=(True,) * len(DEFAULT_T_GRID_K),
+        with_assembly_params=True,
+    )
+    seen: dict[str, Any] = {}
+
+    def _stub_replay(**kwargs: Any) -> dict[str, Any]:
+        seen.update(kwargs)
+        return {
+            "passed": True,
+            "max_mean_diff_w": 0.0,
+            "min_sd_ratio": 1.0,
+            "max_sd_ratio": 1.0,
+            "visited_mask_match": True,
+            "reasons": [],
+        }
+
+    monkeypatch.setattr(ev_mod, "verify_release_by_replay", _stub_replay)
+    out = evaluate_release_against_truth(
+        scenario=sc,
+        config=cfg,
+        method="Arm_Relin_Forward",
+        stopping_status="target_reached",
+        stopping_reason="claimed",
+        total_time_s=1800.0,
+        belief=belief,
+        truth=truth,
+        ledger=ledger,
+        latencies_ms=[1.0],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.1,
+        target_window_schedule=[(10.0, 12.0)],
+        relin_every_windows=36,
+    )
+    assert seen["relin_every_windows"] == 36
+    assert seen["target_window_schedule"] == [(10.0, 12.0)]
+    assert out.extra["provenance_replay"]["passed"] is True

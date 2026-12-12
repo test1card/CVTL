@@ -285,9 +285,9 @@ $$\texttt{PRE\_ENGAGE} \longrightarrow \texttt{ACTIVE\_CONTINUOUS\_HEATING} \lon
 | Модуль | SHA-256 (`650e25d`, исторический снимок) | SHA-256 (финальная рабочая ревизия) |
 |---|---|---|
 | [inference.py](inference.py) | `6d34be8efc381c341d9d020a3337e40ce14b8c2a734de340aab2518e7f22f814` | `0fbd6be611099a51e0f808d75fa5b8c33e0a6510abbf28029e939dde76e9cbc8` |
-| [planner.py](planner.py) | `0c60312c51edb81e66ffe5b5f0a9dff6ec413d14e20c764ec5ffad6f492a05fa` | `f79e7ce08c0ced5081343be506828d64d0e6c4842749069003a80e2fb33ab862` |
-| [evaluator.py](evaluator.py) | `313fd3247f44742772abf8bfed2f6323642d6f172c3562c4bfea93b609426d31` | `5543fb24d87c043b8fdc2e3c10f59ef82cbc756d3d95b28e8fb34201ce0d4190` |
-| [benchmark.py](benchmark.py) | `04b4698c26d41043f2cf5e2f35b29f7c4ca3bc620a02ddf53d66c947625eb952` | `609ccf8ed6addcb941e44a1f6b92033053208e871f13044ab4214352a47ea25b` |
+| [planner.py](planner.py) | `0c60312c51edb81e66ffe5b5f0a9dff6ec413d14e20c764ec5ffad6f492a05fa` | `efa9a844f7895140b6ddfc57d1e9c9c4b817db8e09b58cf6014bfa130712b6c6` |
+| [evaluator.py](evaluator.py) | `313fd3247f44742772abf8bfed2f6323642d6f172c3562c4bfea93b609426d31` | `9ff9514e36982b0e7772de99c385ef70f491afa0fe93007f02bcdbfd6f5f463a` |
+| [benchmark.py](benchmark.py) | `04b4698c26d41043f2cf5e2f35b29f7c4ca3bc620a02ddf53d66c947625eb952` | `9fcc949e40812c06417d5b7db26729092a69d6cbe099c23a4d977ab93dd4ad9c` |
 | [replay.py](replay.py) | `2f6612a187b91091b24e957b397477446e59cdc1f9f3684da26d135ee6845a3f` | `e226c72434ff2060b5c158ca0232a972d47a0f95ab38205ae151251bb3c955b3` |
 | [certify_trace.py](certify_trace.py) | `2ad87dce516c1a18fe98718371988ce71529924675ff648d9bd2bd341beeec2a` | `dc250cc6586d365abdbe2f2d112eb13f6b2d2c231033e1cbfc6b03a8ec2d11ce` |
 | [ClosedLoop.lean](ClosedLoop.lean) | `995264d5647042b53e8bbc3f5eb2f99dbcc837830610fb0ce545dc320d1e749b` | `995264d5647042b53e8bbc3f5eb2f99dbcc837830610fb0ce545dc320d1e749b` |

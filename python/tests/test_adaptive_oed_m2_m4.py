@@ -3004,3 +3004,64 @@ def test_bg_fix_frac_quadrature_resolves_narrow_posterior() -> None:
     assert abs(f_post_mean - f_true) < 0.003, (
         f"Expected off-grid f_true={f_true}, got f_post_mean={f_post_mean} (snapped to coarse grid?)"
     )
+
+
+def test_settlement_requires_t1_evidence_even_when_t1_never_reported() -> None:
+    """P1 regression: missing T1 (`t1_latest_k=None` and `_zl_t1=[]`) fails closed in planner & comparator FSM."""
+    from formal.adaptive_oed.benchmark import _TerminalZeroLoadSettleFSM
+
+    cfg = PlantConfig(dt_control_s=0.2, ls218_poll_interval_s=0.6)
+    planner = Oed2Planner(clock_fn=lambda: 0.0)
+    planner.reset(cfg)
+    bel = planner.belief()
+
+    t0 = 1000.0
+    t_now = 1600.0
+    dense_t2 = [(t0 + 0.6 * k, 3.2) for k in range(1, 1000) if t0 + 0.6 * k <= t_now]
+    fresh_scr = [(t_now - 60.0 + 1.0 * i, 52.0) for i in range(60)]
+    st_never_t1 = PlantState(
+        now_s=t_now,
+        last_applied_power_w=0.0,
+        power_a_w=0.0,
+        power_b_w=0.0,
+        t2_latest_k=3.2,
+        t1_latest_k=None,
+        tf_top_latest_k=None,
+        tf_mid_latest_k=None,
+        tf_bot_latest_k=None,
+        t_screen_latest_k=52.0,
+        heater_temp_est_k=None,
+    )
+
+    planner._lifecycle_phase = "ZERO_LOAD_COOLDOWN_SETTLE"
+    planner._zero_load_start_s = t0
+    planner._t2_raw_min_k = 3.2
+    planner._zl_t2 = list(dense_t2)
+    planner._zl_tscr = list(fresh_scr)
+    planner._zl_t1 = []
+    planner._zl_tf_top = []
+    w_planner = planner._evaluate_zero_load_settlement(st_never_t1, bel)
+    assert w_planner.settled is False
+    assert w_planner.status == "unresolved_settlement"
+    assert w_planner.env_displacement_upper_k is None
+    assert "missing_environmental_settlement_evidence" in w_planner.reason
+
+    fsm = _TerminalZeroLoadSettleFSM()
+    fsm.phase = "ZERO_LOAD_COOLDOWN_SETTLE"
+    fsm.zero_confirmed_at_s = t0
+    fsm._t2_raw_min_k = 3.2
+    fsm._zl_t2 = list(dense_t2)
+    fsm._zl_tscr = list(fresh_scr)
+    fsm._zl_t1 = []
+    fsm._zl_tf_top = []
+    w_fsm = fsm._evaluate_zero_load_settlement(
+        state=st_never_t1,
+        live_belief=bel,
+        config=cfg,
+        estimator=planner.estimator,
+        planner_cfg=PlannerConfig(),
+    )
+    assert w_fsm.settled is False
+    assert w_fsm.status == "unresolved_settlement"
+    assert w_fsm.env_displacement_upper_k is None
+    assert "missing_environmental_settlement_evidence" in w_fsm.reason

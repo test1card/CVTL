@@ -3652,6 +3652,7 @@ def evaluate_release_against_truth(
     lifecycle_events: dict[str, Any] | None = None,
     settlement_witness: SettlementWitness | None = None,
     target_window_schedule: Sequence[tuple[float, float | None]] | None = None,
+    relin_every_windows: int | None = None,
     tol_w: float = 1e-4,
     sd_rel_tol: float = 1e-3,
     required_protocol_profile: str | None = None,
@@ -3663,6 +3664,7 @@ def evaluate_release_against_truth(
         config=config,
         claimed_belief=belief,
         target_window_schedule=target_window_schedule,
+        relin_every_windows=relin_every_windows,
         tol_w=tol_w,
         sd_rel_tol=sd_rel_tol,
     )

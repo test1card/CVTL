@@ -859,7 +859,6 @@ class _TerminalZeroLoadSettleFSM:
             and (t_now - scr_recent[-1][0]) <= env_stale_limit_s + 1e-9
         )
 
-        t1_present_in_state = state.t1_latest_k is not None and math.isfinite(state.t1_latest_k)
         t1_recent = sorted(
             (
                 (float(ts), float(v))
@@ -876,7 +875,7 @@ class _TerminalZeroLoadSettleFSM:
             and (t_now - t1_recent[-1][0]) <= env_stale_limit_s + 1e-9
         )
 
-        if not has_valid_tscr or (t1_present_in_state and not has_valid_t1):
+        if not has_valid_tscr or not has_valid_t1:
             return _unresolved(
                 "missing_environmental_settlement_evidence",
                 t_min_init_val=t_min_init,
