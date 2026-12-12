@@ -48,7 +48,7 @@ from __future__ import annotations
 import math
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import Literal
 
@@ -412,6 +412,7 @@ class CartridgeWindowInput:
     dh_bot_rate_w: float | None = None
     substep_profile: tuple[CartridgeSubstep, ...] | None = None
     gap_profile: tuple[CartridgeSubstep, ...] | None = None
+    segment_id: int = 0
 
 
 @dataclass(frozen=True)
@@ -1137,31 +1138,48 @@ def propagate_cartridge_trajectory(
     ln_gh: float,
     ln_pg: float = 0.0,
     *,
+    segment_ids: Sequence[int] | None = None,
     t_h_init_k: float | None = None,
     t_init_s: float | None = None,
     max_substep_s: float = 2.5,
     min_substeps: int = 2,
     table: FastNode0EnthalpyTable = _DEFAULT_NODE0_TABLE,
 ) -> list[CartridgeWindowOutput]:
-    """Recompute exact cartridge trajectory & sensitivities cleanly from t=0 across all windows."""
+    """Recompute exact cartridge trajectory & sensitivities cleanly, resetting across segments."""
     if not windows:
         return []
+    segs = (
+        [int(s) for s in segment_ids]
+        if segment_ids is not None
+        else [int(getattr(w, "segment_id", 0)) for w in windows]
+    )
     t0_k = windows[0].tf_top_start_k if t_h_init_k is None else float(t_h_init_k)
     t0_s = windows[0].t_start_s if t_init_s is None else float(t_init_s)
     st = UnifiedCartridgeState(t_s=t0_s, t_h_k=t0_k, tf_top_k=t0_k, w_dth0=1.0, initialized=True)
-    return [
-        propagate_cartridge_window(
-            st,
-            w,
-            s_cp,
-            ln_gh,
-            ln_pg,
-            max_substep_s=max_substep_s,
-            min_substeps=min_substeps,
-            table=table,
+    out: list[CartridgeWindowOutput] = []
+    prev_seg: int | None = None
+    for idx, w in enumerate(windows):
+        cur_seg = segs[idx]
+        w_in = w
+        if prev_seg is not None and cur_seg != prev_seg:
+            # Hard reset across unknown/excluded segment boundary (never inherit stale T_h!)
+            st = UnifiedCartridgeState()
+            if w.gap_profile is not None or w.gap_power_w is not None:
+                w_in = replace(w, gap_profile=None, gap_power_w=None)
+        out.append(
+            propagate_cartridge_window(
+                st,
+                w_in,
+                s_cp,
+                ln_gh,
+                ln_pg,
+                max_substep_s=max_substep_s,
+                min_substeps=min_substeps,
+                table=table,
+            )
         )
-        for w in windows
-    ]
+        prev_seg = cur_seg
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1453,6 +1471,7 @@ class WindowSummary:
     dh_bot_rate_w: float | None = None
     substep_profile: tuple[CartridgeSubstep, ...] | None = None
     gap_profile: tuple[CartridgeSubstep, ...] | None = None
+    segment_id: int = 0
 
 
 @dataclass(frozen=True)
@@ -1921,6 +1940,10 @@ class _CausalWindowBuilder:
         config: PlantConfig,
         noise: NoiseModelConfig,
         t_grid_k: tuple[float, ...] = DEFAULT_T_GRID_K,
+        *,
+        declared_power_channels: Sequence[str] = (),
+        exclude_intervals: Sequence[tuple[float, float]] = (),
+        power_max_gap_s: float | None = None,
     ) -> None:
         self._config = config
         self._noise = noise
@@ -1951,7 +1974,15 @@ class _CausalWindowBuilder:
         self._p_a_vals: list[float] = []
         self._p_b_times: list[float] = []
         self._p_b_vals: list[float] = []
-        self._declared_power_channels: set[str] = set()
+        self._declared_power_channels: set[str] = {
+            _normalize_channel(ch) for ch in declared_power_channels
+        }
+        self._exclude_intervals: list[tuple[float, float]] = sorted(
+            (float(lo), float(hi)) for lo, hi in exclude_intervals
+        )
+        self._power_max_gap_s: float | None = (
+            None if power_max_gap_s is None else float(power_max_gap_s)
+        )
         self._state_power_times: list[float] = []
         self._state_power_vals: list[float] = []
         self._state_screen_last: float | None = None
@@ -2039,7 +2070,11 @@ class _CausalWindowBuilder:
             self._insert_chronological(self._p_b_times, self._p_b_vals, t, v)
 
     def _window_power(self, t_start: float, t_end: float) -> PowerIntegralResult:
-        gap = max(5.0 * self._config.keithley_poll_interval_s, 3.0)
+        gap = (
+            float(self._power_max_gap_s)
+            if self._power_max_gap_s is not None
+            else max(5.0 * self._config.keithley_poll_interval_s, 3.0)
+        )
         span = max(float(t_end) - float(t_start), 0.0)
         mode = self._noise.power_reconstruction
         if mode == "trapezoidal":
@@ -2436,6 +2471,71 @@ class _CausalWindowBuilder:
                             next_cursor = bisect_left(self._t2_times, ts[k + 1] - 1e-9)
                         break
 
+        # 4. Explicit excluded intervals MUST break sealing even when narrower than max_gap_s
+        for ex_lo, ex_hi in self._exclude_intervals:
+            if ex_lo <= t_b + 1e-9 and ex_hi >= t_a - 1e-9:
+                t_cut = max(t_a, ex_lo)
+                nxt = bisect_right(self._t2_times, ex_hi + 1e-9)
+                if earliest_t is None or t_cut < earliest_t:
+                    earliest_t = t_cut
+                    next_cursor = nxt
+
+        # 5. Missing/late leading coverage or power gaps on declared electrical branches
+        if self._declared_power_channels:
+            p_res = self._window_power(t_a, t_b)
+            if p_res.covered_frac < 1.0 - 1e-9 or p_res.unknown_duration_s > 1e-9:
+                req_series: list[list[float]] = []
+                if "power_total" in self._declared_power_channels:
+                    req_series.append(self._p_tot_times)
+                else:
+                    if "power_a" in self._declared_power_channels:
+                        req_series.append(self._p_a_times)
+                    if "power_b" in self._declared_power_channels:
+                        req_series.append(self._p_b_times)
+                if any(not ts for ts in req_series):
+                    if earliest_t is None or t_a < earliest_t:
+                        earliest_t = t_a
+                        next_cursor = end_idx + 1
+                else:
+                    latest_first = max(float(ts[0]) for ts in req_series)
+                    if latest_first > t_a + 1e-9:
+                        nxt = max(bisect_left(self._t2_times, latest_first - 1e-9), start_idx + 1)
+                        if earliest_t is None or t_a < earliest_t:
+                            earliest_t = t_a
+                            next_cursor = nxt
+                    else:
+                        gap_p = (
+                            float(self._power_max_gap_s)
+                            if self._power_max_gap_s is not None
+                            else max(5.0 * self._config.keithley_poll_interval_s, 3.0)
+                        )
+                        found_break = False
+                        for ts in req_series:
+                            i0 = max(0, bisect_left(ts, t_a - 1e-9) - 1)
+                            i1 = min(len(ts) - 1, bisect_right(ts, t_b + 1e-9))
+                            for k in range(i0, i1):
+                                if (
+                                    ts[k + 1] - ts[k] > gap_p + 1e-9
+                                    and ts[k + 1] >= t_a - 1e-9
+                                    and ts[k] <= t_b + 1e-9
+                                ):
+                                    t_cut = max(t_a, ts[k])
+                                    nxt = bisect_left(self._t2_times, ts[k + 1] - 1e-9)
+                                    if earliest_t is None or t_cut < earliest_t:
+                                        earliest_t = t_cut
+                                        next_cursor = nxt
+                                    found_break = True
+                                    break
+                            if not found_break and ts[-1] + gap_p < t_b - 1e-9:
+                                t_cut = max(t_a, ts[-1] + gap_p)
+                                if earliest_t is None or t_cut < earliest_t:
+                                    earliest_t = t_cut
+                                    next_cursor = end_idx + 1
+                                found_break = True
+                        if not found_break and (earliest_t is None or t_a < earliest_t):
+                            earliest_t = t_a
+                            next_cursor = end_idx + 1
+
         return earliest_t, next_cursor
 
     def _fixture_aligned_enthalpy(
@@ -2600,6 +2700,14 @@ class _CausalWindowBuilder:
         flush_final: bool = False,
     ) -> list[WindowSummary]:
         """Seal any complete non-overlapping windows from buffered unique T2 events."""
+        if self._declared_power_channels:
+            missing_any = (
+                ("power_total" in self._declared_power_channels and not self._p_tot_times)
+                or ("power_a" in self._declared_power_channels and not self._p_a_times)
+                or ("power_b" in self._declared_power_channels and not self._p_b_times)
+            )
+            if missing_any:
+                return []
         sealed: list[WindowSummary] = []
         min_n = max(self._noise.min_window_samples, 4)
         span_limit = min(self._noise.target_window_span_k, self._config.target_resolution_k)
@@ -2761,6 +2869,17 @@ class _CausalWindowBuilder:
 
             # Honest causal ZOH power integration over [t_a_eff, t_b_eff], sub-halves, and gap
             p_res = self._window_power(t_a_eff, t_b_eff)
+            if self._declared_power_channels and (
+                p_res.covered_frac < 1.0 - 1e-9 or p_res.unknown_duration_s > 1e-9
+            ):
+                self._cursor = advance_to
+                continue
+            if self._exclude_intervals and any(
+                lo <= t_b_eff + 1e-9 and hi >= t_a_eff - 1e-9
+                for lo, hi in self._exclude_intervals
+            ):
+                self._cursor = advance_to
+                continue
             p_h1 = float(self._window_power(t_a_eff, t_mid).power_avg_w) if dur_eff > 1e-6 else p_res.power_avg_w
             p_h2 = float(self._window_power(t_mid, t_b_eff).power_avg_w) if dur_eff > 1e-6 else p_res.power_avg_w
             gap_power_w: float | None = None
@@ -3925,21 +4044,45 @@ def solve_map_laplace(
     fix_scale = max(float(prior.assembly_prior.fixture_mass_cu_kg_mean), 1e-6) / 0.972
     node0_table = _get_node0_table(_HEATER_CU_KG * fix_scale, noise.ss304_fixture_kg)
     sigma_th0_k = max(float(prior.assembly_prior.initial_heater_temp_sd_k), 0.0)
-    cart_inputs = [
-        CartridgeWindowInput(
-            t_start_s=w.t_start_s,
-            t_end_s=w.t_end_s,
-            tf_top_start_k=w.tf_top_start_k,
-            tf_top_end_k=w.tf_top_end_k,
-            power_avg_w=w.power_avg_w,
-            gap_power_w=w.gap_power_w,
-            power_first_half_w=w.power_first_half_w,
-            power_second_half_w=w.power_second_half_w,
-            substep_profile=w.substep_profile,
-            gap_profile=w.gap_profile,
+    gh_prior = max(float(prior.assembly_prior.heater_contact_w_per_k_mean), 0.1)
+    seg_arr = np.array([int(w.segment_id) for w in windows], dtype=np.int64)
+    first_seg = int(seg_arr[0])
+    is_restart_seg_arr = seg_arr != first_seg
+    seg_first_power: dict[int, float] = {}
+    for w, sid in zip(windows, seg_arr.tolist()):
+        if sid not in seg_first_power:
+            seg_first_power[sid] = float(w.power_avg_w)
+    sigma_th0_arr = np.array(
+        [
+            sigma_th0_k
+            if sid == first_seg
+            else math.hypot(
+                sigma_th0_k,
+                max(2.0, abs(seg_first_power[sid]) / gh_prior + 2.0),
+            )
+            for sid in seg_arr.tolist()
+        ],
+        dtype=np.float64,
+    )
+    cart_inputs: list[CartridgeWindowInput] = []
+    prev_sid_ci: int | None = None
+    for w, sid in zip(windows, seg_arr.tolist()):
+        is_break = prev_sid_ci is not None and sid != prev_sid_ci
+        cart_inputs.append(
+            CartridgeWindowInput(
+                t_start_s=w.t_start_s,
+                t_end_s=w.t_end_s,
+                tf_top_start_k=w.tf_top_start_k,
+                tf_top_end_k=w.tf_top_end_k,
+                power_avg_w=w.power_avg_w,
+                gap_power_w=None if is_break else w.gap_power_w,
+                power_first_half_w=w.power_first_half_w,
+                power_second_half_w=w.power_second_half_w,
+                substep_profile=w.substep_profile,
+                gap_profile=None if is_break else w.gap_profile,
+            )
         )
-        for w in windows
-    ]
+        prev_sid_ci = sid
     last_q01_box: list[float | None] = [None]
     last_dq01_dth0_box: list[np.ndarray | None] = [None]
 
@@ -3977,10 +4120,11 @@ def solve_map_laplace(
         prev_vc = 0.0
         last_t = 0.0
         t_ch = t_mid_arr[idxs]
+        seg_ch = seg_arr[idxs]
         for i in range(k_n):
             vi = max(float(v_ind_a[i]), 1e-10)
             vc = max(float(v_corr_a[i]), 0.0)
-            if i == 0:
+            if i == 0 or int(seg_ch[i]) != int(seg_ch[i - 1]):
                 p_var = vc
                 p_r = 0.0
                 p_j = np.zeros(dim, dtype=np.float64)
@@ -4065,22 +4209,28 @@ def solve_map_laplace(
             nis_s_blocks.append(st)
 
         if idx_fix.size > 0:
-            # Propagate Unified L-stable Backward-Euler Node-0 cartridge from scratch over all fix windows
+            # Propagate Unified L-stable Backward-Euler Node-0 cartridge cleanly, resetting at segment breaks
             cart_st = UnifiedCartridgeState()
+            prev_fix_seg: int | None = None
             q01_all = np.zeros(m_win, dtype=np.float64)
             dq01_dcp_all = np.zeros(m_win, dtype=np.float64)
             dq01_dgh_all = np.zeros(m_win, dtype=np.float64)
             dq01_dpg_all = np.zeros(m_win, dtype=np.float64)
             dq01_dth0_all = np.zeros(m_win, dtype=np.float64)
             for k in idx_fix:
+                k_int = int(k)
+                cur_seg = int(seg_arr[k_int])
+                if prev_fix_seg is not None and cur_seg != prev_fix_seg:
+                    cart_st = UnifiedCartridgeState()
                 co = propagate_cartridge_window(
-                    cart_st, cart_inputs[int(k)], s_cp, ln_gh, ln_pg, table=node0_table
+                    cart_st, cart_inputs[k_int], s_cp, ln_gh, ln_pg, table=node0_table
                 )
-                q01_all[k] = co.q01_bar_w
-                dq01_dcp_all[k] = co.dq01_ds_cp
-                dq01_dgh_all[k] = co.dq01_dln_gh
-                dq01_dpg_all[k] = co.dq01_dln_pg
-                dq01_dth0_all[k] = co.dq01_dth0
+                q01_all[k_int] = co.q01_bar_w
+                dq01_dcp_all[k_int] = co.dq01_ds_cp
+                dq01_dgh_all[k_int] = co.dq01_dln_gh
+                dq01_dpg_all[k_int] = co.dq01_dln_pg
+                dq01_dth0_all[k_int] = co.dq01_dth0
+                prev_fix_seg = cur_seg
             last_q01_box[0] = float(q01_all[idx_fix[-1]])
             last_dq01_dth0_box[0] = dq01_dth0_all
 
@@ -4100,7 +4250,7 @@ def solve_map_laplace(
             jac_fix[:, n_knots + IDX_LN_POWER_GAIN] = -dq01_dpg_all[i] * inv_scp
             jac_fix[:, n_knots + IDX_CP_SCALE] = (-dq01_dcp_all[i] - pred_fix) * inv_scp
             r_fix = y_fix_arr[i] - pred_fix
-            var_fix_eff = var_fix_arr[i] + ((dq01_dth0_all[i] * inv_scp) * sigma_th0_k) ** 2
+            var_fix_eff = var_fix_arr[i] + ((dq01_dth0_all[i] * inv_scp) * sigma_th0_arr[i]) ** 2
             zf, gf, _ = _whiten_channel(
                 i,
                 r_fix,
@@ -4186,11 +4336,16 @@ def solve_map_laplace(
                     + dt23 * (dk23 / np.maximum(k23_b, 1e-9))
                 )
                 r_grad = y_grad_arr[g] - pred_g
+                var_grad_eff = np.where(
+                    is_restart_seg_arr[g],
+                    var_grad_arr[g] + (c_q01 * dq01_dth0_all[g] * sigma_th0_arr[g]) ** 2,
+                    var_grad_arr[g],
+                )
                 zg, gg, _ = _whiten_channel(
                     g,
                     r_grad,
                     jac_g,
-                    var_grad_arr[g],
+                    var_grad_eff,
                     var_grad_corr_arr[g],
                     tau_s=tau_ou_eff,
                 )
@@ -4286,16 +4441,22 @@ def solve_map_laplace(
             dq01_dth0_m = last_dq01_dth0_box[0]
         else:
             cart_m = UnifiedCartridgeState()
+            prev_m_seg: int | None = None
             ln_gh_m = float(np.clip(theta[n_knots + IDX_LN_HEATER_G], -4.0, 4.0))
             ln_pg_m = float(np.clip(theta[n_knots + IDX_LN_POWER_GAIN], -0.10, 0.10))
             dq01_dth0_m = np.zeros(m_win, dtype=np.float64)
             for k in idx_fix:
+                k_int = int(k)
+                cur_seg_m = int(seg_arr[k_int])
+                if prev_m_seg is not None and cur_seg_m != prev_m_seg:
+                    cart_m = UnifiedCartridgeState()
                 co_m = propagate_cartridge_window(
-                    cart_m, cart_inputs[int(k)], s_cp_m, ln_gh_m, ln_pg_m, table=node0_table
+                    cart_m, cart_inputs[k_int], s_cp_m, ln_gh_m, ln_pg_m, table=node0_table
                 )
-                dq01_dth0_m[k] = co_m.dq01_dth0
+                dq01_dth0_m[k_int] = co_m.dq01_dth0
+                prev_m_seg = cur_seg_m
         inv_scp_m = 1.0 / s_cp_m
-        var_fix_eff_m = var_fix_arr[idx_fix] + ((dq01_dth0_m[idx_fix] * inv_scp_m) * sigma_th0_k) ** 2
+        var_fix_eff_m = var_fix_arr[idx_fix] + ((dq01_dth0_m[idx_fix] * inv_scp_m) * sigma_th0_arr[idx_fix]) ** 2
         # Channel fix: pred_fix = (... - f*B0 ...) / s_cp -> d(pred_fix)/d(f*B0) = -1/s_cp
         _, g_nl_fix, _ = _whiten_channel(
             idx_fix,
@@ -4327,12 +4488,18 @@ def solve_map_laplace(
             inv_g23_m = 1.0 / np.maximum(_G23_GEOM_M * k_scale_m * k23_m, 1e-6)
             use_z_m = has_zone_dh_arr[g_i]
             c_net_m = np.where(use_z_m, 0.0, w_top_arr[g_i] * inv_g12_m - w_bot_arr[g_i] * inv_g23_m)
+            c_q01_m = inv_g12_m - c_net_m
             c_bg_m = _BG1_REL * inv_g12_m - _BG3_REL * inv_g23_m - c_net_m
+            var_grad_eff_m = np.where(
+                is_restart_seg_arr[g_i],
+                var_grad_arr[g_i] + (c_q01_m * dq01_dth0_m[g_i] * sigma_th0_arr[g_i]) ** 2,
+                var_grad_arr[g_i],
+            )
             _, g_nl_grad, _ = _whiten_channel(
                 g_i,
                 np.zeros(g_i.size, dtype=np.float64),
                 c_bg_m[:, None],
-                var_grad_arr[g_i],
+                var_grad_eff_m,
                 var_grad_corr_arr[g_i],
                 tau_s=tau_ou_eff,
             )
@@ -4628,6 +4795,9 @@ class SequentialBayesianEstimator:
         relin_every_windows: int = 24,
         relin_step_tol: float = 0.85,
         target_window_s: float | None = None,
+        declared_power_channels: Sequence[str] = (),
+        exclude_intervals: Sequence[tuple[float, float]] = (),
+        power_max_gap_s: float | None = None,
     ) -> None:
         self._explicit_prior = prior
         self._explicit_noise = noise
@@ -4635,6 +4805,13 @@ class SequentialBayesianEstimator:
         self._relin_every = max(int(relin_every_windows), 1)
         self._relin_step_tol = float(relin_step_tol)
         self._target_window_s = target_window_s
+        self._declared_power_channels: tuple[str, ...] = tuple(declared_power_channels)
+        self._exclude_intervals: tuple[tuple[float, float], ...] = tuple(
+            (float(lo), float(hi)) for lo, hi in exclude_intervals
+        )
+        self._power_max_gap_s: float | None = (
+            None if power_max_gap_s is None else float(power_max_gap_s)
+        )
         self.reset(self._config)
 
     def reset(self, config: PlantConfig | None = None) -> None:
@@ -4654,7 +4831,12 @@ class SequentialBayesianEstimator:
         self._seen_keys: set[tuple[str, int]] = set()
         self._unique_count: int = 0
         self._builder = _CausalWindowBuilder(
-            self._config, self._noise, t_grid_k=self._prior.t_grid_k
+            self._config,
+            self._noise,
+            t_grid_k=self._prior.t_grid_k,
+            declared_power_channels=self._declared_power_channels,
+            exclude_intervals=self._exclude_intervals,
+            power_max_gap_s=self._power_max_gap_s,
         )
         self._windows: list[WindowSummary] = []
         self._whiteners: dict[str, _OuWhitenerState] = {
