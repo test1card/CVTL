@@ -12,6 +12,7 @@ from formal.holdout.assess_family import invalid_constant, unique_object
 
 PROFILE = Path(__file__).resolve().parents[2] / "docs/bench/c1-setup.json"
 POWER = {"smua_U": "V", "smua_I": "A", "smub_U": "V", "smub_I": "A"}
+SMU_PORTS = {"smua_U": "A.U", "smua_I": "A.I", "smub_U": "B.U", "smub_I": "B.I"}
 ZONES = {"cu_hot_zone": "Tf_hot", "cu_mid_zone": "Tf_mid", "cu_tail_zone": "Tf_tail"}
 
 
@@ -85,6 +86,17 @@ def template():
         "jumper_A_area_mm2": None,
         "anchor_spec_id": None,
         "radiation_config_id": None,
+        "shield": {
+            "aperture": None,
+            "radial_gap_min_mm": None,
+            "radial_gap_max_mm": None,
+            "axial_overlap_mm": None,
+            "survey_K": None,
+            "collar_axial_gap_mm": None,
+            "surface_spec_id": None,
+            "joint_spec_id": None,
+            "lead_anchor_site": None,
+        },
         "weighing_id": None,
     }
 
@@ -138,6 +150,30 @@ def check_leads(plan, leads):
     return totals
 
 
+def check_shield(shield):
+    """Check surveyed geometry. A single top sensor cannot measure the gradient."""
+    for k in ("radial_gap_min_mm", "radial_gap_max_mm", "axial_overlap_mm", "survey_K"):
+        require(positive(shield[k]), f"shield.{k}")
+    require(
+        shield["radial_gap_min_mm"] <= shield["radial_gap_max_mm"], "shield gap order"
+    )
+    for k in ("surface_spec_id", "joint_spec_id", "lead_anchor_site"):
+        require(label(shield[k]), f"shield.{k}")
+    gap = shield["collar_axial_gap_mm"]
+    require(
+        (shield["aperture"] == "open" and gap is None)
+        or (shield["aperture"] == "collar" and positive(gap)),
+        "shield aperture",
+    )
+    return {
+        "aperture": shield["aperture"],
+        "thermometry": "TOP_ONLY",
+        "top_minus_flange_K": None,
+        "flange_minus_tank_K": None,
+        "external_radiation_W": None,
+    }
+
+
 def check(setup, mapping, journal, passport, *, setup_sha256):
     plan, digest = read(PROFILE)
     draft = template()
@@ -165,6 +201,12 @@ def check(setup, mapping, journal, passport, *, setup_sha256):
     )
     for key in ("jumper_A_length_m", "jumper_A_area_mm2"):
         require(positive(setup[key]), key)
+    require(
+        isinstance(setup["shield"], dict)
+        and set(setup["shield"]) == set(draft["shield"]),
+        "shield",
+    )
+    shield = check_shield(setup["shield"])
     totals = check_leads(plan, setup["leads"])
     ids = setup["instrument_ids"]
     require(
@@ -199,7 +241,13 @@ def check(setup, mapping, journal, passport, *, setup_sha256):
     require(passport["status"] == "owner_accepted", "passport.status")
     for k in ("run_id", "assembly_id"):
         require(setup[k] == mapping[k] == journal[k], k)
-    require(mapping["snapshot"] == journal["snapshot"], "snapshot")
+    # Only the adapter may append clock diagnostics. Preserve them in the receipt.
+    snapshot = journal["snapshot"].copy()
+    anomalies = snapshot.pop("clock_anomalies", None)
+    require(mapping["snapshot"] == snapshot, "snapshot")
+    ports_by_id = snapshot["c1_ports"]
+    require(set(ports_by_id) == set(ids.values()), "c1_ports")
+    expected_ports = {instrument: set() for instrument in ids.values()}
     require(mapping["origin"] == journal["origin"], "origin")
     require(journal["snapshot"]["c1_setup_sha256"] == setup_sha256, "setup_sha256")
     require(journal["snapshot"]["scheme"] == plan["target"]["scheme"], "scheme")
@@ -211,6 +259,14 @@ def check(setup, mapping, journal, passport, *, setup_sha256):
         require(label(ch) and label(src["source_channel"]) and ch in recorded, role)
         mapped = mapping["channels"][ch]
         monitor = "smu" if role in POWER else setup["sensors"][role]["monitor"]
+        port = (
+            SMU_PORTS[role] if role in POWER else f"CH{setup['sensors'][role]['input']}"
+        )
+        expected_ports[ids[monitor]].add(port)
+        require(
+            ports_by_id[ids[monitor]].get(port) == src["source_channel"],
+            f"physical port {role}",
+        )
         pair = (ids[monitor], src["source_channel"])
         require(pair == (mapped["instrument_id"], mapped["source_channel"]), role)
         require(
@@ -230,6 +286,8 @@ def check(setup, mapping, journal, passport, *, setup_sha256):
         )
         channels[role] = ch
         physical.add(pair)
+    for instrument, required in expected_ports.items():
+        require(set(ports_by_id[instrument]) == required, "port mask")
     for ch, spec in mapping["channels"].items():
         if ch not in channels.values():
             require(label(spec["instrument_id"]) and label(spec["source_channel"]), ch)
@@ -251,6 +309,13 @@ def check(setup, mapping, journal, passport, *, setup_sha256):
         },
         "temperatures",
     )
+    for term in passport["background"].get("radiation", []):
+        require(term["screen"] == channels["T_screen"], "radiation source")
+    for term in passport["background"].get("conduction", []):
+        require(
+            term["warm_channel"] in (channels["T1"], channels["T_screen"]),
+            "conduction source",
+        )
     parts = {p["id"]: p["temperature_channel"] for p in passport["parts"]}
     require(
         len(parts) == len(passport["parts"])
@@ -275,6 +340,8 @@ def check(setup, mapping, journal, passport, *, setup_sha256):
         )
     return {
         "status": "CONFIG_MATCH_ONLY",
+        "shield": shield,
+        "clock_anomalies": anomalies,
         "profile_sha256": digest,
         "lengths_m": totals,
         "channel_role_map": {v: k for k, v in channels.items()},

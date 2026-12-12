@@ -1,5 +1,5 @@
 {
-  "profile_id": "C1-LN2-MGTF012-v1",
+  "profile_id": "C1-LN2-MGTF012-v2",
   "revision_date": "2026-12-13",
   "status": "design_only",
   "owner_report": {
@@ -45,6 +45,29 @@
     "segment_order": ["feedthrough_to_screen", "in_screen_clamp", "screen_to_stage1", "in_stage1_clamp", "stage1_to_load"],
     "lengths_m": [0.25, 0.10, 0.25, 0.10, 0.30],
     "alternative_lengths_m": [0.35, 0.10, 0.25, 0.10, 0.30]
+  },
+  "shield_reference": {
+    "source": "Ansys cryoshield REPORT v4 sections 4 and 6.3, R6",
+    "report_sha256": "2b9645fa0d76212cea820b1a84b30ceb6540a8528d411890410d27be4d442267",
+    "scope": "DIAGNOSTIC_STATIONARY_ONLY",
+    "cad_293K": {"material": "AMg6", "radial_gap_mm": 1.98, "axial_overlap_mm": 8.5},
+    "prestart_bath_K": 77.4,
+    "prestart_local_sensors_K": {
+      "P1_bare": {"top": 103.86, "flange": 79.58, "tank": 77.66},
+      "P2_oxidized_dry": {"top": 134.25, "flange": 104.32, "tank": 77.77},
+      "P4_MLI": {"top": 84.59, "flange": 77.91, "tank": 77.49},
+      "P6_MLI_indium": {"top": 84.29, "flange": 77.59, "tank": 77.49}
+    },
+    "on_housing_K": 300,
+    "on_external_radiation_mW": [
+      {"case": "P8-LHe", "T1_K": 35, "T2_K": 4.2, "aperture": "open", "bounds": [4.98, 31.20]},
+      {"case": "P9-LHe", "T1_K": 35, "T2_K": 4.2, "aperture": "open", "bounds": [3.72, 21.50]},
+      {"case": "P9-LHe-Baffle", "T1_K": 35, "T2_K": 4.2, "aperture": "collar", "bounds": [2.63, 12.90]},
+      {"case": "P8", "T1_K": 50, "T2_K": 10, "aperture": "open", "bounds": [5.00, 30.91]},
+      {"case": "P8b", "T1_K": 50, "T2_K": 10, "aperture": "open", "bounds": [10.72, 68.16]},
+      {"case": "P9-In", "T1_K": 50, "T2_K": 10, "aperture": "open", "bounds": [3.75, 21.17]},
+      {"case": "P9-Baffle", "T1_K": 50, "T2_K": 10, "aperture": "collar", "bounds": [2.65, 12.71]}
+    ]
   },
   "as_built": {
     "evidence_id": null,

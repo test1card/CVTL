@@ -29,6 +29,17 @@ def bundle(tmp_path):
         jumper_A_area_mm2=0.12,
         anchor_spec_id="anchor-demo",
         radiation_config_id="screen-demo",
+        shield={
+            "aperture": "open",
+            "radial_gap_min_mm": 1.8,
+            "radial_gap_max_mm": 2.2,
+            "axial_overlap_mm": 8.4,
+            "survey_K": 296,
+            "collar_axial_gap_mm": None,
+            "surface_spec_id": "surface-demo",
+            "joint_spec_id": "joint-demo",
+            "lead_anchor_site": "screen-flange-demo",
+        },
         observed=plan["target"],
     )
     ids = setup["instrument_ids"]
@@ -93,6 +104,23 @@ def bundle(tmp_path):
             "aperture_s": 0,
         }
         csv.append(f"2026-01-01T00:00:00Z,{ids[monitor]},src_{role},1,{unit},ok")
+    mapping["snapshot"]["c1_ports"] = {
+        "demo-LS1": {"CH1": "src_T2_primary", "CH5": "src_T2_opp"},
+        "demo-LS2": {"CH1": "src_Tf_hot", "CH2": "src_Tf_mid", "CH3": "src_Tf_tail"},
+        "demo-LS3": {
+            "CH1": "src_Tf_check",
+            "CH2": "src_T1",
+            "CH3": "src_T2_60",
+            "CH4": "src_T_heater",
+            "CH5": "src_T_screen",
+        },
+        "demo-smu": {
+            "A.U": "src_smua_U",
+            "A.I": "src_smua_I",
+            "B.U": "src_smub_U",
+            "B.I": "src_smub_I",
+        },
+    }
     source = tmp_path / "demo.csv"
     source.write_text("\n".join(csv))
     digest = hashlib.sha256(json.dumps(setup).encode()).hexdigest()
@@ -150,6 +178,12 @@ def test_configured_input(bundle, tmp_path, monkeypatch, capsys):
     ("i", "path", "value"),
     [
         (0, "observed.branches.A.nominal_ohm", 44),
+        (0, "shield.aperture", "collar"),
+        (0, "shield.aperture", None),
+        (0, "shield.collar_axial_gap_mm", 2),
+        (0, "shield.radial_gap_min_mm", None),
+        (0, "shield.radial_gap_max_mm", 1.5),
+        (0, "shield.lead_anchor_site", "unknown"),
         (0, "jumper_A_length_m", 0),
         (0, "anchor_spec_id", None),
         (0, "observed.branches.A.sense", "H1_only"),
@@ -193,3 +227,53 @@ def test_project_is_not_as_built(tmp_path):
     path.write_text('{"run_id":"A","run_id":"B"}')
     with pytest.raises(ValueError):
         c1.read(path)
+
+
+def test_no_stationary_or_bath_substitution(bundle):
+    for aperture, gap in (("open", None), ("collar", 2.3)):
+        bundle[0]["shield"].update(aperture=aperture, collar_axial_gap_mm=gap)
+        shield = run(bundle)["shield"]
+        assert shield["aperture"] == aperture
+        assert shield["thermometry"] == "TOP_ONLY"
+        assert shield["top_minus_flange_K"] is None
+        assert shield["flange_minus_tank_K"] is None
+        assert shield["external_radiation_W"] is None
+
+
+@pytest.mark.parametrize("kind", ["radiation", "conduction"])
+def test_holdout_cannot_enter_background(bundle, kind):
+    term = (
+        {"screen": "raw_Tf_check", "coefficient_W_K4": 1e-12}
+        if kind == "radiation"
+        else {"warm_channel": "raw_Tf_check", "conductance_W_K": 0.1}
+    )
+    bundle[3]["background"].update(status="known", constant_W=0, **{kind: [term]})
+    with pytest.raises(ValueError, match=kind + " source"):
+        run(bundle)
+
+
+def test_swapped_distinct_ports(bundle):
+    sensors = bundle[0]["sensors"]
+    sensors["Tf_hot"]["input"], sensors["Tf_mid"]["input"] = 2, 1
+    with pytest.raises(ValueError, match="physical port"):
+        run(bundle)
+
+
+def test_consistently_crossed_smu_currents(bundle):
+    sources = bundle[0]["sources"]
+    sources["smua_I"], sources["smub_I"] = sources["smub_I"], sources["smua_I"]
+    a, b = bundle[3]["branches"]
+    a["current_channel"], b["current_channel"] = "raw_smub_I", "raw_smua_I"
+    with pytest.raises(ValueError, match="physical port"):
+        run(bundle)
+
+
+def test_adapter_clock_diagnostics_preserved(bundle, tmp_path):
+    source = tmp_path / "demo.csv"
+    source.write_text(source.read_text() + "\n" + source.read_text().splitlines()[-1])
+    journal = adapt_cryodaq_v1_to_journal(source, tmp_path / "mapping.json")
+    docs = (*bundle[:2], journal, bundle[3])
+    assert run(docs)["clock_anomalies"]["dropped_nonmonotonic_records"] == 1
+    journal["snapshot"]["software"] = "changed"
+    with pytest.raises(ValueError, match="snapshot"):
+        run(docs)
