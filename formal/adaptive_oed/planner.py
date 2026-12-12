@@ -896,6 +896,21 @@ class Oed2Planner(ControllerProtocol):
         return self._settlement_witness
 
     @property
+    def settlement_belief(self) -> BeliefSnapshot | None:
+        if (
+            self._frozen_descent_belief is None
+            or self._settlement_witness is None
+            or self._settlement_witness.settled is not True
+        ):
+            return None
+        b = self._frozen_descent_belief
+        return replace(
+            b,
+            q2_sensitivity_by_param=dict(b.q2_sensitivity_by_param),
+            q2_conditional_sd_gain_by_group_mw=dict(b.q2_conditional_sd_gain_by_group_mw),
+        )
+
+    @property
     def refinement_diagnostic(self) -> StoppingDecision | None:
         """Latest live refinement diagnostic (never emitted as a pre-completion stop)."""
         return self._refinement_diagnostic
