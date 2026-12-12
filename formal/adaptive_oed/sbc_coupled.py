@@ -1790,7 +1790,7 @@ def _write_trials_csv(path: Path, trials: list[dict[str, Any]]) -> None:
         writer.writeheader()
         for tr in trials:
             st = tr["stop"]
-            ck = tr["checkpoint"]
+            ck = tr["checkpoint"] if bool(tr.get("reached_checkpoint", False)) else None
             row: dict[str, Any] = {
                 "trial_idx": tr["trial_idx"],
                 "seed": tr["seed"],

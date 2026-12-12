@@ -610,29 +610,17 @@ def audit_continuous_heating(
     had_trip = t_lc_trip is not None and (t_lc_end is None or t_lc_trip <= t_lc_end + 1e-12)
     thresh = max(0.0, float(engage_threshold_w))
 
-    i_eng: int | None = None
-    if t_lc_engage is not None:
-        for idx, (t_s, p_w) in enumerate(pts):
-            if t_s >= t_lc_engage - 1e-12 and p_w >= thresh - 1e-9:
-                i_eng = idx
-                break
-        if i_eng is None:
-            for idx, (t_s, _p_w) in enumerate(pts):
-                if t_s >= t_lc_engage - 1e-12:
-                    i_eng = idx
-                    break
-    else:
-        for idx, (_t_s, p_w) in enumerate(pts):
-            if p_w >= thresh - 1e-9:
-                i_eng = idx
-                break
-
-    if i_eng is None:
-        verdict_ne: ContinuityVerdict = "emergency_trip" if had_trip else "not_engaged"
+    # Reject zero-length / inverted active intervals when explicit engage & end boundaries are given
+    if (
+        not had_trip
+        and t_lc_engage is not None
+        and t_lc_end is not None
+        and not (t_lc_end > t_lc_engage + 1e-12)
+    ):
         return {
             "engaged": False,
             "engage_time_s": None,
-            "active_end_time_s": t_lc_trip if had_trip else None,
+            "active_end_time_s": t_lc_end,
             "active_duration_s": 0.0,
             "min_active_power_w": 0.0,
             "max_active_power_w": 0.0,
@@ -643,7 +631,58 @@ def audit_continuous_heating(
             "active_branch_sample_count": 0,
             "nonfinite_power_count": 0,
             "max_abs_slew_w_per_s": 0.0,
-            "evidence_status": "sufficient",
+            "evidence_status": "insufficient_evidence",
+            "verdict": "insufficient_evidence",
+            "strictly_continuous_positive": False,
+        }
+
+    upper_eng_search = (
+        t_lc_trip if (had_trip and t_lc_trip is not None) else t_lc_end
+    )
+    i_eng: int | None = None
+    if t_lc_engage is not None:
+        for idx, (t_s, p_w) in enumerate(pts):
+            if upper_eng_search is not None and t_s > upper_eng_search + 1e-12:
+                break
+            if t_s >= t_lc_engage - 1e-12 and p_w >= thresh - 1e-9:
+                i_eng = idx
+                break
+        if i_eng is None:
+            for idx, (t_s, _p_w) in enumerate(pts):
+                if upper_eng_search is not None and t_s > upper_eng_search + 1e-12:
+                    break
+                if t_s > t_lc_engage + 1e-12:
+                    i_eng = idx
+                    break
+    else:
+        for idx, (t_s, p_w) in enumerate(pts):
+            if upper_eng_search is not None and t_s > upper_eng_search + 1e-12:
+                break
+            if p_w >= thresh - 1e-9:
+                i_eng = idx
+                break
+
+    if i_eng is None:
+        verdict_ne: ContinuityVerdict = (
+            "emergency_trip"
+            if had_trip
+            else ("insufficient_evidence" if (t_lc_engage is not None or t_lc_end is not None) else "not_engaged")
+        )
+        return {
+            "engaged": False,
+            "engage_time_s": None,
+            "active_end_time_s": t_lc_trip if had_trip else t_lc_end,
+            "active_duration_s": 0.0,
+            "min_active_power_w": 0.0,
+            "max_active_power_w": 0.0,
+            "zero_drop_count": 0,
+            "abrupt_step_count": 0,
+            "branch_zero_count": 0,
+            "branch_evidence_complete": False,
+            "active_branch_sample_count": 0,
+            "nonfinite_power_count": 0,
+            "max_abs_slew_w_per_s": 0.0,
+            "evidence_status": "insufficient_evidence" if verdict_ne == "insufficient_evidence" else "sufficient",
             "verdict": verdict_ne,
             "strictly_continuous_positive": False,
         }
@@ -657,6 +696,14 @@ def audit_continuous_heating(
         t_end_bound = t_lc_trip
     elif t_lc_end is not None:
         active = [pt for pt in pts[i_eng:] if pt[0] < t_lc_end - 1e-12]
+        # Preserve legitimate 1-tick active interval: applied power of `(t_lc_engage, t_lc_end]`
+        # is reported at timestamp `t == t_lc_end` under the start-of-step acquisition convention.
+        if (
+            not active
+            and t_lc_engage is not None
+            and (t_lc_engage + 1e-12 < pts[i_eng][0] <= t_lc_end + 1e-12)
+        ):
+            active = [pts[i_eng]]
         t_end_bound = t_lc_end
     elif stop_tail_s is not None and float(stop_tail_s) > 0.0:
         t_cut = max(t_engage, t_final - float(stop_tail_s))
@@ -667,8 +714,27 @@ def audit_continuous_heating(
         active = pts[i_eng:]
         t_end_bound = t_final
 
+    # Fail closed on empty active evidence (NEVER manufacture a synthetic singleton!)
     if not active:
-        active = [pts[i_eng]]
+        verdict_empty: ContinuityVerdict = "emergency_trip" if had_trip else "insufficient_evidence"
+        return {
+            "engaged": False,
+            "engage_time_s": None,
+            "active_end_time_s": t_end_bound,
+            "active_duration_s": 0.0,
+            "min_active_power_w": 0.0,
+            "max_active_power_w": 0.0,
+            "zero_drop_count": 0,
+            "abrupt_step_count": 0,
+            "branch_zero_count": 0,
+            "branch_evidence_complete": False,
+            "active_branch_sample_count": 0,
+            "nonfinite_power_count": 0,
+            "max_abs_slew_w_per_s": 0.0,
+            "evidence_status": "insufficient_evidence",
+            "verdict": verdict_empty,
+            "strictly_continuous_positive": False,
+        }
 
     active_powers = [p for _t, p in active]
     zero_drop_count = 1 if active[0][1] < 1e-3 else 0

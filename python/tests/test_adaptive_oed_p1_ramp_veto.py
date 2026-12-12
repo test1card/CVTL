@@ -356,6 +356,17 @@ def test_p1_ramp_entry_below_0p05w_p047_and_p020_lean_verified(
     assert res["ramp_inc_viols"] == 0
     assert res["ramp_ab_inc_viols"] == 0
 
+    # Legitimate 1-tick active interval (`0.020 W` / `0.047 W`) MUST still pass continuity audit!
+    cont_1tick = audit_continuous_heating(
+        res["applied_powers"],
+        lifecycle_events=tuple(res["ctrl"].lifecycle_events),
+        branch_powers=res["branch_powers"],
+        require_branch_powers=True,
+    )
+    assert cont_1tick["strictly_continuous_positive"] is True
+    assert cont_1tick["verdict"] == "nominal_continuous"
+    assert cont_1tick["branch_evidence_complete"] is True
+
     certs = res["certs"]
     py_chain_ok, py_chain_fails = check_trace_chain(certs)
     assert py_chain_ok is True, f"check_trace_chain failed: {py_chain_fails[:5]}"
@@ -583,3 +594,174 @@ def test_p1_deadline_bursts_1_3_rescue_and_8_protective_zero_continuity_failure(
     assert cont8["strictly_continuous_positive"] is False
     assert cont8["zero_drop_count"] >= 1
     assert cont8["branch_zero_count"] >= 1
+
+
+def test_f2_astra23_zero_length_active_and_three_phase_skip_bypasses_rejected() -> None:
+    """Astra #23 P1 + `thr_q66etc8hw7` 3 bypasses: reject `ramp_begin_s == engage_s`, empty active
+    interval, and all phase-skip sequences even when `engage_s`/`engage_time_s` is populated."""
+    res = _run_short_loop(
+        planner_cls=Oed2Planner,
+        t_init_k=30.0,
+        max_horizon_s=1365.0,
+        max_ticks_after_ramp=None,
+        collect_certs=False,
+    )
+    ctrl: Oed2Planner = res["ctrl"]
+    sc = _make_dev_scenario("dev_01_nominal", 1001, 30.0)
+    truth = res["plant"].truth_for_evaluator()
+    belief = ctrl.belief()
+    lc_raw = tuple(ctrl.lifecycle_events)
+    t_eng = next(t for t, ev in lc_raw if ev == "ACTIVE_CONTINUOUS_HEATING")
+    t_ramp = next(t for t, ev in lc_raw if ev == "TERMINAL_RAMP_DOWN")
+    t_zero = next(t for t, ev in lc_raw if ev == "ZERO_LOAD_COOLDOWN_SETTLE")
+    t_settled = next(t for t, ev in lc_raw if ev == "BASE_SETTLED")
+    assert t_eng < t_ramp
+
+    # 1. Direct audit_continuous_heating MUST reject `ramp == engage` (no fabricated singleton!)
+    aud_eq = audit_continuous_heating(
+        res["applied_powers"],
+        lifecycle_events=[(t_eng, "ACTIVE_CONTINUOUS_HEATING"), (t_eng, "TERMINAL_RAMP_DOWN")],
+        branch_powers=res["branch_powers"],
+        require_branch_powers=True,
+    )
+    assert aud_eq["strictly_continuous_positive"] is False
+    assert aud_eq["verdict"] == "insufficient_evidence"
+    assert aud_eq["engaged"] is False
+
+    # 2. Evaluator MUST reject Astra #23 (`ramp_begin_s == engage_s` and `engage == ramp`) +
+    #    all 3 `thr_q66etc8hw7` phase-skip bypasses!
+    base_lc = {
+        "phases_seen": list(res["phases_seen"]),
+        "engage_time_s": t_eng,
+        "ramp_begin_s": t_ramp,
+        "zero_confirmed_s": t_zero,
+        "base_settled_s": t_settled,
+        "stop_time_s": float(res["state"].now_s),
+        "trip_count": 0,
+        "trip_time_s": None,
+        "uses_6phase_lifecycle": True,
+    }
+    cases = [
+        ("astra23_ramp_eq_engage", {**base_lc, "ramp_begin_s": t_eng}),
+        ("astra23_engage_eq_ramp", {**base_lc, "engage_time_s": t_ramp}),
+        (
+            "bypass_i_ramp_first_with_engage_s",
+            {
+                **base_lc,
+                "phases_seen": [
+                    "TERMINAL_RAMP_DOWN",
+                    "ZERO_LOAD_COOLDOWN_SETTLE",
+                    "BASE_SETTLED",
+                    "RUN_COMPLETE",
+                ],
+                "engage_time_s": None,
+                "engage_s": 0.0,
+            },
+        ),
+        (
+            "bypass_ii_warmup_gap_with_engage_time_s",
+            {
+                **base_lc,
+                "phases_seen": [
+                    "PRE_ENGAGE",
+                    "WARMUP",
+                    "TERMINAL_RAMP_DOWN",
+                    "ZERO_LOAD_COOLDOWN_SETTLE",
+                    "BASE_SETTLED",
+                    "RUN_COMPLETE",
+                ],
+                "engage_time_s": 0.0,
+            },
+        ),
+        (
+            "bypass_iii_pre_to_zero_load_skip",
+            {
+                **base_lc,
+                "phases_seen": [
+                    "PRE_ENGAGE",
+                    "ZERO_LOAD_COOLDOWN_SETTLE",
+                    "BASE_SETTLED",
+                    "RUN_COMPLETE",
+                ],
+                "engage_time_s": None,
+                "ramp_begin_s": None,
+            },
+        ),
+    ]
+    for label, forged_lc in cases:
+        outcome = evaluate_belief_against_truth(
+            scenario=sc,
+            config=res["cfg"],
+            method="B3_oed2",
+            stopping_status="target_reached",
+            stopping_reason=f"f2_{label}",
+            total_time_s=float(res["state"].now_s),
+            belief=belief,
+            truth=truth,
+            ledger=res["ledger"],
+            latencies_ms=[1.0],
+            deadline_miss_count=0,
+            fallback_count=0,
+            wall_time_s=0.1,
+            applied_powers=res["applied_powers"],
+            branch_powers=res["branch_powers"],
+            lifecycle_events=forged_lc,
+            settlement_witness=res["final_action"].settlement_witness,
+            planner_config=ctrl._planner_cfg,
+            noise_config=ctrl.estimator.noise,
+            required_protocol_profile="continuous_six_phase",
+        )
+        pa = outcome.extra["protocol_adherence"]
+        assert pa["continuity_passed"] is False, label
+        assert pa["passed"] is False, label
+        assert "illegal_pre_engage_to_terminal_ramp_skip" in pa["violations"], label
+        assert "protocol_adherence_failed" in outcome.extra["certification_failures"], label
+        assert outcome.succeeded is False, label
+
+
+def test_p1_v3_veto_fails_closed_on_nan_obs_cool_rate() -> None:
+    """P2 #1: non-finite `obs_cool_rate` (NaN) MUST trigger the V3 braking veto fail-closed."""
+    from formal.adaptive_oed.contracts import PlantState
+
+    cfg = PlantConfig(t_init_k=30.0, max_horizon_s=5000.0)
+    ctrl = Oed2Planner(planner_config=PlannerConfig(), clock_fn=lambda: 0.0)
+    ctrl.reset(cfg)
+    ctrl._emitted_active_tick = True
+    belief = ctrl.belief()
+    cov = ctrl.estimator.posterior_cov
+
+    st_veto = PlantState(
+        now_s=100.0,
+        last_applied_power_w=0.20,
+        power_a_w=0.10,
+        power_b_w=0.10,
+        t2_latest_k=6.0,  # > t_guard (4.8 K) and <= 6.2 K (would affirm without veto!)
+        t1_latest_k=50.0,
+        tf_top_latest_k=6.1,
+        tf_mid_latest_k=6.05,
+        tf_bot_latest_k=6.02,
+        t_screen_latest_k=82.0,
+        heater_temp_est_k=6.5,
+        done=False,
+    )
+    should_ramp, _best_r = ctrl._evaluate_terminal_ramp_onset(
+        state=st_veto,
+        design_belief=belief,
+        design_cov=cov,
+        obs_cool_rate=float("nan"),
+    )
+    assert should_ramp is False
+    assert ctrl._ramp_veto_count == 1
+    assert ctrl._ramp_horizon_release_count == 0
+
+    # Under tight remaining horizon, horizon release still fires cleanly without NaN propagation
+    st_tight = replace(st_veto, now_s=4900.0)
+    should_ramp_tight, best_r_tight = ctrl._evaluate_terminal_ramp_onset(
+        state=st_tight,
+        design_belief=belief,
+        design_cov=cov,
+        obs_cool_rate=float("nan"),
+    )
+    assert math.isfinite(best_r_tight)
+    assert should_ramp_tight is True
+    assert ctrl._ramp_horizon_release_count == 1

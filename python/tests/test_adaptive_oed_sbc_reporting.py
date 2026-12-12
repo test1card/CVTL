@@ -28,6 +28,7 @@ from formal.adaptive_oed.sbc_coupled import (
     TrialSpec,
     _aggregate_stage,
     _run_single_trial,
+    _write_trials_csv,
     run_sbc_campaign,
 )
 
@@ -180,3 +181,44 @@ def test_sbc_partial_checkpoint_aggregation_uses_exact_k_over_n_denominator() ->
         assert agg_st["n_missing"] == 0
         assert agg_st["q2_pooled_all_knots_denom"] == 3 * n_knots
         assert agg_st["multivariate_chi2"]["full_joint"]["n_trials"] == 3
+
+
+def test_write_trials_csv_suppresses_legacy_checkpoint_when_reached_checkpoint_false(
+    tmp_path: Path,
+) -> None:
+    """P2 #2: `_write_trials_csv` matches `_aggregate_stage` and omits `ckpt_*` when `reached_checkpoint=False`."""
+    tr = _run_single_trial(
+        TrialSpec(
+            trial_idx=0,
+            seed=6301,
+            policy="free",
+            checkpoint_s=2400.0,
+            max_horizon_s=120.0,
+            dt_control_s=2.0,
+            target_sd_w=0.25,
+            with_ripple=False,
+        )
+    )
+    assert tr["reached_checkpoint"] is False
+    # Attach a stale legacy checkpoint dict while reached_checkpoint stays False
+    tr_legacy = dict(tr)
+    tr_legacy["checkpoint"] = dict(tr["stop"])
+
+    csv_path = tmp_path / "sbc_trials.csv"
+    _write_trials_csv(csv_path, [tr_legacy])
+    with csv_path.open("r", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["reached_checkpoint"] == "False"
+    for ck_col in (
+        "ckpt_visited_count",
+        "ckpt_visited_4p5",
+        "ckpt_q2_rmse_w",
+        "ckpt_q2_bias_w",
+        "ckpt_q2_mean_sd_w",
+        "ckpt_maha_q2_rank",
+        "ckpt_maha_full_rank",
+    ):
+        assert row[ck_col] == "", f"stale checkpoint leaked into {ck_col}: {row[ck_col]!r}"
+    assert row["stop_q2_rmse_w"] != ""

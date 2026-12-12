@@ -4048,20 +4048,95 @@ def evaluate_belief_against_truth(
                 protocol_violations.append("premature_zero_or_step_violation")
         if ledger.unique_count < EXT_CERT_MIN_LEDGER_T2_SAMPLES:
             protocol_violations.append("missing_ledger_evidence")
-        # Track 8 F2 guard: reject illegal PRE_ENGAGE -> TERMINAL_RAMP_DOWN jump with 0 active ticks
+        # Track 8 F2 + Astra #23 guard: enforce strict active phase ordering, finite engage < ramp,
+        # and at least one real positive A/B applied interval in `(engage, ramp]`!
         if uses_6phase:
             phases_norm = [str(p).strip().upper() for p in phases_seen_raw if str(p).strip()]
-            direct_pre_to_ramp = any(
-                phases_norm[i] == "PRE_ENGAGE" and phases_norm[i + 1] == "TERMINAL_RAMP_DOWN"
-                for i in range(len(phases_norm) - 1)
+            post_active_indices = [
+                i
+                for i, p in enumerate(phases_norm)
+                if p in ("TERMINAL_RAMP_DOWN", "ZERO_LOAD_COOLDOWN_SETTLE")
+            ]
+            phase_skip_violation = False
+            if post_active_indices:
+                if "ACTIVE_CONTINUOUS_HEATING" not in phases_norm:
+                    phase_skip_violation = True
+                else:
+                    idx_active = phases_norm.index("ACTIVE_CONTINUOUS_HEATING")
+                    if idx_active >= min(post_active_indices):
+                        phase_skip_violation = True
+                    if not trip_recorded and "ZERO_LOAD_COOLDOWN_SETTLE" in phases_norm:
+                        idx_zero = phases_norm.index("ZERO_LOAD_COOLDOWN_SETTLE")
+                        if (
+                            "TERMINAL_RAMP_DOWN" not in phases_norm
+                            or not (idx_active < phases_norm.index("TERMINAL_RAMP_DOWN") < idx_zero)
+                        ):
+                            phase_skip_violation = True
+
+            t_eng_raw = (
+                lc_ev.get("engage_time_s")
+                if lc_ev.get("engage_time_s") is not None
+                else lc_ev.get("engage_s")
             )
-            ramp_without_active = (
-                ("TERMINAL_RAMP_DOWN" in phases_norm or lc_ev.get("ramp_begin_s") is not None)
-                and ("ACTIVE_CONTINUOUS_HEATING" not in phases_norm)
-                and (lc_ev.get("engage_time_s") is None)
-                and (lc_ev.get("engage_s") is None)
+            t_ramp_raw = lc_ev.get("ramp_begin_s")
+            t_zero_raw = lc_ev.get("zero_confirmed_s")
+            has_terminal_anchor = bool(
+                post_active_indices
+                or t_ramp_raw is not None
+                or t_zero_raw is not None
             )
-            if direct_pre_to_ramp or ramp_without_active:
+            if has_terminal_anchor and not trip_recorded:
+                if not _is_strict_finite_number(t_eng_raw):
+                    phase_skip_violation = True
+                else:
+                    t_eng_f = float(t_eng_raw)
+                    t_end_active: float | None = None
+                    if t_ramp_raw is not None:
+                        if not _is_strict_finite_number(t_ramp_raw) or not (
+                            t_eng_f < float(t_ramp_raw) - 1e-12
+                        ):
+                            phase_skip_violation = True
+                        else:
+                            t_end_active = float(t_ramp_raw)
+                    if t_zero_raw is not None:
+                        if (
+                            not _is_strict_finite_number(t_zero_raw)
+                            or not (t_eng_f < float(t_zero_raw) - 1e-12)
+                            or (
+                                t_end_active is not None
+                                and float(t_zero_raw) < t_end_active - 1e-12
+                            )
+                        ):
+                            phase_skip_violation = True
+                        elif t_end_active is None:
+                            t_end_active = float(t_zero_raw)
+                    if not phase_skip_violation and t_end_active is not None:
+                        has_pos_applied = bool(
+                            applied_powers
+                            and any(
+                                _is_strict_finite_number(t_s)
+                                and _is_strict_finite_number(p_w)
+                                and (t_eng_f + 1e-12 < float(t_s) <= t_end_active + 1e-12)
+                                and float(p_w) >= 1e-3
+                                for t_s, p_w in applied_powers
+                            )
+                        )
+                        has_pos_branches = bool(
+                            branch_powers
+                            and any(
+                                _is_strict_finite_number(t_s)
+                                and _is_strict_finite_number(pa_w)
+                                and _is_strict_finite_number(pb_w)
+                                and (t_eng_f + 1e-12 < float(t_s) <= t_end_active + 1e-12)
+                                and float(pa_w) > 1e-9
+                                and float(pb_w) > 1e-9
+                                for t_s, pa_w, pb_w in branch_powers
+                            )
+                        )
+                        if not (has_pos_applied and has_pos_branches):
+                            phase_skip_violation = True
+
+            if phase_skip_violation:
                 continuity_passed = False
                 protocol_violations.append("illegal_pre_engage_to_terminal_ramp_skip")
     if (

@@ -1411,6 +1411,7 @@ class Oed2Planner(ControllerProtocol):
                 best_r = float(r_dur)
 
         # Fix #1: Power-aware braking veto BEFORE all affirmative onset returns
+        # Fail-closed when observed cooling rate is non-finite (never let NaN > v_guard evaluate False!)
         bg_pos = max(float(design_belief.background_mean_w), 0.0)
         t_guard = float(self._planner_cfg.terminal_ramp_veto_t_guard_k)
         v_guard = float(self._planner_cfg.terminal_ramp_veto_v_guard_k_per_s)
@@ -1420,7 +1421,8 @@ class Oed2Planner(ControllerProtocol):
         n_guard = max(0.0, q2_guard - bg_pos)
         rem_h = max(0.0, float(self._config.max_horizon_s) - float(state.now_s))
         reserve_needed = best_r + h_margin + float(self._planner_cfg.max_settle_s)
-        if t2_cur > t_guard and obs_cool_rate > v_guard and p_avail < p_frac * n_guard:
+        rate_triggers_veto = (not math.isfinite(obs_cool_rate)) or (obs_cool_rate > v_guard)
+        if t2_cur > t_guard and rate_triggers_veto and p_avail < p_frac * n_guard:
             if rem_h > reserve_needed:
                 self._ramp_veto_count += 1
                 return False, best_r
@@ -1430,7 +1432,8 @@ class Oed2Planner(ControllerProtocol):
         wait_dt = max(self._planner_cfg.decision_period_s, 2.0)
         q2_cur, _ = _interp_q2_and_sd(t2_cur, design_belief, posterior_cov=design_cov)
         n_cur = max(0.0, q2_cur - bg_pos)
-        rate_pred = max(obs_cool_rate, (n_cur - p_start) / max(c_path, 0.2))
+        obs_rate_safe = obs_cool_rate if math.isfinite(obs_cool_rate) else 0.0
+        rate_pred = max(obs_rate_safe, (n_cur - p_start) / max(c_path, 0.2))
         t2_next = max(2.90, t2_cur - max(rate_pred, 0.0) * wait_dt)
 
         # If delaying one step would drop past 4.6 K, commit immediately;
