@@ -713,25 +713,47 @@ def test_root_provenance_checks_manifest_code_digest() -> None:
 
     verdict = verify_thermal_provenance_against_root(certs, expected_manifest=forged)
     assert verdict["passed"] is False
+    assert verdict["root_provenance_verified"] is False
     assert verdict["failures"] == ["root_provenance.code_digest_mismatch"]
 
     pinned = verify_thermal_provenance_against_root(
         certs, expected_manifest=forged, expected_code_digest=forged.code_digest
     )
-    assert pinned["passed"] is True, pinned["failures"]
+    assert pinned["passed"] is False
+    assert pinned["root_provenance_verified"] is False
+    assert pinned["failures"] == ["root_provenance.code_digest_mismatch"]
 
-    for blank in ("", " \t"):
+    for invalid_pin in ("", " \t", 123, True):
         verdict = verify_thermal_provenance_against_root(
-            certs, expected_manifest=manifest, expected_code_digest=blank
+            certs, expected_manifest=manifest, expected_code_digest=invalid_pin
         )
         assert verdict["passed"] is False
+        assert verdict["root_provenance_verified"] is False
         assert verdict["failures"] == ["root_provenance.code_digest_mismatch"]
 
-        blank_manifest = replace(manifest, code_digest=blank)
-        for payload in (blank_manifest, blank_manifest.to_dict()):
+    for invalid_digest in ("", " \t", 123, None, True):
+        for payload in (
+            replace(manifest, code_digest=invalid_digest),
+            {**manifest.to_dict(), "code_digest": invalid_digest},
+        ):
             verdict = verify_thermal_provenance_against_root(certs, expected_manifest=payload)
             assert verdict["passed"] is False
+            assert verdict["root_provenance_verified"] is False
             assert "root_provenance.code_digest_mismatch" in verdict["failures"]
+
+
+def test_root_provenance_checks_explicit_code_digest_without_manifest() -> None:
+    sc, cfg, _, manifest, certs, _ = _run_short_certified_trace()
+    for pin in (manifest.code_digest, "sha256:" + "a" * 64, "", " \t", 123, True):
+        verifier_plant = CoupledCryoPlant(sc, cfg)
+        verifier_plant.reset(sc)
+        verdict = verify_thermal_provenance_against_root(
+            certs, expected_code_digest=pin, independent_replay_plant=verifier_plant
+        )
+        matches = pin == manifest.code_digest
+        assert verdict["passed"] is matches
+        assert verdict["root_provenance_verified"] is matches
+        assert verdict["failures"] == ([] if matches else ["root_provenance.code_digest_mismatch"])
 
 
 def test_root_provenance_checks_manifest_power_gain_against_independent_replay() -> None:
@@ -746,7 +768,56 @@ def test_root_provenance_checks_manifest_power_gain_against_independent_replay()
         certs, expected_manifest=forged, independent_replay_plant=verifier_plant
     )
     assert verdict["passed"] is False
+    assert verdict["independent_plant_replay_verified"] is False
     assert verdict["failures"] == ["root_provenance.expected_power_gain_mismatch"]
+
+
+_INVALID_POWER_GAINS = [
+    math.nan,
+    math.inf,
+    None,
+    True,
+    False,
+    pytest.param(np.bool_(True), id="numpy-bool"),
+    "1.0",
+    pytest.param(10**400, id="float-overflow"),
+    pytest.param(np.timedelta64(1, "ns"), id="timedelta-ns"),
+    pytest.param(np.timedelta64(1, "s"), id="timedelta-s"),
+]
+
+
+@pytest.mark.parametrize("gain", _INVALID_POWER_GAINS)
+def test_root_provenance_rejects_invalid_manifest_power_gain(gain: object) -> None:
+    sc, cfg, _, manifest, certs, _ = _run_short_certified_trace()
+    for payload in (
+        replace(manifest, expected_power_gain=gain),
+        {**manifest.to_dict(), "expected_power_gain": gain},
+    ):
+        verifier_plant = CoupledCryoPlant(sc, cfg)
+        verifier_plant.reset(sc)
+        verdict = verify_thermal_provenance_against_root(
+            certs, expected_manifest=payload, independent_replay_plant=verifier_plant
+        )
+        assert verdict["passed"] is False
+        assert verdict["independent_plant_replay_verified"] is False
+        assert "root_provenance.expected_power_gain_mismatch" in verdict["failures"]
+
+
+@pytest.mark.parametrize("gain", _INVALID_POWER_GAINS)
+def test_root_provenance_rejects_invalid_independent_replay_power_gain(
+    gain: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sc, cfg, _, manifest, certs, _ = _run_short_certified_trace()
+    assert manifest.expected_power_gain == 1.0
+    verifier_plant = CoupledCryoPlant(sc, cfg)
+    verifier_plant.reset(sc)
+    monkeypatch.setattr(verifier_plant, "effective_power_gain", lambda: gain)
+    verdict = verify_thermal_provenance_against_root(
+        certs, expected_manifest=manifest, independent_replay_plant=verifier_plant
+    )
+    assert verdict["passed"] is False
+    assert verdict["independent_plant_replay_verified"] is False
+    assert "root_provenance.expected_power_gain_mismatch" in verdict["failures"]
 
 
 # ---------------------------------------------------------------------------
