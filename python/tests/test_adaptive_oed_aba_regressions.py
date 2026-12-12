@@ -168,6 +168,7 @@ def test_aba74_case1_unshifted_cold_start_unresolved_by_t1_drift() -> None:
         max_shelf_s=180.0,
         slope_limit_k_per_min=0.08,
         tol_w=0.05,
+        require_initial_settlement=False,
     )
     ctrl = result["terminal_stationary_controls"]
     aba = ctrl["aba_return_check"]
@@ -199,6 +200,7 @@ def test_aba74_case2_shifted_150mk_never_consistent_and_raw_shift_detected() -> 
         max_shelf_s=180.0,
         slope_limit_k_per_min=0.08,
         tol_w=0.05,
+        require_initial_settlement=False,
     )
     ctrl = result["terminal_stationary_controls"]
     aba = ctrl["aba_return_check"]
@@ -225,6 +227,7 @@ def test_aba74_case3_zero_post_t2_samples_prevents_pre_leakage() -> None:
         max_shelf_s=180.0,
         slope_limit_k_per_min=0.08,
         tol_w=0.05,
+        require_initial_settlement=False,
     )
     ctrl = result["terminal_stationary_controls"]
     aba = ctrl["aba_return_check"]
@@ -251,6 +254,7 @@ def test_aba74_case4_stale_post_t2_mid_dwell_never_advances_settlement() -> None
         max_shelf_s=180.0,
         slope_limit_k_per_min=0.08,
         tol_w=0.05,
+        require_initial_settlement=False,
     )
     ctrl = result["terminal_stationary_controls"]
     aba = ctrl["aba_return_check"]
@@ -258,6 +262,39 @@ def test_aba74_case4_stale_post_t2_mid_dwell_never_advances_settlement() -> None
     assert aba["post_settled"] is False
     assert aba["status"] == "unresolved"
     assert result["t_min_post_heat_k"] is None
+
+
+def test_default_require_initial_settlement_blocks_positive_power_shelves() -> None:
+    """Default `require_initial_settlement=True` blocks heating when `settlement_witness` is None."""
+    cfg, raw_plant, ledger, est = _prepare_aba74_cold_fixture()
+    proxy = _AbaPlantProxy(
+        raw_plant,
+        match_env_t1_k=40.0,
+        match_env_t_screen_k=45.0,
+    )
+
+    result = run_terminal_stationary_shelves_post_freeze(
+        proxy,  # type: ignore[arg-type]
+        ledger,
+        est,
+        cfg,
+        shelf_powers_w=(2.5,),
+        shelf_dwell_s=15.0,
+        max_shelf_s=180.0,
+        slope_limit_k_per_min=0.08,
+        tol_w=0.05,
+    )
+    ctrl = result["terminal_stationary_controls"]
+    aba = ctrl["aba_return_check"]
+
+    assert ctrl["control_heating_allowed"] is False
+    assert ctrl["shelves"] == []
+    assert proxy._heated is False
+    assert aba["status"] == "unresolved"
+    assert aba["return_consistent"] is None
+    assert result["t_min_initial_k"] is None
+    assert result["t_min_post_heat_k"] is None
+    assert result["delta_t_min_hysteresis_k"] is None
 
 
 # ===========================================================================
@@ -270,7 +307,7 @@ def _make_settled_initial_witness(t_min_k: float) -> SettlementWitness:
         settled=True,
         status="settled",
         t_min_initial_k=float(t_min_k),
-        t_min_initial_sd_k=0.003,
+        t_min_initial_sd_k=0.0015,
         t_raw_min_k=float(t_min_k - 0.002),
         block_drift_k=0.0005,
         block_drift_upper_95_k=0.002,
@@ -324,6 +361,7 @@ def test_aba_matched_env_positive_control_equivalent() -> None:
 def test_aba_matched_env_negative_control_shift_detected_neutral_label() -> None:
     """Matched T1 & T_screen, shift=+0.15 K -> `shift_detected`, `return_consistent=False`, neutral label."""
     cfg, raw_plant, ledger, est = _prepare_aba74_cold_fixture()
+    witness = _make_settled_initial_witness(float(raw_plant.state().t2_latest_k or 2.85))
     proxy = _AbaPlantProxy(
         raw_plant,
         shift_post_t2_k=0.15,
@@ -341,6 +379,7 @@ def test_aba_matched_env_negative_control_shift_detected_neutral_label() -> None
         max_shelf_s=180.0,
         slope_limit_k_per_min=0.08,
         tol_w=0.05,
+        settlement_witness=witness,
     )
     ctrl = result["terminal_stationary_controls"]
     temp = ctrl["temp_return_check"]
@@ -362,6 +401,7 @@ def test_aba_matched_env_missing_env_channel_during_post_unresolved(
 ) -> None:
     """Missing T1 or T_screen during `0_post` -> `env_comparable=False`, `unresolved`, `return_consistent=None`."""
     cfg, raw_plant, ledger, est = _prepare_aba74_cold_fixture()
+    witness = _make_settled_initial_witness(float(raw_plant.state().t2_latest_k or 2.85))
     proxy = _AbaPlantProxy(
         raw_plant,
         shift_post_t2_k=0.0,
@@ -380,6 +420,7 @@ def test_aba_matched_env_missing_env_channel_during_post_unresolved(
         max_shelf_s=180.0,
         slope_limit_k_per_min=0.08,
         tol_w=0.05,
+        settlement_witness=witness,
     )
     ctrl = result["terminal_stationary_controls"]
     temp = ctrl["temp_return_check"]
@@ -487,6 +528,7 @@ def test_frozen_off_grid_spline_covariance_nonlocal_knot_influence() -> None:
 def test_missing_frozen_cov_forces_unresolved_missing_joint_covariance() -> None:
     """`frozen_cov=None` on an in-support shelf forces `verdict='unresolved'` + `missing_joint_covariance`."""
     cfg, raw_plant, ledger, est = _prepare_aba74_cold_fixture()
+    witness = _make_settled_initial_witness(float(raw_plant.state().t2_latest_k or 2.85))
     proxy = _AbaPlantProxy(
         raw_plant,
         match_env_t1_k=40.0,
@@ -504,6 +546,7 @@ def test_missing_frozen_cov_forces_unresolved_missing_joint_covariance() -> None
         max_shelf_s=180.0,
         slope_limit_k_per_min=0.08,
         tol_w=0.05,
+        settlement_witness=witness,
         frozen_cov=None,
     )
     shelves = result["terminal_stationary_controls"]["shelves"]
@@ -519,6 +562,7 @@ def test_missing_frozen_cov_forces_unresolved_missing_joint_covariance() -> None
 def test_missing_screen_temperature_forces_unresolved() -> None:
     """Missing `T_screen` on an in-support shelf forces `verdict='unresolved'` + `missing_screen_temperature`."""
     cfg, raw_plant, ledger, est = _prepare_aba74_cold_fixture()
+    witness = _make_settled_initial_witness(float(raw_plant.state().t2_latest_k or 2.85))
     proxy = _AbaPlantProxy(
         raw_plant,
         match_env_t1_k=40.0,
@@ -536,6 +580,7 @@ def test_missing_screen_temperature_forces_unresolved() -> None:
         max_shelf_s=180.0,
         slope_limit_k_per_min=0.08,
         tol_w=0.05,
+        settlement_witness=witness,
     )
     shelves = result["terminal_stationary_controls"]["shelves"]
     assert len(shelves) == 1
@@ -600,6 +645,7 @@ def test_signed_radiation_not_clamped_when_screen_colder_than_fixture() -> None:
 def test_frozen_descent_curve_bit_for_bit_immutable_after_shelves() -> None:
     """`frozen_descent` mean, SD, and SHA-256 digest before vs after shelves are bit-for-bit identical."""
     cfg, raw_plant, ledger, est = _prepare_aba74_cold_fixture()
+    witness = _make_settled_initial_witness(float(raw_plant.state().t2_latest_k or 2.85))
     snap_before = est.snapshot()
     q2_mean_before = tuple(snap_before.q2_mean_w)
     q2_sd_before = tuple(snap_before.q2_sd_w)
@@ -620,6 +666,7 @@ def test_frozen_descent_curve_bit_for_bit_immutable_after_shelves() -> None:
         max_shelf_s=180.0,
         slope_limit_k_per_min=0.08,
         tol_w=0.05,
+        settlement_witness=witness,
     )
 
     frozen_after = result["frozen_descent"]

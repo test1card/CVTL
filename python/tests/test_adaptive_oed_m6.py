@@ -9,6 +9,7 @@ import math
 import sys
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -1421,6 +1422,21 @@ def test_post_freeze_terminal_stationary_shelves_keeps_descent_immutable() -> No
     snap_before = estimator.snapshot()
     windows_before = len(estimator.windows)
 
+    witness = SettlementWitness(
+        settled=True,
+        status="settled",
+        t_min_initial_k=float(st.t2_latest_k or 280.0),
+        t_min_initial_sd_k=0.004,
+        t_raw_min_k=float(st.t2_latest_k or 280.0),
+        block_drift_k=0.001,
+        block_drift_upper_95_k=0.003,
+        env_displacement_upper_k=0.001,
+        zero_load_duration_s=120.0,
+        branch_a_off_confirmed=True,
+        branch_b_off_confirmed=True,
+        reason="test_settled_initial_witness",
+    )
+
     products = run_terminal_stationary_shelves_post_freeze(
         plant,
         ledger,
@@ -1431,6 +1447,7 @@ def test_post_freeze_terminal_stationary_shelves_keeps_descent_immutable() -> No
         shelf_dwell_s=5.0,
         max_shelf_s=10.0,
         tol_w=0.05,
+        settlement_witness=witness,
     )
 
     assert {
@@ -2417,6 +2434,20 @@ def test_terminal_stationary_shelves_unsettled_forces_unresolved_verdict_and_aba
     est._cached_snapshot = replace(est.snapshot(), visited_mask=(True,) * len(DEFAULT_T_GRID_K))
 
     # Impossible dwell requirement (shelf_dwell_s=60s > max_shelf_s=4s) guarantees settled=False
+    witness = SettlementWitness(
+        settled=True,
+        status="settled",
+        t_min_initial_k=float(st.t2_latest_k or 75.0),
+        t_min_initial_sd_k=0.005,
+        t_raw_min_k=float(st.t2_latest_k or 75.0),
+        block_drift_k=0.001,
+        block_drift_upper_95_k=0.003,
+        env_displacement_upper_k=0.001,
+        zero_load_duration_s=120.0,
+        branch_a_off_confirmed=True,
+        branch_b_off_confirmed=True,
+        reason="test_settled_initial_witness",
+    )
     res = run_terminal_stationary_shelves_post_freeze(
         plant=plant,
         ledger=ledger,
@@ -2427,6 +2458,7 @@ def test_terminal_stationary_shelves_unsettled_forces_unresolved_verdict_and_aba
         max_shelf_s=4.0,
         shelf_dwell_s=60.0,
         tol_w=0.05,
+        settlement_witness=witness,
     )
     shelves = res["terminal_stationary_controls"]["shelves"]
     assert len(shelves) == 3  # 0_pre, 1.2 W, 0_post
@@ -3046,6 +3078,20 @@ def test_terminal_stationary_shelves_out_of_support_2p9k_is_unresolved_not_exclu
     est._cached_snapshot = replace(est.snapshot(), visited_mask=(True,) * len(DEFAULT_T_GRID_K))
 
     # Run A-B-A shelves: 0_pre (~2.9 K, < 4.5 K), 2.5 W (warms >= 4.5 K inside support), 0_post (~2.9 K)
+    witness = SettlementWitness(
+        settled=True,
+        status="settled",
+        t_min_initial_k=float(st.t2_latest_k or 2.86),
+        t_min_initial_sd_k=0.003,
+        t_raw_min_k=float(st.t2_latest_k or 2.86),
+        block_drift_k=0.0005,
+        block_drift_upper_95_k=0.002,
+        env_displacement_upper_k=0.0005,
+        zero_load_duration_s=120.0,
+        branch_a_off_confirmed=True,
+        branch_b_off_confirmed=True,
+        reason="test_settled_initial_witness",
+    )
     res = run_terminal_stationary_shelves_post_freeze(
         plant=plant,
         ledger=ledger,
@@ -3057,6 +3103,7 @@ def test_terminal_stationary_shelves_out_of_support_2p9k_is_unresolved_not_exclu
         max_shelf_s=180.0,
         slope_limit_k_per_min=0.08,
         tol_w=0.05,
+        settlement_witness=witness,
     )
     shelves = res["terminal_stationary_controls"]["shelves"]
     assert len(shelves) == 3
@@ -3289,6 +3336,20 @@ def test_stationary_contrast_includes_radiative_background_at_165k_screen() -> N
     diag_vars = [0.005**2] * len(DEFAULT_T_GRID_K) + [s**2 for s in p_sd]
     tight_cov = np.diag(diag_vars[:dim])
 
+    witness = SettlementWitness(
+        settled=True,
+        status="settled",
+        t_min_initial_k=3.098,
+        t_min_initial_sd_k=0.003,
+        t_raw_min_k=3.095,
+        block_drift_k=0.0005,
+        block_drift_upper_95_k=0.002,
+        env_displacement_upper_k=0.0005,
+        zero_load_duration_s=120.0,
+        branch_a_off_confirmed=True,
+        branch_b_off_confirmed=True,
+        reason="test_settled_initial_witness",
+    )
     res = run_terminal_stationary_shelves_post_freeze(
         plant=plant,
         ledger=ledger,
@@ -3300,6 +3361,7 @@ def test_stationary_contrast_includes_radiative_background_at_165k_screen() -> N
         max_shelf_s=180.0,
         slope_limit_k_per_min=0.04,
         tol_w=0.05,
+        settlement_witness=witness,
         frozen_cov=tight_cov,
     )
     shelves = res["terminal_stationary_controls"]["shelves"]
@@ -3312,3 +3374,157 @@ def test_stationary_contrast_includes_radiative_background_at_165k_screen() -> N
     assert sh["contrast_d_w"] is not None
     assert abs(float(sh["contrast_d_w"])) < 0.01
     assert sh["verdict"] == "equivalent"
+
+
+def test_terminal_stationary_shelves_blocks_control_heating_without_settled_initial_witness() -> None:
+    """Bonney hysteresis P1 guard: block all positive-power control heating until T_min_initial is settled."""
+
+    class _CountingPlantProxy:
+        def __init__(self, inner: CoupledCryoPlant) -> None:
+            self._inner = inner
+            self.advance_powers: list[float] = []
+
+        def state(self) -> Any:
+            return self._inner.state()
+
+        def advance(self, power_w: float, **kwargs: Any) -> Any:
+            self.advance_powers.append(float(power_w))
+            return self._inner.advance(power_w, **kwargs)
+
+        def observe(self) -> Any:
+            return self._inner.observe()
+
+    def _fresh_setup() -> tuple[PlantConfig, _CountingPlantProxy, ObservationLedger, SequentialBayesianEstimator]:
+        sc = make_benchmark_scenarios()[0]
+        cfg = PlantConfig(t_init_k=80.0, dt_control_s=0.2, max_horizon_s=600.0)
+        raw_plant = CoupledCryoPlant()
+        st = raw_plant.reset(sc, cfg)
+        ld = ObservationLedger()
+        est = SequentialBayesianEstimator(cfg)
+        for _ in range(25):
+            evs = ld.ingest(raw_plant.observe(), st.now_s)
+            est.update(st, evs, ld)
+            st = raw_plant.advance(0.0, dt_s=cfg.dt_control_s)
+        return cfg, _CountingPlantProxy(raw_plant), ld, est
+
+    # (a) settlement_witness=None -> blocked before any plant.advance
+    cfg, proxy_none, ld, est = _fresh_setup()
+    snap_before = est.snapshot()
+    res_none = run_terminal_stationary_shelves_post_freeze(
+        proxy_none,  # type: ignore[arg-type]
+        ld,
+        est,
+        cfg,
+        shelf_powers_w=(1.2, 0.4),
+        aba_return_check=True,
+        settlement_witness=None,
+    )
+    ctrl_none = res_none["terminal_stationary_controls"]
+    assert ctrl_none["control_heating_allowed"] is False
+    assert ctrl_none["control_heating_blocked_reason"] == "missing_initial_settlement_witness"
+    assert ctrl_none["shelves"] == []
+    assert all(p <= 0.0 for p in proxy_none.advance_powers)
+    assert len(proxy_none.advance_powers) == 0
+    assert ctrl_none["aba_return_check"]["status"] == "unresolved"
+    assert ctrl_none["aba_return_check"]["return_consistent"] is None
+    assert ctrl_none["power_return_check"]["status"] == "unresolved"
+    assert ctrl_none["temp_return_check"]["status"] == "unresolved"
+    assert res_none["t_min_initial_k"] is None
+    assert res_none["t_min_post_heat_k"] is None
+    assert res_none["t_min_post_heat_settled_k"] is None
+    assert res_none["t_min_post_heat_observed_k"] is None
+    assert res_none["delta_t_min_hysteresis_k"] is None
+    assert res_none["frozen_descent"] == snap_before
+    assert res_none["post_shelf_refined_posterior"] == snap_before
+
+    # (b) unsettled SettlementWitness(settled=False, ...) -> blocked, zero p > 0 calls
+    cfg, proxy_unsettled, ld, est = _fresh_setup()
+    w_unsettled = SettlementWitness(
+        settled=False,
+        status="unresolved_settlement",
+        t_min_initial_k=2.87,
+        t_min_initial_sd_k=0.004,
+        t_raw_min_k=2.86,
+        block_drift_k=0.012,
+        block_drift_upper_95_k=0.020,
+        env_displacement_upper_k=0.001,
+        zero_load_duration_s=120.0,
+        branch_a_off_confirmed=True,
+        branch_b_off_confirmed=True,
+        reason="drift_above_threshold",
+    )
+    res_unsettled = run_terminal_stationary_shelves_post_freeze(
+        proxy_unsettled,  # type: ignore[arg-type]
+        ld,
+        est,
+        cfg,
+        shelf_powers_w=(1.2,),
+        settlement_witness=w_unsettled,
+    )
+    ctrl_unsettled = res_unsettled["terminal_stationary_controls"]
+    assert ctrl_unsettled["control_heating_allowed"] is False
+    assert (
+        ctrl_unsettled["control_heating_blocked_reason"]
+        == "unsettled_or_incomplete_initial_settlement_witness"
+    )
+    assert len(proxy_unsettled.advance_powers) == 0
+    assert ctrl_unsettled["aba_return_check"]["status"] == "unresolved"
+
+    # (c) settled=True but missing uncertainty (t_min_initial_sd_k=None) -> blocked, zero p > 0 calls
+    cfg, proxy_no_sd, ld, est = _fresh_setup()
+    w_no_sd = SettlementWitness(
+        settled=True,
+        status="settled",
+        t_min_initial_k=2.87,
+        t_min_initial_sd_k=None,
+        t_raw_min_k=2.86,
+        block_drift_k=0.001,
+        block_drift_upper_95_k=0.003,
+        env_displacement_upper_k=0.001,
+        zero_load_duration_s=120.0,
+        branch_a_off_confirmed=True,
+        branch_b_off_confirmed=True,
+        reason="missing_sd",
+    )
+    res_no_sd = run_terminal_stationary_shelves_post_freeze(
+        proxy_no_sd,  # type: ignore[arg-type]
+        ld,
+        est,
+        cfg,
+        shelf_powers_w=(1.2,),
+        settlement_witness=w_no_sd,
+    )
+    ctrl_no_sd = res_no_sd["terminal_stationary_controls"]
+    assert ctrl_no_sd["control_heating_allowed"] is False
+    assert (
+        ctrl_no_sd["control_heating_blocked_reason"]
+        == "unsettled_or_incomplete_initial_settlement_witness"
+    )
+    assert len(proxy_no_sd.advance_powers) == 0
+
+    # (d) require_initial_settlement=False with unsettled 0_pre -> STILL blocks positive-power shelves!
+    cfg, proxy_pre_unsettled, ld, est = _fresh_setup()
+    res_pre_unsettled = run_terminal_stationary_shelves_post_freeze(
+        proxy_pre_unsettled,  # type: ignore[arg-type]
+        ld,
+        est,
+        cfg,
+        shelf_powers_w=(1.2, 0.4),
+        aba_return_check=True,
+        shelf_dwell_s=60.0,
+        max_shelf_s=4.0,
+        settlement_witness=None,
+        require_initial_settlement=False,
+    )
+    ctrl_pre = res_pre_unsettled["terminal_stationary_controls"]
+    assert ctrl_pre["control_heating_allowed"] is False
+    assert ctrl_pre["control_heating_blocked_reason"] == "pre_shelf_unsettled_blocks_control_heating"
+    assert len(proxy_pre_unsettled.advance_powers) > 0  # ran 0_pre zero-load only
+    assert all(p <= 0.0 for p in proxy_pre_unsettled.advance_powers)  # ZERO p > 0 calls!
+    assert len(ctrl_pre["shelves"]) == 1
+    assert ctrl_pre["shelves"][0]["label"] == "0_pre"
+    assert ctrl_pre["shelves"][0]["settled"] is False
+    assert ctrl_pre["aba_return_check"]["status"] == "unresolved"
+    assert ctrl_pre["aba_return_check"]["return_consistent"] is None
+    assert res_pre_unsettled["t_min_post_heat_k"] is None
+    assert res_pre_unsettled["t_min_post_heat_observed_k"] is None

@@ -2006,6 +2006,89 @@ def _check_fresh_dwell_window(
     return True, win
 
 
+def _validate_initial_settlement_witness(
+    settlement_witness: SettlementWitness | None,
+) -> tuple[bool, str | None, float | None, float | None]:
+    """Validate that a settled initial minimum `T_min_initial` with uncertainty is frozen before control heating."""
+    if settlement_witness is None:
+        return False, "missing_initial_settlement_witness", None, None
+    t_min_val = settlement_witness.t_min_initial_k
+    t_sd_val = settlement_witness.t_min_initial_sd_k
+    if (
+        bool(settlement_witness.settled)
+        and t_min_val is not None
+        and math.isfinite(float(t_min_val))
+        and t_sd_val is not None
+        and math.isfinite(float(t_sd_val))
+        and float(t_sd_val) > 0.0
+        and bool(settlement_witness.branch_a_off_confirmed)
+        and bool(settlement_witness.branch_b_off_confirmed)
+    ):
+        return True, None, float(t_min_val), float(t_sd_val)
+    return False, "unsettled_or_incomplete_initial_settlement_witness", None, None
+
+
+def _blocked_aba_return_checks(
+    blocked_reason: str,
+    *,
+    temp_equivalence_margin_k: float,
+    environment_budget_k: float,
+    pre_off_confirmed: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Build consistent fail-closed unresolved return-check dicts when control heating is blocked."""
+    power_check = {
+        "pre_label": "0_pre",
+        "post_label": "0_post",
+        "pre_settled": False,
+        "post_settled": False,
+        "both_settled": False,
+        "pre_off_confirmed": bool(pre_off_confirmed),
+        "post_off_confirmed": False,
+        "intervening_heating_occurred": False,
+        "delta_n_stationary_w": None,
+        "power_return_ok": False,
+        "status": "unresolved",
+        "reason": blocked_reason,
+    }
+    temp_check = {
+        "pre_label": "0_pre",
+        "post_label": "0_post",
+        "pre_settled": False,
+        "post_settled": False,
+        "both_settled": False,
+        "delta_t2_k": None,
+        "sigma_delta_t2_k": None,
+        "temp_equivalence_margin_k": float(temp_equivalence_margin_k),
+        "delta_t1_k": None,
+        "delta_t_screen_k": None,
+        "b_env_k": None,
+        "environment_budget_k": float(environment_budget_k),
+        "env_comparable": False,
+        "u_total_k": None,
+        "raw_shift_detected": False,
+        "status": "unresolved",
+        "reason": blocked_reason,
+    }
+    aba_check = {
+        "pre_label": "0_pre",
+        "post_label": "0_post",
+        "pre_settled": False,
+        "post_settled": False,
+        "both_settled": False,
+        "delta_t2_k": None,
+        "delta_n_stationary_w": None,
+        "env_comparable": False,
+        "b_env_k": None,
+        "temp_status": "unresolved",
+        "power_status": "unresolved",
+        "raw_shift_detected": False,
+        "return_consistent": None,
+        "status": "unresolved",
+        "reason": blocked_reason,
+    }
+    return power_check, temp_check, aba_check
+
+
 def run_terminal_stationary_shelves_post_freeze(
     plant: CoupledCryoPlant,
     ledger: ObservationLedger,
@@ -2019,6 +2102,7 @@ def run_terminal_stationary_shelves_post_freeze(
     slope_limit_k_per_min: float = 0.04,
     tol_w: float = 0.05,
     settlement_witness: SettlementWitness | None = None,
+    require_initial_settlement: bool = True,
     frozen_cov: np.ndarray | None = _UNSET_FROZEN_COV,
     temp_equivalence_margin_k: float = 0.020,
     environment_budget_k: float = 0.005,
@@ -2079,23 +2163,50 @@ def run_terminal_stationary_shelves_post_freeze(
     # Suppress unused-variable warning while retaining frozen mean snapshot for immutability check
     _ = frozen_mean_copy
 
-    # Strict minima separation: t_min_initial_k requires a valid settled initial witness (NEVER raw min!)
-    if (
-        settlement_witness is not None
-        and bool(settlement_witness.settled)
-        and settlement_witness.t_min_initial_k is not None
-        and math.isfinite(float(settlement_witness.t_min_initial_k))
-    ):
-        t_min_initial_k: float | None = float(settlement_witness.t_min_initial_k)
-        t_min_initial_sd_k: float | None = (
-            float(settlement_witness.t_min_initial_sd_k)
-            if settlement_witness.t_min_initial_sd_k is not None
-            and math.isfinite(float(settlement_witness.t_min_initial_sd_k))
-            else None
+    # Strict Bonney hysteresis guard: validate settled initial witness BEFORE any control heating!
+    (
+        initial_witness_valid,
+        initial_witness_block_reason,
+        t_min_initial_k,
+        t_min_initial_sd_k,
+    ) = _validate_initial_settlement_witness(settlement_witness)
+
+    if require_initial_settlement and not initial_witness_valid:
+        blocked_reason = str(
+            initial_witness_block_reason or "unsettled_or_incomplete_initial_settlement_witness"
         )
-    else:
-        t_min_initial_k = None
-        t_min_initial_sd_k = None
+        pwr_blk, tmp_blk, aba_blk = _blocked_aba_return_checks(
+            blocked_reason,
+            temp_equivalence_margin_k=temp_equivalence_margin_k,
+            environment_budget_k=environment_budget_k,
+        )
+        return {
+            "frozen_descent": frozen_descent,
+            "t_min_initial_k": None,
+            "t_min_initial_sd_k": None,
+            "t_min_post_heat_k": None,
+            "t_min_post_heat_settled_k": None,
+            "t_min_post_heat_observed_k": None,
+            "delta_t_min_hysteresis_k": None,
+            "terminal_stationary_controls": {
+                "tolerance_w": float(tol_w),
+                "temp_equivalence_margin_k": float(temp_equivalence_margin_k),
+                "environment_budget_k": float(environment_budget_k),
+                "control_heating_allowed": False,
+                "control_heating_blocked_reason": blocked_reason,
+                "t_min_initial_k": None,
+                "t_min_initial_sd_k": None,
+                "t_min_post_heat_k": None,
+                "t_min_post_heat_settled_k": None,
+                "t_min_post_heat_observed_k": None,
+                "delta_t_min_hysteresis_k": None,
+                "shelves": [],
+                "power_return_check": pwr_blk,
+                "temp_return_check": tmp_blk,
+                "aba_return_check": aba_blk,
+            },
+            "post_shelf_refined_posterior": frozen_descent,
+        }
 
     # Build shelf schedule with optional A-B-A return check (0_pre -> ... -> 0_post)
     schedule: list[tuple[str, float]] = []
@@ -2122,6 +2233,8 @@ def run_terminal_stationary_shelves_post_freeze(
     shelf_meta: list[dict[str, Any]] = []
     intervening_heating_occurred = False
     last_heat_end_s: float | None = None
+    control_heating_allowed = True
+    control_heating_blocked_reason: str | None = None
 
     for label, p_cmd in schedule:
         t_enter = float(plant.state().now_s)
@@ -2460,12 +2573,32 @@ def run_terminal_stationary_shelves_post_freeze(
             }
         )
 
+        # Even when require_initial_settlement=False (diagnostic opt-in), if 0_pre fails to settle
+        # before heating, STILL abort before applying any positive-power shelf!
+        if (
+            not require_initial_settlement
+            and aba_return_check
+            and label == "0_pre"
+            and not settled
+        ):
+            control_heating_allowed = False
+            control_heating_blocked_reason = "pre_shelf_unsettled_blocks_control_heating"
+            break
+
     # 2. Separate `power_return_check`, `temp_return_check`, and `aba_return_check` (Consultation #9 §1)
     power_return_check: dict[str, Any] | None = None
     temp_return_check: dict[str, Any] | None = None
     aba_summary: dict[str, Any] | None = None
 
-    if aba_return_check and len(shelf_records) >= 2:
+    if control_heating_blocked_reason is not None:
+        pre_off_flag = bool(shelf_meta[0]["both_branches_off"]) if shelf_meta else False
+        power_return_check, temp_return_check, aba_summary = _blocked_aba_return_checks(
+            control_heating_blocked_reason,
+            temp_equivalence_margin_k=temp_equivalence_margin_k,
+            environment_budget_k=environment_budget_k,
+            pre_off_confirmed=pre_off_flag,
+        )
+    elif aba_return_check and len(shelf_records) >= 2:
         pre = shelf_records[0]
         post = shelf_records[-1]
         pre_m = shelf_meta[0]
@@ -2763,6 +2896,8 @@ def run_terminal_stationary_shelves_post_freeze(
             "tolerance_w": float(tol_w),
             "temp_equivalence_margin_k": float(temp_equivalence_margin_k),
             "environment_budget_k": float(environment_budget_k),
+            "control_heating_allowed": bool(control_heating_allowed),
+            "control_heating_blocked_reason": control_heating_blocked_reason,
             "t_min_initial_k": t_min_initial_k,
             "t_min_initial_sd_k": t_min_initial_sd_k,
             "t_min_post_heat_k": t_min_post_heat_k,
