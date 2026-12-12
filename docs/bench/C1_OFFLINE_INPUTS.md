@@ -26,12 +26,12 @@ _Шаблон описи и карта входных данных первог�
 
 `cp_table` задаёт положительную удельную теплоёмкость в Дж/(кг·К) на возрастающих узлах в К. Использованы опубликованные NIST аппроксимации OFHC (UNS C10100/C10200)[^ofhc] и стали 304 (UNS S30400)[^ss304], с диапазоном обеих формул `4–300 K`. Единственный источник коэффициентов для выборки — [канонический каталог `data/materials/nist.csv`](../../data/materials/nist.csv), строки `cp` для `ofhc_rrr100` и `ss304`. `RRR=100` в ID каталога относится к выбору профиля теплопроводности, а не к отдельной кривой `cp` NIST.[^ofhc]
 
-Значения взяты через [`load_nist`](../../python/src/cvtl_v2/materials.py) и округлены до девяти значащих цифр. Каждая октава от 4 до 256 К разбита на 16 частей, затем включены 272, 288 и 300 К (100 узлов на материал). Между узлами `contact_flow` линейно восстанавливает `cp` и аналитически интегрирует её, с нулём удельной энтальпии при 4 К. За пределами таблицы экстраполяция не допускается. Численную погрешность этой дискретизации сравнивают с плотной моделью каталога; проценты расхождения аппроксимаций NIST с исходными данными и неопределённость реальной сборки — отдельные величины.
+В диапазоне 4–300 К значения взяты через [`load_nist`](../../python/src/cvtl_v2/materials.py) и округлены до девяти значащих цифр. Каждая октава от 4 до 256 К разбита на 16 частей, затем включены 272, 288 и 300 К (100 узлов на материал). В шаблоне Cu и SS304 дополнительно имеют узлы 3, 3,5, 305 и 315 К для сценарного расчёта. Эти значения получены экстраполяцией за пределы аппроксимаций NIST. Нагреватели имеют предварительную таблицу. Между узлами `contact_flow` линейно восстанавливает `cp` и аналитически интегрирует её. При сравнении на общем диапазоне ниже обе энтальпии приведены к нулю при 4 К. Физические границы свойств и массы установленной сборки подтверждаются отдельно. [Паспорт-шаблон](c1-fixture-passport.template.json)
 
 Проверка из корня репозитория в установленном окружении проекта:
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONPATH=python/src python/.venv/bin/python - <<'PY'
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run --project python --locked python -B - <<'PY'
 import csv
 import math
 from pathlib import Path
@@ -70,13 +70,15 @@ checked = set()
 for part in p['parts']:
     material = inventory[part['id']][1]
     m = part['model']
-    if material is None:
-        assert m is None
-        continue
-    assert m['kind'] == 'cp_table' and m['T_K'] == knots
+    assert m['kind'] == 'cp_table' and m['T_K'][0] == 3 and m['T_K'][-1] == 315
     cp = np.array(m['cp_J_kg_K'])
+    assert np.all(np.isfinite(cp) & (cp > 0))
+    if material is None:
+        continue
+    assert m['T_K'] == [3, 3.5, *knots, 305, 315]
+    cp = cp[2:-2]
     table, dense = from_passport(m), load_nist(material)
-    assert len(cp) == 100 and np.all(np.isfinite(cp) & (cp > 0))
+    assert len(cp) == 100
     assert cp.tolist() == [float(f'{y:.9g}') for y in dense.specific_heat(np.array(knots))]
     # Independent evaluation of the same published equation at the saved knots.
     direct = [10 ** math.fsum(c * math.log10(t) ** i
@@ -87,11 +89,12 @@ for part in p['parts']:
     checked.add(material)
     cp_error = np.max(np.abs(table.specific_heat(x) / dense.specific_heat(x) - 1))
     h, ref_h = table.specific_enthalpy(x), dense.specific_enthalpy(x)
+    h, ref_h = h - h[0], ref_h - ref_h[0]
     assert h[0] == 0 and np.all(np.diff(h) > 0)
     h_error = np.max(np.abs(h[1:] / ref_h[1:] - 1))
     assert cp_error < 0.005 and h_error < 0.003
     print(f'{material}: {len(cp)} knots; max rel cp {cp_error:.4%}; max rel H {h_error:.4%}')
-print('OK: passport v1; five unconfirmed masses; held-out channel absent from reduction')
+print('OK: passport v1; five unconfirmed masses')
 PY
 ```
 

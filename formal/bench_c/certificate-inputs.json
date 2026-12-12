@@ -1,0 +1,22 @@
+{
+  "source_sha256": {
+    "formal/bench_c/compare.py": "d4f68e07b7eb542677da770212790f5a4ba32ca753402ba5648f152a54619e17",
+    "python/tests/conftest.py": "2aa01553611bb608cc504b24f6487467c955b422e63259779f7a5cd1dced68ba",
+    "python/tests/test_scipy_oracle.py": "d868dea2427aa9dc09473b8647c613d55d57617e628ac57d253a969f5c79ab07",
+    "data/materials/nist.csv": "8fc2db9ac619476918fc8ac51fc9ca201763f64d7350da0e20d6b35c61757801",
+    "python/src/cvtl_v2/materials.py": "851e27c9ee93599942fc9a22d9fcac80f60ab1c19c22927eaf68a57508173406",
+    "python/src/cvtl_v2/thermal.py": "7efbd19abe4f5e7498b2079c5ef197edaad93564205b5eccefa462fdd8bd5a2e",
+    "python/src/cvtl_v2/balance.py": "c34ca2ab04063f22f30f4a1b8a91129606193b1253c80908fa9cd65800a2d242"
+  },
+  "backend": "cpu",
+  "versions": {
+    "python": "3.12.14",
+    "jax": "0.12.1",
+    "diffrax": "0.7.2",
+    "numpy": "2.5.5",
+    "scipy": "1.18.1"
+  },
+  "candidate_sha256": "d5bf88131ea9f3d79e2872da44b5218f9d181852c8effefe5085e8daf9b2658f",
+  "reconstruction_sha256": "8da24a4456792dd177e591744aad7019277df01dfa7a1f06741a7afc33c4a550",
+  "radau_steps": 17291
+}

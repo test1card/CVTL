@@ -1,0 +1,47 @@
+{
+  "targets": {
+    "qc": 0.02, "net": 0.005, "reference": 0.03,
+    "temperatureSpan": 0.001, "jointFailure": 0.05
+  },
+  "variants": [
+    {
+      "row": {
+        "id": 1, "h": 0.001953125, "setup": 2, "cycle": 1.00390625,
+        "allowed": true, "qcBound": 0.01, "netBound": 0.002, "refBound": 0.025,
+        "temperatureSpan": 0.0003,
+        "failureEvents": [{"id": "base", "bound": 0.03}, {"id": "object", "bound": 0.01}, {"id": "stage", "bound": 0.01}],
+        "lowerBounds": [2]
+      },
+      "scoreRisk": {
+        "margin": 0.000001665, "bias": 0.00000047265625,
+        "reducibleVariance": 1e-12, "commonVariance": 0, "alpha": 0.05
+      }
+    },
+    {
+      "row": {
+        "id": 2, "h": 0.00390625, "setup": 2, "cycle": 1.0078125,
+        "allowed": true, "qcBound": 0.01, "netBound": 0.002, "refBound": 0.025,
+        "temperatureSpan": 0.0006,
+        "failureEvents": [{"id": "base", "bound": 0.03}, {"id": "object", "bound": 0.01}, {"id": "stage", "bound": 0.01}],
+        "lowerBounds": [2]
+      },
+      "scoreRisk": {
+        "margin": 0.00000286, "bias": 0.00000047265625,
+        "reducibleVariance": 1e-12, "commonVariance": 0, "alpha": 0.05
+      }
+    },
+    {
+      "row": {
+        "id": 3, "h": 0.00390625, "setup": 2, "cycle": 0.5078125,
+        "allowed": true, "qcBound": 0.01, "netBound": 0.002, "refBound": 0.025,
+        "temperatureSpan": 0.0006,
+        "failureEvents": [{"id": "base", "bound": 0.03}, {"id": "object", "bound": 0.01}, {"id": "stage", "bound": 0.01}],
+        "lowerBounds": [2]
+      },
+      "scoreRisk": {
+        "margin": 0.00000286, "bias": 0.00000047265625,
+        "reducibleVariance": 1e-12, "commonVariance": 4e-13, "alpha": 0.05
+      }
+    }
+  ]
+}
