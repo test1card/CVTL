@@ -34,6 +34,7 @@ Simulator vs physical bench A/B branch provenance boundary:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import math
@@ -43,6 +44,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -83,7 +85,11 @@ LEAN_MODULES: tuple[str, ...] = (
     "ControlPolicy",
     "OptimalStopping",
     "ClosedLoop",
+    "FastClosedLoop",
 )
+
+_LEAN_PATH_LOCK = threading.Lock()
+_LEAN_PATH_CACHE: dict[tuple[str, str], str] = {}
 
 _STOPPING_TO_LEAN: dict[StoppingStatus, str] = {
     "continue": "StoppingStatus.Continue",
@@ -2371,6 +2377,125 @@ def _compute_olean_cache_key(
     return h.hexdigest()[:16]
 
 
+def resolve_lean_path_env(
+    *,
+    mathlib_root: Path,
+    lean_bin: Path,
+    use_cache: bool = True,
+) -> str:
+    """Resolve and cache base Mathlib `LEAN_PATH` once per `(mathlib_root, lean_bin)` pair.
+
+    Eliminates the ~0.45 s `lake env` startup overhead on repeated Lean 4 kernel invocations
+    without altering compiler semantics or flags.
+    """
+    key = (str(mathlib_root.resolve()), str(lean_bin.resolve()))
+    if use_cache:
+        with _LEAN_PATH_LOCK:
+            cached = _LEAN_PATH_CACHE.get(key)
+            if cached is not None:
+                return cached
+    env = os.environ.copy()
+    env["PATH"] = f"{lean_bin}:{env.get('PATH', '')}"
+    proc = subprocess.run(
+        [str(lean_bin / "lake"), "env", "printenv", "LEAN_PATH"],
+        cwd=str(mathlib_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    base_lp = proc.stdout.strip()
+    if use_cache:
+        with _LEAN_PATH_LOCK:
+            _LEAN_PATH_CACHE[key] = base_lp
+    return base_lp
+
+
+def _run_lean_witness(
+    *,
+    lean_bin: Path,
+    mathlib_root: Path,
+    olean_dir: Path,
+    root_dir: Path,
+    witness_file: Path,
+    olean_out: Path | None = None,
+    extra_lean_dirs: Sequence[Path] = (),
+    use_cache: bool = True,
+    timeout_s: float = 180.0,
+) -> subprocess.CompletedProcess[str]:
+    """Compile a Lean 4 witness directly with `-DwarningAsError=true` and cached `LEAN_PATH`."""
+    base_lp = resolve_lean_path_env(
+        mathlib_root=mathlib_root,
+        lean_bin=lean_bin,
+        use_cache=use_cache,
+    )
+    path_parts = [str(p) for p in extra_lean_dirs] + [str(olean_dir)]
+    if base_lp:
+        path_parts.append(base_lp)
+    env = os.environ.copy()
+    env["LEAN_PATH"] = ":".join(path_parts)
+    env["PATH"] = f"{lean_bin}:{env.get('PATH', '')}"
+    env.setdefault("OPENBLAS_NUM_THREADS", "1")
+    env.setdefault("OMP_NUM_THREADS", "1")
+    cmd = [
+        str(lean_bin / "lean"),
+        "-DwarningAsError=true",
+        "-R",
+        str(root_dir),
+    ]
+    if olean_out is not None:
+        cmd.extend(["-o", str(olean_out)])
+    cmd.append(str(witness_file))
+    return subprocess.run(
+        cmd,
+        cwd=str(root_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+
+
+def _emit_lean_blocked_list_defs(
+    prefix: str,
+    elem_type: str,
+    items: Sequence[str],
+    *,
+    block_size: int = 60,
+) -> tuple[list[str], int]:
+    """Emit a Lean `List` definition split into `<= block_size` segments joined as a balanced `++` tree.
+
+    Avoids Lean 4 parser/elaborator `maxRecDepth` errors on large literal lists (`>= 500` items).
+    Returns `(lines, right_depth)` where `right_depth` is the number of `lastOption?_append_right`
+    applications needed to reach the rightmost leaf segment.
+    """
+    if block_size < 1:
+        raise ValueError(f"block_size must be >= 1, got {block_size}")
+    if len(items) <= block_size:
+        body = "[\n  " + ",\n  ".join(items) + "\n]" if items else "[]"
+        return [f"def {prefix} : List ({elem_type}) :=\n{body}"], 0
+    lines: list[str] = []
+    seg_names: list[str] = []
+    for idx in range(0, len(items), block_size):
+        seg = items[idx : idx + block_size]
+        sname = f"{prefix}_seg_{idx // block_size}"
+        seg_names.append(sname)
+        lines.append(f"def {sname} : List ({elem_type}) := [\n  " + ",\n  ".join(seg) + "\n]")
+
+    def _join_tree(names: list[str]) -> tuple[str, int]:
+        if len(names) == 1:
+            return names[0], 0
+        mid = len(names) // 2
+        left_s, _ = _join_tree(names[:mid])
+        right_s, r_depth = _join_tree(names[mid:])
+        return f"({left_s} ++ {right_s})", r_depth + 1
+
+    expr, r_depth = _join_tree(seg_names)
+    lines.append(f"def {prefix} : List ({elem_type}) := {expr}")
+    return lines, r_depth
+
+
 def ensure_compiled_oleans(
     *,
     formal_dir: Path,
@@ -2379,7 +2504,7 @@ def ensure_compiled_oleans(
     use_cache: bool = True,
     cache_root: Path | None = None,
 ) -> tuple[Path, str]:
-    """Ensure all 8 OED2 Lean modules are compiled to `.olean` with `-DwarningAsError=true`."""
+    """Ensure all OED2 Lean modules (incl. `FastClosedLoop`) are compiled to `.olean` with `-DwarningAsError=true`."""
     lean_ver = _lean_version_string(lean_bin)
     cache_key = _compute_olean_cache_key(formal_dir, mathlib_root, lean_ver)
     base_dir = (
@@ -2563,29 +2688,15 @@ def verify_certificates_in_lean(
                 dest.write_text(witness_src, encoding="utf-8")
                 saved_witness = str(dest)
 
-            verify_script = (
-                'oleans="$1"; tmp="$2"; wfile="$3"; '
-                'export LEAN_PATH="$oleans:${LEAN_PATH:-}"; '
-                'lean -DwarningAsError=true -R "$tmp" -o "$tmp/TraceWitness.olean" "$wfile"'
-            )
-            proc = subprocess.run(
-                [
-                    str(l_bin / "lake"),
-                    "env",
-                    "bash",
-                    "-e",
-                    "-c",
-                    verify_script,
-                    "_",
-                    str(olean_dir),
-                    str(tmp_path),
-                    str(witness_file),
-                ],
-                cwd=str(m_root),
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                check=False,
+            proc = _run_lean_witness(
+                lean_bin=l_bin,
+                mathlib_root=m_root,
+                olean_dir=olean_dir,
+                root_dir=tmp_path,
+                witness_file=witness_file,
+                olean_out=tmp_path / "TraceWitness.olean",
+                use_cache=use_cache,
+                timeout_s=timeout_s,
             )
             elapsed = time.monotonic() - t0
             return LeanVerificationResult(
@@ -2609,33 +2720,63 @@ def generate_lean_chain_witness_source(
     *,
     require_fresh_start: bool = True,
     expected: bool = True,
+    use_fast_equivalence: bool = True,
+    max_heartbeats: int | None = None,
 ) -> str:
-    """Generate a Lean 4 witness module proving `checkTraceChain` via `decide +kernel`."""
-    lines: list[str] = [
-        "import ClosedLoop",
-        "",
-        "namespace CVTL.AdaptiveOED.TraceChainWitness",
-        "",
+    """Generate a Lean 4 witness module proving `ClosedLoop.checkTraceChain` via `decide +kernel`.
+
+    When `use_fast_equivalence=True` (default), evaluates `FastClosedLoop.fastCheckTraceChain`
+    (O(E) monotonic / O(E log E) kernel-reducible merge sort) in `decide +kernel` and rewrites
+    to the authoritative `ClosedLoop.checkTraceChain` via `fastCheckTraceChain_eq`.
+    """
+    imports = ["import FastClosedLoop"] if use_fast_equivalence else ["import ClosedLoop"]
+    opens = [
         "open CVTL.AdaptiveOED.ObservationLedger",
         "open CVTL.AdaptiveOED.OptimalStopping",
         "open CVTL.AdaptiveOED.ClosedLoop",
+    ]
+    if use_fast_equivalence:
+        opens.append("open CVTL.AdaptiveOED.FastClosedLoop")
+    lines: list[str] = [
+        *imports,
+        "",
+        "namespace CVTL.AdaptiveOED.TraceChainWitness",
+        "",
+        *opens,
         "",
     ]
     names: list[str] = []
     for idx, cert in enumerate(certs):
         name = f"cert_{idx}"
         names.append(name)
-        lines.append(f"abbrev {name} : StepCertificate :=")
+        lines.append(f"def {name} : StepCertificate :=")
         lines.append(f"  {cert.to_lean()}")
         lines.append("")
 
-    list_expr = "[" + ", ".join(names) + "]"
+    blk_lines, _ = _emit_lean_blocked_list_defs("chainCerts", "StepCertificate", names, block_size=60)
+    lines.extend(blk_lines)
+    lines.append("")
+
     fresh_lit = bool_to_lean(require_fresh_start)
     exp_lit = bool_to_lean(expected)
-    lines.append(
-        f"theorem trace_chain_verified : checkTraceChain {list_expr} {fresh_lit} = {exp_lit} := by"
-    )
-    lines.append("  decide +kernel")
+    hb_prefix = f"set_option maxHeartbeats {int(max_heartbeats)} in\n" if max_heartbeats is not None else ""
+    if use_fast_equivalence:
+        lines.append(
+            f"{hb_prefix}theorem trace_chain_fast_verified : "
+            f"fastCheckTraceChain chainCerts {fresh_lit} = {exp_lit} := by"
+        )
+        lines.append("  decide +kernel")
+        lines.append("")
+        lines.append(
+            f"theorem trace_chain_verified : checkTraceChain chainCerts {fresh_lit} = {exp_lit} := by"
+        )
+        lines.append("  rw [← fastCheckTraceChain_eq]")
+        lines.append("  exact trace_chain_fast_verified")
+    else:
+        lines.append(
+            f"{hb_prefix}theorem trace_chain_verified : checkTraceChain chainCerts {fresh_lit} = {exp_lit} := by"
+        )
+        lines.append("  decide +kernel")
     lines.append("")
     lines.append("end CVTL.AdaptiveOED.TraceChainWitness")
     lines.append("")
@@ -2647,6 +2788,8 @@ def verify_trace_chain_in_lean(
     *,
     require_fresh_start: bool = True,
     expected: bool = True,
+    use_fast_equivalence: bool = True,
+    max_heartbeats: int | None = None,
     formal_dir: Path | None = None,
     mathlib_root: str | Path | None = None,
     lean_bin: str | Path | None = None,
@@ -2672,6 +2815,8 @@ def verify_trace_chain_in_lean(
         certs,
         require_fresh_start=require_fresh_start,
         expected=expected,
+        use_fast_equivalence=use_fast_equivalence,
+        max_heartbeats=max_heartbeats,
     )
     saved_witness: str | None = None
 
@@ -2686,29 +2831,15 @@ def verify_trace_chain_in_lean(
                 dest.write_text(witness_src, encoding="utf-8")
                 saved_witness = str(dest)
 
-            verify_script = (
-                'oleans="$1"; tmp="$2"; wfile="$3"; '
-                'export LEAN_PATH="$oleans:${LEAN_PATH:-}"; '
-                'lean -DwarningAsError=true -R "$tmp" -o "$tmp/TraceChainWitness.olean" "$wfile"'
-            )
-            proc = subprocess.run(
-                [
-                    str(l_bin / "lake"),
-                    "env",
-                    "bash",
-                    "-e",
-                    "-c",
-                    verify_script,
-                    "_",
-                    str(olean_dir),
-                    str(tmp_path),
-                    str(witness_file),
-                ],
-                cwd=str(m_root),
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                check=False,
+            proc = _run_lean_witness(
+                lean_bin=l_bin,
+                mathlib_root=m_root,
+                olean_dir=olean_dir,
+                root_dir=tmp_path,
+                witness_file=witness_file,
+                olean_out=tmp_path / "TraceChainWitness.olean",
+                use_cache=use_cache,
+                timeout_s=timeout_s,
             )
             elapsed = time.monotonic() - t0
             return LeanVerificationResult(
@@ -4100,29 +4231,15 @@ def verify_settlement_evidence_in_lean(
                 dest.write_text(witness_src, encoding="utf-8")
                 saved_witness = str(dest)
 
-            verify_script = (
-                'oleans="$1"; tmp="$2"; wfile="$3"; '
-                'export LEAN_PATH="$oleans:${LEAN_PATH:-}"; '
-                'lean -DwarningAsError=true -R "$tmp" -o "$tmp/SettlementEvidenceWitness.olean" "$wfile"'
-            )
-            proc = subprocess.run(
-                [
-                    str(l_bin / "lake"),
-                    "env",
-                    "bash",
-                    "-e",
-                    "-c",
-                    verify_script,
-                    "_",
-                    str(olean_dir),
-                    str(tmp_path),
-                    str(witness_file),
-                ],
-                cwd=str(m_root),
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                check=False,
+            proc = _run_lean_witness(
+                lean_bin=l_bin,
+                mathlib_root=m_root,
+                olean_dir=olean_dir,
+                root_dir=tmp_path,
+                witness_file=witness_file,
+                olean_out=tmp_path / "SettlementEvidenceWitness.olean",
+                use_cache=use_cache,
+                timeout_s=timeout_s,
             )
             elapsed = time.monotonic() - t0
             return LeanVerificationResult(
@@ -4215,29 +4332,15 @@ def verify_nominal_descent_in_lean(
                 dest.write_text(witness_src, encoding="utf-8")
                 saved_witness = str(dest)
 
-            verify_script = (
-                'oleans="$1"; tmp="$2"; wfile="$3"; '
-                'export LEAN_PATH="$oleans:${LEAN_PATH:-}"; '
-                'lean -DwarningAsError=true -R "$tmp" -o "$tmp/NominalDescentWitness.olean" "$wfile"'
-            )
-            proc = subprocess.run(
-                [
-                    str(l_bin / "lake"),
-                    "env",
-                    "bash",
-                    "-e",
-                    "-c",
-                    verify_script,
-                    "_",
-                    str(olean_dir),
-                    str(tmp_path),
-                    str(witness_file),
-                ],
-                cwd=str(m_root),
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                check=False,
+            proc = _run_lean_witness(
+                lean_bin=l_bin,
+                mathlib_root=m_root,
+                olean_dir=olean_dir,
+                root_dir=tmp_path,
+                witness_file=witness_file,
+                olean_out=tmp_path / "NominalDescentWitness.olean",
+                use_cache=use_cache,
+                timeout_s=timeout_s,
             )
             elapsed = time.monotonic() - t0
             return LeanVerificationResult(
@@ -4377,29 +4480,15 @@ def verify_terminal_release_in_lean(
                 dest.write_text(witness_src, encoding="utf-8")
                 saved_witness = str(dest)
 
-            verify_script = (
-                'oleans="$1"; tmp="$2"; wfile="$3"; '
-                'export LEAN_PATH="$oleans:${LEAN_PATH:-}"; '
-                'lean -DwarningAsError=true -R "$tmp" -o "$tmp/TerminalReleaseWitness.olean" "$wfile"'
-            )
-            proc = subprocess.run(
-                [
-                    str(l_bin / "lake"),
-                    "env",
-                    "bash",
-                    "-e",
-                    "-c",
-                    verify_script,
-                    "_",
-                    str(olean_dir),
-                    str(tmp_path),
-                    str(witness_file),
-                ],
-                cwd=str(m_root),
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                check=False,
+            proc = _run_lean_witness(
+                lean_bin=l_bin,
+                mathlib_root=m_root,
+                olean_dir=olean_dir,
+                root_dir=tmp_path,
+                witness_file=witness_file,
+                olean_out=tmp_path / "TerminalReleaseWitness.olean",
+                use_cache=use_cache,
+                timeout_s=timeout_s,
             )
             elapsed = time.monotonic() - t0
             return LeanVerificationResult(
@@ -4846,29 +4935,15 @@ def verify_physical_descent_completion_in_lean(
                 dest.write_text(witness_src, encoding="utf-8")
                 saved_witness = str(dest)
 
-            verify_script = (
-                'oleans="$1"; tmp="$2"; wfile="$3"; '
-                'export LEAN_PATH="$oleans:${LEAN_PATH:-}"; '
-                'lean -DwarningAsError=true -R "$tmp" -o "$tmp/PhysicalDescentWitness.olean" "$wfile"'
-            )
-            proc = subprocess.run(
-                [
-                    str(l_bin / "lake"),
-                    "env",
-                    "bash",
-                    "-e",
-                    "-c",
-                    verify_script,
-                    "_",
-                    str(olean_dir),
-                    str(tmp_path),
-                    str(witness_file),
-                ],
-                cwd=str(m_root),
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                check=False,
+            proc = _run_lean_witness(
+                lean_bin=l_bin,
+                mathlib_root=m_root,
+                olean_dir=olean_dir,
+                root_dir=tmp_path,
+                witness_file=witness_file,
+                olean_out=tmp_path / "PhysicalDescentWitness.olean",
+                use_cache=use_cache,
+                timeout_s=timeout_s,
             )
             elapsed = time.monotonic() - t0
             return LeanVerificationResult(
@@ -5111,6 +5186,38 @@ def check_chunk_assembly(
     return (len(failures) == 0), tuple(failures)
 
 
+def _emit_chunk_summary_defs(prefix: str, summ: ChunkSummary, *, block_size: int = 120) -> list[str]:
+    """Emit a `ChunkSummary` with blocked list literals to avoid Lean 4 `maxRecDepth` on large summaries."""
+    ev_items = [f"⟨{str_to_lean(ch)}, {int(cid)}⟩" for ch, cid in summ.event_ids]
+    t2_items = [f"({rat_to_lean(t)}, {rat_to_lean(v)})" for t, v in summ.good_t2]
+    pa_items = [f"({rat_to_lean(t)}, {rat_to_lean(v)})" for t, v in summ.good_pa]
+    pb_items = [f"({rat_to_lean(t)}, {rat_to_lean(v)})" for t, v in summ.good_pb]
+    off_lit = "none" if summ.first_off is None else f"some ({rat_to_lean(summ.first_off)})"
+
+    lines: list[str] = []
+    l_ev, _ = _emit_lean_blocked_list_defs(f"{prefix}_eventIds", "EventId", ev_items, block_size=block_size)
+    l_t2, _ = _emit_lean_blocked_list_defs(f"{prefix}_goodT2", "ℚ × ℚ", t2_items, block_size=block_size)
+    l_pa, _ = _emit_lean_blocked_list_defs(f"{prefix}_goodPa", "ℚ × ℚ", pa_items, block_size=block_size)
+    l_pb, _ = _emit_lean_blocked_list_defs(f"{prefix}_goodPb", "ℚ × ℚ", pb_items, block_size=block_size)
+    lines.extend(l_ev)
+    lines.extend(l_t2)
+    lines.extend(l_pa)
+    lines.extend(l_pb)
+    lines.extend([
+        f"def {prefix} : ChunkSummary :=",
+        f"  {{ first := {summ.first.to_lean()}",
+        f"    last := {summ.last.to_lean()}",
+        f"    nSteps := {int(summ.n_steps)}",
+        f"    eventIds := {prefix}_eventIds",
+        f"    goodT2 := {prefix}_goodT2",
+        f"    goodPa := {prefix}_goodPa",
+        f"    goodPb := {prefix}_goodPb",
+        f"    firstOff := {off_lit} }}",
+        "",
+    ])
+    return lines
+
+
 def generate_lean_chunk_assembly_witness_source(
     summaries: Sequence[ChunkSummary],
     *,
@@ -5125,38 +5232,65 @@ def generate_lean_chunk_assembly_witness_source(
     settle_max_gap_s: float | Fraction = DEFAULT_SETTLE_MAX_GAP_S,
     settle_drift_tol_k: float | Fraction = DEFAULT_SETTLE_DRIFT_TOL_K,
     expected: bool = True,
+    use_fast_equivalence: bool = True,
+    max_heartbeats: int | None = None,
 ) -> str:
-    """Generate a Lean 4 witness proving `ClosedLoop.checkChunkAssembly` via `decide +kernel`."""
-    lines: list[str] = [
-        "import ClosedLoop",
-        "",
-        "namespace CVTL.AdaptiveOED.ChunkAssemblyWitness",
-        "",
+    """Generate a Lean 4 witness proving `ClosedLoop.checkChunkAssembly` via `decide +kernel`.
+
+    When `use_fast_equivalence=True` (default), evaluates `FastClosedLoop.fastCheckChunkAssembly`
+    in `decide +kernel` and rewrites unconditionally to `ClosedLoop.checkChunkAssembly` via
+    `fastCheckChunkAssembly_eq` (zero trust expansion).
+    """
+    imports = ["import FastClosedLoop"] if use_fast_equivalence else ["import ClosedLoop"]
+    opens = [
         "open CVTL.AdaptiveOED.ObservationLedger",
         "open CVTL.AdaptiveOED.OptimalStopping",
         "open CVTL.AdaptiveOED.ClosedLoop",
+    ]
+    if use_fast_equivalence:
+        opens.append("open CVTL.AdaptiveOED.FastClosedLoop")
+    lines: list[str] = [
+        *imports,
+        "",
+        "namespace CVTL.AdaptiveOED.ChunkAssemblyWitness",
+        "",
+        *opens,
         "",
     ]
     names: list[str] = []
     for idx, summ in enumerate(summaries):
         name = f"summary_{idx}"
         names.append(name)
-        lines.append(f"abbrev {name} : ChunkSummary :=")
-        lines.append(f"  {summ.to_lean()}")
-        lines.append("")
+        lines.extend(_emit_chunk_summary_defs(name, summ, block_size=120))
 
     list_expr = "[" + ", ".join(names) + "]"
-    lines.append(
-        "theorem chunk_assembly_verified : "
-        f"checkChunkAssembly {list_expr} {bool_to_lean(require_fresh_start)} "
+    args_str = (
+        f"{list_expr} {bool_to_lean(require_fresh_start)} "
         f"{bool_to_lean(require_nominal_descent)} {bool_to_lean(require_settlement_evidence)} "
         f"{rat_to_lean(to_rational(t_cold_max_k))} {rat_to_lean(to_rational(t_warm_min_k))} "
         f"{rat_to_lean(to_rational(max_allowed_temp_gap_k))} "
         f"{rat_to_lean(to_rational(cooling_noise_tol_k))} {int(settle_min_block_samples)} "
         f"{rat_to_lean(to_rational(settle_max_gap_s))} "
-        f"{rat_to_lean(to_rational(settle_drift_tol_k))} = {bool_to_lean(expected)} := by"
+        f"{rat_to_lean(to_rational(settle_drift_tol_k))}"
     )
-    lines.append("  decide +kernel")
+    exp_lit = bool_to_lean(expected)
+    hb_prefix = f"set_option maxHeartbeats {int(max_heartbeats)} in\n" if max_heartbeats is not None else ""
+    if use_fast_equivalence:
+        lines.append(
+            f"{hb_prefix}theorem chunk_assembly_fast_verified : fastCheckChunkAssembly {args_str} = {exp_lit} := by"
+        )
+        lines.append("  decide +kernel")
+        lines.append("")
+        lines.append(
+            f"theorem chunk_assembly_verified : checkChunkAssembly {args_str} = {exp_lit} := by"
+        )
+        lines.append("  rw [← fastCheckChunkAssembly_eq]")
+        lines.append("  exact chunk_assembly_fast_verified")
+    else:
+        lines.append(
+            f"{hb_prefix}theorem chunk_assembly_verified : checkChunkAssembly {args_str} = {exp_lit} := by"
+        )
+        lines.append("  decide +kernel")
     lines.append("")
     lines.append("end CVTL.AdaptiveOED.ChunkAssemblyWitness")
     lines.append("")
@@ -5177,6 +5311,8 @@ def verify_chunk_assembly_in_lean(
     settle_max_gap_s: float | Fraction = DEFAULT_SETTLE_MAX_GAP_S,
     settle_drift_tol_k: float | Fraction = DEFAULT_SETTLE_DRIFT_TOL_K,
     expected: bool = True,
+    use_fast_equivalence: bool = True,
+    max_heartbeats: int | None = None,
     formal_dir: Path | None = None,
     mathlib_root: str | Path | None = None,
     lean_bin: str | Path | None = None,
@@ -5211,6 +5347,8 @@ def verify_chunk_assembly_in_lean(
         settle_max_gap_s=settle_max_gap_s,
         settle_drift_tol_k=settle_drift_tol_k,
         expected=expected,
+        use_fast_equivalence=use_fast_equivalence,
+        max_heartbeats=max_heartbeats,
     )
     saved_witness: str | None = None
 
@@ -5225,29 +5363,15 @@ def verify_chunk_assembly_in_lean(
                 dest.write_text(witness_src, encoding="utf-8")
                 saved_witness = str(dest)
 
-            verify_script = (
-                'oleans="$1"; tmp="$2"; wfile="$3"; '
-                'export LEAN_PATH="$oleans:${LEAN_PATH:-}"; '
-                'lean -DwarningAsError=true -R "$tmp" -o "$tmp/ChunkAssemblyWitness.olean" "$wfile"'
-            )
-            proc = subprocess.run(
-                [
-                    str(l_bin / "lake"),
-                    "env",
-                    "bash",
-                    "-e",
-                    "-c",
-                    verify_script,
-                    "_",
-                    str(olean_dir),
-                    str(tmp_path),
-                    str(witness_file),
-                ],
-                cwd=str(m_root),
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                check=False,
+            proc = _run_lean_witness(
+                lean_bin=l_bin,
+                mathlib_root=m_root,
+                olean_dir=olean_dir,
+                root_dir=tmp_path,
+                witness_file=witness_file,
+                olean_out=tmp_path / "ChunkAssemblyWitness.olean",
+                use_cache=use_cache,
+                timeout_s=timeout_s,
             )
             elapsed = time.monotonic() - t0
             return LeanVerificationResult(
@@ -5260,6 +5384,424 @@ def verify_chunk_assembly_in_lean(
                 stdout=proc.stdout,
                 stderr=proc.stderr,
                 per_step_expected=(bool(expected),),
+            )
+    finally:
+        if cleanup_oleans:
+            shutil.rmtree(olean_dir, ignore_errors=True)
+
+
+def generate_lean_bound_chunk_module_source(
+    mod_name: str,
+    certs: Sequence[StepCertificate],
+    *,
+    is_first: bool,
+    require_nominal_descent: bool = False,
+    max_heartbeats: int = 600_000,
+) -> str:
+    """Emit a self-contained Lean 4 chunk receipt module proving BOTH per-chunk validity AND
+    `summarizeChunk rawChunk = some summary` via `summarizeChunk_eq_of_fields` (zero trusted Python summaries).
+    """
+    if not certs:
+        raise ValueError("cannot generate bound Lean chunk module for empty chunk")
+    lines: list[str] = [
+        "import FastClosedLoop",
+        "",
+        "open CVTL.AdaptiveOED.ObservationLedger",
+        "open CVTL.AdaptiveOED.OptimalStopping",
+        "open CVTL.AdaptiveOED.ClosedLoop",
+        "open CVTL.AdaptiveOED.FastClosedLoop",
+        "",
+        f"namespace {mod_name}",
+        "",
+    ]
+    step_names: list[str] = []
+    for idx, cert in enumerate(certs):
+        sname = f"s_{idx}"
+        step_names.append(sname)
+        lines.append(f"def {sname} : StepCertificate :=")
+        lines.append(f"  {cert.to_lean()}")
+        lines.append("")
+
+    blk_lines, raw_right_depth = _emit_lean_blocked_list_defs(
+        "rawChunk", "StepCertificate", step_names, block_size=60
+    )
+    lines.extend(blk_lines)
+    lines.append("")
+
+    # Match ClosedLoop.summarizeChunk field definitions bit-for-bit (including causality <= c.now)
+    ev_items = [
+        f"⟨{str_to_lean(ev.channel)}, {int(ev.conversion_id)}⟩"
+        for c in certs
+        for ev in (*c.events, *c.bad_events)
+    ]
+    t2_items = [
+        f"({rat_to_lean(ev.sample_time_s)}, {rat_to_lean(ev.value)})"
+        for c in certs
+        for ev in c.events
+        if ev.channel == "T2" and ev.is_good and ev.available_time_s <= c.now
+    ]
+    pa_items = [
+        f"({rat_to_lean(ev.sample_time_s)}, {rat_to_lean(ev.value)})"
+        for c in certs
+        for ev in c.events
+        if ev.channel == "P_a" and ev.is_good and ev.available_time_s <= c.now
+    ]
+    pb_items = [
+        f"({rat_to_lean(ev.sample_time_s)}, {rat_to_lean(ev.value)})"
+        for c in certs
+        for ev in c.events
+        if ev.channel == "P_b" and ev.is_good and ev.available_time_s <= c.now
+    ]
+    first_off: Fraction | None = None
+    for c in certs:
+        if (
+            c.lifecycle_phase == "ZERO_LOAD_COOLDOWN_SETTLE"
+            and c.branch_a_off_confirmed
+            and c.branch_b_off_confirmed
+        ):
+            first_off = c.now
+            break
+    off_lit = "none" if first_off is None else f"some ({rat_to_lean(first_off)})"
+
+    l_ids, _ = _emit_lean_blocked_list_defs("sumEventIds", "EventId", ev_items, block_size=120)
+    l_t2, _ = _emit_lean_blocked_list_defs("sumGoodT2", "ℚ × ℚ", t2_items, block_size=120)
+    l_pa, _ = _emit_lean_blocked_list_defs("sumGoodPa", "ℚ × ℚ", pa_items, block_size=120)
+    l_pb, _ = _emit_lean_blocked_list_defs("sumGoodPb", "ℚ × ℚ", pb_items, block_size=120)
+    lines.extend(l_ids + [""] + l_t2 + [""] + l_pa + [""] + l_pb + [""])
+
+    last_proof = ["  unfold rawChunk"]
+    for _ in range(raw_right_depth):
+        last_proof.append("  apply lastOption?_append_right")
+    last_proof.append("  rfl")
+
+    fresh_lit = bool_to_lean(is_first)
+    lines.extend([
+        "def summary : ChunkSummary :=",
+        f"  {{ first := {step_names[0]}",
+        f"    last := {step_names[-1]}",
+        f"    nSteps := {len(certs)}",
+        "    eventIds := sumEventIds",
+        "    goodT2 := sumGoodT2",
+        "    goodPa := sumGoodPa",
+        "    goodPb := sumGoodPb",
+        f"    firstOff := {off_lit} }}",
+        "",
+        f"set_option maxHeartbeats {int(max_heartbeats)} in",
+        f"theorem chain_ok : fastCheckTraceChain rawChunk {fresh_lit} = true := by",
+        "  decide +kernel",
+        "",
+    ])
+    if require_nominal_descent:
+        lines.extend([
+            f"set_option maxHeartbeats {int(max_heartbeats)} in",
+            "theorem nominal_steps_ok : rawChunk.all nominalStepPhaseOk = true := by",
+            "  decide +kernel",
+            "",
+            f"set_option maxHeartbeats {int(max_heartbeats)} in",
+            "theorem nominal_links_ok : checkNominalPhaseLinks rawChunk = true := by",
+            "  decide +kernel",
+            "",
+        ])
+    lines.extend([
+        f"theorem raw_last_eq : lastOption? rawChunk = some {step_names[-1]} := by",
+        *last_proof,
+        "",
+        f"set_option maxHeartbeats {int(max_heartbeats)} in",
+        "theorem summary_eq : summarizeChunk rawChunk = some summary := by",
+        "  unfold summary",
+        "  exact summarizeChunk_eq_of_fields rawChunk _ _ _ _ _ _ _ _",
+        "    rfl",
+        "    raw_last_eq",
+        "    (by decide +kernel)",
+        "    (by decide +kernel)",
+        "    (by decide +kernel)",
+        "    (by decide +kernel)",
+        "    (by decide +kernel)",
+        "    (by decide +kernel)",
+        "",
+        f"end {mod_name}",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def generate_lean_bound_global_assembly_source(
+    chunk_mod_names: Sequence[str],
+    *,
+    require_fresh_start: bool = True,
+    require_nominal_descent: bool = False,
+    require_settlement_evidence: bool = False,
+    t_cold_max_k: float | Fraction = CORE_T_COLD_MAX_K,
+    t_warm_min_k: float | Fraction = CORE_T_WARM_MIN_K,
+    max_allowed_temp_gap_k: float | Fraction = CORE_MAX_TEMP_GAP_K,
+    cooling_noise_tol_k: float | Fraction = CORE_COOLING_NOISE_TOL_K,
+    settle_min_block_samples: int = DEFAULT_SETTLE_MIN_BLOCK_SAMPLES,
+    settle_max_gap_s: float | Fraction = DEFAULT_SETTLE_MAX_GAP_S,
+    settle_drift_tol_k: float | Fraction = DEFAULT_SETTLE_DRIFT_TOL_K,
+    max_heartbeats: int = 1_200_000,
+) -> str:
+    """Emit the compositional global assembly module composing all bound chunk `.olean` receipts
+    into an unconditional proof of the original `ClosedLoop.lean` theorems over `allRawChunks.flatten`.
+    """
+    if not chunk_mod_names:
+        raise ValueError("chunk_mod_names must be non-empty")
+    imports = "\n".join(f"import {m}" for m in chunk_mod_names)
+    raw_list = "[" + ", ".join(f"{m}.rawChunk" for m in chunk_mod_names) + "]"
+    sum_list = "[" + ", ".join(f"{m}.summary" for m in chunk_mod_names) + "]"
+
+    fresh_lit = bool_to_lean(require_fresh_start)
+    nom_lit = bool_to_lean(require_nominal_descent)
+    settle_lit = bool_to_lean(require_settlement_evidence)
+    tc_lit = rat_to_lean(to_rational(t_cold_max_k))
+    tw_lit = rat_to_lean(to_rational(t_warm_min_k))
+    gap_lit = rat_to_lean(to_rational(max_allowed_temp_gap_k))
+    noise_lit = rat_to_lean(to_rational(cooling_noise_tol_k))
+    sgap_lit = rat_to_lean(to_rational(settle_max_gap_s))
+    sdrift_lit = rat_to_lean(to_rational(settle_drift_tol_k))
+
+    lines: list[str] = [
+        "import FastClosedLoop",
+        imports,
+        "",
+        "open CVTL.AdaptiveOED.ObservationLedger",
+        "open CVTL.AdaptiveOED.OptimalStopping",
+        "open CVTL.AdaptiveOED.ClosedLoop",
+        "open CVTL.AdaptiveOED.FastClosedLoop",
+        "",
+        "namespace CVTL.AdaptiveOED.BoundGlobalAssembly",
+        "",
+        f"def allRawChunks : List (List StepCertificate) := {raw_list}",
+        f"def allSummaries : List ChunkSummary := {sum_list}",
+        "",
+        "theorem hmap_all : summarizeChunks allRawChunks = some allSummaries := by",
+        "  unfold allRawChunks allSummaries",
+    ]
+    for m in chunk_mod_names:
+        lines.append(f"  apply summarizeChunks_cons_of_eq {m}.summary_eq")
+    lines.append("  rfl")
+    lines.append("")
+
+    lines.extend([
+        "theorem hchunks_all : ∀ ch ∈ allRawChunks,",
+        "    fastCheckTraceChain ch false = true ∧",
+        f"    ({nom_lit} = true → ch.all nominalStepPhaseOk = true ∧ checkNominalPhaseLinks ch = true) := by",
+        "  intro ch hch",
+        "  simp only [allRawChunks, List.mem_cons, List.not_mem_nil, or_false] at hch",
+    ])
+    if len(chunk_mod_names) == 1:
+        lines.append("  subst hch")
+        m0 = chunk_mod_names[0]
+        chain_term = f"fastCheckTraceChain_of_true {m0}.chain_ok" if require_fresh_start else f"{m0}.chain_ok"
+        if require_nominal_descent:
+            lines.append(f"  exact ⟨{chain_term}, fun _ => ⟨{m0}.nominal_steps_ok, {m0}.nominal_links_ok⟩⟩")
+        else:
+            lines.append(f"  exact ⟨{chain_term}, fun h => Bool.noConfusion h⟩")
+    else:
+        lines.append("  rcases hch with " + " | ".join(["rfl"] * len(chunk_mod_names)))
+        for idx, m in enumerate(chunk_mod_names):
+            chain_term = (
+                f"fastCheckTraceChain_of_true {m}.chain_ok"
+                if (idx == 0 and require_fresh_start)
+                else f"{m}.chain_ok"
+            )
+            if require_nominal_descent:
+                lines.append(f"  · exact ⟨{chain_term}, fun _ => ⟨{m}.nominal_steps_ok, {m}.nominal_links_ok⟩⟩")
+            else:
+                lines.append(f"  · exact ⟨{chain_term}, fun h => Bool.noConfusion h⟩")
+    lines.append("")
+
+    args_str = (
+        f"{fresh_lit} {nom_lit} {settle_lit} {tc_lit} {tw_lit} {gap_lit} {noise_lit} "
+        f"{int(settle_min_block_samples)} {sgap_lit} {sdrift_lit}"
+    )
+    lines.extend([
+        f"set_option maxHeartbeats {int(max_heartbeats)} in",
+        "theorem global_assembly_fast_ok :",
+        f"    fastCheckChunkAssembly allSummaries {args_str} = true := by",
+        "  decide +kernel",
+        "",
+        "theorem global_raw_trace_verified :",
+        f"    checkTraceChain allRawChunks.flatten {fresh_lit} = true ∧",
+        f"    ({nom_lit} = true →",
+        "      checkNominalDescent allRawChunks.flatten = true ∧",
+        f"      hasColdWarmAndInteriorT2Support allRawChunks.flatten {tc_lit} {tw_lit} {gap_lit} = true ∧",
+        f"      hasCoolingDirection allRawChunks.flatten {tc_lit} {tw_lit} {noise_lit} = true) ∧",
+        f"    ({settle_lit} = true →",
+        f"      checkSettlementEvidence allRawChunks.flatten {int(settle_min_block_samples)} {sgap_lit} {sdrift_lit} = true) := by",
+        f"  exact fastCheckChunkAssembly_implies_global allRawChunks allSummaries {args_str}",
+        "    hmap_all hchunks_all global_assembly_fast_ok",
+        "",
+        "end CVTL.AdaptiveOED.BoundGlobalAssembly",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def verify_chunked_trace_in_lean(
+    chunks: Sequence[Sequence[StepCertificate]],
+    *,
+    require_fresh_start: bool = True,
+    require_nominal_descent: bool = False,
+    require_settlement_evidence: bool = False,
+    t_cold_max_k: float | Fraction = CORE_T_COLD_MAX_K,
+    t_warm_min_k: float | Fraction = CORE_T_WARM_MIN_K,
+    max_allowed_temp_gap_k: float | Fraction = CORE_MAX_TEMP_GAP_K,
+    cooling_noise_tol_k: float | Fraction = CORE_COOLING_NOISE_TOL_K,
+    settle_min_block_samples: int = DEFAULT_SETTLE_MIN_BLOCK_SAMPLES,
+    settle_max_gap_s: float | Fraction = DEFAULT_SETTLE_MAX_GAP_S,
+    settle_drift_tol_k: float | Fraction = DEFAULT_SETTLE_DRIFT_TOL_K,
+    workers: int = 1,
+    max_heartbeats_chunk: int = 600_000,
+    max_heartbeats_global: int = 1_200_000,
+    formal_dir: Path | None = None,
+    mathlib_root: str | Path | None = None,
+    lean_bin: str | Path | None = None,
+    use_cache: bool = True,
+    keep_witness_dir: str | Path | None = None,
+    timeout_s: float = 300.0,
+) -> LeanVerificationResult:
+    """End-to-end bound compositional Lean 4 kernel verification of raw trace chunks.
+
+    Compiles every raw chunk `Chunk_k.lean` to `.olean` (in parallel up to `workers` processes),
+    proving both per-chunk validity AND `summarizeChunk rawChunk_k = some summary_k` via
+    `FastClosedLoop.summarizeChunk_eq_of_fields`, then compiles `BoundGlobalAssembly.lean`
+    importing all chunk `.olean` receipts and applying `fastCheckChunkAssembly_implies_global`
+    to prove the original `ClosedLoop.lean` theorems over `allRawChunks.flatten`.
+    """
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+        raise ValueError(f"workers must be a positive integer >= 1, got {workers!r}")
+    if not chunks or any(len(ch) == 0 for ch in chunks):
+        raise ValueError("chunks must be non-empty and contain only non-empty chunks")
+
+    t0 = time.monotonic()
+    src_dir, m_root, l_bin = resolve_lean_toolchain(
+        formal_dir=formal_dir,
+        mathlib_root=mathlib_root,
+        lean_bin=lean_bin,
+    )
+    olean_dir, lean_ver = ensure_compiled_oleans(
+        formal_dir=src_dir,
+        mathlib_root=m_root,
+        lean_bin=l_bin,
+        use_cache=use_cache,
+    )
+    # Warm LEAN_PATH cache once before spawning parallel workers
+    resolve_lean_path_env(mathlib_root=m_root, lean_bin=l_bin, use_cache=use_cache)
+    cleanup_oleans = not use_cache
+    total_steps = sum(len(ch) for ch in chunks)
+    saved_dir: str | None = None
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="cvtl-oed2-bound-chunks-") as tmp:
+            tmp_path = Path(tmp)
+            if keep_witness_dir is not None:
+                dest_dir = Path(keep_witness_dir)
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                saved_dir = str(dest_dir)
+            else:
+                dest_dir = None
+
+            chunk_mods: list[str] = []
+            chunk_jobs: list[tuple[int, str, Path, Path]] = []
+            for idx, ch in enumerate(chunks):
+                mod = f"BoundChunk{idx}"
+                chunk_mods.append(mod)
+                src = generate_lean_bound_chunk_module_source(
+                    mod,
+                    ch,
+                    is_first=(idx == 0 and require_fresh_start),
+                    require_nominal_descent=require_nominal_descent,
+                    max_heartbeats=max_heartbeats_chunk,
+                )
+                wfile = tmp_path / f"{mod}.lean"
+                ofile = tmp_path / f"{mod}.olean"
+                wfile.write_text(src, encoding="utf-8")
+                if dest_dir is not None:
+                    (dest_dir / f"{mod}.lean").write_text(src, encoding="utf-8")
+                chunk_jobs.append((idx, mod, wfile, ofile))
+
+            def _compile_chunk(job: tuple[int, str, Path, Path]) -> tuple[int, subprocess.CompletedProcess[str]]:
+                idx, _mod, wfile, ofile = job
+                proc = _run_lean_witness(
+                    lean_bin=l_bin,
+                    mathlib_root=m_root,
+                    olean_dir=olean_dir,
+                    root_dir=tmp_path,
+                    witness_file=wfile,
+                    olean_out=ofile,
+                    extra_lean_dirs=(tmp_path,),
+                    use_cache=use_cache,
+                    timeout_s=timeout_s,
+                )
+                return idx, proc
+
+            eff_workers = min(workers, len(chunk_jobs))
+            chunk_procs: list[subprocess.CompletedProcess[str]] = [None] * len(chunk_jobs)  # type: ignore[list-item]
+            if eff_workers == 1:
+                for job in chunk_jobs:
+                    idx, proc = _compile_chunk(job)
+                    chunk_procs[idx] = proc
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                    for idx, proc in pool.map(_compile_chunk, chunk_jobs):
+                        chunk_procs[idx] = proc
+
+            for idx, proc in enumerate(chunk_procs):
+                if proc.returncode != 0:
+                    elapsed = time.monotonic() - t0
+                    return LeanVerificationResult(
+                        passed=False,
+                        exit_code=int(proc.returncode),
+                        checked_count=total_steps,
+                        lean_version=lean_ver,
+                        elapsed_s=elapsed,
+                        witness_path=saved_dir,
+                        stdout=f"[BoundChunk{idx}] {proc.stdout}",
+                        stderr=f"[BoundChunk{idx}] {proc.stderr}",
+                        per_step_expected=(True,),
+                    )
+
+            glob_src = generate_lean_bound_global_assembly_source(
+                chunk_mods,
+                require_fresh_start=require_fresh_start,
+                require_nominal_descent=require_nominal_descent,
+                require_settlement_evidence=require_settlement_evidence,
+                t_cold_max_k=t_cold_max_k,
+                t_warm_min_k=t_warm_min_k,
+                max_allowed_temp_gap_k=max_allowed_temp_gap_k,
+                cooling_noise_tol_k=cooling_noise_tol_k,
+                settle_min_block_samples=settle_min_block_samples,
+                settle_max_gap_s=settle_max_gap_s,
+                settle_drift_tol_k=settle_drift_tol_k,
+                max_heartbeats=max_heartbeats_global,
+            )
+            glob_file = tmp_path / "BoundGlobalAssembly.lean"
+            glob_file.write_text(glob_src, encoding="utf-8")
+            if dest_dir is not None:
+                (dest_dir / "BoundGlobalAssembly.lean").write_text(glob_src, encoding="utf-8")
+
+            g_proc = _run_lean_witness(
+                lean_bin=l_bin,
+                mathlib_root=m_root,
+                olean_dir=olean_dir,
+                root_dir=tmp_path,
+                witness_file=glob_file,
+                olean_out=tmp_path / "BoundGlobalAssembly.olean",
+                extra_lean_dirs=(tmp_path,),
+                use_cache=use_cache,
+                timeout_s=timeout_s,
+            )
+            elapsed = time.monotonic() - t0
+            return LeanVerificationResult(
+                passed=(g_proc.returncode == 0),
+                exit_code=int(g_proc.returncode),
+                checked_count=total_steps,
+                lean_version=lean_ver,
+                elapsed_s=elapsed,
+                witness_path=saved_dir,
+                stdout=g_proc.stdout,
+                stderr=g_proc.stderr,
+                per_step_expected=(True,),
             )
     finally:
         if cleanup_oleans:
@@ -5999,6 +6541,8 @@ def assemble_chunked_certificates(
     publication: dict[str, Any] | None = None,
     require_replay_verified: bool = False,
     run_lean: bool = False,
+    verify_bound_chunks_in_lean: bool = False,
+    lean_workers: int = 1,
     formal_dir: Path | None = None,
     mathlib_root: str | Path | None = None,
     lean_bin: str | Path | None = None,
@@ -6056,26 +6600,48 @@ def assemble_chunked_certificates(
 
     lean_asm_passed: bool | None = None
     if run_lean:
-        lean_asm_res = verify_chunk_assembly_in_lean(
-            summaries,
-            require_fresh_start=require_fresh_start,
-            require_nominal_descent=require_nominal_descent if require_terminal_release else False,
-            require_settlement_evidence=require_settlement_evidence
-            if require_terminal_release
-            else False,
-            t_cold_max_k=t_cold_max_k,
-            t_warm_min_k=t_warm_min_k,
-            max_allowed_temp_gap_k=max_allowed_temp_gap_k,
-            cooling_noise_tol_k=cooling_noise_tol_k,
-            settle_min_block_samples=settle_min_block_samples,
-            settle_max_gap_s=settle_max_gap_s,
-            settle_drift_tol_k=settle_drift_tol_k,
-            expected=True,
-            formal_dir=formal_dir,
-            mathlib_root=mathlib_root,
-            lean_bin=lean_bin,
-            use_cache=use_cache,
-        )
+        if verify_bound_chunks_in_lean:
+            lean_asm_res = verify_chunked_trace_in_lean(
+                chunks,
+                require_fresh_start=require_fresh_start,
+                require_nominal_descent=require_nominal_descent if require_terminal_release else False,
+                require_settlement_evidence=require_settlement_evidence
+                if require_terminal_release
+                else False,
+                t_cold_max_k=t_cold_max_k,
+                t_warm_min_k=t_warm_min_k,
+                max_allowed_temp_gap_k=max_allowed_temp_gap_k,
+                cooling_noise_tol_k=cooling_noise_tol_k,
+                settle_min_block_samples=settle_min_block_samples,
+                settle_max_gap_s=settle_max_gap_s,
+                settle_drift_tol_k=settle_drift_tol_k,
+                workers=lean_workers,
+                formal_dir=formal_dir,
+                mathlib_root=mathlib_root,
+                lean_bin=lean_bin,
+                use_cache=use_cache,
+            )
+        else:
+            lean_asm_res = verify_chunk_assembly_in_lean(
+                summaries,
+                require_fresh_start=require_fresh_start,
+                require_nominal_descent=require_nominal_descent if require_terminal_release else False,
+                require_settlement_evidence=require_settlement_evidence
+                if require_terminal_release
+                else False,
+                t_cold_max_k=t_cold_max_k,
+                t_warm_min_k=t_warm_min_k,
+                max_allowed_temp_gap_k=max_allowed_temp_gap_k,
+                cooling_noise_tol_k=cooling_noise_tol_k,
+                settle_min_block_samples=settle_min_block_samples,
+                settle_max_gap_s=settle_max_gap_s,
+                settle_drift_tol_k=settle_drift_tol_k,
+                expected=True,
+                formal_dir=formal_dir,
+                mathlib_root=mathlib_root,
+                lean_bin=lean_bin,
+                use_cache=use_cache,
+            )
         lean_asm_passed = lean_asm_res.passed
 
     flat_certs = [c for ch in chunks for c in ch]
@@ -6238,9 +6804,60 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Disable cached .olean reuse and recompile all Lean modules cleanly.",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Max parallel Lean 4 chunk workers when --chunk-size is set (default: 1; ~5 GB RSS/worker).",
+    )
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=0,
+        help="Optional chunk size (> 0) to run bound compositional chunk verification via FastClosedLoop.",
+    )
     args = parser.parse_args(argv)
+    if args.workers < 1:
+        parser.error("--workers must be >= 1")
+    if args.chunk_size < 0:
+        parser.error("--chunk-size must be >= 0")
 
     certs, publication = load_trace_bundle(args.trace)
+    if args.chunk_size > 0:
+        chunks = [certs[i : i + args.chunk_size] for i in range(0, len(certs), args.chunk_size)]
+        asm_report = assemble_chunked_certificates(
+            chunks,
+            require_terminal_release=bool(args.require_terminal_release),
+            require_nominal_descent=not bool(args.allow_non_nominal_descent),
+            t_cold_max_k=args.t_cold_max_k,
+            t_warm_min_k=args.t_warm_min_k,
+            max_allowed_temp_gap_k=args.max_allowed_temp_gap_k,
+            cooling_noise_tol_k=args.cooling_noise_tol_k,
+            require_settlement_evidence=bool(args.require_settlement_evidence),
+            settle_min_block_samples=int(args.settle_min_block_samples),
+            settle_max_gap_s=args.settle_max_gap_s,
+            settle_drift_tol_k=args.settle_drift_tol_k,
+            publication=publication,
+            require_replay_verified=bool(args.require_replay_verified),
+            run_lean=bool(args.run_lean),
+            verify_bound_chunks_in_lean=bool(args.run_lean),
+            lean_workers=int(args.workers),
+            use_cache=not bool(args.no_cache),
+        )
+        payload: dict[str, Any] = {
+            "passed": asm_report.passed,
+            "n_chunks": asm_report.n_chunks,
+            "total_steps": asm_report.total_steps,
+            "assembly_ok": asm_report.assembly_ok,
+            "assembly_failures": list(asm_report.assembly_failures),
+            "lean_assembly_passed": asm_report.lean_assembly_passed,
+            "global_report": asm_report.global_report.to_dict() if asm_report.global_report is not None else None,
+        }
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        return 0 if asm_report.passed else 1
+
     report = audit_certificates(
         certs,
         run_lean=bool(args.run_lean),
@@ -6337,6 +6954,8 @@ __all__ = [
     "ensure_compiled_oleans",
     "fraction_from_json",
     "fraction_to_json",
+    "generate_lean_bound_chunk_module_source",
+    "generate_lean_bound_global_assembly_source",
     "generate_lean_chain_witness_source",
     "generate_lean_chunk_assembly_witness_source",
     "generate_lean_nominal_descent_witness_source",
@@ -6357,6 +6976,7 @@ __all__ = [
     "nominal_real_heat_capacity_j_per_k",
     "normalize_decision_kind",
     "rat_to_lean",
+    "resolve_lean_path_env",
     "resolve_lean_toolchain",
     "run_complete_gate_ok",
     "safe_fallback_power_rat",
@@ -6368,6 +6988,7 @@ __all__ = [
     "valid_phase_transition",
     "verify_certificates_in_lean",
     "verify_chunk_assembly_in_lean",
+    "verify_chunked_trace_in_lean",
     "verify_nominal_descent_in_lean",
     "verify_physical_descent_completion_in_lean",
     "verify_prior_chain_witness",
