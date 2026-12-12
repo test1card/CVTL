@@ -1625,6 +1625,33 @@ class ScalarMixtureMoments:
 
 
 @dataclass(frozen=True)
+class QuadratureMixtureComponents:
+    """Exact 1D conditional-Gaussian quadrature mixture arrays for exact mixture PIT/Rosenblatt SBC."""
+
+    grid_profile: str
+    f_nodes: np.ndarray
+    w_norm: np.ndarray
+    log_dens_arr: np.ndarray
+    mu_mat: np.ndarray
+    cov_eta_batch: np.ndarray
+    eta_idx: np.ndarray
+    f_idx: int
+    b0_idx: int
+    b0_loc: int
+    ess_q: float
+    includes_clip_knots: bool
+    _cond_eval_fn: Callable[[float], tuple[np.ndarray, np.ndarray]] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    def conditional_eta(self, f_val: float) -> tuple[np.ndarray, np.ndarray]:
+        """Evaluate exact conditional Gaussian `(mu_eta(f_val), cov_eta(f_val))` at `f_val`."""
+        if self._cond_eval_fn is None:
+            raise RuntimeError("conditional_eta evaluator is unavailable on this mixture instance")
+        return self._cond_eval_fn(float(f_val))
+
+
+@dataclass(frozen=True)
 class QuadratureMixtureSummary:
     """Asymmetric posterior summary from the exact 1D conditional-Gaussian quadrature mixture.
 
@@ -1641,6 +1668,7 @@ class QuadratureMixtureSummary:
     q2_knots: tuple[ScalarMixtureMoments, ...]
     n_ref_knots: tuple[ScalarMixtureMoments, ...] | None
     t_screen_ref_k: float | None
+    components: QuadratureMixtureComponents | None = None
 
 
 @dataclass
@@ -1692,6 +1720,7 @@ class MapLaplaceResult:
     theta_mode: np.ndarray | None = None
     R_lin_factor: np.ndarray | None = None
     mixture_summary: QuadratureMixtureSummary | None = None
+    mixture_components: QuadratureMixtureComponents | None = None
     monotone_descent: bool = True
     _quad_stats: _BilinearQuadStats | None = field(default=None, repr=False)
     nis_fix: float = 0.0
@@ -4394,7 +4423,9 @@ def _forward_window_channels(
     c_exp = float(np.clip(theta[n_knots + IDX_CONTACT_EXP], -0.5, 2.5))
     ln_k_scale = float(np.clip(theta[n_knots + IDX_LN_K_SCALE], -3.0, 3.0))
     k_scale = math.exp(ln_k_scale)
-    cu_rrr = float(np.clip(theta[n_knots + IDX_CU_RRR], 10.0, 500.0))
+    raw_rrr = float(theta[n_knots + IDX_CU_RRR])
+    cu_rrr = float(np.clip(raw_rrr, 10.0, 500.0))
+    dcu_rrr = 1.0 if 10.0 < raw_rrr < 500.0 else 0.0
     ln_gh = float(np.clip(theta[n_knots + IDX_LN_HEATER_G], -4.0, 4.0))
     raw_fbg = float(theta[n_knots + IDX_BG_FIX_FRAC])
     f_bg = float(np.clip(raw_fbg, 0.05, 0.95))
@@ -4563,8 +4594,12 @@ def _forward_window_channels(
             jac_grad[n_knots + IDX_LN_HEATER_G] = cart_out.dq01_dln_gh * inv_g12
             jac_grad[n_knots + IDX_LN_POWER_GAIN] = cart_out.dq01_dln_pg * inv_g12
             jac_grad[n_knots + IDX_LN_K_SCALE] = -pred_grad
-            jac_grad[n_knots + IDX_CU_RRR] = -(
-                dt12 * (dk12_drrr / max(k12_base, 1e-9)) + dt23 * (dk23_drrr / max(k23_base, 1e-9))
+            jac_grad[n_knots + IDX_CU_RRR] = (
+                -(
+                    dt12 * (dk12_drrr / max(k12_base, 1e-9))
+                    + dt23 * (dk23_drrr / max(k23_base, 1e-9))
+                )
+                * dcu_rrr
             )
         else:
             w_top = window.w_top_cap
@@ -4592,8 +4627,12 @@ def _forward_window_channels(
             jac_grad[n_knots + IDX_LN_HEATER_G] = c_q01 * cart_out.dq01_dln_gh
             jac_grad[n_knots + IDX_LN_POWER_GAIN] = c_q01 * cart_out.dq01_dln_pg
             jac_grad[n_knots + IDX_LN_K_SCALE] = -pred_grad
-            jac_grad[n_knots + IDX_CU_RRR] = -(
-                dt12 * (dk12_drrr / max(k12_base, 1e-9)) + dt23 * (dk23_drrr / max(k23_base, 1e-9))
+            jac_grad[n_knots + IDX_CU_RRR] = (
+                -(
+                    dt12 * (dk12_drrr / max(k12_base, 1e-9))
+                    + dt23 * (dk23_drrr / max(k23_base, 1e-9))
+                )
+                * dcu_rrr
             )
         var_grad_eff = (
             window.var_grad_k2
@@ -5828,6 +5867,8 @@ def _run_1d_quadrature_from_stats(
     grid_profile: QuadratureGridProfile = "online",
     compute_mixture_summary: bool = False,
     t_screen_ref_k: float | None = None,
+    return_mixture_components: bool = False,
+    _components_out: list[QuadratureMixtureComponents] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool, QuadratureMixtureSummary | None]:
     """Compute exact 1D-quadrature marginalized `(theta_marg, cov_marg, R_marg, applied, summary)`."""
     dim = prior.dim
@@ -6007,6 +6048,62 @@ def _run_1d_quadrature_from_stats(
 
     _clip_physical_theta(theta_marg, n_knots)
 
+    components: QuadratureMixtureComponents | None = None
+    if return_mixture_components:
+        if batched_ok and cov_eta_batch is not None:
+            cov_eta_packed = cov_eta_batch.copy()
+        else:
+            fallback_cov = cov_laplace[np.ix_(eta_idx, eta_idx)].copy()
+            cov_eta_packed = np.stack(
+                [
+                    (ck.copy() if ck is not None else fallback_cov.copy())
+                    for ck in cov_eta_list
+                ],
+                axis=0,
+            )
+        p0_snap = P0.copy()
+        v_ag_snap = v_ag.copy()
+        at_r0_snap = at_r0.copy()
+        at_af_snap = at_af.copy()
+        theta_lin_eta_snap = theta_lin[eta_idx].copy()
+        eye_eta_snap = eye_eta.copy()
+
+        def _cond_eta_eval(f_val: float) -> tuple[np.ndarray, np.ndarray]:
+            df_v = float(f_val) - f_hat_raw
+            fe_v = float(np.clip(f_val, 0.05, 0.95))
+            dfe_v = fe_v - f_hat_eff
+            c_off_v = b0_hat * (dfe_v - df_hat * df_v)
+            p_f = p0_snap.copy()
+            p_f[:, b0_loc] += dfe_v * v_ag_snap
+            p_f[b0_loc, :] += dfe_v * v_ag_snap
+            p_f[b0_loc, b0_loc] += (dfe_v * dfe_v) * g2
+            p_f = 0.5 * (p_f + p_f.T) + 1e-12 * eye_eta_snap
+            b_f = at_r0_snap - df_v * at_af_snap - c_off_v * v_ag_snap
+            b_f[b0_loc] += dfe_v * (g_r0 - df_v * g_af - c_off_v * g2)
+            cf_f = cho_factor(p_f, lower=True)
+            d_eta_f = cho_solve(cf_f, b_f)
+            cov_eta_f = cho_solve(cf_f, eye_eta_snap)
+            cov_eta_f = 0.5 * (cov_eta_f + cov_eta_f.T)
+            return theta_lin_eta_snap + d_eta_f, cov_eta_f
+
+        components = QuadratureMixtureComponents(
+            grid_profile=str(grid_profile),
+            f_nodes=f_nodes.copy(),
+            w_norm=w_norm.copy(),
+            log_dens_arr=log_dens_arr.copy(),
+            mu_mat=mu_mat.copy(),
+            cov_eta_batch=cov_eta_packed,
+            eta_idx=eta_idx.copy(),
+            f_idx=int(f_idx),
+            b0_idx=int(b0_idx),
+            b0_loc=int(b0_loc),
+            ess_q=float(ess_q),
+            includes_clip_knots=bool(has_clips),
+            _cond_eval_fn=_cond_eta_eval,
+        )
+        if _components_out is not None:
+            _components_out.append(components)
+
     summary: QuadratureMixtureSummary | None = None
     if compute_mixture_summary:
         def _get_cov_eta(qi: int) -> np.ndarray | None:
@@ -6123,6 +6220,7 @@ def _run_1d_quadrature_from_stats(
             q2_knots=tuple(q2_moms),
             n_ref_knots=nref_moms,
             t_screen_ref_k=float(t_screen_ref_k) if t_screen_ref_k is not None else None,
+            components=components,
         )
 
     return theta_marg, cov_marg, r_m, True, summary
@@ -6598,6 +6696,7 @@ def solve_map_laplace(
     grid_profile: QuadratureGridProfile = "freeze",
     compute_mixture_summary: bool = False,
     t_screen_ref_k: float | None = None,
+    return_mixture_components: bool = False,
     n_outer_var_iters: int = 4,
     channel_order: Literal["fix_then_s2", "s2_then_fix"] = "fix_then_s2",
     use_joint_gnl_whitening: bool = True,
@@ -7017,7 +7116,9 @@ def solve_map_laplace(
         g20 = math.exp(float(np.clip(theta_cur[n_knots + IDX_LN_G20], -4.0, 4.0)))
         c_exp = float(np.clip(theta_cur[n_knots + IDX_CONTACT_EXP], -0.5, 2.5))
         k_scale = math.exp(float(np.clip(theta_cur[n_knots + IDX_LN_K_SCALE], -3.0, 3.0)))
-        cu_rrr = float(np.clip(theta_cur[n_knots + IDX_CU_RRR], 10.0, 500.0))
+        raw_rrr = float(theta_cur[n_knots + IDX_CU_RRR])
+        cu_rrr = float(np.clip(raw_rrr, 10.0, 500.0))
+        dcu_rrr = 1.0 if 10.0 < raw_rrr < 500.0 else 0.0
         raw_fbg = float(theta_cur[n_knots + IDX_BG_FIX_FRAC])
         f_bg = float(np.clip(raw_fbg, 0.05, 0.95))
         df_bg = 1.0 if 0.05 < raw_fbg < 0.95 else 0.0
@@ -7179,9 +7280,12 @@ def solve_map_laplace(
                 jac_g[:, n_knots + IDX_LN_HEATER_G] = c_q01 * dq01_dgh_all[g]
                 jac_g[:, n_knots + IDX_LN_POWER_GAIN] = c_q01 * dq01_dpg_all[g]
                 jac_g[:, n_knots + IDX_LN_K_SCALE] = -pred_g
-                jac_g[:, n_knots + IDX_CU_RRR] = -(
-                    dt12 * (dk12 / np.maximum(k12_b, 1e-9))
-                    + dt23 * (dk23 / np.maximum(k23_b, 1e-9))
+                jac_g[:, n_knots + IDX_CU_RRR] = (
+                    -(
+                        dt12 * (dk12 / np.maximum(k12_b, 1e-9))
+                        + dt23 * (dk23 / np.maximum(k23_b, 1e-9))
+                    )
+                    * dcu_rrr
                 )
                 r_grad = y_grad_arr[g] - pred_g
                 var_grad_eff = np.where(
@@ -7432,7 +7536,9 @@ def solve_map_laplace(
     )
 
     mixture_summary: QuadratureMixtureSummary | None = None
+    mixture_components: QuadratureMixtureComponents | None = None
     if nf > 0:
+        comp_holder: list[QuadratureMixtureComponents] = []
         th_q, cov_q, r_q, applied, mixture_summary = _run_1d_quadrature_from_stats(
             stats=quad_stats,
             theta_lin=theta_mode_saved,
@@ -7441,9 +7547,13 @@ def solve_map_laplace(
             grid_profile=grid_profile,
             compute_mixture_summary=compute_mixture_summary,
             t_screen_ref_k=t_screen_ref_k,
+            return_mixture_components=return_mixture_components,
+            _components_out=comp_holder if return_mixture_components else None,
         )
         if applied:
             theta, cov_raw, R_final = th_q, cov_q, r_q
+            if comp_holder:
+                mixture_components = comp_holder[0]
 
     nis_z = ev_cur["nis_z"]
     nis_raw = ev_cur["nis_r"]
@@ -7495,6 +7605,7 @@ def solve_map_laplace(
         theta_mode=theta_mode_saved,
         R_lin_factor=R_laplace,
         mixture_summary=mixture_summary,
+        mixture_components=mixture_components,
         monotone_descent=monotone_ok,
         _quad_stats=quad_stats,
         nis_fix=nis_fix_val,
@@ -7707,6 +7818,7 @@ class SequentialBayesianEstimator:
         self._freeze_grid_profile: QuadratureGridProfile = freeze_grid_profile
         self._use_q2_eiv: bool = bool(use_q2_eiv)
         self._latest_mixture_summary: QuadratureMixtureSummary | None = None
+        self._latest_mixture_components: QuadratureMixtureComponents | None = None
         self.reset(self._config)
 
     def reset(self, config: PlantConfig | None = None) -> None:
@@ -7811,11 +7923,16 @@ class SequentialBayesianEstimator:
         self._windows_since_relin: int = 0
         self._now_s: float = 0.0
         self._visited_mask: tuple[bool, ...] = tuple(False for _ in self._prior.t_grid_k)
+        self._latest_mixture_components = None
         self._cached_snapshot: BeliefSnapshot = self._build_snapshot()
 
     @property
     def latest_mixture_summary(self) -> QuadratureMixtureSummary | None:
         return self._latest_mixture_summary
+
+    @property
+    def latest_mixture_components(self) -> QuadratureMixtureComponents | None:
+        return self._latest_mixture_components
 
     @property
     def latest_map_result(self) -> MapLaplaceResult | None:
@@ -7951,6 +8068,7 @@ class SequentialBayesianEstimator:
         t_screen_ref_k: float | None = None,
         grid_profile: QuadratureGridProfile | None = None,
         relinearize_first: bool = False,
+        return_mixture_components: bool = False,
     ) -> QuadratureMixtureSummary | None:
         """Compute exact freeze-time asymmetric quantiles `[q05, q50, q95]` & 3rd moments."""
         t_now = self._validate_causal_now_s(now_s, caller="freeze_summary")
@@ -7963,11 +8081,13 @@ class SequentialBayesianEstimator:
                     now_s=t_now,
                     compute_mixture_summary=True,
                     t_screen_ref_k=t_screen_ref_k,
+                    return_mixture_components=return_mixture_components,
                 )
             finally:
                 self._freeze_grid_profile = saved_freeze
             return self._latest_mixture_summary
         cov_lap = _cov_from_r(self._R_lin)
+        comp_holder: list[QuadratureMixtureComponents] = []
         _, _, _, applied, summary = _run_1d_quadrature_from_stats(
             stats=self._quad_stats,
             theta_lin=self._theta_lin,
@@ -7976,9 +8096,13 @@ class SequentialBayesianEstimator:
             grid_profile=prof,
             compute_mixture_summary=True,
             t_screen_ref_k=t_screen_ref_k,
+            return_mixture_components=return_mixture_components,
+            _components_out=comp_holder if return_mixture_components else None,
         )
         if applied:
             self._latest_mixture_summary = summary
+            if return_mixture_components:
+                self._latest_mixture_components = comp_holder[0] if comp_holder else None
         return summary if applied else None
 
     @property
@@ -8068,6 +8192,7 @@ class SequentialBayesianEstimator:
         t_screen_ref_k: float | None = None,
         grid_profile: QuadratureGridProfile | None = None,
         compute_mixture_summary: bool = True,
+        return_mixture_components: bool = False,
     ) -> MapLaplaceResult:
         """Compute exact retrospective full-record MAP + Laplace + 1D quadrature (uses prior ONCE).
 
@@ -8098,11 +8223,14 @@ class SequentialBayesianEstimator:
             grid_profile=prof,
             compute_mixture_summary=compute_mixture_summary,
             t_screen_ref_k=t_screen_ref_k,
+            return_mixture_components=return_mixture_components,
             use_q2_eiv=self._use_q2_eiv,
         )
         self._latest_map_result = res
         if compute_mixture_summary and res.mixture_summary is not None:
             self._latest_mixture_summary = res.mixture_summary
+        if return_mixture_components:
+            self._latest_mixture_components = res.mixture_components
         return res
 
     def relinearize(
@@ -8114,13 +8242,18 @@ class SequentialBayesianEstimator:
         n_outer_var_iters: int | None = None,
         compute_mixture_summary: bool = False,
         t_screen_ref_k: float | None = None,
+        return_mixture_components: bool = False,
         _from_online_update: bool = False,
     ) -> BeliefSnapshot:
         """Run exact prior-whitened LM MAP re-linearization without polluting `_R_lin`."""
         t_now = self._validate_causal_now_s(now_s, caller="relinearize")
         if not self._windows:
             return self._cached_snapshot
-        prof = self._freeze_grid_profile if compute_mixture_summary else self._online_grid_profile
+        prof = (
+            self._freeze_grid_profile
+            if (compute_mixture_summary or return_mixture_components)
+            else self._online_grid_profile
+        )
         max_iters_eff = (
             int(max_iters) if max_iters is not None else (12 if compute_mixture_summary else 6)
         )
@@ -8145,6 +8278,7 @@ class SequentialBayesianEstimator:
             grid_profile=prof,
             compute_mixture_summary=compute_mixture_summary,
             t_screen_ref_k=t_screen_ref_k,
+            return_mixture_components=return_mixture_components,
             n_outer_var_iters=n_outer_eff,
             use_q2_eiv=self._use_q2_eiv,
         )
@@ -8186,6 +8320,8 @@ class SequentialBayesianEstimator:
         self._theta_lin_post_at_relin = self._theta_lin_post.copy()
         if compute_mixture_summary:
             self._latest_mixture_summary = res.mixture_summary
+        if return_mixture_components:
+            self._latest_mixture_components = res.mixture_components
 
         self._visited_mask = res.visited_mask
         self._now_s = max(self._now_s, t_now)
@@ -8856,7 +8992,9 @@ def predict_information_gain(
     g20_est = math.exp(float(np.clip(theta_cur[n + IDX_LN_G20], -4.0, 4.0)))
     c_exp_est = float(np.clip(theta_cur[n + IDX_CONTACT_EXP], -0.5, 2.5))
     k_scale_est = math.exp(float(np.clip(theta_cur[n + IDX_LN_K_SCALE], -3.0, 3.0)))
-    rrr_est = float(np.clip(theta_cur[n + IDX_CU_RRR], 10.0, 500.0))
+    raw_rrr_est = float(theta_cur[n + IDX_CU_RRR])
+    rrr_est = float(np.clip(raw_rrr_est, 10.0, 500.0))
+    drrr_est = 1.0 if 10.0 < raw_rrr_est < 500.0 else 0.0
     ln_gh_est = float(np.clip(theta_cur[n + IDX_LN_HEATER_G], -4.0, 4.0))
     gh_est = math.exp(ln_gh_est)
     f_bg_est = float(np.clip(theta_cur[n + IDX_BG_FIX_FRAC], 0.05, 0.95))
@@ -9161,7 +9299,7 @@ def predict_information_gain(
             dt_int = q_int / max(g_int, 1e-4)
             jac_grad = np.zeros(dim, dtype=np.float64)
             jac_grad[n + IDX_LN_K_SCALE] = -dt_int
-            jac_grad[n + IDX_CU_RRR] = -dt_int * (dk_drrr / max(k_base, 1e-9))
+            jac_grad[n + IDX_CU_RRR] = -dt_int * (dk_drrr / max(k_base, 1e-9)) * drrr_est
             var_grad = max(
                 2.0 * (nm.ou_k**2)
                 + (nm.grad_model_floor_k + nm.grad_rel_floor * abs(dt_int)) ** 2,
@@ -9550,6 +9688,7 @@ __all__ = [
     "PowerIntegralResult",
     "PredictedGain",
     "PriorSpec",
+    "QuadratureMixtureComponents",
     "QuadratureMixtureSummary",
     "ScalarMixtureMoments",
     "SequentialBayesianEstimator",

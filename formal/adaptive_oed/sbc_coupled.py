@@ -37,6 +37,7 @@ for _env_k in (
     os.environ.setdefault(_env_k, "1")
 
 import argparse
+import copy
 import csv
 import json
 import math
@@ -49,10 +50,11 @@ from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from scipy.linalg import cho_factor, cho_solve
+from scipy.special import logsumexp, ndtr, ndtri
 from scipy.stats import beta as beta_dist
 from scipy.stats import chi2 as chi2_dist
 from scipy.stats import chisquare, kstest
@@ -61,6 +63,7 @@ from scipy.stats import norm as norm_dist
 from .baselines import B1FreeCooldownController
 from .contracts import (
     ActionMode,
+    AssemblyPriorSpec,
     BeliefSnapshot,
     BenchmarkScenario,
     ControlAction,
@@ -74,12 +77,14 @@ from .contracts import (
 from .inference import (
     NoiseModelConfig,
     PriorSpec,
+    QuadratureMixtureComponents,
     SequentialBayesianEstimator,
     build_prior_from_assembly,
     predict_information_gain,
     q2_basis_weights,
 )
 from .physics import (
+    B2A_NAT17_MID_T_GRID_K,
     DEFAULT_T_GRID_K,
     SIGMA_SB,
     T_MAX_K,
@@ -139,6 +144,7 @@ class PriorDrawRecord:
     b0_truncated: bool
     any_physical_clipped: bool
     clipped_fields: tuple[str, ...]
+    n_rejected_draws: int = 0
 
 
 def _param_index(names: tuple[str, ...], *candidates: str) -> int | None:
@@ -252,7 +258,233 @@ def draw_prior_theta(
         b0_truncated=False,
         any_physical_clipped=bool(clipped),
         clipped_fields=tuple(clipped),
+        n_rejected_draws=0,
     )
+
+
+def build_matched_sbc_configs(
+    t_grid_k: Sequence[float] = DEFAULT_T_GRID_K,
+    *,
+    dt_control_s: float = 0.2,
+    max_horizon_s: float = 28_800.0,
+    target_sd_w: float = 0.15,
+    with_ripple: bool = False,
+) -> tuple[PlantConfig, PriorSpec, NoiseModelConfig]:
+    """Build exact generator-matched `(PlantConfig, PriorSpec, NoiseModelConfig)` for Track D-matched SBC.
+
+    Leaves all production defaults in `contracts.py` and `inference.py` untouched while aligning:
+      - `power_noise_w = 1e-5 / 0.7071` (so each branch A/B matches `plant.py`'s `1e-5 W`),
+      - `power_rel_noise = 1e-4` (matching `plant.py`),
+      - `corr_residual_w = 0.0`, `grad_model_floor_k = 0.0`,
+      - `initial_heater_temp_sd_k = 0.0`, `fixture_weighing_sd_kg = 0.0`.
+    """
+    ap_matched = replace(
+        AssemblyPriorSpec(),
+        initial_heater_temp_sd_k=0.0,
+        fixture_weighing_sd_kg=0.0,
+    )
+    cfg = PlantConfig(
+        dt_control_s=float(dt_control_s),
+        max_horizon_s=float(max_horizon_s),
+        target_sd_w=float(target_sd_w),
+        assembly_prior=ap_matched,
+    )
+    prior = build_prior_from_assembly(ap_matched, t_grid_k=tuple(float(t) for t in t_grid_k))
+    noise = NoiseModelConfig(
+        target_window_span_k=cfg.target_resolution_k,
+        gm_ripple_k=0.025 if with_ripple else 0.0,
+        power_noise_w=1e-5 / 0.7071,
+        power_rel_noise=1e-4,
+        corr_residual_w=0.0,
+        grad_model_floor_k=0.0,
+    )
+    return cfg, prior, noise
+
+
+def draw_prior_theta_matched(
+    prior: PriorSpec,
+    seed: int,
+    *,
+    max_rejections: int = 256,
+) -> tuple[PriorDrawRecord, int]:
+    """Draw a matched SBC parameter vector with split-RNG pairing & exact domain rejection.
+
+    Rules (aligned with `inference.py` on `ac36b11` / `E1a` / `E1b`):
+      1. `bg_fix_frac` is drawn unconstrained `N(0.45, 0.15^2)` into `theta_true` and passed
+         through the identical forward clip `clip(f_bg, 0.05, 0.95)` (`TV = 0.0`); it is NEVER
+         rejected and NEVER flagged as a `physical_clip` violation.
+      2. Deterministic rejection sampling from the prior child RNG streams is applied ONLY to
+         `{cu_rrr not in [10.0, 500.0], any(q2_knots < 0.05), stage2_mass_cu_kg < 0.02}` (total
+         exact rejection probability ~0.69%), recording exact `n_rejected_draws`.
+      3. Decoupled `SeedSequence` streams keep `obs_seed_int`, the 11-D assembly draw, and the
+         13 canonical core `Q2` knots invariant between 13-knot and 17-knot grids (whenever no
+         extra knot triggers rejection).
+    """
+    ss = np.random.SeedSequence(int(seed))
+    asm_ss, q2_core_ss, q2_ext_ss, obs_ss = ss.spawn(4)
+    asm_rng = np.random.default_rng(asm_ss)
+    q2_core_rng = np.random.default_rng(q2_core_ss)
+    q2_ext_rng = np.random.default_rng(q2_ext_ss)
+    obs_seed_int = int(obs_ss.generate_state(1, dtype=np.uint32)[0])
+
+    n = int(prior.n_knots)
+    dim = int(prior.dim)
+    names = tuple(prior.param_names)
+    t_grid = [float(x) for x in prior.t_grid_k]
+    core_idx = [
+        i for i, tk in enumerate(t_grid) if any(abs(tk - c) <= 1e-6 for c in DEFAULT_T_GRID_K)
+    ]
+    if not core_idx:
+        core_idx = list(range(n))
+    ext_idx = [i for i in range(n) if i not in core_idx]
+
+    asm_mean = np.asarray(prior.mean[n:], dtype=np.float64)
+    asm_cov = np.asarray(prior.cov[n:, n:], dtype=np.float64)
+    q2_mean_base = np.asarray(prior.mean[:n], dtype=np.float64)
+    q2_cov_base = np.asarray(prior.cov[:n, :n], dtype=np.float64)
+    cross_cov = np.asarray(prior.cov[:n, n:], dtype=np.float64)
+    has_cross = float(np.max(np.abs(cross_cov))) > 1e-12
+    fac_aa = (
+        cho_factor(0.5 * (asm_cov + asm_cov.T) + 1e-12 * np.eye(dim - n), lower=True)
+        if has_cross
+        else None
+    )
+    gain_qa = cho_solve(fac_aa, cross_cov.T).T if fac_aa is not None else None
+
+    def _get_asm(asm_vec: np.ndarray, default: float, *candidates: str) -> float:
+        idx = _param_index(names, *candidates)
+        return float(asm_vec[idx]) if idx is not None else float(default)
+
+    n_rejected = 0
+    for _attempt in range(max(int(max_rejections), 0) + 1):
+        asm = asm_rng.multivariate_normal(asm_mean, asm_cov)
+        if gain_qa is not None:
+            q2_mean = q2_mean_base + gain_qa @ (asm - asm_mean)
+            q2_cov = q2_cov_base - gain_qa @ cross_cov.T
+            q2_cov = 0.5 * (q2_cov + q2_cov.T)
+        else:
+            q2_mean = q2_mean_base
+            q2_cov = q2_cov_base
+
+        mu_c = q2_mean[core_idx]
+        cov_cc = q2_cov[np.ix_(core_idx, core_idx)]
+        q2_core = q2_core_rng.multivariate_normal(mu_c, cov_cc)
+
+        raw = np.empty(dim, dtype=np.float64)
+        raw[core_idx] = q2_core
+        if ext_idx:
+            mu_e = q2_mean[ext_idx]
+            cov_ee = q2_cov[np.ix_(ext_idx, ext_idx)]
+            cov_ec = q2_cov[np.ix_(ext_idx, core_idx)]
+            fac_cc = cho_factor(
+                0.5 * (cov_cc + cov_cc.T) + 1e-12 * np.eye(len(core_idx)), lower=True
+            )
+            gain_ec = cho_solve(fac_cc, cov_ec.T).T
+            mu_e_cond = mu_e + gain_ec @ (q2_core - mu_c)
+            cov_ee_cond = cov_ee - gain_ec @ cov_ec.T
+            cov_ee_cond = 0.5 * (cov_ee_cond + cov_ee_cond.T) + 1e-12 * np.eye(len(ext_idx))
+            raw[ext_idx] = q2_ext_rng.multivariate_normal(mu_e_cond, cov_ee_cond)
+        raw[n:] = asm
+
+        rrr_raw = _get_asm(asm, 100.0, "cu_rrr")
+        m_s2_raw = _get_asm(asm, 0.65, "stage2_mass_cu_kg")
+        q2_knots = tuple(float(x) for x in raw[:n])
+        if (
+            not (10.0 <= rrr_raw <= 500.0)
+            or m_s2_raw < 0.02
+            or any(x < 0.05 for x in q2_knots)
+        ):
+            n_rejected += 1
+            continue
+
+        clipped: list[str] = []
+        b0_val = _get_asm(asm, 0.08, "background_b0_w")
+        ln_rad = _get_asm(asm, math.log(0.008), "ln_rad_eps_a")
+        rad_eps_a = math.exp(float(np.clip(ln_rad, -14.0, 0.0)))
+        if not (-14.0 <= ln_rad <= 0.0):
+            clipped.append("ln_rad_eps_a")
+
+        cp_raw = _get_asm(asm, 1.0, "cu_cp_scale")
+        cp_scale = max(cp_raw, 0.25)
+        if cp_raw < 0.25:
+            clipped.append("cu_cp_scale")
+
+        ln_g20 = _get_asm(asm, math.log(1.15), "ln_contact_g20")
+        g20 = math.exp(float(np.clip(ln_g20, -4.0, 4.0)))
+        if not (-4.0 <= ln_g20 <= 4.0):
+            clipped.append("ln_contact_g20")
+
+        c_exp_raw = _get_asm(asm, 0.35, "contact_exp")
+        c_exp = float(np.clip(c_exp_raw, -0.5, 2.5))
+        if not (-0.5 <= c_exp_raw <= 2.5):
+            clipped.append("contact_exp")
+
+        ln_k_scale = _get_asm(asm, 0.0, "ln_cu_k_scale")
+        k_scale = math.exp(float(np.clip(ln_k_scale, -3.0, 3.0)))
+        if not (-3.0 <= ln_k_scale <= 3.0):
+            clipped.append("ln_cu_k_scale")
+
+        ln_gh = _get_asm(asm, math.log(0.85), "ln_heater_contact")
+        gh = math.exp(float(np.clip(ln_gh, -4.0, 4.0)))
+        if not (-4.0 <= ln_gh <= 4.0):
+            clipped.append("ln_heater_contact")
+
+        # Matched unconstrained bg_fix_frac with identical forward clip [0.05, 0.95] (NOT a clip violation!)
+        bg_fix_raw = _get_asm(asm, 0.45, "bg_fix_frac", "background_fix_frac")
+        bg_fix_frac = float(np.clip(bg_fix_raw, 0.05, 0.95))
+
+        if _param_index(names, "ln_power_gain") is not None:
+            ln_pg = _get_asm(asm, 0.0, "ln_power_gain")
+            power_gain = math.exp(float(np.clip(ln_pg, -0.10, 0.10)))
+            if not (-0.10 <= ln_pg <= 0.10):
+                clipped.append("ln_power_gain")
+        else:
+            pg_raw = _get_asm(asm, 1.0, "power_gain")
+            power_gain = float(np.clip(pg_raw, 0.5, 1.5))
+            if _param_index(names, "power_gain") is not None and not (0.5 <= pg_raw <= 1.5):
+                clipped.append("power_gain")
+
+        rec = PriorDrawRecord(
+            theta_true=raw.astype(np.float64),
+            param_names=names,
+            q2_knots_w=q2_knots,
+            background_b0_w=b0_val,
+            rad_eps_a_m2=rad_eps_a,
+            cu_cp_scale=cp_scale,
+            stage2_mass_cu_kg=m_s2_raw,
+            contact_g20_w_per_k=g20,
+            contact_exp=c_exp,
+            cu_k_scale=k_scale,
+            cu_rrr=rrr_raw,
+            heater_contact_w_per_k=gh,
+            bg_fix_frac=bg_fix_frac,
+            power_gain=power_gain,
+            b0_truncated=False,
+            any_physical_clipped=bool(clipped),
+            clipped_fields=tuple(clipped),
+            n_rejected_draws=n_rejected,
+        )
+        return rec, obs_seed_int
+
+    raise RuntimeError(
+        f"draw_prior_theta_matched exceeded max_rejections={max_rejections} for seed={seed}"
+    )
+
+
+def _neg_b0_fixture_taper(temp_k: float) -> float:
+    """Smooth C^1 roll-off in [0, 1] for negative differential B0 below 3.5 K on Nodes 1-3.
+
+    Identically 1.0 for all T >= 3.5 K (leaving the entire [4.5, 280] K inference domain
+    bit-for-bit unchanged) and never invoked when B0 >= 0. Prevents negative fixture heat
+    extraction from driving Nodes 0-3 into the T_MIN_K = 2.02 K ODE clamp during terminal
+    zero-load settlement, keeping 5-node enthalpy conservation <= 1.0 uW.
+    """
+    if temp_k >= 3.5:
+        return 1.0
+    if temp_k <= 2.3:
+        return 0.0
+    u = (temp_k - 2.3) / (3.5 - 2.3)
+    return u * u * (3.0 - 2.0 * u)
 
 
 class PriorPredictivePlant(CoupledCryoPlant):
@@ -380,9 +612,15 @@ class PriorPredictivePlant(CoupledCryoPlant):
         b0 = d.background_b0_w
         f_fix = d.bg_fix_frac
         f_s2 = 1.0 - f_fix
-        bg1 = f_fix * (15.0 / 45.0) * b0 + rad1
-        bg2 = f_fix * (20.0 / 45.0) * b0 + rad2
-        bg3 = f_fix * (10.0 / 45.0) * b0 + rad3
+        if b0 < 0.0:
+            b0_1 = b0 * _neg_b0_fixture_taper(temps[1])
+            b0_2 = b0 * _neg_b0_fixture_taper(temps[2])
+            b0_3 = b0 * _neg_b0_fixture_taper(temps[3])
+        else:
+            b0_1 = b0_2 = b0_3 = b0
+        bg1 = f_fix * (15.0 / 45.0) * b0_1 + rad1
+        bg2 = f_fix * (20.0 / 45.0) * b0_2 + rad2
+        bg3 = f_fix * (10.0 / 45.0) * b0_3 + rad3
         bg4 = f_s2 * b0
         q_bg_total = bg1 + bg2 + bg3 + bg4
 
@@ -396,6 +634,30 @@ class PriorPredictivePlant(CoupledCryoPlant):
             q34 + bg4 - q_cool,
         ]
         return f, q_bg_total, q_cool, q34
+
+
+class MatchedPriorPredictivePlant(PriorPredictivePlant):
+    """Exact forward-matched 5-node plant for Track D-matched SBC.
+
+    Matches `inference.py` identically inside `[t_grid[0], t_grid[-1]]`:
+      - Unclamped linear cubic-spline `phi @ q2_knots` inside `[t_grid[0], t_grid[-1]]`
+        (matching `inference.py:4404, 7025`); smooth sub-`t_grid[0]` roll-off below `t_grid[0]`.
+      - Supports `stage2_mass_cu_kg >= 0.02` (`inference.py:4389, 7014`).
+      - Inherits smooth C^1 negative-`B0` fixture taper below 3.5 K (`<= 1.0 uW` energy ledger).
+    """
+
+    def _q2_effective(
+        self, t2_k: float, t1_k: float, z_val: float, sc: BenchmarkScenario
+    ) -> float:
+        _ = (t1_k, z_val, sc)
+        t = float(t2_k)
+        t_lo = self._t_grid_k[0]
+        if t < t_lo:
+            q_lo = max(0.05, float(self._q2_knots_arr[0]))
+            slope = max(q_lo / max(t_lo - 2.8, 1e-6), 1.0)
+            return q_lo + slope * (t - t_lo)
+        phi = q2_basis_weights(t, self._t_grid_k)
+        return float(np.dot(phi, self._q2_knots_arr))
 
 
 # ---------------------------------------------------------------------------
@@ -456,11 +718,18 @@ def _shared_stopping_check(
 class _FreeCooldownPolicy(ControllerProtocol):
     name: str = "free"
 
-    def __init__(self, noise: NoiseModelConfig, planner_cfg: PlannerConfig) -> None:
+    def __init__(
+        self,
+        noise: NoiseModelConfig,
+        planner_cfg: PlannerConfig,
+        *,
+        prior: PriorSpec | None = None,
+    ) -> None:
         self._noise = noise
         self._planner_cfg = planner_cfg
+        self._prior_init = prior
         self._config = PlantConfig()
-        self._estimator = SequentialBayesianEstimator(self._config, noise=noise)
+        self._estimator = SequentialBayesianEstimator(self._config, prior=prior, noise=noise)
         self._inner = B1FreeCooldownController(estimator=self._estimator)
         self._last_check_s = -math.inf
         self._last_win = 0
@@ -471,7 +740,11 @@ class _FreeCooldownPolicy(ControllerProtocol):
         self._config = config
         self._estimator = SequentialBayesianEstimator(
             config,
-            prior=build_prior_from_assembly(config.assembly_prior),
+            prior=(
+                self._prior_init
+                if self._prior_init is not None
+                else build_prior_from_assembly(config.assembly_prior)
+            ),
             noise=self._noise,
         )
         self._inner = B1FreeCooldownController(estimator=self._estimator)
@@ -556,16 +829,18 @@ class _ContinuousVirtualBodyPolicy(ControllerProtocol):
         min_c_j_per_k: float = 18.0,
         t_engage_k: float = 195.0,
         p_max_w: float = 24.0,
+        prior: PriorSpec | None = None,
     ) -> None:
         self._noise = noise
         self._planner_cfg = planner_cfg
+        self._prior_init = prior
         self._mass_kg = float(body_mass_kg)
         self._bridge_g = float(bridge_g_w_per_k)
         self._min_c = float(min_c_j_per_k)
         self._t_engage_k = float(t_engage_k)
         self._p_max_w = float(p_max_w)
         self._config = PlantConfig()
-        self._estimator = SequentialBayesianEstimator(self._config, noise=noise)
+        self._estimator = SequentialBayesianEstimator(self._config, prior=prior, noise=noise)
         self._vb: VirtualBody | None = None
         self._last_step_s = 0.0
         self._last_check_s = -math.inf
@@ -578,7 +853,11 @@ class _ContinuousVirtualBodyPolicy(ControllerProtocol):
         self._config = config
         self._estimator = SequentialBayesianEstimator(
             config,
-            prior=build_prior_from_assembly(config.assembly_prior),
+            prior=(
+                self._prior_init
+                if self._prior_init is not None
+                else build_prior_from_assembly(config.assembly_prior)
+            ),
             noise=self._noise,
         )
         self._vb = None
@@ -702,9 +981,11 @@ class _SnodgrassDerivPolicy(ControllerProtocol):
         ols_window_s: float = 10.0,
         t_engage_k: float = 195.0,
         p_max_w: float = 24.0,
+        prior: PriorSpec | None = None,
     ) -> None:
         self._noise = noise
         self._planner_cfg = planner_cfg
+        self._prior_init = prior
         self._m_v = float(virtual_mass_kg)
         self._min_c = float(min_c_j_per_k)
         self._update_period_s = float(update_period_s)
@@ -712,7 +993,7 @@ class _SnodgrassDerivPolicy(ControllerProtocol):
         self._t_engage_k = float(t_engage_k)
         self._p_max_w = float(p_max_w)
         self._config = PlantConfig()
-        self._estimator = SequentialBayesianEstimator(self._config, noise=noise)
+        self._estimator = SequentialBayesianEstimator(self._config, prior=prior, noise=noise)
         self._t2_ring: deque[tuple[float, float]] = deque()
         self._last_t2_s = -math.inf
         self._engaged = False
@@ -730,7 +1011,11 @@ class _SnodgrassDerivPolicy(ControllerProtocol):
         self._config = config
         self._estimator = SequentialBayesianEstimator(
             config,
-            prior=build_prior_from_assembly(config.assembly_prior),
+            prior=(
+                self._prior_init
+                if self._prior_init is not None
+                else build_prior_from_assembly(config.assembly_prior)
+            ),
             noise=self._noise,
         )
         self._t2_ring = deque()
@@ -878,16 +1163,19 @@ def _make_controller(
     policy: str,
     noise: NoiseModelConfig,
     planner_cfg: PlannerConfig,
+    *,
+    prior: PriorSpec | None = None,
 ) -> ControllerProtocol:
     if policy == "free":
-        return _FreeCooldownPolicy(noise=noise, planner_cfg=planner_cfg)
+        return _FreeCooldownPolicy(noise=noise, planner_cfg=planner_cfg, prior=prior)
     if policy == "continuous_vb":
-        return _ContinuousVirtualBodyPolicy(noise=noise, planner_cfg=planner_cfg)
+        return _ContinuousVirtualBodyPolicy(noise=noise, planner_cfg=planner_cfg, prior=prior)
     if policy == "snodgrass_deriv":
-        return _SnodgrassDerivPolicy(noise=noise, planner_cfg=planner_cfg)
+        return _SnodgrassDerivPolicy(noise=noise, planner_cfg=planner_cfg, prior=prior)
     if policy == "b3_oed2":
         return Oed2Planner(
             planner_config=planner_cfg,
+            prior=prior,
             noise_config=noise,
             clock_fn=lambda: 0.0,
         )
@@ -936,6 +1224,194 @@ def _mahalanobis_chi2_rank(
     return (d2, float(chi2_dist.cdf(d2, df=df)), df)
 
 
+def _f_bg_trapezoidal_cdf(
+    f_val: float,
+    f_nodes: np.ndarray,
+    log_dens_arr: np.ndarray,
+) -> float:
+    """Exact continuous piecewise-linear trapezoidal CDF matching `inference.py:5779-5801`."""
+    f = np.asarray(f_nodes, dtype=np.float64)
+    finite = np.isfinite(log_dens_arr)
+    if np.count_nonzero(finite) < 2:
+        return 0.5
+    ml = float(np.max(log_dens_arr[finite]))
+    p_raw = np.where(finite, np.exp(np.clip(log_dens_arr - ml, -700.0, 0.0)), 0.0)
+    dx = np.diff(f)
+    seg_area = 0.5 * (p_raw[:-1] + p_raw[1:]) * dx
+    tot_area = float(np.sum(seg_area))
+    if tot_area <= 1e-30:
+        return 0.5
+    if f_val <= f[0]:
+        return 0.0
+    if f_val >= f[-1]:
+        return 1.0
+    idx = int(np.searchsorted(f, f_val, side="right")) - 1
+    idx = max(0, min(idx, f.size - 2))
+    cum_before = float(np.sum(seg_area[:idx]))
+    d_seg = float(f[idx + 1] - f[idx])
+    if d_seg <= 1e-18:
+        return float(np.clip(cum_before / tot_area, 0.0, 1.0))
+    frac = (f_val - float(f[idx])) / d_seg
+    p0 = float(p_raw[idx])
+    p1 = float(p_raw[idx + 1])
+    p_at = p0 + frac * (p1 - p0)
+    partial = 0.5 * (p0 + p_at) * (f_val - float(f[idx]))
+    return float(np.clip((cum_before + partial) / tot_area, 0.0, 1.0))
+
+
+def _mixture_hpd_rank_subspace(
+    x_true: np.ndarray,
+    w_norm: np.ndarray,
+    mu_sub: np.ndarray,
+    cov_sub_batch: np.ndarray,
+    *,
+    seed: int = 0,
+    n_draws: int = 1500,
+) -> float:
+    """Exact HPD rank `P_{X ~ p_mix}(log p_mix(X) >= log p_mix(x_true))` in `d_sub` dimensions."""
+    d_sub, _n_q = mu_sub.shape
+    w = np.asarray(w_norm, dtype=np.float64)
+    w = w / max(float(np.sum(w)), 1e-30)
+    keep = w > 1e-12
+    w_k = w[keep]
+    w_k = w_k / max(float(np.sum(w_k)), 1e-30)
+    mu_k = mu_sub[:, keep]
+    cov_k = cov_sub_batch[keep]
+    k_cnt = int(w_k.size)
+    if k_cnt == 0 or d_sub == 0:
+        return float("nan")
+
+    eye = np.eye(d_sub, dtype=np.float64)
+    L_k = np.linalg.cholesky(0.5 * (cov_k + np.swapaxes(cov_k, 1, 2)) + 1e-12 * eye[None, :, :])
+    logdet_k = 2.0 * np.sum(
+        np.log(np.maximum(np.diagonal(L_k, axis1=1, axis2=2), 1e-30)), axis=1
+    )
+    log_w_k = np.log(np.maximum(w_k, 1e-300))
+    const = -0.5 * d_sub * math.log(2.0 * math.pi)
+
+    rng = np.random.default_rng(int(seed))
+    comp_ids = rng.choice(k_cnt, size=n_draws, p=w_k)
+    z_std = rng.standard_normal((n_draws, d_sub))
+    samples = mu_k[:, comp_ids].T + np.einsum("mij,mj->mi", L_k[comp_ids], z_std)
+
+    def _log_pmix(pts: np.ndarray) -> np.ndarray:
+        m_pts = pts.shape[0]
+        log_terms = np.empty((m_pts, k_cnt), dtype=np.float64)
+        for j in range(k_cnt):
+            diff = (pts - mu_k[:, j][None, :]).T
+            sol = np.linalg.solve(L_k[j], diff)
+            q2_val = np.sum(sol * sol, axis=0)
+            log_terms[:, j] = log_w_k[j] + const - 0.5 * logdet_k[j] - 0.5 * q2_val
+        return logsumexp(log_terms, axis=1)
+
+    lp_true = float(_log_pmix(x_true[None, :])[0])
+    lp_samp = _log_pmix(samples)
+    return float(np.mean(lp_samp >= lp_true))
+
+
+def evaluate_mixture_sbc_diagnostics(
+    *,
+    draw: PriorDrawRecord,
+    components: QuadratureMixtureComponents,
+    t_grid_k: Sequence[float],
+    hpd_seed: int = 0,
+    hpd_draws: int = 1500,
+) -> dict[str, Any]:
+    """Compute exact 1D-quadrature mixture PITs, Rosenblatt joint `D^2_mix`, and `Q2` HPD rank.
+
+    Uses only the public `QuadratureMixtureComponents` interface (zero private `_quad_stats` access).
+    Works identically for both 13-knot (24-D) and 17-knot (28-D) grids.
+    """
+    n = len(t_grid_k)
+    theta_true = np.asarray(draw.theta_true, dtype=np.float64)
+    dim = int(theta_true.size)
+    f_idx = int(components.f_idx)
+    b0_loc = int(components.b0_loc)
+    eta_idx = np.asarray(components.eta_idx, dtype=int)
+    eta_pos = {int(full_i): loc_i for loc_i, full_i in enumerate(eta_idx.tolist())}
+    w_n = np.asarray(components.w_norm, dtype=np.float64)
+    mu_m = np.asarray(components.mu_mat, dtype=np.float64)
+    cov_b = np.asarray(components.cov_eta_batch, dtype=np.float64)
+
+    # 1. Exact marginal mixture PITs for all coordinates
+    pit_mix = np.empty(dim, dtype=np.float64)
+    pit_mix[f_idx] = _f_bg_trapezoidal_cdf(
+        float(theta_true[f_idx]), components.f_nodes, components.log_dens_arr
+    )
+    for full_i in eta_idx.tolist():
+        loc_i = eta_pos[full_i]
+        sds_q = np.sqrt(np.maximum(cov_b[:, loc_i, loc_i], 1e-18))
+        pit_mix[full_i] = float(
+            np.dot(w_n, ndtr((float(theta_true[full_i]) - mu_m[full_i, :]) / sds_q))
+        )
+
+    q2_rank_mix = pit_mix[:n]
+    q2_hit90_mix = (q2_rank_mix >= 0.05) & (q2_rank_mix <= 0.95)
+    asm_rank_mix = pit_mix[n:]
+    asm_hit90_mix = (asm_rank_mix >= 0.05) & (asm_rank_mix <= 0.95)
+
+    # 2. Exact Rosenblatt joint chi^2 diagnostics: Z_f^2 + D^2_{eta | f_true}
+    u_f = float(np.clip(pit_mix[f_idx], 1e-12, 1.0 - 1e-12))
+    z_f = float(ndtri(u_f))
+    mu_eta_at_f, cov_eta_at_f = components.conditional_eta(float(theta_true[f_idx]))
+    diff_eta = theta_true[eta_idx] - mu_eta_at_f
+
+    d2_eta_cond, _r_eta, _ = _mahalanobis_chi2_rank(diff_eta, cov_eta_at_f)
+    d2_full_mix = z_f * z_f + d2_eta_cond
+    r_full_mix = float(chi2_dist.cdf(d2_full_mix, df=dim))
+
+    asm_eta_locs = [eta_pos[k] for k in range(n, dim) if k != f_idx]
+    d2_asm_cond, _, _ = _mahalanobis_chi2_rank(
+        diff_eta[asm_eta_locs], cov_eta_at_f[np.ix_(asm_eta_locs, asm_eta_locs)]
+    )
+    df_asm = dim - n
+    d2_asm_mix = z_f * z_f + d2_asm_cond
+    r_asm_mix = float(chi2_dist.cdf(d2_asm_mix, df=df_asm))
+
+    z_b0_cond = float(diff_eta[b0_loc]) / math.sqrt(
+        max(float(cov_eta_at_f[b0_loc, b0_loc]), 1e-18)
+    )
+    d2_bf_mix = z_f * z_f + z_b0_cond * z_b0_cond
+    r_bf_mix = float(chi2_dist.cdf(d2_bf_mix, df=2))
+
+    # 3. Exact Q2 marginal Gaussian-mixture HPD rank
+    q2_locs = [eta_pos[k] for k in range(n)]
+    n_q = int(components.f_nodes.size)
+    r_q2_hpd = _mixture_hpd_rank_subspace(
+        theta_true[:n],
+        w_n,
+        mu_m[:n, :],
+        cov_b[np.ix_(np.arange(n_q), q2_locs, q2_locs)],
+        seed=hpd_seed,
+        n_draws=hpd_draws,
+    )
+
+    return {
+        "grid_profile": components.grid_profile,
+        "ess_q": float(components.ess_q),
+        "n_quad_nodes": n_q,
+        "q2_rank_mix": q2_rank_mix.tolist(),
+        "q2_hit90_mix": [bool(x) for x in q2_hit90_mix],
+        "asm_rank_mix": asm_rank_mix.tolist(),
+        "asm_hit90_mix": [bool(x) for x in asm_hit90_mix],
+        "maha_full_mix_d2": float(d2_full_mix),
+        "maha_full_mix_df": dim,
+        "maha_full_mix_rank": r_full_mix,
+        "maha_full_mix_hit90": bool(math.isfinite(r_full_mix) and r_full_mix <= 0.90),
+        "maha_asm11_mix_d2": float(d2_asm_mix),
+        "maha_asm11_mix_df": df_asm,
+        "maha_asm11_mix_rank": r_asm_mix,
+        "maha_asm11_mix_hit90": bool(math.isfinite(r_asm_mix) and r_asm_mix <= 0.90),
+        "maha_b0_fbg_2d_mix_d2": float(d2_bf_mix),
+        "maha_b0_fbg_2d_mix_df": 2,
+        "maha_b0_fbg_2d_mix_rank": r_bf_mix,
+        "maha_b0_fbg_2d_mix_hit90": bool(math.isfinite(r_bf_mix) and r_bf_mix <= 0.90),
+        "q2_mix_hpd_df": n,
+        "q2_mix_hpd_rank": r_q2_hpd,
+        "q2_mix_hpd_hit90": bool(math.isfinite(r_q2_hpd) and r_q2_hpd <= 0.90),
+    }
+
+
 def _evaluate_snapshot_sbc(
     *,
     draw: PriorDrawRecord,
@@ -943,6 +1419,8 @@ def _evaluate_snapshot_sbc(
     post_mean: np.ndarray,
     post_cov: np.ndarray,
     t_grid_k: tuple[float, ...],
+    mixture_components: QuadratureMixtureComponents | None = None,
+    hpd_seed: int = 0,
 ) -> dict[str, Any]:
     """Compute all post-hoc SBC ranks, z-scores, errors, and ellipsoids for one belief snapshot."""
     n = len(t_grid_k)
@@ -1015,7 +1493,7 @@ def _evaluate_snapshot_sbc(
         theta_true - post_mean, post_cov
     )
 
-    return {
+    out_snap: dict[str, Any] = {
         "now_s": float(belief.now_s),
         "visited_mask": list(visited),
         "visited_count": len(vis_idx),
@@ -1054,6 +1532,38 @@ def _evaluate_snapshot_sbc(
         "nis_chi2": float(belief.nis_chi2),
         "miscalibrated": bool(belief.miscalibration_flag),
     }
+    if mixture_components is not None:
+        mix_diag = evaluate_mixture_sbc_diagnostics(
+            draw=draw,
+            components=mixture_components,
+            t_grid_k=t_grid_k,
+            hpd_seed=hpd_seed,
+        )
+        out_snap["mixture_diagnostics"] = mix_diag
+        out_snap.update(
+            {
+                "q2_rank_mix": mix_diag["q2_rank_mix"],
+                "q2_hit90_mix": mix_diag["q2_hit90_mix"],
+                "asm_rank_mix": mix_diag["asm_rank_mix"],
+                "asm_hit90_mix": mix_diag["asm_hit90_mix"],
+                "maha_full_mix_d2": mix_diag["maha_full_mix_d2"],
+                "maha_full_mix_df": mix_diag["maha_full_mix_df"],
+                "maha_full_mix_rank": mix_diag["maha_full_mix_rank"],
+                "maha_full_mix_hit90": mix_diag["maha_full_mix_hit90"],
+                "maha_asm11_mix_d2": mix_diag["maha_asm11_mix_d2"],
+                "maha_asm11_mix_df": mix_diag["maha_asm11_mix_df"],
+                "maha_asm11_mix_rank": mix_diag["maha_asm11_mix_rank"],
+                "maha_asm11_mix_hit90": mix_diag["maha_asm11_mix_hit90"],
+                "maha_b0_fbg_2d_mix_d2": mix_diag["maha_b0_fbg_2d_mix_d2"],
+                "maha_b0_fbg_2d_mix_df": mix_diag["maha_b0_fbg_2d_mix_df"],
+                "maha_b0_fbg_2d_mix_rank": mix_diag["maha_b0_fbg_2d_mix_rank"],
+                "maha_b0_fbg_2d_mix_hit90": mix_diag["maha_b0_fbg_2d_mix_hit90"],
+                "q2_mix_hpd_df": mix_diag["q2_mix_hpd_df"],
+                "q2_mix_hpd_rank": mix_diag["q2_mix_hpd_rank"],
+                "q2_mix_hpd_hit90": mix_diag["q2_mix_hpd_hit90"],
+            }
+        )
+    return out_snap
 
 
 # ---------------------------------------------------------------------------
@@ -1071,29 +1581,41 @@ class TrialSpec:
     dt_control_s: float
     target_sd_w: float
     with_ripple: bool
+    mode: Literal["production", "matched"] = "production"
+    t_grid_k: tuple[float, ...] = DEFAULT_T_GRID_K
+    relinearize_snapshots: bool = False
 
 
 def _run_single_trial(spec: TrialSpec) -> dict[str, Any]:
     t0 = time.perf_counter()
-    cfg = PlantConfig(
-        dt_control_s=spec.dt_control_s,
-        max_horizon_s=spec.max_horizon_s,
-        target_sd_w=spec.target_sd_w,
-    )
-    prior = build_prior_from_assembly(cfg.assembly_prior)
-    noise = NoiseModelConfig(
-        target_window_span_k=cfg.target_resolution_k,
-        gm_ripple_k=0.025 if spec.with_ripple else 0.0,
-    )
+    t_grid_k = tuple(float(t) for t in spec.t_grid_k)
+    if spec.mode == "matched":
+        cfg, prior, noise = build_matched_sbc_configs(
+            t_grid_k=t_grid_k,
+            dt_control_s=spec.dt_control_s,
+            max_horizon_s=spec.max_horizon_s,
+            target_sd_w=spec.target_sd_w,
+            with_ripple=spec.with_ripple,
+        )
+        draw, obs_seed_int = draw_prior_theta_matched(prior, spec.seed)
+    else:
+        cfg = PlantConfig(
+            dt_control_s=spec.dt_control_s,
+            max_horizon_s=spec.max_horizon_s,
+            target_sd_w=spec.target_sd_w,
+        )
+        prior = build_prior_from_assembly(cfg.assembly_prior, t_grid_k=t_grid_k)
+        noise = NoiseModelConfig(
+            target_window_span_k=cfg.target_resolution_k,
+            gm_ripple_k=0.025 if spec.with_ripple else 0.0,
+        )
+        ss = np.random.SeedSequence(spec.seed)
+        prior_seed, obs_seed = ss.spawn(2)
+        prior_rng = np.random.default_rng(prior_seed)
+        obs_seed_int = int(obs_seed.generate_state(1, dtype=np.uint32)[0])
+        draw = draw_prior_theta(prior, prior_rng)
+
     planner_cfg = PlannerConfig()
-
-    # Deterministic common-random-numbers split: prior draw vs observation noise seed
-    ss = np.random.SeedSequence(spec.seed)
-    prior_seed, obs_seed = ss.spawn(2)
-    prior_rng = np.random.default_rng(prior_seed)
-    obs_seed_int = int(obs_seed.generate_state(1, dtype=np.uint32)[0])
-
-    draw = draw_prior_theta(prior, prior_rng)
     scenario = BenchmarkScenario(
         scenario_id=f"sbc_{spec.policy}_{spec.trial_idx:04d}",
         seed=obs_seed_int,
@@ -1112,18 +1634,25 @@ def _run_single_trial(spec: TrialSpec) -> dict[str, Any]:
         origin="test_only",
     )
 
-    plant = PriorPredictivePlant(draw=draw, scenario=scenario, config=cfg, t_grid_k=prior.t_grid_k)
+    plant: PriorPredictivePlant = (
+        MatchedPriorPredictivePlant(draw=draw, scenario=scenario, config=cfg, t_grid_k=prior.t_grid_k)
+        if spec.mode == "matched"
+        else PriorPredictivePlant(draw=draw, scenario=scenario, config=cfg, t_grid_k=prior.t_grid_k)
+    )
     ledger = ObservationLedger()
-    controller = _make_controller(spec.policy, noise=noise, planner_cfg=planner_cfg)
+    controller = _make_controller(spec.policy, noise=noise, planner_cfg=planner_cfg, prior=prior)
     controller.reset(cfg)
     est: SequentialBayesianEstimator = controller._estimator  # type: ignore[attr-defined]
 
     state = plant.state()
     max_ticks = math.ceil(cfg.max_horizon_s / cfg.dt_control_s) + 1
-    checkpoint_snap: tuple[BeliefSnapshot, np.ndarray, np.ndarray] | None = None
+    checkpoint_snap: tuple[
+        BeliefSnapshot, np.ndarray, np.ndarray, QuadratureMixtureComponents | None
+    ] | None = None
     reached_checkpoint = False
     stop_status = "incomplete"
     stop_reason = "max_horizon"
+    do_relin = bool(spec.relinearize_snapshots or spec.mode == "matched")
 
     for _ in range(max_ticks):
         raw_events = plant.observe()
@@ -1131,11 +1660,27 @@ def _run_single_trial(spec: TrialSpec) -> dict[str, Any]:
         action = controller.step(state, new_events, ledger)
 
         if checkpoint_snap is None and state.now_s >= spec.checkpoint_s - 1e-9:
-            checkpoint_snap = (
-                controller.belief(),
-                est.posterior_mean.copy(),
-                est.posterior_cov.copy(),
-            )
+            if do_relin and est.windows:
+                est_ckpt = copy.deepcopy(est)
+                ckpt_belief = est_ckpt.relinearize(
+                    now_s=state.now_s,
+                    compute_mixture_summary=True,
+                    t_screen_ref_k=_SCREEN_REF_K,
+                    return_mixture_components=True,
+                )
+                checkpoint_snap = (
+                    ckpt_belief,
+                    est_ckpt.posterior_mean.copy(),
+                    est_ckpt.posterior_cov.copy(),
+                    est_ckpt.latest_mixture_components,
+                )
+            else:
+                checkpoint_snap = (
+                    controller.belief(),
+                    est.posterior_mean.copy(),
+                    est.posterior_cov.copy(),
+                    None,
+                )
             reached_checkpoint = True
 
         if action.stopping_decision is not None and action.stopping_decision.status != "continue":
@@ -1147,7 +1692,17 @@ def _run_single_trial(spec: TrialSpec) -> dict[str, Any]:
         state = plant.advance(action.power_w, cfg.dt_control_s)
 
     wall_s = time.perf_counter() - t0
-    final_belief = controller.belief()
+    stop_mix_comp: QuadratureMixtureComponents | None = None
+    if do_relin and est.windows:
+        final_belief = est.relinearize(
+            now_s=state.now_s,
+            compute_mixture_summary=True,
+            t_screen_ref_k=_SCREEN_REF_K,
+            return_mixture_components=True,
+        )
+        stop_mix_comp = est.latest_mixture_components
+    else:
+        final_belief = controller.belief()
     final_mean = est.posterior_mean.copy()
     final_cov = est.posterior_cov.copy()
 
@@ -1160,6 +1715,8 @@ def _run_single_trial(spec: TrialSpec) -> dict[str, Any]:
             post_mean=checkpoint_snap[1],
             post_cov=checkpoint_snap[2],
             t_grid_k=prior.t_grid_k,
+            mixture_components=checkpoint_snap[3],
+            hpd_seed=int(spec.seed) * 10 + 1,
         )
         if reached_checkpoint and checkpoint_snap is not None
         else None
@@ -1170,6 +1727,8 @@ def _run_single_trial(spec: TrialSpec) -> dict[str, Any]:
         post_mean=final_mean,
         post_cov=final_cov,
         t_grid_k=prior.t_grid_k,
+        mixture_components=stop_mix_comp,
+        hpd_seed=int(spec.seed) * 10 + 2,
     )
     reached_2400s = (
         reached_checkpoint
@@ -1182,11 +1741,13 @@ def _run_single_trial(spec: TrialSpec) -> dict[str, Any]:
         "trial_idx": spec.trial_idx,
         "seed": spec.seed,
         "policy": spec.policy,
+        "mode": spec.mode,
         "param_names": list(draw.param_names),
         "t_grid_k": list(prior.t_grid_k),
         "b0_truncated": draw.b0_truncated,
         "any_physical_clipped": draw.any_physical_clipped,
         "clipped_fields": list(draw.clipped_fields),
+        "n_rejected_draws": int(draw.n_rejected_draws),
         "stop_status": stop_status,
         "stop_reason": stop_reason,
         "total_time_s": float(state.now_s),
@@ -1446,6 +2007,28 @@ def _aggregate_stage(
     maha_full_hits = sum(1 for tr in valid_trials if tr[stage_key]["maha_full_hit90"])
     maha_full_ci = clopper_pearson_ci95(maha_full_hits, n_trials)
 
+    # Optional exact 1D-quadrature mixture block summaries (present when mixture_components exported)
+    mix_blocks: dict[str, Any] = {}
+    for b_out, r_key, h_key, df_val in (
+        ("full_mix_rosenblatt", "maha_full_mix_rank", "maha_full_mix_hit90", prior.dim),
+        ("asm11_mix_rosenblatt", "maha_asm11_mix_rank", "maha_asm11_mix_hit90", n_asm),
+        ("b0_fbg_2d_mix_rosenblatt", "maha_b0_fbg_2d_mix_rank", "maha_b0_fbg_2d_mix_hit90", 2),
+        ("q2_mix_hpd", "q2_mix_hpd_rank", "q2_mix_hpd_hit90", n_knots),
+    ):
+        mix_sub = [tr for tr in valid_trials if r_key in tr[stage_key]]
+        if mix_sub:
+            m_ranks = [float(tr[stage_key][r_key]) for tr in mix_sub]
+            m_hits = sum(1 for tr in mix_sub if bool(tr[stage_key][h_key]))
+            m_ci = clopper_pearson_ci95(m_hits, len(mix_sub))
+            mix_blocks[b_out] = {
+                "df": df_val,
+                "n_trials": len(mix_sub),
+                "cov90": float(m_hits / len(mix_sub)),
+                "cov90_k": m_hits,
+                "cov90_ci95": [m_ci[0], m_ci[1]],
+                "rank": _rank_uniformity_stats(m_ranks),
+            }
+
     # 5. Per-trial scalar summary (counting 1 trial = 1 unit for trial-mean metrics)
     trial_rmses = [float(tr[stage_key]["q2_rmse_w"]) for tr in valid_trials]
     trial_biases = [float(tr[stage_key]["q2_bias_w"]) for tr in valid_trials]
@@ -1554,6 +2137,7 @@ def _aggregate_stage(
                 "cov90_ci95": [maha_full_ci[0], maha_full_ci[1]] if n_trials > 0 else [None, None],
                 "rank": _rank_uniformity_stats(maha_full_ranks),
             },
+            **mix_blocks,
         },
         "per_knot_q2": per_knot_q2,
         "per_knot_net_n": per_knot_net,
@@ -1842,22 +2426,37 @@ def run_sbc_campaign(
     dt_control_s: float = 0.2,
     target_sd_w: float = 0.15,
     with_ripple: bool = True,
+    mode: Literal["production", "matched"] = "production",
+    t_grid_k: Sequence[float] = DEFAULT_T_GRID_K,
+    relinearize_snapshots: bool = False,
     cli_command: str = "",
 ) -> dict[str, Any]:
     """Run parallel 5-node coupled SBC campaign and write JSON/CSV/Markdown artifacts."""
     if policy not in VALID_POLICIES:
         raise ValueError(f"Unsupported policy {policy!r}; expected one of {VALID_POLICIES}")
+    if mode not in ("production", "matched"):
+        raise ValueError(f"Unsupported mode {mode!r}; expected 'production' or 'matched'")
     if n_trials < 1:
         raise ValueError("n_trials must be >= 1")
     workers_eff = max(1, min(int(workers), int(n_trials)))
+    grid_tuple = tuple(float(t) for t in t_grid_k)
 
     t_start = time.perf_counter()
-    cfg = PlantConfig(
-        dt_control_s=dt_control_s,
-        max_horizon_s=max_horizon_s,
-        target_sd_w=target_sd_w,
-    )
-    prior = build_prior_from_assembly(cfg.assembly_prior)
+    if mode == "matched":
+        cfg, prior, _ = build_matched_sbc_configs(
+            t_grid_k=grid_tuple,
+            dt_control_s=dt_control_s,
+            max_horizon_s=max_horizon_s,
+            target_sd_w=target_sd_w,
+            with_ripple=with_ripple,
+        )
+    else:
+        cfg = PlantConfig(
+            dt_control_s=dt_control_s,
+            max_horizon_s=max_horizon_s,
+            target_sd_w=target_sd_w,
+        )
+        prior = build_prior_from_assembly(cfg.assembly_prior, t_grid_k=grid_tuple)
 
     specs = [
         TrialSpec(
@@ -1869,6 +2468,9 @@ def run_sbc_campaign(
             dt_control_s=float(dt_control_s),
             target_sd_w=float(target_sd_w),
             with_ripple=bool(with_ripple),
+            mode=mode,
+            t_grid_k=grid_tuple,
+            relinearize_snapshots=bool(relinearize_snapshots or mode == "matched"),
         )
         for r in range(n_trials)
     ]
@@ -1884,6 +2486,7 @@ def run_sbc_campaign(
 
     b0_trunc = sum(1 for tr in trials if tr["b0_truncated"])
     phys_clip = sum(1 for tr in trials if tr["any_physical_clipped"])
+    total_rejected = sum(int(tr.get("n_rejected_draws", 0)) for tr in trials)
     n_reached_ckpt = sum(
         1
         for tr in trials
@@ -1898,6 +2501,8 @@ def run_sbc_campaign(
         "git_sha": _git_sha(),
         "cli_command": cli_command,
         "policy": policy,
+        "mode": mode,
+        "t_grid_k": list(grid_tuple),
         "n_trials": n_trials,
         "n_total": n_trials,
         "n_reached_checkpoint": n_reached_ckpt,
@@ -1914,6 +2519,7 @@ def run_sbc_campaign(
         "b0_truncation_rate": float(b0_trunc / n_trials),
         "physical_clipped_count": phys_clip,
         "physical_clip_rate": float(phys_clip / n_trials),
+        "total_rejected_draws": total_rejected,
         "max_energy_ledger_uW": float(max(tr["energy_ledger_max_uW"] for tr in trials)),
         "mean_total_time_s": float(np.mean([tr["total_time_s"] for tr in trials])),
         "mean_heater_energy_j": float(np.mean([tr["heater_energy_j"] for tr in trials])),
@@ -2016,8 +2622,27 @@ def main(argv: list[str] | None = None) -> int:
         default=True,
         help="Include 1.2 Hz GM thermal ripple matched to NoiseModelConfig (default: true)",
     )
+    parser.add_argument(
+        "--mode",
+        choices=("production", "matched"),
+        default="production",
+        help="SBC track mode: 'production' (stock defaults) or 'matched' (Track D-matched exact SBC)",
+    )
+    parser.add_argument(
+        "--grid",
+        choices=("13", "17"),
+        default="13",
+        help="Q2 spline grid: '13' (DEFAULT_T_GRID_K) or '17' (B2A_NAT17_MID_T_GRID_K)",
+    )
+    parser.add_argument(
+        "--relinearize-snapshots",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Run freeze-grid relinearize() + exact mixture diagnostics at checkpoint and stop",
+    )
     args = parser.parse_args(argv)
     cli_str = " ".join(sys.argv)
+    grid_sel = B2A_NAT17_MID_T_GRID_K if args.grid == "17" else DEFAULT_T_GRID_K
 
     if args.policies is not None:
         policy_list = [p.strip() for p in args.policies.split(",") if p.strip()]
@@ -2041,6 +2666,9 @@ def main(argv: list[str] | None = None) -> int:
             dt_control_s=args.dt_control_s,
             target_sd_w=args.target_sd_w,
             with_ripple=args.with_ripple,
+            mode=args.mode,
+            t_grid_k=grid_sel,
+            relinearize_snapshots=args.relinearize_snapshots,
             cli_command=cli_str,
         )
         print(json.dumps(_compact_policy_summary(summary, args.output), indent=2))
@@ -2062,6 +2690,9 @@ def main(argv: list[str] | None = None) -> int:
             dt_control_s=args.dt_control_s,
             target_sd_w=args.target_sd_w,
             with_ripple=args.with_ripple,
+            mode=args.mode,
+            t_grid_k=grid_sel,
+            relinearize_snapshots=args.relinearize_snapshots,
             cli_command=cli_str,
         )
         summaries.append(summary)
@@ -2084,11 +2715,15 @@ if __name__ == "__main__":
 
 __all__ = [
     "VALID_POLICIES",
+    "MatchedPriorPredictivePlant",
     "PriorDrawRecord",
     "PriorPredictivePlant",
     "TrialSpec",
+    "build_matched_sbc_configs",
     "clopper_pearson_ci95",
     "draw_prior_theta",
+    "draw_prior_theta_matched",
+    "evaluate_mixture_sbc_diagnostics",
     "main",
     "run_sbc_campaign",
 ]
