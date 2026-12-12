@@ -35,18 +35,20 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import dataclasses
 import hashlib
 import json
 import math
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
@@ -655,8 +657,100 @@ def compute_thermal_snapshot_digest(snap: ThermalEnergySnapshot) -> str:
     return _canonical_sha256({"schema": "oed2_thermal_snapshot_v1", **snap.canonical_dict()})
 
 
+_CERTIFIER_CODE_DIGEST_CACHE: str | None = None
+_CERTIFIER_CODE_DIGEST_FILES: tuple[str, ...] = (
+    "plant.py",
+    "physics.py",
+    "contracts.py",
+    "certify_trace.py",
+    "sbc_coupled.py",
+)
+
+
+def _encode_lossless_for_digest(val: Any) -> Any:
+    """Losslessly serialize arbitrary Python/NumPy/dataclass structures for SHA-256 hashing.
+
+    Uses exact IEEE-754 `float.hex()` for all floating-point values (normalizing `-0.0` to `0.0`),
+    rejects non-finite floats (`NaN`/`Inf`), and preserves exact `bool` vs `int` vs `float` tags.
+    """
+    if val is None:
+        return None
+    if isinstance(val, (bool, np.bool_)):
+        return {"__bool__": bool(val)}
+    if isinstance(val, (int, np.integer)):
+        return {"__int__": int(val)}
+    if isinstance(val, (float, np.floating)):
+        f = float(val)
+        if not math.isfinite(f):
+            raise ValueError(f"non-finite float cannot enter canonical generator digest: {val!r}")
+        if f == 0.0:
+            f = 0.0
+        return {"__f64__": f.hex()}
+    if isinstance(val, Fraction):
+        return {"__q__": [int(val.numerator), int(val.denominator)]}
+    if isinstance(val, str):
+        return val
+    if isinstance(val, np.ndarray):
+        return {
+            "__ndarray__": {
+                "shape": [int(s) for s in val.shape],
+                "dtype": str(val.dtype),
+                "data": [_encode_lossless_for_digest(x) for x in val.ravel().tolist()],
+            }
+        }
+    if dataclasses.is_dataclass(val) and not isinstance(val, type):
+        return {
+            "__dataclass__": f"{type(val).__module__}.{type(val).__qualname__}",
+            "fields": {
+                f.name: _encode_lossless_for_digest(getattr(val, f.name))
+                for f in dataclasses.fields(val)
+            },
+        }
+    if isinstance(val, Mapping):
+        return {
+            "__map__": [
+                [str(k), _encode_lossless_for_digest(v)]
+                for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
+            ]
+        }
+    if isinstance(val, tuple):
+        return {"__tuple__": [_encode_lossless_for_digest(x) for x in val]}
+    if isinstance(val, list):
+        return [_encode_lossless_for_digest(x) for x in val]
+    if isinstance(val, (set, frozenset)):
+        encoded = [_encode_lossless_for_digest(x) for x in val]
+        encoded.sort(key=lambda x: json.dumps(x, sort_keys=True, separators=(",", ":")))
+        return {"__set__": encoded}
+    return {"__repr__": f"{type(val).__qualname__}:{val!r}"}
+
+
+def compute_certifier_code_digest() -> str:
+    """Compute canonical SHA-256 digest over the local trusted emulator/certifier source files."""
+    global _CERTIFIER_CODE_DIGEST_CACHE
+    if _CERTIFIER_CODE_DIGEST_CACHE is not None:
+        return _CERTIFIER_CODE_DIGEST_CACHE
+    base_dir = Path(__file__).resolve().parent
+    file_digests: dict[str, str] = {}
+    for rel_name in _CERTIFIER_CODE_DIGEST_FILES:
+        fpath = base_dir / rel_name
+        if fpath.is_file():
+            file_digests[rel_name] = f"sha256:{hashlib.sha256(fpath.read_bytes()).hexdigest()}"
+        else:
+            file_digests[rel_name] = "missing"
+    _CERTIFIER_CODE_DIGEST_CACHE = _canonical_sha256(
+        {"schema": "oed2_certifier_code_digest_v1", "files": file_digests}
+    )
+    return _CERTIFIER_CODE_DIGEST_CACHE
+
+
 def compute_plant_generator_config_digest(plant: Any) -> str:
-    """Compute canonical SHA-256 digest binding the trusted emulator configuration & power gain."""
+    """Compute canonical lossless SHA-256 digest binding the COMPLETE emulator configuration.
+
+    Covers ALL `BenchmarkScenario` fields (`background_b0_w`, `cp_scale`, `memory_strength_w`,
+    `background_fix_frac`, `screen_*`, `gm_ripple_*`, `contact_*`, `cp_bump_*`, `seed`, ...),
+    ALL `PlantConfig` fields (including `assembly_prior`), `PriorPredictivePlant._draw`,
+    effective power gain, initial thermal masses & enthalpy, integrator version, and code digest.
+    """
     sc = getattr(plant, "_scenario", None)
     cfg = getattr(plant, "_config", None)
     g_eff = (
@@ -664,21 +758,26 @@ def compute_plant_generator_config_digest(plant: Any) -> str:
         if hasattr(plant, "effective_power_gain") and callable(plant.effective_power_gain)
         else max(0.1, float(getattr(sc, "power_gain_true", 1.0)))
     )
+    if not math.isfinite(g_eff) or g_eff <= 0.0:
+        raise ValueError(f"invalid effective_power_gain for generator digest: {g_eff!r}")
+    if g_eff == 0.0:
+        g_eff = 0.0
+
+    init_masses_enthalpy: dict[str, Any] = {}
+    for attr_name in ("_m_cu", "_m_ss", "_h_init_total_j"):
+        if hasattr(plant, attr_name):
+            init_masses_enthalpy[attr_name] = _encode_lossless_for_digest(getattr(plant, attr_name))
+
     payload = {
-        "schema": "oed2_plant_generator_config_v1",
-        "plant_class": type(plant).__name__,
-        "scenario_id": str(getattr(sc, "scenario_id", "")),
-        "seed": int(getattr(sc, "seed", 0)) if sc is not None else 0,
-        "power_gain_true_hex": float(getattr(sc, "power_gain_true", 1.0)).hex(),
+        "schema": "oed2_plant_generator_config_v2",
+        "plant_class": f"{type(plant).__module__}.{type(plant).__qualname__}",
+        "integrator": "sdirk2_adaptive_substep_v1",
+        "code_digest": compute_certifier_code_digest(),
         "effective_power_gain_hex": g_eff.hex(),
-        "dt_control_s_hex": float(getattr(cfg, "dt_control_s", 0.0)).hex(),
-        "t_init_k_hex": float(getattr(cfg, "t_init_k", 0.0)).hex(),
-        "nominal_fixture_mass_cu_kg_hex": float(
-            getattr(cfg, "nominal_fixture_mass_cu_kg", 0.0)
-        ).hex(),
-        "nominal_stage2_mass_cu_kg_hex": float(
-            getattr(cfg, "nominal_stage2_mass_cu_kg", 0.0)
-        ).hex(),
+        "scenario": _encode_lossless_for_digest(sc),
+        "plant_config": _encode_lossless_for_digest(cfg),
+        "prior_draw": _encode_lossless_for_digest(getattr(plant, "_draw", None)),
+        "initial_masses_and_enthalpy": init_masses_enthalpy,
     }
     return _canonical_sha256(payload)
 
@@ -793,10 +892,17 @@ def _validate_step_thermal_evidence(
             if ok_b and ok_a:
                 if (
                     not cert.plant_run_id
+                    or not isinstance(cert.plant_run_id, str)
+                    or cert.plant_run_id.strip() != cert.plant_run_id
                     or sb.plant_run_id != cert.plant_run_id
                     or sa.plant_run_id != cert.plant_run_id
                 ):
                     binding_failures.append("thermal.plant_run_id_mismatch")
+                if cert.generator_config_digest != "":
+                    if not _is_valid_sha256_digest(cert.generator_config_digest):
+                        binding_failures.append("thermal.invalid_generator_config_digest_format")
+                elif require_snapshot_provenance:
+                    binding_failures.append("thermal.missing_generator_config_digest")
                 if sa.plant_step_index != sb.plant_step_index + 1:
                     binding_failures.append(
                         f"thermal.nonconsecutive_plant_step_index:{sb.plant_step_index}->{sa.plant_step_index}"
@@ -817,6 +923,13 @@ def _validate_step_thermal_evidence(
                     binding_failures.append(
                         f"thermal.fresh_t0_nonzero_plant_step_index:{sb.plant_step_index}"
                     )
+                if sb.plant_step_index == 0 and (
+                    abs(sb.e_heater_ab_j) > 1e-12
+                    or abs(sb.e_heater_absorbed_j) > 1e-12
+                    or abs(sb.e_bg_signed_j) > 1e-12
+                    or abs(sb.e_cool_j) > 1e-12
+                ):
+                    binding_failures.append("thermal.reset_step0_nonzero_energy_accumulators")
 
                 dt_exec = _is_finite_nonbool_float(cert.executed_dt_s)
                 if dt_exec is None or dt_exec <= 0.0:
@@ -910,11 +1023,24 @@ def _check_chain_thermal_provenance(
     certs: Sequence[StepCertificate],
     *,
     require_snapshot_provenance: bool = False,
+    prior_chain_witness: PriorChainWitness | TraceAuditReport | dict[str, Any] | None = None,
+    expected_generator_config_digest: str | None = None,
+    expected_initial_snapshot_digest: str | None = None,
+    expected_plant_run_id: str | None = None,
 ) -> tuple[bool, bool, tuple[str, ...], set[int]]:
-    """Verify per-step thermal evidence AND inter-step snapshot seam continuity across a chain."""
+    """Verify per-step thermal evidence, inter-step snapshot seam continuity, and optional root anchors."""
     failures: list[str] = []
     failing_indices: set[int] = set()
     all_binding = len(certs) > 0
+
+    verified_prior: PriorChainWitness | None = None
+    if prior_chain_witness is not None:
+        w_ok, verified_prior, w_fails = verify_prior_chain_witness(prior_chain_witness)
+        if not w_ok or verified_prior is None:
+            failing_indices.add(0)
+            for wf in w_fails:
+                failures.append(f"thermal_chain.prior_witness:{wf}")
+
     for idx, c in enumerate(certs):
         th_ok, bind_ok, th_fails = _validate_step_thermal_evidence(
             c,
@@ -957,13 +1083,90 @@ def _check_chain_thermal_provenance(
                     if prev.thermal_after != c.thermal_before:
                         failing_indices.add(idx)
                         failures.append(f"thermal_chain.step_{idx}:thermal_snapshot_seam_mismatch")
-                    if (
-                        prev.generator_config_digest
-                        and c.generator_config_digest
-                        and prev.generator_config_digest != c.generator_config_digest
-                    ):
+                    if prev.generator_config_digest != c.generator_config_digest:
                         failing_indices.add(idx)
                         failures.append(f"thermal_chain.step_{idx}:generator_config_digest_changed")
+
+    if certs:
+        c0 = certs[0]
+        if (
+            c0.thermal_before is not None
+            and c0.thermal_before.plant_step_index > 0
+            and require_snapshot_provenance
+        ):
+                if verified_prior is None:
+                    failing_indices.add(0)
+                    failures.append(
+                        "thermal_chain.step_0:unanchored_nonzero_plant_step_index_without_prior_witness"
+                    )
+                else:
+                    if verified_prior.final_plant_run_id != c0.plant_run_id:
+                        failing_indices.add(0)
+                        failures.append("thermal_chain.step_0:prior_witness_plant_run_id_mismatch")
+                    if verified_prior.final_plant_step_index != c0.thermal_before.plant_step_index:
+                        failing_indices.add(0)
+                        failures.append(
+                            "thermal_chain.step_0:prior_witness_plant_step_index_mismatch"
+                        )
+                    c0_snap_digest = compute_thermal_snapshot_digest(c0.thermal_before)
+                    if verified_prior.final_thermal_snapshot_digest != c0_snap_digest:
+                        failing_indices.add(0)
+                        failures.append(
+                            "thermal_chain.step_0:prior_witness_thermal_snapshot_seam_mismatch"
+                        )
+                    if (
+                        not _is_valid_sha256_digest(verified_prior.final_generator_config_digest)
+                        or verified_prior.final_generator_config_digest
+                        != c0.generator_config_digest
+                    ):
+                        failing_indices.add(0)
+                        failures.append(
+                            "thermal_chain.step_0:prior_witness_generator_config_digest_mismatch"
+                        )
+
+        if expected_generator_config_digest is not None:
+            if not _is_valid_sha256_digest(expected_generator_config_digest):
+                failing_indices.add(0)
+                failures.append("thermal_chain.invalid_expected_generator_config_digest")
+            else:
+                for idx, c in enumerate(certs):
+                    if c.generator_config_digest != expected_generator_config_digest:
+                        failing_indices.add(idx)
+                        failures.append(
+                            f"thermal_chain.step_{idx}:generator_config_digest_mismatch_with_root"
+                        )
+
+        if expected_plant_run_id is not None:
+            if (
+                not isinstance(expected_plant_run_id, str)
+                or not expected_plant_run_id
+                or expected_plant_run_id.strip() != expected_plant_run_id
+            ):
+                failing_indices.add(0)
+                failures.append("thermal_chain.invalid_expected_plant_run_id")
+            else:
+                for idx, c in enumerate(certs):
+                    if c.plant_run_id != expected_plant_run_id:
+                        failing_indices.add(idx)
+                        failures.append(
+                            f"thermal_chain.step_{idx}:plant_run_id_mismatch_with_root"
+                        )
+
+        if expected_initial_snapshot_digest is not None:
+            if not _is_valid_sha256_digest(expected_initial_snapshot_digest):
+                failing_indices.add(0)
+                failures.append("thermal_chain.invalid_expected_initial_snapshot_digest")
+            elif c0.thermal_before is None:
+                failing_indices.add(0)
+                failures.append("thermal_chain.step_0:missing_initial_thermal_snapshot_for_root")
+            else:
+                c0_snap_digest = compute_thermal_snapshot_digest(c0.thermal_before)
+                if c0_snap_digest != expected_initial_snapshot_digest:
+                    failing_indices.add(0)
+                    failures.append(
+                        "thermal_chain.step_0:initial_thermal_snapshot_digest_mismatch_with_root"
+                    )
+
     all_ok = len(failures) == 0
     return all_ok, (all_ok and all_binding), tuple(failures), failing_indices
 
@@ -4303,6 +4506,10 @@ def seal_publication_bundle(
     publication: dict[str, Any],
     *,
     require_snapshot_provenance: bool = False,
+    prior_chain_witness: PriorChainWitness | TraceAuditReport | dict[str, Any] | None = None,
+    expected_generator_config_digest: str | None = None,
+    expected_initial_snapshot_digest: str | None = None,
+    expected_plant_run_id: str | None = None,
 ) -> tuple[list[StepCertificate], dict[str, Any]]:
     """Bind a publication payload to a thermally verified trace chain via `publication_binding_sha256` on `certs[-1]`."""
     if not certs:
@@ -4310,6 +4517,10 @@ def seal_publication_bundle(
     th_ok, _bind_ok, th_fails, _bad_idxs = _check_chain_thermal_provenance(
         certs,
         require_snapshot_provenance=require_snapshot_provenance,
+        prior_chain_witness=prior_chain_witness,
+        expected_generator_config_digest=expected_generator_config_digest,
+        expected_initial_snapshot_digest=expected_initial_snapshot_digest,
+        expected_plant_run_id=expected_plant_run_id,
     )
     if not th_ok:
         raise ValueError(
@@ -4320,6 +4531,13 @@ def seal_publication_bundle(
     sealed_pub.setdefault("applied_powers_digest", compute_applied_powers_digest(certs))
     sealed_pub.setdefault("decisions_digest", compute_decisions_digest(certs))
     sealed_pub.setdefault("thermal_digest", compute_thermal_digest(certs))
+    if require_snapshot_provenance or _is_valid_sha256_digest(certs[0].generator_config_digest):
+        sealed_pub.setdefault("generator_config_digest", str(certs[0].generator_config_digest))
+    if require_snapshot_provenance and certs[0].thermal_before is not None:
+        sealed_pub.setdefault(
+            "initial_thermal_snapshot_digest",
+            compute_thermal_snapshot_digest(certs[0].thermal_before),
+        )
     binding = compute_publication_binding_sha256(sealed_pub, certs=certs)
     sealed_certs = list(certs)
     sealed_certs[-1] = replace(sealed_certs[-1], publication_binding_sha256=binding)
@@ -4332,6 +4550,10 @@ def verify_publication_bundle(
     *,
     require_replay_verified: bool = False,
     require_snapshot_provenance: bool = False,
+    prior_chain_witness: PriorChainWitness | TraceAuditReport | dict[str, Any] | None = None,
+    expected_generator_config_digest: str | None = None,
+    expected_initial_snapshot_digest: str | None = None,
+    expected_plant_run_id: str | None = None,
     replay_tol_w: float = DEFAULT_REPLAY_TOL_W,
     replay_sd_rel_tol: float = DEFAULT_REPLAY_SD_REL_TOL,
     t_cold_max_k: float | Fraction = CORE_T_COLD_MAX_K,
@@ -4352,6 +4574,10 @@ def verify_publication_bundle(
     th_ok, _bind_ok, th_fails, _bad_idxs = _check_chain_thermal_provenance(
         certs,
         require_snapshot_provenance=require_snapshot_provenance,
+        prior_chain_witness=prior_chain_witness,
+        expected_generator_config_digest=expected_generator_config_digest,
+        expected_initial_snapshot_digest=expected_initial_snapshot_digest,
+        expected_plant_run_id=expected_plant_run_id,
     )
     if not th_ok:
         for tf in th_fails:
@@ -4611,6 +4837,24 @@ def verify_publication_bundle(
         expected_thermal = compute_thermal_digest(certs)
         if publication["thermal_digest"] != expected_thermal:
             failures.append("publication.thermal_digest_mismatch")
+    if "generator_config_digest" in publication:
+        pub_gen = publication["generator_config_digest"]
+        if not _is_valid_sha256_digest(pub_gen):
+            failures.append("publication.invalid_generator_config_digest_format")
+        elif pub_gen != certs[0].generator_config_digest:
+            failures.append("publication.generator_config_digest_mismatch")
+    elif require_snapshot_provenance:
+        failures.append("publication.missing_generator_config_digest")
+    if "initial_thermal_snapshot_digest" in publication:
+        pub_init_snap = publication["initial_thermal_snapshot_digest"]
+        if not _is_valid_sha256_digest(pub_init_snap):
+            failures.append("publication.invalid_initial_thermal_snapshot_digest_format")
+        elif certs[0].thermal_before is None:
+            failures.append("publication.missing_initial_thermal_snapshot_in_certs")
+        elif pub_init_snap != compute_thermal_snapshot_digest(certs[0].thermal_before):
+            failures.append("publication.initial_thermal_snapshot_digest_mismatch")
+    elif require_snapshot_provenance:
+        failures.append("publication.missing_initial_thermal_snapshot_digest")
 
     if not terminal.publication_binding_sha256:
         failures.append("publication.missing_terminal_binding_sha256")
@@ -4636,6 +4880,469 @@ def verify_publication_bundle(
                 failures.append("publication.visited_coverage_below_min_coverage")
 
     return (len(failures) == 0), tuple(failures)
+
+
+@dataclass(frozen=True, slots=True)
+class PreSealGeneratorManifest:
+    """Verifier-retained pre-seal generator root commitment (Astra #44 §B4).
+
+    Seals the trusted generator identity, complete lossless configuration digest, code digest,
+    and reset initial thermal snapshot digest BEFORE a trace is generated/sealed. Supports an
+    optional hiding `commitment_salt` so the manifest hash does not leak hidden scenario secrets.
+    """
+
+    schema_version: str
+    plant_run_id: str
+    generator_config_digest: str
+    code_digest: str
+    initial_snapshot_digest: str
+    initial_plant_step_index: int
+    initial_now_s: float
+    expected_power_gain: float
+    commitment_salt: str
+    manifest_sha256: str
+
+    def canonical_payload(self) -> dict[str, Any]:
+        t0 = 0.0 if float(self.initial_now_s) == 0.0 else float(self.initial_now_s)
+        g0 = 0.0 if float(self.expected_power_gain) == 0.0 else float(self.expected_power_gain)
+        return {
+            "schema_version": str(self.schema_version),
+            "plant_run_id": str(self.plant_run_id),
+            "generator_config_digest": str(self.generator_config_digest),
+            "code_digest": str(self.code_digest),
+            "initial_snapshot_digest": str(self.initial_snapshot_digest),
+            "initial_plant_step_index": int(self.initial_plant_step_index),
+            "initial_now_s_hex": t0.hex(),
+            "expected_power_gain_hex": g0.hex(),
+            "commitment_salt": str(self.commitment_salt),
+        }
+
+    def verify_self(self) -> tuple[bool, tuple[str, ...]]:
+        failures: list[str] = []
+        if self.schema_version != "oed2_preseal_generator_manifest_v1":
+            failures.append(f"manifest.unsupported_schema_version:{self.schema_version}")
+        if (
+            not isinstance(self.plant_run_id, str)
+            or not self.plant_run_id
+            or self.plant_run_id.strip() != self.plant_run_id
+        ):
+            failures.append("manifest.invalid_plant_run_id")
+        if not _is_valid_sha256_digest(self.generator_config_digest):
+            failures.append("manifest.invalid_generator_config_digest")
+        if not _is_valid_sha256_digest(self.code_digest):
+            failures.append("manifest.invalid_code_digest")
+        if not _is_valid_sha256_digest(self.initial_snapshot_digest):
+            failures.append("manifest.invalid_initial_snapshot_digest")
+        if not _is_strict_int(self.initial_plant_step_index) or self.initial_plant_step_index != 0:
+            failures.append("manifest.initial_plant_step_index_must_be_0")
+        t0 = _is_finite_nonbool_float(self.initial_now_s)
+        if t0 is None or t0 < 0.0:
+            failures.append("manifest.invalid_initial_now_s")
+        g0 = _is_finite_nonbool_float(self.expected_power_gain)
+        if g0 is None or g0 <= 0.0:
+            failures.append("manifest.invalid_expected_power_gain")
+        if not isinstance(self.commitment_salt, str) or len(self.commitment_salt) < 16:
+            failures.append("manifest.invalid_commitment_salt")
+        if not _is_valid_sha256_digest(self.manifest_sha256):
+            failures.append("manifest.invalid_manifest_sha256_format")
+        elif len(failures) == 0:
+            expected_sha = _canonical_sha256(self.canonical_payload())
+            if self.manifest_sha256 != expected_sha:
+                failures.append("manifest.manifest_sha256_mismatch")
+        return (len(failures) == 0), tuple(failures)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": str(self.schema_version),
+            "plant_run_id": str(self.plant_run_id),
+            "generator_config_digest": str(self.generator_config_digest),
+            "code_digest": str(self.code_digest),
+            "initial_snapshot_digest": str(self.initial_snapshot_digest),
+            "initial_plant_step_index": int(self.initial_plant_step_index),
+            "initial_now_s": float(self.initial_now_s),
+            "expected_power_gain": float(self.expected_power_gain),
+            "commitment_salt": str(self.commitment_salt),
+            "manifest_sha256": str(self.manifest_sha256),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> PreSealGeneratorManifest:
+        if not isinstance(data, dict):
+            raise TypeError("PreSealGeneratorManifest payload must be a dict")
+        required = (
+            "schema_version",
+            "plant_run_id",
+            "generator_config_digest",
+            "code_digest",
+            "initial_snapshot_digest",
+            "initial_plant_step_index",
+            "initial_now_s",
+            "expected_power_gain",
+            "commitment_salt",
+            "manifest_sha256",
+        )
+        missing = [k for k in required if k not in data]
+        if missing:
+            raise ValueError(f"PreSealGeneratorManifest missing fields: {','.join(missing)}")
+        idx = data["initial_plant_step_index"]
+        if not _is_strict_int(idx):
+            raise ValueError("PreSealGeneratorManifest.initial_plant_step_index must be int")
+        t0 = _is_finite_nonbool_float(data["initial_now_s"])
+        g0 = _is_finite_nonbool_float(data["expected_power_gain"])
+        if t0 is None or g0 is None:
+            raise ValueError("PreSealGeneratorManifest floats must be finite non-bool")
+        manifest = cls(
+            schema_version=str(data["schema_version"]),
+            plant_run_id=str(data["plant_run_id"]),
+            generator_config_digest=str(data["generator_config_digest"]),
+            code_digest=str(data["code_digest"]),
+            initial_snapshot_digest=str(data["initial_snapshot_digest"]),
+            initial_plant_step_index=int(idx),
+            initial_now_s=float(t0),
+            expected_power_gain=float(g0),
+            commitment_salt=str(data["commitment_salt"]),
+            manifest_sha256=str(data["manifest_sha256"]),
+        )
+        ok, fails = manifest.verify_self()
+        if not ok:
+            raise ValueError(f"invalid PreSealGeneratorManifest: {fails[0]}")
+        return manifest
+
+
+def build_preseal_generator_manifest(
+    plant: Any,
+    *,
+    salt: str | None = None,
+) -> PreSealGeneratorManifest:
+    """Create a verifier-retained `PreSealGeneratorManifest` from a freshly reset trusted plant."""
+    snap0 = snapshot_plant_energy(plant)
+    ok_s, r_s = snap0.is_valid()
+    if not ok_s:
+        raise ValueError(f"cannot build preseal manifest from invalid plant snapshot: {r_s}")
+    if snap0.plant_step_index != 0:
+        raise ValueError(
+            f"cannot build preseal manifest after advance (plant_step_index={snap0.plant_step_index} != 0)"
+        )
+    if (
+        abs(snap0.e_heater_ab_j) > 1e-12
+        or abs(snap0.e_heater_absorbed_j) > 1e-12
+        or abs(snap0.e_bg_signed_j) > 1e-12
+        or abs(snap0.e_cool_j) > 1e-12
+    ):
+        raise ValueError("cannot build preseal manifest with non-zero reset energy accumulators")
+    if snap0.plant_run_id.strip() != snap0.plant_run_id:
+        raise ValueError("cannot build preseal manifest with whitespace-padded plant_run_id")
+
+    gen_digest = compute_plant_generator_config_digest(plant)
+    code_digest = compute_certifier_code_digest()
+    snap0_digest = compute_thermal_snapshot_digest(snap0)
+    sc = getattr(plant, "_scenario", None)
+    g_eff = (
+        float(plant.effective_power_gain())
+        if hasattr(plant, "effective_power_gain") and callable(plant.effective_power_gain)
+        else max(0.1, float(getattr(sc, "power_gain_true", 1.0)))
+    )
+    if not math.isfinite(g_eff) or g_eff <= 0.0:
+        raise ValueError(f"invalid effective_power_gain: {g_eff!r}")
+    if salt is None:
+        salt_str = secrets.token_hex(16)
+    else:
+        if not isinstance(salt, str) or len(salt) < 16:
+            raise ValueError("commitment salt must be a string of at least 16 characters")
+        salt_str = salt
+
+    provisional = PreSealGeneratorManifest(
+        schema_version="oed2_preseal_generator_manifest_v1",
+        plant_run_id=snap0.plant_run_id,
+        generator_config_digest=gen_digest,
+        code_digest=code_digest,
+        initial_snapshot_digest=snap0_digest,
+        initial_plant_step_index=0,
+        initial_now_s=float(snap0.now_s),
+        expected_power_gain=float(g_eff),
+        commitment_salt=salt_str,
+        manifest_sha256="sha256:" + ("0" * 64),
+    )
+    manifest_sha = _canonical_sha256(provisional.canonical_payload())
+    return replace(provisional, manifest_sha256=manifest_sha)
+
+
+def verify_thermal_provenance_against_root(
+    certs: Sequence[StepCertificate],
+    *,
+    expected_manifest: PreSealGeneratorManifest | dict[str, Any] | None = None,
+    expected_manifest_sha256: str | None = None,
+    expected_generator_config_digest: str | None = None,
+    expected_initial_snapshot_digest: str | None = None,
+    expected_plant_run_id: str | None = None,
+    prior_chain_witness: PriorChainWitness | TraceAuditReport | dict[str, Any] | None = None,
+    publication: dict[str, Any] | None = None,
+    independent_replay_plant: Any | None = None,
+    replay_energy_tol_j: float = 1e-6,
+    run_lean: bool = False,
+    require_replay_verified: bool = False,
+    formal_dir: Path | None = None,
+    mathlib_root: str | Path | None = None,
+    lean_bin: str | Path | None = None,
+) -> dict[str, Any]:
+    """Verify trace thermal provenance against a verifier-retained root anchor & optional plant replay.
+
+    Closes the pre-seal fabrication threat (Astra #44 §B4) by verifying certificates against an
+    out-of-band root (`PreSealGeneratorManifest`, pinned digests, and/or an independent reset
+    `independent_replay_plant` re-executed step-by-step on the certified applied powers and dt).
+    Explicitly separates all verification scopes in the returned verdict dictionary.
+    """
+    failures: list[str] = []
+    if not certs:
+        return {
+            "passed": False,
+            "thermal_certified": False,
+            "lean_energy_balance_verified": False if run_lean else None,
+            "python_thermal_binding_verified": False,
+            "thermal_publication_binding_verified": False if publication is not None else None,
+            "root_provenance_verified": False,
+            "independent_plant_replay_verified": False if independent_replay_plant is not None else None,
+            "plant_physics_validation": "unverified",
+            "failures": ["root_provenance.empty_certificate_chain"],
+        }
+
+    manifest_obj: PreSealGeneratorManifest | None = None
+    if expected_manifest is not None:
+        if isinstance(expected_manifest, PreSealGeneratorManifest):
+            ok_m, m_fails = expected_manifest.verify_self()
+            if not ok_m:
+                failures.extend(f"root_provenance.{f}" for f in m_fails)
+            else:
+                manifest_obj = expected_manifest
+        elif isinstance(expected_manifest, dict):
+            try:
+                manifest_obj = PreSealGeneratorManifest.from_dict(expected_manifest)
+            except (TypeError, ValueError) as exc:
+                failures.append(f"root_provenance.invalid_manifest:{exc}")
+        else:
+            failures.append("root_provenance.invalid_manifest_type")
+
+    if expected_manifest_sha256 is not None:
+        if manifest_obj is None:
+            failures.append("root_provenance.expected_manifest_sha256_without_valid_manifest")
+        elif manifest_obj.manifest_sha256 != expected_manifest_sha256:
+            failures.append("root_provenance.manifest_sha256_mismatch")
+
+    eff_gen_digest = expected_generator_config_digest
+    eff_init_snap_digest = expected_initial_snapshot_digest
+    eff_run_id = expected_plant_run_id
+
+    if manifest_obj is not None:
+        if eff_gen_digest is not None and eff_gen_digest != manifest_obj.generator_config_digest:
+            failures.append("root_provenance.conflicting_expected_generator_config_digest")
+        else:
+            eff_gen_digest = manifest_obj.generator_config_digest
+        if (
+            eff_init_snap_digest is not None
+            and eff_init_snap_digest != manifest_obj.initial_snapshot_digest
+        ):
+            failures.append("root_provenance.conflicting_expected_initial_snapshot_digest")
+        elif prior_chain_witness is None:
+            eff_init_snap_digest = manifest_obj.initial_snapshot_digest
+        if eff_run_id is not None and eff_run_id != manifest_obj.plant_run_id:
+            failures.append("root_provenance.conflicting_expected_plant_run_id")
+        else:
+            eff_run_id = manifest_obj.plant_run_id
+
+    if (
+        manifest_obj is None
+        and eff_gen_digest is None
+        and eff_init_snap_digest is None
+        and independent_replay_plant is None
+    ):
+        failures.append("root_provenance.missing_trusted_root_anchor")
+
+    th_ok, bind_ok, th_fails, _bad_idxs = _check_chain_thermal_provenance(
+        certs,
+        require_snapshot_provenance=True,
+        prior_chain_witness=prior_chain_witness,
+        expected_generator_config_digest=eff_gen_digest,
+        expected_initial_snapshot_digest=eff_init_snap_digest,
+        expected_plant_run_id=eff_run_id,
+    )
+    if not th_ok:
+        failures.extend(th_fails)
+
+    chain_ok, chain_fails = check_trace_chain(
+        certs,
+        prior_chain_witness=prior_chain_witness,
+    )
+    if not chain_ok:
+        for cf in chain_fails:
+            if cf not in failures:
+                failures.append(cf)
+
+    pub_binding_ok: bool | None = None
+    if publication is not None:
+        pub_ok, pub_fails = verify_publication_bundle(
+            certs,
+            publication,
+            require_replay_verified=require_replay_verified,
+            require_snapshot_provenance=True,
+            prior_chain_witness=prior_chain_witness,
+            expected_generator_config_digest=eff_gen_digest,
+            expected_initial_snapshot_digest=eff_init_snap_digest,
+            expected_plant_run_id=eff_run_id,
+        )
+        pub_binding_ok = bool(pub_ok)
+        if not pub_ok:
+            for pf in pub_fails:
+                if pf not in failures:
+                    failures.append(pf)
+
+    lean_ok: bool | None = None
+    if run_lean:
+        lean_res = verify_trace_chain_in_lean(
+            certs,
+            require_fresh_start=(prior_chain_witness is None),
+            expected=True,
+            formal_dir=formal_dir,
+            mathlib_root=mathlib_root,
+            lean_bin=lean_bin,
+        )
+        lean_ok = bool(lean_res.passed and th_ok)
+        if not lean_ok:
+            failures.append("root_provenance.lean_verification_failed")
+
+    replay_ok: bool | None = None
+    if independent_replay_plant is not None:
+        replay_fails: list[str] = []
+        try:
+            replay_gen_digest = compute_plant_generator_config_digest(independent_replay_plant)
+        except (TypeError, ValueError, AttributeError) as exc:
+            replay_fails.append(f"independent_replay.generator_digest_error:{exc}")
+            replay_gen_digest = ""
+        if replay_gen_digest and replay_gen_digest != certs[0].generator_config_digest:
+            replay_fails.append("independent_replay.generator_config_digest_mismatch")
+        if eff_gen_digest is not None and replay_gen_digest and replay_gen_digest != eff_gen_digest:
+            replay_fails.append("independent_replay.root_generator_config_digest_mismatch")
+
+        if certs[0].thermal_before is None:
+            replay_fails.append("independent_replay.missing_initial_thermal_snapshot")
+        else:
+            r_snap0 = snapshot_plant_energy(independent_replay_plant)
+            c_snap0 = certs[0].thermal_before
+            if r_snap0.plant_step_index != c_snap0.plant_step_index:
+                replay_fails.append(
+                    f"independent_replay.initial_step_index_mismatch:"
+                    f"replay={r_snap0.plant_step_index},cert={c_snap0.plant_step_index}"
+                )
+            for fname, r_val, c_val, tol in (
+                ("now_s", r_snap0.now_s, c_snap0.now_s, 1e-9),
+                ("h_total_j", r_snap0.h_total_j, c_snap0.h_total_j, replay_energy_tol_j),
+                ("e_heater_ab_j", r_snap0.e_heater_ab_j, c_snap0.e_heater_ab_j, replay_energy_tol_j),
+                (
+                    "e_heater_absorbed_j",
+                    r_snap0.e_heater_absorbed_j,
+                    c_snap0.e_heater_absorbed_j,
+                    replay_energy_tol_j,
+                ),
+                ("e_bg_signed_j", r_snap0.e_bg_signed_j, c_snap0.e_bg_signed_j, replay_energy_tol_j),
+                ("e_cool_j", r_snap0.e_cool_j, c_snap0.e_cool_j, replay_energy_tol_j),
+                ("t2_model_k", r_snap0.t2_model_k, c_snap0.t2_model_k, max(1e-6, replay_energy_tol_j)),
+            ):
+                if abs(r_val - c_val) > tol:
+                    replay_fails.append(
+                        f"independent_replay.initial_{fname}_mismatch:"
+                        f"diff={abs(r_val - c_val):.3e}>tol={tol:.3e}"
+                    )
+
+            if not replay_fails:
+                for idx, c in enumerate(certs):
+                    if c.thermal_after is None:
+                        replay_fails.append(f"independent_replay.step_{idx}:missing_thermal_after")
+                        break
+                    dt_exec = (
+                        float(c.executed_dt_s)
+                        if c.executed_dt_s is not None
+                        else float(c.now - c.interval_start)
+                    )
+                    independent_replay_plant.advance(
+                        float(c.power_w),
+                        dt_s=dt_exec,
+                        actuator_mode=c.actuator_mode,
+                    )
+                    r_after = snapshot_plant_energy(independent_replay_plant)
+                    c_after = c.thermal_after
+                    if r_after.plant_step_index != c_after.plant_step_index:
+                        replay_fails.append(
+                            f"independent_replay.step_{idx}:step_index_mismatch:"
+                            f"replay={r_after.plant_step_index},cert={c_after.plant_step_index}"
+                        )
+                        break
+                    t_tol = max(1e-9, 1e-12 * max(1.0, abs(r_after.now_s)))
+                    for fname, r_val, c_val, tol in (
+                        ("now_s", r_after.now_s, c_after.now_s, t_tol),
+                        ("h_total_j", r_after.h_total_j, c_after.h_total_j, replay_energy_tol_j),
+                        (
+                            "e_heater_ab_j",
+                            r_after.e_heater_ab_j,
+                            c_after.e_heater_ab_j,
+                            replay_energy_tol_j,
+                        ),
+                        (
+                            "e_heater_absorbed_j",
+                            r_after.e_heater_absorbed_j,
+                            c_after.e_heater_absorbed_j,
+                            replay_energy_tol_j,
+                        ),
+                        (
+                            "e_bg_signed_j",
+                            r_after.e_bg_signed_j,
+                            c_after.e_bg_signed_j,
+                            replay_energy_tol_j,
+                        ),
+                        ("e_cool_j", r_after.e_cool_j, c_after.e_cool_j, replay_energy_tol_j),
+                        (
+                            "t2_model_k",
+                            r_after.t2_model_k,
+                            c_after.t2_model_k,
+                            max(1e-6, replay_energy_tol_j),
+                        ),
+                    ):
+                        if abs(r_val - c_val) > tol:
+                            replay_fails.append(
+                                f"independent_replay.step_{idx}:{fname}_mismatch:"
+                                f"diff={abs(r_val - c_val):.3e}>tol={tol:.3e}"
+                            )
+                            break
+                    if replay_fails:
+                        break
+        replay_ok = len(replay_fails) == 0
+        failures.extend(replay_fails)
+
+    root_ok = (
+        len(failures) == 0
+        and th_ok
+        and bind_ok
+        and chain_ok
+        and (pub_binding_ok is not False)
+        and (lean_ok is not False)
+        and (replay_ok is not False)
+    )
+    if replay_ok is True and root_ok:
+        physics_scope = "independent_plant_replay_verified"
+    elif root_ok:
+        physics_scope = "preseal_manifest_root_verified_emulator_assumed"
+    else:
+        physics_scope = "unverified"
+
+    return {
+        "passed": root_ok,
+        "thermal_certified": bool(th_ok and bind_ok and root_ok),
+        "lean_energy_balance_verified": lean_ok,
+        "python_thermal_binding_verified": bool(bind_ok),
+        "thermal_publication_binding_verified": pub_binding_ok,
+        "root_provenance_verified": root_ok,
+        "independent_plant_replay_verified": replay_ok,
+        "plant_physics_validation": physics_scope,
+        "failures": failures,
+    }
 
 
 
@@ -5799,8 +6506,7 @@ def check_trace_chain(
                     if c0_digest != verified_w.final_thermal_snapshot_digest:
                         failures.append("chain.continuation_thermal_snapshot_seam_mismatch")
                     if (
-                        verified_w.final_generator_config_digest
-                        and certs[0].generator_config_digest
+                        (verified_w.final_generator_config_digest or certs[0].generator_config_digest)
                         and certs[0].generator_config_digest != verified_w.final_generator_config_digest
                     ):
                         failures.append("chain.continuation_generator_config_digest_mismatch")
@@ -8294,6 +9000,7 @@ __all__ = [
     "LifecyclePhase",
     "MenuCertificate",
     "MenuOptionCert",
+    "PreSealGeneratorManifest",
     "PriorChainWitness",
     "PythonCheckResult",
     "RationalEvent",
@@ -8310,6 +9017,7 @@ __all__ = [
     "branch_sum_tol_rat",
     "build_menu_certificate",
     "build_menu_certificate_from_decision_record",
+    "build_preseal_generator_manifest",
     "build_prior_chain_witness",
     "build_step_certificate",
     "build_window_certificate",
@@ -8328,6 +9036,7 @@ __all__ = [
     "check_trace_chain",
     "check_window_certificate",
     "compute_applied_powers_digest",
+    "compute_certifier_code_digest",
     "compute_decisions_digest",
     "compute_ledger_digest",
     "compute_plant_generator_config_digest",
@@ -8382,5 +9091,6 @@ __all__ = [
     "verify_publication_bundle",
     "verify_settlement_evidence_in_lean",
     "verify_terminal_release_in_lean",
+    "verify_thermal_provenance_against_root",
     "verify_trace_chain_in_lean",
 ]

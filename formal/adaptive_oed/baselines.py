@@ -499,6 +499,8 @@ ContinuityVerdict = Literal[
     "premature_zero_violation",
     "abrupt_step_violation",
     "flat_plateau_violation",
+    "oscillatory_alternation_violation",
+    "curvature_violation",
     "emergency_trip",
     "insufficient_evidence",
     "not_engaged",
@@ -514,10 +516,15 @@ def audit_continuous_heating(
     branch_powers: Sequence[tuple[float, float, float]] | None = None,
     stop_tail_s: float | None = None,
     require_branch_powers: bool = False,
-    enforce_no_flat_plateau: bool = False,
+    enforce_no_flat_plateau: bool = True,
     max_flat_ticks: int | None = None,
     max_flat_duration_s: float | None = None,
     flat_plateau_tol_w: float = 1e-6,
+    enforce_no_alternation: bool = True,
+    osc_deadband_w: float = 0.01,
+    max_consecutive_sign_flips: int = 8,
+    max_sign_flip_density: float = 0.25,
+    max_curvature_w_per_s2: float | None = None,
 ) -> dict[str, Any]:
     """Audit a closed-loop `(time_s, power_w)` trace for smooth strictly-positive heating.
 
@@ -581,10 +588,23 @@ def audit_continuous_heating(
             "active_branch_sample_count": 0,
             "nonfinite_power_count": nonfinite_power_count,
             "max_abs_slew_w_per_s": 0.0,
+            "max_abs_curvature_w_per_s2": 0.0,
+            "total_variation_w": 0.0,
+            "sign_flip_count": 0,
+            "max_consecutive_sign_flips": 0,
+            "sign_flip_density": 0.0,
+            "alternation_violation": False,
+            "curvature_violation": False,
             "max_flat_run_ticks": 0,
             "max_flat_run_s": 0.0,
             "engagement_flat_run_ticks": 0,
             "flat_plateau_count": 0,
+            "flat_violation_count": 0,
+            "flat_plateau_enforced": bool(
+                enforce_no_flat_plateau
+                or max_flat_ticks is not None
+                or max_flat_duration_s is not None
+            ),
             "evidence_status": "insufficient_evidence",
             "verdict": "insufficient_evidence",
             "strictly_continuous_positive": False,
@@ -640,10 +660,23 @@ def audit_continuous_heating(
             "active_branch_sample_count": 0,
             "nonfinite_power_count": 0,
             "max_abs_slew_w_per_s": 0.0,
+            "max_abs_curvature_w_per_s2": 0.0,
+            "total_variation_w": 0.0,
+            "sign_flip_count": 0,
+            "max_consecutive_sign_flips": 0,
+            "sign_flip_density": 0.0,
+            "alternation_violation": False,
+            "curvature_violation": False,
             "max_flat_run_ticks": 0,
             "max_flat_run_s": 0.0,
             "engagement_flat_run_ticks": 0,
             "flat_plateau_count": 0,
+            "flat_violation_count": 0,
+            "flat_plateau_enforced": bool(
+                enforce_no_flat_plateau
+                or max_flat_ticks is not None
+                or max_flat_duration_s is not None
+            ),
             "evidence_status": "insufficient_evidence",
             "verdict": "insufficient_evidence",
             "strictly_continuous_positive": False,
@@ -693,10 +726,23 @@ def audit_continuous_heating(
             "active_branch_sample_count": 0,
             "nonfinite_power_count": 0,
             "max_abs_slew_w_per_s": 0.0,
+            "max_abs_curvature_w_per_s2": 0.0,
+            "total_variation_w": 0.0,
+            "sign_flip_count": 0,
+            "max_consecutive_sign_flips": 0,
+            "sign_flip_density": 0.0,
+            "alternation_violation": False,
+            "curvature_violation": False,
             "max_flat_run_ticks": 0,
             "max_flat_run_s": 0.0,
             "engagement_flat_run_ticks": 0,
             "flat_plateau_count": 0,
+            "flat_violation_count": 0,
+            "flat_plateau_enforced": bool(
+                enforce_no_flat_plateau
+                or max_flat_ticks is not None
+                or max_flat_duration_s is not None
+            ),
             "evidence_status": "insufficient_evidence" if verdict_ne == "insufficient_evidence" else "sufficient",
             "verdict": verdict_ne,
             "strictly_continuous_positive": False,
@@ -746,10 +792,23 @@ def audit_continuous_heating(
             "active_branch_sample_count": 0,
             "nonfinite_power_count": 0,
             "max_abs_slew_w_per_s": 0.0,
+            "max_abs_curvature_w_per_s2": 0.0,
+            "total_variation_w": 0.0,
+            "sign_flip_count": 0,
+            "max_consecutive_sign_flips": 0,
+            "sign_flip_density": 0.0,
+            "alternation_violation": False,
+            "curvature_violation": False,
             "max_flat_run_ticks": 0,
             "max_flat_run_s": 0.0,
             "engagement_flat_run_ticks": 0,
             "flat_plateau_count": 0,
+            "flat_violation_count": 0,
+            "flat_plateau_enforced": bool(
+                enforce_no_flat_plateau
+                or max_flat_ticks is not None
+                or max_flat_duration_s is not None
+            ),
             "evidence_status": "insufficient_evidence",
             "verdict": verdict_empty,
             "strictly_continuous_positive": False,
@@ -759,19 +818,63 @@ def audit_continuous_heating(
     zero_drop_count = 1 if active[0][1] < 1e-3 else 0
     abrupt_step_count = 0
     max_abs_slew = 0.0
+    max_abs_curvature = 0.0
+    total_variation_w = 0.0
     step_limit = max(0.0, float(max_step_w))
+    deadband = max(0.0, float(osc_deadband_w))
 
+    nontrivial_signs: list[int] = []
+    slopes: list[tuple[float, float]] = []  # (dt_s, dp/dt)
     for k in range(1, len(active)):
         t_prev, p_prev = active[k - 1]
         t_cur, p_cur = active[k]
         if p_prev >= 1e-3 and p_cur < 1e-3:
             zero_drop_count += 1
-        dp = abs(p_cur - p_prev)
+        dp_signed = p_cur - p_prev
+        dp = abs(dp_signed)
+        total_variation_w += dp
         if dp > step_limit + 1e-12:
             abrupt_step_count += 1
         dt = t_cur - t_prev
         if dt > 1e-12:
-            max_abs_slew = max(max_abs_slew, dp / dt)
+            slope = dp_signed / dt
+            max_abs_slew = max(max_abs_slew, abs(slope))
+            if slopes:
+                prev_dt, prev_slope = slopes[-1]
+                dt_mid = 0.5 * (prev_dt + dt)
+                if dt_mid > 1e-12:
+                    max_abs_curvature = max(max_abs_curvature, abs(slope - prev_slope) / dt_mid)
+            slopes.append((dt, slope))
+        if dp > deadband + 1e-15:
+            nontrivial_signs.append(1 if dp_signed > 0.0 else -1)
+
+    sign_flip_count = 0
+    cur_consec_flips = 0
+    max_consec_flips = 0
+    for k in range(1, len(nontrivial_signs)):
+        if nontrivial_signs[k] != nontrivial_signs[k - 1]:
+            sign_flip_count += 1
+            cur_consec_flips += 1
+            max_consec_flips = max(max_consec_flips, cur_consec_flips)
+        else:
+            cur_consec_flips = 0
+    n_sign_pairs = max(len(nontrivial_signs) - 1, 0)
+    sign_flip_density = (
+        float(sign_flip_count) / float(n_sign_pairs) if n_sign_pairs > 0 else 0.0
+    )
+    consec_flip_limit = max(1, int(max_consecutive_sign_flips))
+    density_limit = max(0.0, float(max_sign_flip_density))
+    alternation_violation = bool(
+        enforce_no_alternation
+        and (
+            max_consec_flips > consec_flip_limit
+            or (n_sign_pairs >= 8 and sign_flip_count >= 6 and sign_flip_density > density_limit + 1e-12)
+        )
+    )
+    curvature_violation = bool(
+        max_curvature_w_per_s2 is not None
+        and max_abs_curvature > float(max_curvature_w_per_s2) + 1e-12
+    )
 
     # Active flat-plateau diagnostics (catches multi-tick constant-power shelves such as 21-tick 0.05 W)
     flat_tol = max(0.0, float(flat_plateau_tol_w))
@@ -889,6 +992,10 @@ def audit_continuous_heating(
         verdict = "abrupt_step_violation"
     elif plateau_enforced and flat_violation_count > 0:
         verdict = "flat_plateau_violation"
+    elif alternation_violation:
+        verdict = "oscillatory_alternation_violation"
+    elif curvature_violation:
+        verdict = "curvature_violation"
     else:
         verdict = "nominal_continuous"
 
@@ -906,10 +1013,19 @@ def audit_continuous_heating(
         "active_branch_sample_count": len(active_branches),
         "nonfinite_power_count": 0,
         "max_abs_slew_w_per_s": max_abs_slew,
+        "max_abs_curvature_w_per_s2": float(max_abs_curvature),
+        "total_variation_w": float(total_variation_w),
+        "sign_flip_count": int(sign_flip_count),
+        "max_consecutive_sign_flips": int(max_consec_flips),
+        "sign_flip_density": float(sign_flip_density),
+        "alternation_violation": bool(alternation_violation),
+        "curvature_violation": bool(curvature_violation),
         "max_flat_run_ticks": int(max_flat_run_ticks),
         "max_flat_run_s": float(max_flat_run_s),
         "engagement_flat_run_ticks": int(engagement_flat_run_ticks),
         "flat_plateau_count": int(flat_plateau_count),
+        "flat_violation_count": int(flat_violation_count),
+        "flat_plateau_enforced": bool(plateau_enforced),
         "evidence_status": evidence_status,
         "verdict": verdict,
         "strictly_continuous_positive": (verdict == "nominal_continuous"),
