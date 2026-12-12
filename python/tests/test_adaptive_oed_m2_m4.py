@@ -2185,7 +2185,15 @@ def test_stage2c_audit_continuous_heating_probe_and_branch_checks() -> None:
     assert r_nan["verdict"] == "insufficient_evidence"
 
     # 2. Explicit lifecycle boundary (TERMINAL_RAMP_DOWN) permits terminal ramp to 0 W cleanly
-    trace_full = [(float(i), 0.0 if i < 5 else (1.0 if i < 20 else max(0.0, 1.0 - 0.2 * (i - 20)))) for i in range(30)]
+    trace_full = [
+        (
+            float(i),
+            0.0
+            if i < 5
+            else (0.5 + 0.05 * (i - 5) if i < 20 else max(0.0, 1.2 - 0.2 * (i - 20))),
+        )
+        for i in range(30)
+    ]
     lc = [(5.0, "ACTIVE_CONTINUOUS_HEATING"), (20.0, "TERMINAL_RAMP_DOWN"), (26.0, "ZERO_LOAD_COOLDOWN_SETTLE")]
     br_ok = [(t, 0.67 * p, 0.33 * p) for t, p in trace_full]
     r_nom = audit_continuous_heating(trace_full, lifecycle_events=lc, branch_powers=br_ok)

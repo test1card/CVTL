@@ -26,9 +26,11 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Sequence
-from dataclasses import dataclass, fields
+from collections.abc import Mapping, Sequence
+from dataclasses import MISSING, dataclass, fields, is_dataclass
 from typing import Any, Literal
+
+import numpy as np
 
 from .contracts import InputEvent, PlantConfig, PlantState
 
@@ -45,6 +47,9 @@ CLOCK_STAGE_RANK: dict[str, int] = {stage: idx for idx, stage in enumerate(CLOCK
 
 EXTERNAL_WALL_CLOCK_AUTHENTICITY_OFFLINE: Literal["unverified_offline"] = "unverified_offline"
 DEFAULT_DEFER_BUDGET_FRAC: float = 0.55
+CLOCK_DIGEST_SCHEMA_VERSION: str = "oed2_clock_digest_v2"
+CLOCK_CONFIG_DIGEST_SCHEMA_VERSION: str = "oed2_clock_config_digest_v2"
+CLOCK_PUBLICATION_DIGEST_SCHEMA_VERSION: str = "oed2_tick_publication_digest_v2"
 
 
 class ClockWitnessError(ValueError):
@@ -52,7 +57,9 @@ class ClockWitnessError(ValueError):
 
 
 def _finite_float_or_raise(val: Any, field: str) -> float:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
+    if isinstance(val, (bool, np.bool_)) or not isinstance(
+        val, (int, float, np.integer, np.floating)
+    ):
         raise ClockWitnessError(f"invalid_type:{field}:{type(val).__name__}")
     out = float(val)
     if not math.isfinite(out):
@@ -67,24 +74,107 @@ def _opt_finite_float_or_raise(val: Any, field: str) -> float | None:
 
 
 def _strict_bool_or_raise(val: Any, field: str) -> bool:
-    if not isinstance(val, bool):
+    if not isinstance(val, (bool, np.bool_)):
         raise ClockWitnessError(f"invalid_bool:{field}:{type(val).__name__}")
-    return val
+    return bool(val)
+
+
+def _opt_strict_bool_or_raise(val: Any, field: str) -> bool | None:
+    if val is None:
+        return None
+    return _strict_bool_or_raise(val, field)
 
 
 def _strict_int_or_raise(val: Any, field: str) -> int:
-    if isinstance(val, bool) or not isinstance(val, int):
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
         raise ClockWitnessError(f"invalid_int:{field}:{type(val).__name__}")
     return int(val)
 
 
-def _canonical_float(x: float | None) -> str:
+def _strict_nonempty_str_or_raise(val: Any, field: str) -> str:
+    if not isinstance(val, str) or not val.strip():
+        raise ClockWitnessError(f"invalid_str:{field}:{val!r}")
+    return val
+
+
+def _canonical_float(
+    x: Any,
+    *,
+    field: str = "value",
+    allow_none: bool = True,
+) -> str | None:
+    """Lossless IEEE-754 binary64 canonical representation via `float.hex()` (rejects bool/NaN/Inf)."""
     if x is None:
-        return "null"
-    fx = float(x)
-    if not math.isfinite(fx):
-        return "nonfinite"
-    return f"{fx:.12g}"
+        if allow_none:
+            return None
+        raise ClockWitnessError(f"missing_required_float:{field}")
+    fx = _finite_float_or_raise(x, field)
+    if fx == 0.0:
+        fx = 0.0  # normalize -0.0 -> +0.0 deterministically
+    return fx.hex()
+
+
+def _canonicalize_for_digest(val: Any, *, field: str) -> Any:
+    """Recursively encode arbitrary config/state values using lossless binary64 hex."""
+    if val is None:
+        return None
+    if isinstance(val, (bool, np.bool_)):
+        return bool(val)
+    if isinstance(val, (int, np.integer)):
+        return int(val)
+    if isinstance(val, (float, np.floating)):
+        return _canonical_float(val, field=field, allow_none=False)
+    if isinstance(val, str):
+        return val
+    if is_dataclass(val) and not isinstance(val, type):
+        encoded_fields: dict[str, Any] = {}
+        for f in fields(val):
+            if f.name == "__nonfinite__":
+                raise ClockWitnessError("reserved_sentinel_key:__nonfinite__")
+            fv = getattr(val, f.name)
+            if isinstance(fv, (bool, np.bool_)):
+                default_is_numeric = (
+                    f.default is not MISSING
+                    and isinstance(f.default, (int, float, np.integer, np.floating))
+                    and not isinstance(f.default, (bool, np.bool_))
+                )
+                type_hint_str = str(f.type) if f.type is not None else ""
+                hint_is_numeric_only = (
+                    ("float" in type_hint_str or "int" in type_hint_str)
+                    and ("bool" not in type_hint_str)
+                )
+                if default_is_numeric or hint_is_numeric_only:
+                    raise ClockWitnessError(
+                        f"bool_not_allowed_for_numeric_field:{field}.{f.name}"
+                    )
+            field_path = f"{field}.{f.name}"
+            if field == "planner_config" and f.name == "terminal_ramp_veto_v_guard_k_per_s":
+                # Reject values that could serialize to the same payload as the sentinel.
+                if not isinstance(fv, (int, float, np.integer, np.floating)):
+                    raise ClockWitnessError(f"invalid_type:{field_path}:{type(fv).__name__}")
+                if isinstance(fv, (float, np.floating)) and fv == math.inf:
+                    # Import lazily because planner imports the witness machinery.
+                    from .planner import PlannerConfig
+
+                    if isinstance(val, PlannerConfig):
+                        encoded_fields[f.name] = {"__nonfinite__": "+inf"}
+                        continue
+            encoded_fields[f.name] = _canonicalize_for_digest(fv, field=field_path)
+        return encoded_fields
+    if isinstance(val, Mapping):
+        encoded_mapping: dict[str, Any] = {}
+        for k, v in sorted(val.items(), key=lambda kv: str(kv[0])):
+            key = str(k)
+            if key == "__nonfinite__":
+                raise ClockWitnessError("reserved_sentinel_key:__nonfinite__")
+            encoded_mapping[key] = _canonicalize_for_digest(v, field=f"{field}.{key}")
+        return encoded_mapping
+    if isinstance(val, (list, tuple)):
+        return [
+            _canonicalize_for_digest(item, field=f"{field}[{idx}]")
+            for idx, item in enumerate(val)
+        ]
+    raise ClockWitnessError(f"unsupported_digest_type:{field}:{type(val).__name__}")
 
 
 def compute_clock_config_digest(
@@ -92,26 +182,68 @@ def compute_clock_config_digest(
     planner_cfg: Any,
     *,
     defer_budget_frac: float = DEFAULT_DEFER_BUDGET_FRAC,
+    journal_id: str | None = None,
+    extra_config: Mapping[str, Any] | None = None,
 ) -> str:
-    """Compute a deterministic SHA-256 hex digest binding witnesses to clock-relevant config."""
-    deadline_ms = float(getattr(planner_cfg, "deadline_ms", 180.0))
-    decision_period_s = float(getattr(planner_cfg, "decision_period_s", 5.0))
-    cold_replan_t2_k = float(getattr(planner_cfg, "cold_replan_t2_k", 18.0))
-    cold_brake_entry_k = float(getattr(planner_cfg, "cold_brake_entry_k", 24.0))
-    engagement_mode = str(getattr(planner_cfg, "engagement_mode", "causal_cooling_onset"))
-    payload = {
-        "dt_control_s": _canonical_float(config.dt_control_s),
-        "max_horizon_s": _canonical_float(config.max_horizon_s),
-        "p_max_w": _canonical_float(config.p_max_w),
-        "slew_up_w_per_s": _canonical_float(config.slew_up_w_per_s),
-        "slew_down_w_per_s": _canonical_float(config.slew_down_w_per_s),
-        "deadline_ms": _canonical_float(deadline_ms),
-        "defer_budget_frac": _canonical_float(defer_budget_frac),
-        "decision_period_s": _canonical_float(decision_period_s),
-        "cold_replan_t2_k": _canonical_float(cold_replan_t2_k),
-        "cold_brake_entry_k": _canonical_float(cold_brake_entry_k),
-        "engagement_mode": engagement_mode,
+    """Compute a versioned lossless SHA-256 hex digest binding witnesses to full config & journal."""
+    if is_dataclass(config) and not isinstance(config, type):
+        plant_cfg_payload = _canonicalize_for_digest(config, field="plant_config")
+    else:
+        plant_cfg_payload = {
+            "dt_control_s": _canonical_float(config.dt_control_s, field="dt_control_s", allow_none=False),
+            "max_horizon_s": _canonical_float(config.max_horizon_s, field="max_horizon_s", allow_none=False),
+            "p_max_w": _canonical_float(config.p_max_w, field="p_max_w", allow_none=False),
+            "slew_up_w_per_s": _canonical_float(config.slew_up_w_per_s, field="slew_up_w_per_s", allow_none=False),
+            "slew_down_w_per_s": _canonical_float(config.slew_down_w_per_s, field="slew_down_w_per_s", allow_none=False),
+        }
+
+    if is_dataclass(planner_cfg) and not isinstance(planner_cfg, type):
+        planner_cfg_payload: dict[str, Any] = _canonicalize_for_digest(
+            planner_cfg, field="planner_config"
+        )
+    else:
+        planner_cfg_payload = {
+            "deadline_ms": _canonical_float(
+                getattr(planner_cfg, "deadline_ms", 180.0),
+                field="planner_cfg.deadline_ms",
+                allow_none=False,
+            ),
+            "decision_period_s": _canonical_float(
+                getattr(planner_cfg, "decision_period_s", 5.0),
+                field="planner_cfg.decision_period_s",
+                allow_none=False,
+            ),
+            "cold_replan_t2_k": _canonical_float(
+                getattr(planner_cfg, "cold_replan_t2_k", 18.0),
+                field="planner_cfg.cold_replan_t2_k",
+                allow_none=False,
+            ),
+            "cold_brake_entry_k": _canonical_float(
+                getattr(planner_cfg, "cold_brake_entry_k", 24.0),
+                field="planner_cfg.cold_brake_entry_k",
+                allow_none=False,
+            ),
+            "engagement_mode": _strict_nonempty_str_or_raise(
+                getattr(planner_cfg, "engagement_mode", "causal_cooling_onset"),
+                "planner_cfg.engagement_mode",
+            ),
+        }
+
+    payload: dict[str, Any] = {
+        "schema_version": CLOCK_CONFIG_DIGEST_SCHEMA_VERSION,
+        "digest_version": CLOCK_DIGEST_SCHEMA_VERSION,
+        "plant_config": plant_cfg_payload,
+        "planner_config": planner_cfg_payload,
+        "defer_budget_frac": _canonical_float(
+            defer_budget_frac, field="defer_budget_frac", allow_none=False
+        ),
     }
+    if journal_id is not None:
+        payload["journal_id"] = _strict_nonempty_str_or_raise(journal_id, "journal_id")
+    if extra_config is not None:
+        if not isinstance(extra_config, Mapping):
+            raise ClockWitnessError(f"invalid_extra_config_type:{type(extra_config).__name__}")
+        payload["extra_config"] = _canonicalize_for_digest(extra_config, field="extra_config")
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
@@ -122,40 +254,150 @@ def compute_tick_publication_digest(
     state: PlantState,
     new_events: Sequence[InputEvent],
     ledger_unique_count: int,
+    journal_id: str | None = None,
+    strict: bool = True,
 ) -> str:
-    """Compute a deterministic SHA-256 hex digest binding a witness to its exact full tick inputs."""
-    ev_rows = [
-        [
-            str(ev.channel),
-            int(ev.conversion_id),
-            _canonical_float(ev.sample_time_s),
-            _canonical_float(ev.available_time_s),
-            str(ev.quality),
-            _canonical_float(ev.value),
-        ]
-        for ev in new_events
-    ]
-    payload = {
-        "tick_index": int(tick_index),
+    """Compute a versioned lossless SHA-256 hex digest binding EVERY semantic state & event field.
+
+    Binds all IEEE-754 binary64 values via `float.hex()` (rejecting bool/NaN/Inf), plus:
+    - `PlantState`: `actuator_mode`, `tripped`, `done`, and all thermal/power/energy channels;
+    - `InputEvent`: `channel`, `conversion_id`, `sample_time_s` (measurement time), `available_time_s`,
+      `aperture_s`, `value`, `unit`, `quality` (validity), `calibration_id`, and `source_id` (`source`).
+    """
+    tick_idx = _strict_int_or_raise(tick_index, "tick_index")
+    if tick_idx < 0:
+        raise ClockWitnessError(f"negative_tick_index:{tick_idx}")
+    uniq_cnt = _strict_int_or_raise(ledger_unique_count, "ledger_unique_count")
+    if uniq_cnt < 0:
+        raise ClockWitnessError(f"negative_ledger_unique_count:{uniq_cnt}")
+
+    if strict:
+        raw_act_mode = getattr(state, "actuator_mode", None)
+        act_mode = _strict_nonempty_str_or_raise(raw_act_mode, "state.actuator_mode")
+        tripped_val = _opt_strict_bool_or_raise(getattr(state, "tripped", None), "state.tripped")
+    else:
+        raw_act_mode = getattr(state, "actuator_mode", "UNKNOWN")
+        act_mode = str(raw_act_mode) if raw_act_mode is not None else "UNKNOWN"
+        raw_trip = getattr(state, "tripped", None)
+        tripped_val = _opt_strict_bool_or_raise(raw_trip, "state.tripped")
+
+    ev_rows: list[dict[str, Any]] = []
+    for idx, ev in enumerate(new_events):
+        prefix = f"new_events[{idx}]"
+        ch = _strict_nonempty_str_or_raise(ev.channel, f"{prefix}.channel")
+        cid = _strict_int_or_raise(ev.conversion_id, f"{prefix}.conversion_id")
+        if cid < 0:
+            raise ClockWitnessError(f"negative_conversion_id:{prefix}:{cid}")
+        samp_t = _canonical_float(ev.sample_time_s, field=f"{prefix}.sample_time_s", allow_none=False)
+        avail_t = _canonical_float(
+            ev.available_time_s, field=f"{prefix}.available_time_s", allow_none=False
+        )
+        ap_f = _finite_float_or_raise(ev.aperture_s, f"{prefix}.aperture_s")
+        if ap_f < 0.0:
+            raise ClockWitnessError(f"negative_aperture_s:{prefix}:{ap_f}")
+        ap_hex = _canonical_float(ap_f, field=f"{prefix}.aperture_s", allow_none=False)
+        raw_unit = getattr(ev, "unit", None)
+        raw_qual = getattr(ev, "quality", None)
+        raw_cal = getattr(ev, "calibration_id", None)
+        raw_src = getattr(ev, "source_id", None)
+        if raw_src is None and hasattr(ev, "source"):
+            raw_src = ev.source
+
+        if strict:
+            unit_s = _strict_nonempty_str_or_raise(raw_unit, f"{prefix}.unit")
+            qual_s = _strict_nonempty_str_or_raise(raw_qual, f"{prefix}.quality")
+            cal_s = _strict_nonempty_str_or_raise(raw_cal, f"{prefix}.calibration_id")
+            src_s = _strict_nonempty_str_or_raise(raw_src, f"{prefix}.source_id")
+        else:
+            unit_s = "" if raw_unit is None else str(raw_unit)
+            qual_s = "" if raw_qual is None else str(raw_qual)
+            cal_s = "" if raw_cal is None else str(raw_cal)
+            src_s = "" if raw_src is None else str(raw_src)
+
+        if qual_s == "good":
+            val_encoded: Any = _canonical_float(
+                ev.value, field=f"{prefix}.value", allow_none=False
+            )
+        else:
+            # Dropout / bad-quality sensor records (e.g. stress_05_high_ripple_dropout) legitimately
+            # carry NaN values while still rejecting bool-as-number and preserving exact tags.
+            if isinstance(ev.value, (bool, np.bool_)) or not isinstance(
+                ev.value, (int, float, np.integer, np.floating)
+            ):
+                raise ClockWitnessError(f"invalid_type:{prefix}.value:{type(ev.value).__name__}")
+            fv = float(ev.value)
+            if math.isfinite(fv):
+                val_encoded = _canonical_float(fv, field=f"{prefix}.value", allow_none=False)
+            elif math.isnan(fv):
+                val_encoded = {"__nonfinite__": "nan"}
+            elif fv > 0.0:
+                val_encoded = {"__nonfinite__": "+inf"}
+            else:
+                val_encoded = {"__nonfinite__": "-inf"}
+
+        row: dict[str, Any] = {
+            "channel": ch,
+            "conversion_id": cid,
+            "measurement_time_s": samp_t,
+            "available_time_s": avail_t,
+            "aperture_s": ap_hex,
+            "value": val_encoded,
+            "unit": unit_s,
+            "quality": qual_s,
+            "calibration_id": cal_s,
+            "source_id": src_s,
+        }
+        if hasattr(ev, "valid"):
+            row["valid"] = _strict_bool_or_raise(ev.valid, f"{prefix}.valid")
+        ev_rows.append(row)
+
+    payload: dict[str, Any] = {
+        "schema_version": CLOCK_PUBLICATION_DIGEST_SCHEMA_VERSION,
+        "digest_version": CLOCK_DIGEST_SCHEMA_VERSION,
+        "tick_index": tick_idx,
         "state": {
-            "now_s": _canonical_float(state.now_s),
-            "last_applied_power_w": _canonical_float(state.last_applied_power_w),
-            "power_a_w": _canonical_float(state.power_a_w),
-            "power_b_w": _canonical_float(state.power_b_w),
-            "t2_latest_k": _canonical_float(state.t2_latest_k),
-            "t1_latest_k": _canonical_float(state.t1_latest_k),
-            "tf_top_latest_k": _canonical_float(state.tf_top_latest_k),
-            "tf_mid_latest_k": _canonical_float(state.tf_mid_latest_k),
-            "tf_bot_latest_k": _canonical_float(state.tf_bot_latest_k),
-            "t_screen_latest_k": _canonical_float(state.t_screen_latest_k),
-            "heater_temp_est_k": _canonical_float(state.heater_temp_est_k),
-            "virtual_body_t_k": _canonical_float(state.virtual_body_t_k),
-            "energy_delivered_j": _canonical_float(state.energy_delivered_j),
-            "done": bool(state.done),
+            "now_s": _canonical_float(state.now_s, field="state.now_s", allow_none=False),
+            "last_applied_power_w": _canonical_float(
+                state.last_applied_power_w, field="state.last_applied_power_w", allow_none=False
+            ),
+            "power_a_w": _canonical_float(
+                state.power_a_w, field="state.power_a_w", allow_none=False
+            ),
+            "power_b_w": _canonical_float(
+                state.power_b_w, field="state.power_b_w", allow_none=False
+            ),
+            "t2_latest_k": _canonical_float(state.t2_latest_k, field="state.t2_latest_k"),
+            "t1_latest_k": _canonical_float(state.t1_latest_k, field="state.t1_latest_k"),
+            "tf_top_latest_k": _canonical_float(
+                state.tf_top_latest_k, field="state.tf_top_latest_k"
+            ),
+            "tf_mid_latest_k": _canonical_float(
+                state.tf_mid_latest_k, field="state.tf_mid_latest_k"
+            ),
+            "tf_bot_latest_k": _canonical_float(
+                state.tf_bot_latest_k, field="state.tf_bot_latest_k"
+            ),
+            "t_screen_latest_k": _canonical_float(
+                state.t_screen_latest_k, field="state.t_screen_latest_k"
+            ),
+            "heater_temp_est_k": _canonical_float(
+                state.heater_temp_est_k, field="state.heater_temp_est_k"
+            ),
+            "virtual_body_t_k": _canonical_float(
+                state.virtual_body_t_k, field="state.virtual_body_t_k"
+            ),
+            "energy_delivered_j": _canonical_float(
+                state.energy_delivered_j, field="state.energy_delivered_j", allow_none=False
+            ),
+            "done": _strict_bool_or_raise(state.done, "state.done"),
+            "actuator_mode": act_mode,
+            "tripped": tripped_val,
         },
-        "ledger_unique_count": int(ledger_unique_count),
+        "ledger_unique_count": uniq_cnt,
         "new_events": ev_rows,
     }
+    if journal_id is not None:
+        payload["journal_id"] = _strict_nonempty_str_or_raise(journal_id, "journal_id")
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
@@ -904,6 +1146,9 @@ def validate_clock_witnesses(
 
 
 __all__ = [
+    "CLOCK_CONFIG_DIGEST_SCHEMA_VERSION",
+    "CLOCK_DIGEST_SCHEMA_VERSION",
+    "CLOCK_PUBLICATION_DIGEST_SCHEMA_VERSION",
     "CLOCK_STAGE_ORDER",
     "CLOCK_STAGE_RANK",
     "DEFAULT_DEFER_BUDGET_FRAC",

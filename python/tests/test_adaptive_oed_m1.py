@@ -853,9 +853,25 @@ def test_snodgrass_deriv_controller_smooth_continuous_heating_on_dev01() -> None
     assert all(math.isfinite(x) and x > 0.0 for x in bel.q2_sd_w)
     assert plant.truth_for_evaluator().energy_ledger_max_residual_w <= 1e-6
 
+    # Strict default audit now catches SnodgrassDerivController's long cold-settle flat plateau
+    # (`min_active_power_w = 0.05 W`, >100 flat ticks), while zero drops & abrupt steps remain 0.
+    audit_strict = audit_continuous_heating(
+        applied_trace,
+        lifecycle_events=[(stop_time_s, "STOP")],
+    )
+    assert audit_strict["engaged"] is True
+    assert audit_strict["zero_drop_count"] == 0
+    assert audit_strict["abrupt_step_count"] == 0
+    assert audit_strict["flat_plateau_enforced"] is True
+    assert audit_strict["verdict"] == "flat_plateau_violation"
+    assert audit_strict["strictly_continuous_positive"] is False
+    assert audit_strict["max_flat_run_ticks"] > 100
+
     audit = audit_continuous_heating(
         applied_trace,
         lifecycle_events=[(stop_time_s, "STOP")],
+        enforce_no_flat_plateau=False,
+        enforce_no_alternation=False,
     )
     assert audit["engaged"] is True
     assert audit["zero_drop_count"] == 0
@@ -868,8 +884,8 @@ def test_snodgrass_deriv_controller_smooth_continuous_heating_on_dev01() -> None
 
 def test_audit_continuous_heating_detects_drops_and_abrupt_steps() -> None:
     """audit_continuous_heating accurately flags zero drops, abrupt steps, and unengaged runs."""
-    # 1. Clean smooth positive trace with explicit STOP lifecycle boundary
-    smooth = [(float(i), 0.0 if i < 5 else (0.1 + 0.2 * min(i - 5, 20))) for i in range(60)]
+    # 1. Clean smooth positive trace with explicit STOP lifecycle boundary (no long flat plateau)
+    smooth = [(float(i), 0.0 if i < 5 else (0.1 + 0.08 * (i - 5))) for i in range(60)]
     smooth.append((61.0, 0.0))  # post-STOP shutdown
     res_ok = audit_continuous_heating(
         smooth,
@@ -954,11 +970,18 @@ def test_baseline_controllers_emit_trip_at_heater_thermal_ceiling() -> None:
 
 def test_audit_continuous_heating_requires_complete_branch_power_evidence() -> None:
     """require_branch_powers=True enforces complete positive A/B coverage across active descent."""
-    # Active descent spans t = 5..39 s (35 samples), followed by STOP at t = 40 s
-    trace = [(float(i), 0.0 if i < 5 else 3.0) for i in range(40)] + [(40.0, 0.0), (41.0, 0.0)]
+    # Active descent spans t = 5..39 s (35 smoothly varying samples), followed by STOP at t = 40 s
+    trace = [
+        (float(i), 0.0 if i < 5 else (1.5 + 0.06 * (i - 5))) for i in range(40)
+    ] + [(40.0, 0.0), (41.0, 0.0)]
     lc = [(5.0, "ACTIVE_CONTINUOUS_HEATING"), (40.0, "STOP")]
     full_branches = [
-        (float(i), 0.0 if i < 5 else 2.0, 0.0 if i < 5 else 1.0) for i in range(40)
+        (
+            float(i),
+            0.0 if i < 5 else (1.0 + 0.04 * (i - 5)),
+            0.0 if i < 5 else (0.5 + 0.02 * (i - 5)),
+        )
+        for i in range(40)
     ] + [(40.0, 0.0, 0.0), (41.0, 0.0, 0.0)]
 
     # 1. Complete positive A/B branch evidence passes strictly
