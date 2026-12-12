@@ -1,5 +1,5 @@
 {
-  "profile_id": "C1-LN2-MGTF012-v2",
+  "profile_id": "C1-LN2-MGTF012-v3",
   "revision_date": "2026-12-13",
   "status": "design_only",
   "owner_report": {
@@ -37,7 +37,15 @@
     "T1": {"monitor": "LS3", "input": null, "site": "stage1_flange"},
     "T2_60": {"monitor": "LS3", "input": null, "site": "stage2_60deg"},
     "T_heater": {"monitor": "LS3", "input": null, "site": "heater_block"},
-    "T_screen": {"monitor": "LS3", "input": null, "site": "screen_top"}
+    "T_screen": {"monitor": "LS3", "input": null, "site": "screen_top"},
+    "T_screen_flange": {"monitor": "LS3", "input": null, "site": "screen_flange"},
+    "T_tank_plate": {"monitor": "LS3", "input": null, "site": "tank_plate"}
+  },
+  "shield_sensor_sites": {
+    "basis": "Ansys v4, CAD coordinates in mm, nominal +Y side",
+    "T_screen": {"region": "N_SENS1_TOP", "z_mm": -287},
+    "T_screen_flange": {"region": "N_SENS2_FLG", "z_mm": -3.5},
+    "T_tank_plate": {"region": "N_SENS3_TANK", "z_mm": 0, "radius_mm": 86}
   },
   "holdout": "Tf_check",
   "route_candidate": {

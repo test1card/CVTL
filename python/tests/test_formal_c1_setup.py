@@ -113,6 +113,8 @@ def bundle(tmp_path):
             "CH3": "src_T2_60",
             "CH4": "src_T_heater",
             "CH5": "src_T_screen",
+            "CH6": "src_T_screen_flange",
+            "CH7": "src_T_tank_plate",
         },
         "demo-smu": {
             "A.U": "src_smua_U",
@@ -187,6 +189,8 @@ def test_configured_input(bundle, tmp_path, monkeypatch, capsys):
         (0, "jumper_A_length_m", 0),
         (0, "anchor_spec_id", None),
         (0, "observed.branches.A.sense", "H1_only"),
+        (0, "sensors.T_screen_flange.input", 5),
+        (0, "sensors.T_tank_plate.site", "screen_flange"),
         (0, "sensors.T2_primary.input", 5),
         (0, "sensors.T2_primary.input", True),
         (0, "sensors.Tf_mid.input", 1),
@@ -234,9 +238,10 @@ def test_no_stationary_or_bath_substitution(bundle):
         bundle[0]["shield"].update(aperture=aperture, collar_axial_gap_mm=gap)
         shield = run(bundle)["shield"]
         assert shield["aperture"] == aperture
-        assert shield["thermometry"] == "TOP_ONLY"
-        assert shield["top_minus_flange_K"] is None
-        assert shield["flange_minus_tank_K"] is None
+        assert shield["thermometry"] == "RAW_DIAGNOSTIC"
+        assert shield["complete_triples"] == 1
+        assert shield["last_complete"]["top_minus_flange_K"] == 0
+        assert shield["last_complete"]["flange_minus_tank_K"] == 0
         assert shield["external_radiation_W"] is None
 
 
@@ -277,3 +282,70 @@ def test_adapter_clock_diagnostics_preserved(bundle, tmp_path):
     journal["snapshot"]["software"] = "changed"
     with pytest.raises(ValueError, match="snapshot"):
         run(docs)
+
+
+def test_shield_temperatures_and_csv(bundle, tmp_path, monkeypatch, capsys):
+    values = {
+        "raw_T_screen": 103.86,
+        "raw_T_screen_flange": 79.58,
+        "raw_T_tank_plate": 77.66,
+    }
+    for r in bundle[2]["records"]:
+        if r["channel"] in values:
+            r["value"] = values[r["channel"]]
+    report = run(bundle)
+    assert len(bundle[0]["sensors"]) == 12
+    assert report["shield"]["last_complete"]["top_minus_flange_K"] == pytest.approx(
+        24.28
+    )
+    assert report["shield"]["last_complete"]["flange_minus_tank_K"] == pytest.approx(
+        1.92
+    )
+    out = tmp_path / "shield.csv"
+    paths = [tmp_path / f"doc{i}.json" for i in range(4)]
+    for path, obj in zip(paths, bundle):
+        path.write_text(json.dumps(obj))
+    monkeypatch.setattr(
+        sys, "argv", ["check", "--shield-csv", str(out), *map(str, paths)]
+    )
+    assert c1.main() == 0
+    assert json.loads(capsys.readouterr().out)["shield"] == report["shield"]
+    assert out.read_text().splitlines()[1].split(",")[1:4] == [
+        "103.86",
+        "79.58",
+        "77.66",
+    ]
+    assert c1.main() == 1  # never overwrite an existing export
+
+
+def test_shield_non_simultaneous_conversions_and_holes(bundle):
+    journal = bundle[2]
+    roles = ("T_screen", "T_screen_flange", "T_tank_plate")
+    ch = {r: "raw_" + r for r in roles}
+
+    def record(role, t, value):
+        return {
+            "channel": ch[role],
+            "t_s": t,
+            "value": value,
+            "quality": "good" if value else "bad",
+        }
+
+    journal["records"] = [
+        record(roles[0], t, v) for t, v in ((0, 86), (2, 84), (3, None), (4, 82))
+    ]
+    journal["records"] += [record(roles[2], t, 78) for t in (0, 2, 6)]
+    journal["records"] += [record(roles[1], t, 77.9) for t in (1, 2.5, 4, 7)]
+    a, b, c, d = c1.shield_rows(journal, ch)
+    assert a["top_minus_flange_K"] == pytest.approx(7.1)
+    assert a["flange_minus_tank_K"] == pytest.approx(-0.1)
+    assert b["top_K"] is None and c["tank_K"] is None
+    assert d["top_K"] is None and d["tank_K"] is None
+    journal["channels"][ch[roles[0]]]["reconstruction"] = "previous"
+    assert c1.shield_summary(journal, ch)["thermometry"] == "NO_COMMON_SUPPORT"
+
+
+def test_v2_missing_plate_cannot_pass_v3(bundle):
+    del bundle[0]["sensors"]["T_tank_plate"]
+    with pytest.raises(ValueError, match="sensors"):
+        run(bundle)

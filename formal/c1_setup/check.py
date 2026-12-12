@@ -1,9 +1,11 @@
 """Offline cross-check of C1 wiring, source mapping and v1 documents. No device I/O."""
 
 import argparse
+import csv
 import hashlib
 import json
 import math
+from bisect import bisect_left
 from pathlib import Path
 
 from cvtl_v2.contracts import validate_journal, validate_pair, validate_passport
@@ -151,7 +153,7 @@ def check_leads(plan, leads):
 
 
 def check_shield(shield):
-    """Check surveyed geometry. A single top sensor cannot measure the gradient."""
+    """Check surveyed geometry independently of the temperature series."""
     for k in ("radial_gap_min_mm", "radial_gap_max_mm", "axial_overlap_mm", "survey_K"):
         require(positive(shield[k]), f"shield.{k}")
     require(
@@ -165,12 +167,70 @@ def check_shield(shield):
         or (shield["aperture"] == "collar" and positive(gap)),
         "shield aperture",
     )
+    return {"aperture": shield["aperture"], "external_radiation_W": None}
+
+
+def shield_rows(journal, channels):
+    """Align the top and tank to flange timestamps for offline diagnostics only."""
+    top, flange, tank = (
+        channels[k] for k in ("T_screen", "T_screen_flange", "T_tank_plate")
+    )
+    series = {key: [] for key in (top, flange, tank)}
+    for row in journal["records"]:
+        key = row["channel"]
+        if key in series:
+            value = (
+                row["value"]
+                if row["quality"] == "good" and positive(row["value"])
+                else None
+            )
+            series[key].append((row["t_s"], value))
+
+    def aligned(key, t):
+        points = series[key]
+        i = bisect_left(points, (t,))
+        if i < len(points) and points[i][0] == t:
+            return points[i][1]
+        spec = journal["channels"][key]
+        if not 0 < i < len(points) or spec["reconstruction"] != "linear":
+            return None
+        a, x = points[i - 1]
+        b, y = points[i]
+        if x is None or y is None or b - a > spec["max_gap_s"]:
+            return None
+        return x + (y - x) * ((t - a) / (b - a))
+
+    for t, f in series[flange]:
+        u, b = aligned(top, t), aligned(tank, t)
+        yield {
+            "t_s": t,
+            "top_K": u,
+            "flange_K": f,
+            "tank_K": b,
+            "top_minus_flange_K": None if u is None or f is None else u - f,
+            "flange_minus_tank_K": None if f is None or b is None else f - b,
+        }
+
+
+def shield_summary(journal, channels, stream=None):
+    writer = None
+    n = paired = 0
+    last = None
+    for row in shield_rows(journal, channels):
+        n += 1
+        if None not in row.values():
+            paired += 1
+            last = row
+        if stream is not None:
+            if writer is None:
+                writer = csv.DictWriter(stream, fieldnames=list(row))
+                writer.writeheader()
+            writer.writerow(row)
     return {
-        "aperture": shield["aperture"],
-        "thermometry": "TOP_ONLY",
-        "top_minus_flange_K": None,
-        "flange_minus_tank_K": None,
-        "external_radiation_W": None,
+        "thermometry": "RAW_DIAGNOSTIC" if paired else "NO_COMMON_SUPPORT",
+        "flange_records": n,
+        "complete_triples": paired,
+        "last_complete": last,
     }
 
 
@@ -338,6 +398,7 @@ def check(setup, mapping, journal, passport, *, setup_sha256):
             and row["physical_boundary"] == "heater_sense",
             row["id"],
         )
+    shield.update(shield_summary(journal, channels))
     return {
         "status": "CONFIG_MATCH_ONLY",
         "shield": shield,
@@ -353,13 +414,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--template", action="store_true")
     parser.add_argument(
+        "--shield-csv", type=Path, help="write raw shield differences to a new CSV"
+    )
+    parser.add_argument(
         "files",
         nargs="*",
         metavar="JSON",
         help="setup mapping journal passport (in order)",
     )
     args = parser.parse_args()
-    if args.template and not args.files:
+    if args.template and not args.files and not args.shield_csv:
         print(json.dumps(template(), indent=2))
         return 0
     if args.template or len(args.files) != 4:
@@ -370,6 +434,10 @@ def main():
         report["sha256"] = dict(
             zip(("setup", "mapping", "journal", "passport"), digests)
         )
+        if args.shield_csv:
+            channels = {role: ch for ch, role in report["channel_role_map"].items()}
+            with args.shield_csv.open("x", encoding="utf-8", newline="") as stream:
+                shield_summary(docs[2], channels, stream)
         print(json.dumps(report, indent=2))
         return 0
     except (
