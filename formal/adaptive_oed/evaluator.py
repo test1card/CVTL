@@ -50,6 +50,7 @@ from .clock_witness import (
     validate_clock_witnesses,
 )
 from .contracts import (
+    DEFAULT_SETTLE_COLD_MAX_K,
     AssemblyPriorSpec,
     BeliefSnapshot,
     BenchmarkOutcome,
@@ -65,6 +66,8 @@ from .contracts import (
     SettlementWitness,
     StoppingStatus,
     TruthReference,
+    validate_external_actuator_permission,
+    verify_dual_branch_off,
 )
 from .inference import (
     ASSEMBLY_PARAM_GROUPS,
@@ -187,36 +190,18 @@ def _coerce_plant_actuator_status(
 def _validate_live_actuator_state_for_control(state: Any) -> tuple[bool, str | None]:
     """Strictly fail-closed validator over public `PlantState` actuator status only.
 
+    Delegates to the canonical `contracts.validate_external_actuator_permission` validator.
     Never inspects private attributes (`_tripped`) or wrapper class/field names.
     Authorizes control ONLY when `done is False`, `actuator_mode == "TRACK"` (exact `str`),
     `tripped is False`, and `now_s` is a strict finite number. Any `TRIP`, `done`,
-    `UNKNOWN`, missing, non-finite clock, or non-canonical value fails closed immediately.
+    `UNKNOWN`, raw `"HOLD"`, missing, non-finite clock, or non-canonical value fails closed immediately.
     """
-    if state is None:
-        return False, "live_plant_actuator_status_unknown"
-
-    done_raw = getattr(state, "done", None)
-    if not isinstance(done_raw, bool):
-        return False, "live_plant_actuator_status_unknown"
-    if done_raw is True:
+    perm = validate_external_actuator_permission(state)
+    if perm.heat_allowed:
+        return True, None
+    if perm.latch_trip or perm.reason == "live_plant_done":
         return False, "live_plant_tripped_or_done"
-
-    mode_raw = getattr(state, "actuator_mode", None)
-    tripped_raw = getattr(state, "tripped", None)
-
-    if type(mode_raw) is str and mode_raw == "TRIP":
-        return False, "live_plant_tripped_or_done"
-    if isinstance(tripped_raw, bool) and tripped_raw is True:
-        return False, "live_plant_tripped_or_done"
-
-    if type(mode_raw) is not str or mode_raw != "TRACK":
-        return False, "live_plant_actuator_status_unknown"
-    if not isinstance(tripped_raw, bool) or tripped_raw is not False:
-        return False, "live_plant_actuator_status_unknown"
-    if not _is_strict_finite_number(getattr(state, "now_s", None)):
-        return False, "live_plant_actuator_status_unknown"
-
-    return True, None
+    return False, "live_plant_actuator_status_unknown"
 
 
 def serialize_plant_state(state: PlantState) -> dict[str, Any]:
@@ -1139,6 +1124,9 @@ def verify_release_by_replay(
             "basis_kind_match": basis_kind_match,
             "unique_conversions_match": False,
             "background_match": False,
+            "net_match": False,
+            "contact_flux_match": False,
+            "assembly_params_match": False,
             "release_mode": release_mode,
             "replayed_windows": len(est.windows),
         }
@@ -1159,6 +1147,9 @@ def verify_release_by_replay(
             "basis_kind_match": basis_kind_match,
             "unique_conversions_match": False,
             "background_match": False,
+            "net_match": False,
+            "contact_flux_match": False,
+            "assembly_params_match": False,
             "release_mode": release_mode,
             "replayed_windows": len(est.windows),
         }
@@ -1178,6 +1169,9 @@ def verify_release_by_replay(
             "basis_kind_match": basis_kind_match,
             "unique_conversions_match": False,
             "background_match": False,
+            "net_match": False,
+            "contact_flux_match": False,
+            "assembly_params_match": False,
             "release_mode": release_mode,
             "replayed_windows": len(est.windows),
         }
@@ -1258,6 +1252,136 @@ def verify_release_by_replay(
                     f"ratio={bg_sd_ratio:.6f}>{1.0 + float(sd_rel_tol):.6f}"
                 )
 
+    def _check_scalar_pair(
+        label: str,
+        c_m_raw: Any,
+        c_s_raw: Any,
+        r_m_val: float,
+        r_s_val: float,
+        *,
+        abs_tol: float,
+    ) -> bool:
+        if not (_is_strict_number(c_m_raw) and _is_strict_number(c_s_raw)):
+            reasons.append(f"nonfinite_or_nonpositive_claimed_{label}")
+            return False
+        cm = float(c_m_raw)
+        cs = float(c_s_raw)
+        if not (math.isfinite(cm) and math.isfinite(cs) and cs > 0.0):
+            reasons.append(f"nonfinite_or_nonpositive_claimed_{label}")
+            return False
+        ok_pair = True
+        diff_m = abs(cm - r_m_val)
+        if diff_m > abs_tol:
+            ok_pair = False
+            reasons.append(f"{label}_mean_diverges_from_replay:{diff_m:.6f}>{abs_tol:.6f}")
+        s_ratio = cs / max(r_s_val, 1e-12)
+        if s_ratio < 1.0 - float(sd_rel_tol):
+            ok_pair = False
+            reasons.append(
+                f"{label}_sd_understated_vs_replay:ratio={s_ratio:.6f}<{1.0 - float(sd_rel_tol):.6f}"
+            )
+        if s_ratio > 1.0 + float(sd_rel_tol):
+            ok_pair = False
+            reasons.append(
+                f"{label}_sd_inflated_vs_replay:ratio={s_ratio:.6f}>{1.0 + float(sd_rel_tol):.6f}"
+            )
+        return ok_pair
+
+    # Verify net cooling power N (`net_latest_mean_w` / `net_latest_sd_w`)
+    net_match = _check_scalar_pair(
+        "net_latest",
+        claimed_belief.net_latest_mean_w,
+        claimed_belief.net_latest_sd_w,
+        float(replayed.net_latest_mean_w),
+        float(replayed.net_latest_sd_w),
+        abs_tol=float(tol_w),
+    )
+
+    # Verify contact flux q_c (`qc_latest_mean_w` / `qc_latest_sd_w`)
+    contact_flux_match = _check_scalar_pair(
+        "qc_latest",
+        claimed_belief.qc_latest_mean_w,
+        claimed_belief.qc_latest_sd_w,
+        float(replayed.qc_latest_mean_w),
+        float(replayed.qc_latest_sd_w),
+        abs_tol=float(tol_w),
+    )
+
+    # Verify all released assembly posterior means/SDs and derived physical scalars
+    assembly_params_match = True
+    c_pnames = tuple(str(x) for x in claimed_belief.param_names)
+    r_pnames = tuple(str(x) for x in replayed.param_names)
+    if c_pnames != r_pnames:
+        assembly_params_match = False
+        reasons.append("param_names_mismatch_vs_replay")
+    else:
+        c_pmean = _strict_float_array(claimed_belief.param_post_mean)
+        c_psd = _strict_float_array(claimed_belief.param_post_sd)
+        r_pmean = np.asarray(replayed.param_post_mean, dtype=np.float64)
+        r_psd = np.asarray(replayed.param_post_sd, dtype=np.float64)
+        if (
+            c_pmean is None
+            or c_psd is None
+            or c_pmean.shape != r_pmean.shape
+            or c_psd.shape != r_psd.shape
+            or not (
+                np.all(np.isfinite(c_pmean))
+                and np.all(np.isfinite(c_psd))
+                and (c_psd.size == 0 or np.all(c_psd > 0.0))
+            )
+        ):
+            assembly_params_match = False
+            reasons.append("invalid_claimed_assembly_params")
+        elif r_pmean.size > 0:
+            pmean_diff = float(np.max(np.abs(c_pmean - r_pmean)))
+            if pmean_diff > float(tol_w):
+                assembly_params_match = False
+                reasons.append(
+                    f"param_post_mean_diverges_from_replay:{pmean_diff:.6f}>{float(tol_w):.6f}"
+                )
+            p_ratios = c_psd / np.maximum(r_psd, 1e-12)
+            p_min_r = float(np.min(p_ratios))
+            p_max_r = float(np.max(p_ratios))
+            if p_min_r < 1.0 - float(sd_rel_tol):
+                assembly_params_match = False
+                reasons.append(
+                    f"param_post_sd_understated_vs_replay:min_ratio={p_min_r:.6f}<{1.0 - float(sd_rel_tol):.6f}"
+                )
+            if p_max_r > 1.0 + float(sd_rel_tol):
+                assembly_params_match = False
+                reasons.append(
+                    f"param_post_sd_inflated_vs_replay:max_ratio={p_max_r:.6f}>{1.0 + float(sd_rel_tol):.6f}"
+                )
+
+    for scalar_lbl, m_attr, s_attr in (
+        ("contact_g20", "contact_g20_post_mean_w_per_k", "contact_g20_post_sd_w_per_k"),
+        ("cu_rrr", "cu_rrr_post_mean", "cu_rrr_post_sd"),
+        ("stage2_mass", "stage2_mass_post_mean_kg", "stage2_mass_post_sd_kg"),
+    ):
+        cm_opt = getattr(claimed_belief, m_attr, None)
+        cs_opt = getattr(claimed_belief, s_attr, None)
+        rm_opt = getattr(replayed, m_attr, None)
+        rs_opt = getattr(replayed, s_attr, None)
+        if rm_opt is None and rs_opt is None:
+            if cm_opt is not None or cs_opt is not None:
+                assembly_params_match = False
+                reasons.append(f"{scalar_lbl}_unexpected_nonnull_vs_replay")
+        else:
+            if cm_opt is None or cs_opt is None or rm_opt is None or rs_opt is None:
+                assembly_params_match = False
+                reasons.append(f"{scalar_lbl}_missing_vs_replay")
+            else:
+                ok_sc = _check_scalar_pair(
+                    scalar_lbl,
+                    cm_opt,
+                    cs_opt,
+                    float(rm_opt),
+                    float(rs_opt),
+                    abs_tol=max(float(tol_w), float(sd_rel_tol) * max(1.0, abs(float(rm_opt)))),
+                )
+                if not ok_sc:
+                    assembly_params_match = False
+
     return {
         "passed": len(reasons) == 0,
         "reasons": reasons,
@@ -1273,6 +1397,9 @@ def verify_release_by_replay(
         "basis_kind_match": basis_kind_match,
         "unique_conversions_match": unique_conversions_match,
         "background_match": background_match,
+        "net_match": net_match,
+        "contact_flux_match": contact_flux_match,
+        "assembly_params_match": assembly_params_match,
         "release_mode": release_mode,
         "replayed_windows": len(est.windows),
     }
@@ -1324,6 +1451,20 @@ def verify_belief_provenance(
     )
 
 
+def _trace_tick_time(row: dict[str, Any], previous: float | None) -> float:
+    raw_state = row["state"]
+    now = raw_state.now_s if isinstance(raw_state, PlantState) else raw_state["now_s"]
+    if not _is_strict_finite_number(now) or float(now) < 0.0:
+        raise ValueError("invalid_state_now_s")
+    if previous is not None and float(now) <= previous:
+        raise ValueError("nonmonotonic_state_now_s")
+    if "now_s" in row and (
+        not _is_strict_finite_number(row["now_s"]) or float(row["now_s"]) != float(now)
+    ):
+        raise ValueError("trace_clock_disagrees_with_state")
+    return float(now)
+
+
 def _coerce_plant_state_for_replay(raw: PlantState | dict[str, Any]) -> PlantState:
     if isinstance(raw, PlantState):
         return raw
@@ -1331,6 +1472,9 @@ def _coerce_plant_state_for_replay(raw: PlantState | dict[str, Any]) -> PlantSta
         raw.get("actuator_mode", "UNKNOWN"),
         raw.get("tripped", None),
     )
+    raw_done = raw.get("done")
+    if type(raw_done) is not bool and mode != "TRIP" and tripped is not True:
+        mode = "UNKNOWN"
     return PlantState(
         now_s=float(raw["now_s"]),
         last_applied_power_w=float(raw["last_applied_power_w"]),
@@ -1345,7 +1489,7 @@ def _coerce_plant_state_for_replay(raw: PlantState | dict[str, Any]) -> PlantSta
         heater_temp_est_k=None if raw.get("heater_temp_est_k") is None else float(raw["heater_temp_est_k"]),
         virtual_body_t_k=None if raw.get("virtual_body_t_k") is None else float(raw["virtual_body_t_k"]),
         energy_delivered_j=float(raw.get("energy_delivered_j", 0.0)),
-        done=bool(raw.get("done", False)),
+        done=raw_done is True,
         actuator_mode=mode,
         tripped=tripped,
     )
@@ -1441,14 +1585,16 @@ def verify_closed_loop_decisions_by_replay(
       deterministic decision consequence and operational rate diagnostics.
     """
     mismatches: list[dict[str, Any]] = []
+    previous_now = None
     if not trace:
-        mismatches.append(
-            {
-                "tick_index": None,
-                "field": "trace",
-                "reason": "empty_trace",
-            }
-        )
+        mismatches.append({"tick_index": None, "field": "trace", "reason": "empty_trace"})
+    for index, row in enumerate(trace):
+        try:
+            previous_now = _trace_tick_time(row, previous_now)
+        except (ValueError, KeyError, TypeError, OverflowError) as exc:
+            mismatches.append({"tick_index": index, "field": "trace.clock", "reason": str(exc)})
+            break
+    if mismatches:
         return {
             "decision_provenance_status": "mismatch",
             "passed": False,
@@ -1606,7 +1752,6 @@ def verify_closed_loop_decisions_by_replay(
 
     ledger = ObservationLedger()
     ticks_replayed = 0
-
     _action_float_tols: dict[str, float] = {
         "power_w": power_tol_w,
         "window_duration_s": window_tol_s,
@@ -3251,6 +3396,9 @@ def validate_settlement_witness(
     t_min = float(settlement_witness.t_min_initial_k)  # type: ignore[arg-type]
     if not (T_MIN_K <= t_min <= t_max_safe):
         return False, "invalid_t_min_initial_k", None
+    cold_max_k = max(float(config.t_domain_min_k) + 15.5, DEFAULT_SETTLE_COLD_MAX_K)
+    if t_min > cold_max_k + 1e-9:
+        return False, "settlement_t_min_outside_cold_domain", None
 
     if not _is_strict_finite_number(settlement_witness.t_min_initial_sd_k):
         return False, "invalid_t_min_initial_sd_k", None
@@ -3316,6 +3464,19 @@ def validate_settlement_witness(
         )
         if trip_recorded:
             return False, "trip_invalidates_settlement", None
+        inhibit_recorded = bool(
+            int(lifecycle_events.get("external_inhibit_count", 0)) > 0
+            or any(str(p).upper() == "EXTERNAL_STATUS_INHIBIT" for p in phases_seen)
+        )
+        if inhibit_recorded:
+            return False, "external_status_inhibit_invalidates_settlement", None
+        if require_tail_binding and lifecycle_events.get("uses_6phase_lifecycle"):
+            phases_upper = {str(p).upper() for p in phases_seen}
+            if (
+                "ZERO_LOAD_COOLDOWN_SETTLE" not in phases_upper
+                or "BASE_SETTLED" not in phases_upper
+            ):
+                return False, "unqualified_lifecycle_for_settlement", None
 
         raw_t0 = lifecycle_events.get("zero_confirmed_s")
         raw_tb = lifecycle_events.get("base_settled_s")
@@ -3654,6 +3815,25 @@ def validate_settlement_witness(
             fresh_t2 = bool(b2_s) and ((t_end - b2_s[-1][0]) <= max_t2_gap_s + 1e-9)
             if not (b1_ok and b2_ok and fresh_t2):
                 return False, "settlement_t2_block_gap_or_sparsity", None
+
+            # Fresh, causal, independent dual-branch P_a & P_b OFF readbacks across
+            # the entire zero-load settlement interval [t_off_check, t_end] (closes empty P_a/P_b!)
+            t_off_check = (
+                t_settle_start
+                if t_settle_start is not None
+                else max(0.0, t_end - effective_zl_dur)
+            )
+            max_p_gap_s = max(2.0, 4.0 * float(config.keithley_poll_interval_s))
+            off_w = verify_dual_branch_off(
+                ledger,
+                t_off_s=t_off_check,
+                t_end_s=t_run_end if t_run_end is not None else t_end,
+                max_gap_s=max_p_gap_s,
+                block_s=b_eff,
+                block_end_s=t_end,
+            )
+            if not off_w.confirmed:
+                return False, f"dual_branch_off_unconfirmed:{off_w.reason}", None
 
             m1 = float(np.mean([v for _, v in b1_s]))
             m2 = float(np.mean([v for _, v in b2_s]))
@@ -6099,6 +6279,15 @@ def _execute_closed_loop_core(
             lifecycle_events["trip_count"] = int(lifecycle_events["trip_count"]) + 1
             if lifecycle_events["trip_time_s"] is None:
                 lifecycle_events["trip_time_s"] = now_t
+        if (
+            str(getattr(action, "menu_id", "")) == "external_status_inhibit"
+            or "external_status_inhibit" in str(getattr(action, "reason", ""))
+        ):
+            lifecycle_events["external_inhibit_count"] = (
+                int(lifecycle_events.get("external_inhibit_count", 0)) + 1
+            )
+            if "EXTERNAL_STATUS_INHIBIT" not in lifecycle_events["phases_seen"]:
+                lifecycle_events["phases_seen"].append("EXTERNAL_STATUS_INHIBIT")
         sw = getattr(action, "settlement_witness", None)
         if sw is not None:
             final_settlement_witness = sw

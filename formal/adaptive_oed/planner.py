@@ -56,6 +56,8 @@ from .clock_witness import (
     compute_tick_publication_digest,
 )
 from .contracts import (
+    DEFAULT_SETTLE_COLD_MAX_K,
+    DEFAULT_SIM_ZERO_POWER_TOL_W,
     ActionMode,
     ActuatorMode,
     BeliefSnapshot,
@@ -69,6 +71,8 @@ from .contracts import (
     SettlementWitness,
     StoppingDecision,
     WindowDecision,
+    validate_external_actuator_permission,
+    verify_dual_branch_off,
 )
 from .inference import (
     IDX_B0,
@@ -94,6 +98,7 @@ from .inference import (
     ss304_cp_j_per_kg_k,
     validate_t_grid_k,
 )
+from .physics import T_MIN_K
 from .windows import WindowPhysicsConfig, select_window
 
 # Worst-case heater-to-fixture contact conductance [W/K] reconciled with stress_02 / stress_06
@@ -329,6 +334,18 @@ def apply_physical_guards(
     p_req = float(raw_power_w) if math.isfinite(raw_power_w) else 0.0
     p_req = max(0.0, p_req)
 
+    permission = validate_external_actuator_permission(state)
+    if not permission.nominal_completion_allowed:
+        return GuardResult(
+            power_w=0.0,
+            no_reversal_capped=False,
+            heater_guard_capped=False,
+            slew_capped=False,
+            envelope_capped=False,
+            reason=permission.reason or "external_status_inhibit",
+            actuator_mode="TRIP",
+        )
+
     # 1. Hard actuator envelope
     p_env = max(0.0, float(config.p_max_w))
 
@@ -344,6 +361,12 @@ def apply_physical_guards(
             envelope_capped=p_req > p_env + 1e-12,
             reason="heater_thermal_trip+warm_heater_guard",
             actuator_mode="TRIP",
+        )
+
+    if not permission.heat_allowed:
+        return GuardResult(
+            power_w=0.0, no_reversal_capped=False, heater_guard_capped=False,
+            slew_capped=False, envelope_capped=False, reason="live_plant_done", actuator_mode="TRACK",
         )
 
     t2_cur = (
@@ -857,15 +880,20 @@ class Oed2Planner(ControllerProtocol):
         self._ramp_veto_count: int = 0
         self._ramp_horizon_release_count: int = 0
         self._tripped: bool = False
+        self._external_status_inhibited: bool = False
+        self._external_inhibit_reason: str | None = None
         # Curvature-limited smooth power tracker & dwell state
         self._cmd_power_w: float = 0.0
         self._cmd_rate_w_per_s: float = 0.0
+        self._prev_applied_power_w: float | None = None
+        self._prev_applied_dt_s: float | None = None
         self._last_mode_switch_s: float = -math.inf
         # Terminal Hermite ramp-down state
         self._ramp_start_s: float = math.inf
         self._ramp_start_power_w: float = 0.0
         self._ramp_duration_s: float = 240.0
         self._ramp_power_ceiling_w: float = math.inf
+        self._zero_cmd_since_s: float = math.inf
         # Zero-load base settlement state
         self._zero_load_start_s: float = math.inf
         self._zl_t2: list[tuple[float, float]] = []
@@ -1050,6 +1078,10 @@ class Oed2Planner(ControllerProtocol):
                 branch_a_off_confirmed=math.isfinite(state.power_a_w) and abs(state.power_a_w) <= 1e-6,
                 branch_b_off_confirmed=math.isfinite(state.power_b_w) and abs(state.power_b_w) <= 1e-6,
                 reason=reason,
+            )
+        elif self._settlement_witness.settled:
+            self._settlement_witness = replace(
+                self._settlement_witness, settled=False, status="unresolved_settlement", reason=reason,
             )
         if self._active_stopping is None or self._active_stopping.status != "incomplete":
             self._active_stopping = self._build_incomplete_stopping(belief, reason)
@@ -1825,6 +1857,15 @@ class Oed2Planner(ControllerProtocol):
                     ]
         return evals
 
+    def _applied_power_rate_w_per_s(self, power_w: float) -> float:
+        if self._prev_applied_power_w is None or self._prev_applied_dt_s is None:
+            return self._cmd_rate_w_per_s
+        return (power_w - self._prev_applied_power_w) / self._prev_applied_dt_s
+
+    def _power_accel_limit(self, t2_k: float) -> float:
+        limit = self._planner_cfg.max_power_accel_w_per_s2
+        return max(3.0 * limit, 0.15) if t2_k <= 22.0 else max(limit, 1e-3)
+
     def _compute_smooth_command(
         self,
         *,
@@ -1846,35 +1887,47 @@ class Oed2Planner(ControllerProtocol):
         q2_est, _ = _interp_q2_and_sd(t2_cur, design_belief, posterior_cov=design_cov)
         bg_pos = max(float(design_belief.background_mean_w), 0.0)
         n_est = max(0.0, q2_est - bg_pos)
-        p_prev = max(0.0, float(state.last_applied_power_w))
+        p_prev = max(0.0, float(state.last_applied_power_w)) if math.isfinite(state.last_applied_power_w) else 0.0
         dt_eff = max(float(dt_s), 1e-3)
+        v_applied_prev = self._applied_power_rate_w_per_s(p_prev)
         next_cmd_power = self._cmd_power_w
-        next_cmd_rate = self._cmd_rate_w_per_s
+        next_cmd_rate = v_applied_prev
 
-        if self._tripped or self._lifecycle_phase in ("PRE_ENGAGE", "ZERO_LOAD_COOLDOWN_SETTLE", "BASE_SETTLED", "RUN_COMPLETE") or mode in ("stop", "zero_load_settle"):
+        in_cold = t2_cur <= 22.0
+        a_max = self._power_accel_limit(t2_cur)
+        v_max = max(self._planner_cfg.planner_max_slew_w_per_s, 0.05)
+
+        if (
+            self._tripped
+            or self._external_status_inhibited
+            or self._lifecycle_phase in ("PRE_ENGAGE", "ZERO_LOAD_COOLDOWN_SETTLE", "BASE_SETTLED", "RUN_COMPLETE")
+            or mode in ("stop", "zero_load_settle")
+        ):
             p_cmd = 0.0
+            next_cmd_rate = 0.0
+            next_cmd_power = 0.0
         elif self._lifecycle_phase == "TERMINAL_RAMP_DOWN":
-            # Strictly monotonically nonincreasing Hermite ramp (active floor removed)
-            p_cmd = min(max(0.0, float(target_power_w)), self._ramp_power_ceiling_w)
+            # Strictly monotonically nonincreasing, curvature-limited Hermite ramp to confirmed 0 W.
+            # Smoothly joins incoming active slope `v_applied_prev <= 0` and uses a braking envelope
+            # to `0.0 W` so neither the ACTIVE->TERMINAL_RAMP_DOWN nor TERMINAL_RAMP_DOWN->0 W join
+            # produces a curvature spike (while hard safety guards retain unconditional override).
+            p_target_ramp = min(max(0.0, float(target_power_w)), self._ramp_power_ceiling_w, p_prev)
+            delta_v_r = a_max * dt_eff
+            v_prev_r = min(0.0, v_applied_prev)
+            v_des_r = min(0.0, (p_target_ramp - p_prev) / dt_eff)
+            v_brake_zero = -(-delta_v_r + math.sqrt(delta_v_r * delta_v_r + 2.0 * a_max * max(p_prev, 0.0)))
+            v_des_r = max(v_des_r, v_brake_zero)
+            v_new_r = min(0.0, max(v_des_r, v_prev_r - delta_v_r), v_prev_r + delta_v_r)
+            v_new_r = max(v_new_r, -max(float(self._config.slew_down_w_per_s), 0.05))
+            p_cmd = max(0.0, min(self._ramp_power_ceiling_w, p_prev, p_prev + v_new_r * dt_eff))
             if p_cmd < ALLOCATE_AB_CUTOFF_W:
                 p_cmd = 0.0
+            next_cmd_rate = (p_cmd - p_prev) / dt_eff
+            next_cmd_power = p_cmd
         else:
             ramp = self._engagement_ramp_factor(state.now_s)
             p_min = self._p_min_active_w(n_est, t2_cur)
-            # Smooth C^1 engagement from `p_engage0` (`0.02 W` on warm cooldowns matching the
-            # global active minimum floor `_p_min_active_w` / `safeFallbackPowerRat`, with both
-            # branches strictly positive at `13.3 mW / 6.7 mW >> ALLOCATE_AB_CUTOFF_W`; `min(0.05, p_min)`
-            # on cold starts `t_init_k <= 22 K` to preserve cold slew-limited ramp-entry contracts)
-            # up to `p_min` over `ramp in [0, 0.15]`, handing off cleanly to `ramp * target_power_w`:
-            # - Eliminates the flat 21-tick `0.05 W` shelf caused by `max(0.05, ramp * target)`
-            #   when `ramp * target < 0.05 W`, rising smoothly from the very first tick after engagement.
-            # - Eliminates the discontinuous floor jump at `ramp == 0.15` while cutting the initial
-            #   warm turn-on step from `0.05 W` to `0.02 W`.
-            p_engage0 = (
-                min(0.02, p_min)
-                if float(self._config.t_init_k) > 22.0
-                else min(0.05, p_min)
-            )
+            p_engage0 = min(0.02, p_min, a_max * dt_eff**2)
             p_target_active = max(p_min, float(target_power_w))
             floor_blend = min(1.0, max(0.0, ramp / 0.15))
             p_floor_now = p_engage0 + floor_blend * max(0.0, p_min - p_engage0)
@@ -1886,30 +1939,28 @@ class Oed2Planner(ControllerProtocol):
                     p_engage0 + ramp * max(0.0, p_target_active - p_engage0),
                 )
 
-            # Curvature-limited smooth power tracker (`|d^2P/dt^2| <= max_power_accel_w_per_s2`)
-            in_cold = t2_cur <= 22.0
             tau_track = 2.0 if in_cold else 4.0
-            a_max = (
-                max(self._planner_cfg.max_power_accel_w_per_s2 * 3.0, 0.15)
-                if in_cold
-                else max(self._planner_cfg.max_power_accel_w_per_s2, 1e-3)
-            )
-            v_max = max(self._planner_cfg.planner_max_slew_w_per_s, 0.05)
+            delta_v = a_max * dt_eff
 
-            if p_prev < max(0.9 * p_engage0, 1e-3):
-                # First engaged tick: emit `p_engage0` cleanly with zero initial slope
+            if p_prev < max(0.9 * p_engage0, 1e-4):
+                # First engaged tick from 0 W: curvature-feasible positive turn-on with exact applied slope
                 p_cmd = p_engage0
-                next_cmd_rate = 0.0
+                next_cmd_rate = (p_cmd - p_prev) / dt_eff
                 next_cmd_power = p_cmd
             else:
-                p_cur = p_prev if abs(self._cmd_power_w - p_prev) > 0.25 else self._cmd_power_w
+                p_cur = p_prev
+                v_prev = v_applied_prev
                 v_des = min(max((p_ramped - p_cur) / tau_track, -v_max), v_max)
-                v_new = min(
-                    max(v_des, self._cmd_rate_w_per_s - a_max * dt_eff),
-                    self._cmd_rate_w_per_s + a_max * dt_eff,
+                # Discrete curvature-feasible braking envelope above `p_floor_now` so approaching
+                # the active floor never hits a hard post-curvature floor discontinuity (+0.87 W/s^2).
+                dist_to_floor = max(p_cur - p_floor_now, 0.0)
+                v_brake_floor = -(
+                    -delta_v + math.sqrt(delta_v * delta_v + 2.0 * a_max * dist_to_floor)
                 )
+                v_des = max(v_des, v_brake_floor)
+                v_new = min(max(v_des, v_prev - delta_v), v_prev + delta_v)
                 v_new = min(max(v_new, -v_max), v_max)
-                p_cmd = max(p_floor_now, p_cur + v_new * dt_eff)
+                p_cmd = max(min(p_engage0, 1.05e-3), p_cur + v_new * dt_eff)
                 next_cmd_rate = (p_cmd - p_cur) / dt_eff
                 next_cmd_power = p_cmd
 
@@ -1954,15 +2005,20 @@ class Oed2Planner(ControllerProtocol):
         self,
         state: PlantState,
         live_belief: BeliefSnapshot,
+        ledger: ObservationLedger | None = None,
     ) -> SettlementWitness:
         """Evaluate disjoint cycle-averaged `T2` block drift + environmental displacement bounds.
 
-        Always returns a `SettlementWitness` (never silently treating missing channels or
-        telemetry gaps as settled or `0.0 mK` environmental displacement).
+        Always returns a `SettlementWitness` (never silently treating missing channels,
+        missing dual-branch `P_a`/`P_b` OFF measurements, non-cold domain, external status
+        inhibit/TRIP, or telemetry gaps as settled or `0.0 mK` environmental displacement).
         """
         zero_load_dur = max(0.0, float(state.now_s) - self._zero_load_start_s)
-        branch_a_off = math.isfinite(state.power_a_w) and abs(state.power_a_w) <= 1e-6
-        branch_b_off = math.isfinite(state.power_b_w) and abs(state.power_b_w) <= 1e-6
+        sim_applied_off = all(
+            math.isfinite(p) and abs(p) <= DEFAULT_SIM_ZERO_POWER_TOL_W
+            for p in (state.power_a_w, state.power_b_w, state.last_applied_power_w)
+        )
+        branch_a_off = branch_b_off = False
         t_raw_min = float(self._t2_raw_min_k) if math.isfinite(self._t2_raw_min_k) else None
         t_now = float(state.now_s)
         t1_sorted = sorted(
@@ -1994,6 +2050,7 @@ class Oed2Planner(ControllerProtocol):
 
         min_block_s = max(float(self._planner_cfg.settle_block_s), 60.0)
         max_gap_s = max(2.0, 4.0 * float(self._config.ls218_poll_interval_s))
+        max_p_gap_s = max(2.0, 4.0 * float(self._config.keithley_poll_interval_s))
         env_stale_limit_s = 60.0
 
         def _unresolved(
@@ -2023,15 +2080,37 @@ class Oed2Planner(ControllerProtocol):
                 reason=reason,
             )
 
-        if not (branch_a_off and branch_b_off):
+        ext_perm = validate_external_actuator_permission(state)
+        if self._tripped or self._external_status_inhibited or not ext_perm.nominal_completion_allowed:
+            return _unresolved("external_actuator_inhibit_or_trip")
+
+        if not sim_applied_off:
             return _unresolved("branches_not_confirmed_off")
 
         b_eff = min(0.5 * zero_load_dur, 300.0)
-        if b_eff < min_block_s - 1e-6:
+        if ledger is None:
+            return _unresolved("dual_branch_off_unconfirmed:missing_ledger")
+
+        enough_time = b_eff >= min_block_s - 1e-6
+        off_w = verify_dual_branch_off(
+            ledger,
+            t_off_s=self._zero_load_start_s,
+            t_end_s=t_now,
+            max_gap_s=max_p_gap_s,
+            block_s=b_eff if enough_time else None,
+        )
+        branch_a_off = off_w.branch_a_confirmed
+        branch_b_off = off_w.branch_b_confirmed
+        if not enough_time:
             return _unresolved(
-                f"insufficient_zero_load_duration:dur={zero_load_dur:.1f}s",
-                status="not_reached",
+                f"insufficient_zero_load_duration:dur={zero_load_dur:.1f}s", status="not_reached",
             )
+        if not off_w.confirmed:
+            return _unresolved(f"dual_branch_off_unconfirmed:{off_w.reason}")
+
+        # Require qualified prior descent/terminal-ramp lifecycle before claiming BASE_SETTLED
+        if not (self._emitted_active_tick or math.isfinite(self._ramp_start_s)):
+            return _unresolved("unqualified_prior_descent_for_settlement")
 
         # Pin trailing disjoint blocks strictly to [t_now - 2L, t_now - L) and [t_now - L, t_now]
         b1_start = t_now - 2.0 * b_eff
@@ -2086,6 +2165,18 @@ class Oed2Planner(ControllerProtocol):
         drift_u95 = block_drift + 1.6448536269514722 * se_diff
         t_min_init = 0.5 * (m1 + m2)
         t_min_sd = se_2b
+
+        # Cold-domain guard: flat warm plateaus (e.g. 90 K) MUST NEVER certify BASE_SETTLED
+        cold_max_k = max(float(self._config.t_domain_min_k) + 15.5, DEFAULT_SETTLE_COLD_MAX_K)
+        if not (T_MIN_K <= t_min_init <= cold_max_k):
+            return _unresolved(
+                f"settlement_t_min_outside_cold_domain:t_min={t_min_init:.3f}K>{cold_max_k:.1f}K",
+                t_min_init_val=t_min_init,
+                t_min_sd_val=t_min_sd,
+                block_drift_val=block_drift,
+                drift_u95_val=drift_u95,
+                env_u_val=None,
+            )
 
         # Strict environmental settlement evidence: NEVER treat missing/stale T_screen or T1 as 0 mK!
         scr_recent = sorted(
@@ -2149,7 +2240,7 @@ class Oed2Planner(ControllerProtocol):
             dq_t1_rem = 0.002 * min(10.0, t1_cool_rate * 120.0)
 
         # Remaining transient fixture enthalpy discharge C_fix(T) * max(0, -dTf_top/dt)
-        dq_tail_rem = 0.0
+        # Fail closed on missing or stale Tf_top (matches evaluator.py:3745 identically!)
         tf_recent = sorted(
             (
                 (float(ts), float(v))
@@ -2160,13 +2251,25 @@ class Oed2Planner(ControllerProtocol):
             ),
             key=lambda p: p[0],
         )
-        if len(tf_recent) >= 6 and (tf_recent[-1][0] - tf_recent[0][0]) >= 10.0:
-            tf_head = float(np.mean([v for _, v in tf_recent[: len(tf_recent) // 2]]))
-            tf_tail = float(np.mean([v for _, v in tf_recent[len(tf_recent) // 2 :]]))
-            dt_tf_s = max(0.5 * (tf_recent[-1][0] - tf_recent[0][0]), 5.0)
-            tf_cool_rate = max(0.0, (tf_head - tf_tail) / dt_tf_s)
-            c_fix_cold = self._local_updated_capacity_j_per_k(max(t_min_init, 2.5), live_belief)
-            dq_tail_rem = c_fix_cold * tf_cool_rate
+        if (
+            len(tf_recent) < 6
+            or (tf_recent[-1][0] - tf_recent[0][0]) < 10.0
+            or (t_now - tf_recent[-1][0]) > env_stale_limit_s + 1e-9
+        ):
+            return _unresolved(
+                "missing_or_stale_tf_top_for_settlement",
+                t_min_init_val=t_min_init,
+                t_min_sd_val=t_min_sd,
+                block_drift_val=block_drift,
+                drift_u95_val=drift_u95,
+                env_u_val=None,
+            )
+        tf_head = float(np.mean([v for _, v in tf_recent[: len(tf_recent) // 2]]))
+        tf_tail = float(np.mean([v for _, v in tf_recent[len(tf_recent) // 2 :]]))
+        dt_tf_s = max(0.5 * (tf_recent[-1][0] - tf_recent[0][0]), 5.0)
+        tf_cool_rate = max(0.0, (tf_head - tf_tail) / dt_tf_s)
+        c_fix_cold = self._local_updated_capacity_j_per_k(max(t_min_init, 2.5), live_belief)
+        dq_tail_rem = c_fix_cold * tf_cool_rate
 
         q2_4p5, _ = _interp_q2_and_sd(4.5, live_belief)
         s_cold = max(
@@ -2390,6 +2493,64 @@ class Oed2Planner(ControllerProtocol):
         }
         self._last_decision_record = record
         self.trace.append(record)
+        if math.isfinite(state.last_applied_power_w):
+            self._prev_applied_power_w = max(0.0, float(state.last_applied_power_w))
+            self._prev_applied_dt_s = max(
+                float(applied_interval_s[1]) - float(applied_interval_s[0]),
+                float(self._config.dt_control_s),
+            )
+
+    def _interrupt_external_status(
+        self,
+        state: PlantState,
+        belief: BeliefSnapshot,
+        ledger: ObservationLedger,
+        *,
+        reason: str,
+        latch_trip: bool,
+        applied_interval_s: tuple[float, float] | None,
+        fallback_used: bool,
+    ) -> ControlAction:
+        """End the interrupted pass and clear any nominal completion evidence."""
+        if latch_trip:
+            menu_id = "trip"
+            stopping = self._latch_trip(state=state, belief=belief, reason=reason)
+        else:
+            menu_id = "external_status_inhibit"
+            self._external_status_inhibited = True
+            self._external_inhibit_reason = reason
+            if applied_interval_s is not None:
+                self._record_lifecycle_event(state.now_s, "EXTERNAL_STATUS_INHIBIT")
+            stopping = self._build_incomplete_stopping(belief, reason)
+            self._active_stopping = stopping
+            if self._settlement_witness is not None:
+                self._settlement_witness = replace(
+                    self._settlement_witness, settled=False, status="unresolved_settlement", reason=reason,
+                )
+        self._active_reason = reason
+        self._stopped = True
+        self._lifecycle_phase = "RUN_COMPLETE"
+        self._last_safe_power_w = self._cmd_power_w = self._cmd_rate_w_per_s = 0.0
+        action = ControlAction(
+            power_w=0.0,
+            mode="stop",
+            reason=reason,
+            menu_id=menu_id,
+            no_reversal_capped=False,
+            fallback_used=fallback_used,
+            window_decision=self._active_window,
+            stopping_decision=stopping,
+            evidence_event_count=ledger.unique_count,
+            actuator_mode="TRIP",
+            lifecycle_phase="RUN_COMPLETE",
+            settlement_witness=self._settlement_witness,
+        )
+        if applied_interval_s is not None:
+            self._record_trace(
+                state, action, belief, replanned=False, actual_replan_dt_s=None,
+                decision_kind="trip", applied_interval_s=applied_interval_s,
+            )
+        return action
 
     def _deadline_fallback(
         self,
@@ -2414,6 +2575,17 @@ class Oed2Planner(ControllerProtocol):
           inventing a retrospective terminal ramp so continuity auditing catches it honestly.
         """
         dt_eff = max(float(dt_s), 1e-3)
+        permission = validate_external_actuator_permission(state)
+        if permission.latch_trip or permission.inhibit or self._external_status_inhibited:
+            reason = (
+                f"external_actuator_trip:{permission.reason}" if permission.latch_trip
+                else self._external_inhibit_reason or f"external_status_inhibit:{permission.reason}"
+            )
+            return self._interrupt_external_status(
+                state, belief, ledger, reason=reason, latch_trip=permission.latch_trip,
+                applied_interval_s=applied_interval_s, fallback_used=True,
+            )
+
         last_applied = (
             max(0.0, float(state.last_applied_power_w))
             if math.isfinite(state.last_applied_power_w)
@@ -2426,7 +2598,7 @@ class Oed2Planner(ControllerProtocol):
         )
         target_fallback = (
             0.0
-            if zero_load_phase
+            if (zero_load_phase or not permission.heat_allowed or self._tripped)
             else max(0.0, last_applied - self._config.slew_down_w_per_s * dt_eff)
         )
         design_belief, _, design_cov = self._design_belief_and_posterior(belief)
@@ -2531,6 +2703,19 @@ class Oed2Planner(ControllerProtocol):
         new_events: list[InputEvent],
         ledger: ObservationLedger,
     ) -> ControlAction:
+        permission = validate_external_actuator_permission(state)
+        now_raw = getattr(state, "now_s", None)
+        if (
+            not isinstance(now_raw, (int, float, np.floating, np.integer))
+            or isinstance(now_raw, (bool, np.bool_))
+            or not math.isfinite(now_raw)
+        ):
+            return self._interrupt_external_status(
+                state, self._estimator.snapshot(), ledger,
+                reason="external_status_inhibit:invalid_state_clock",
+                latch_trip=False, applied_interval_s=None, fallback_used=False,
+            )
+
         tick_idx = self._tick_counter
         self._tick_counter += 1
         cfg_digest = compute_clock_config_digest(
@@ -2578,6 +2763,16 @@ class Oed2Planner(ControllerProtocol):
         applied_interval = (t_prev_s, float(state.now_s))
         self._last_tick_s = float(state.now_s)
 
+        if permission.latch_trip or permission.inhibit or self._external_status_inhibited:
+            reason = (
+                f"external_actuator_trip:{permission.reason}" if permission.latch_trip
+                else self._external_inhibit_reason or f"external_status_inhibit:{permission.reason}"
+            )
+            return self._interrupt_external_status(
+                state, self._estimator.snapshot(), ledger, reason=reason, latch_trip=permission.latch_trip,
+                applied_interval_s=applied_interval, fallback_used=False,
+            )
+
         t2_cur = (
             float(state.t2_latest_k)
             if state.t2_latest_k is not None and math.isfinite(state.t2_latest_k)
@@ -2608,7 +2803,6 @@ class Oed2Planner(ControllerProtocol):
         )
         obs_cool_rate = self._estimator.latest_cooling_rate_k_per_s
 
-        # 3. Unconditional hardware thermal TRIP check (dominates ALL lifecycle phases!)
         _, thermal_trip = _warm_heater_safe_cap_w(state, self._config)
         if thermal_trip and not self._tripped:
             self._latch_trip(
@@ -2669,8 +2863,8 @@ class Oed2Planner(ControllerProtocol):
 
         # 4. Phase: BASE_SETTLED -> emit RUN_COMPLETE and freeze run cleanly (O(1) deterministic
         #    completion runs AHEAD of the computational deadline fallback so nominal completion
-        #    always occurs in strictly +1 tick `E = t_B + dt`, while unconditional TRIP above
-        #    retains top priority!).
+        #    always occurs in strictly +1 tick `E = t_B + dt`, while unconditional TRIP and
+        #    external actuator inhibit above retain top priority!).
         if self._lifecycle_phase == "BASE_SETTLED":
             self._lifecycle_phase = "RUN_COMPLETE"
             self._stopped = True
@@ -2724,7 +2918,7 @@ class Oed2Planner(ControllerProtocol):
 
         # 5. Phase: ZERO_LOAD_COOLDOWN_SETTLE -> record zero-load descent until BASE_SETTLED
         if self._lifecycle_phase == "ZERO_LOAD_COOLDOWN_SETTLE":
-            witness = self._evaluate_zero_load_settlement(state, belief)
+            witness = self._evaluate_zero_load_settlement(state, belief, ledger)
             zero_load_dur = max(0.0, float(state.now_s) - self._zero_load_start_s)
             hit_cap = (
                 zero_load_dur >= self._planner_cfg.max_settle_s
@@ -2840,11 +3034,28 @@ class Oed2Planner(ControllerProtocol):
                 elapsed_ramp,
                 self._ramp_duration_s,
             )
-            # Check if ramp finished AND both branches confirmed OFF!
-            branch_a_off = math.isfinite(state.power_a_w) and abs(state.power_a_w) <= 1e-6
-            branch_b_off = math.isfinite(state.power_b_w) and abs(state.power_b_w) <= 1e-6
-            p_app_off = math.isfinite(state.last_applied_power_w) and abs(state.last_applied_power_w) <= 1e-6
-            if p_hermite == 0.0 and branch_a_off and branch_b_off and p_app_off:
+            # Check if ramp finished AND both branches confirmed OFF (simulator arrays AND fresh
+            # causal P_a / P_b readback events with aperture strictly inside the OFF interval)!
+            branch_a_off = math.isfinite(state.power_a_w) and abs(state.power_a_w) <= DEFAULT_SIM_ZERO_POWER_TOL_W
+            branch_b_off = math.isfinite(state.power_b_w) and abs(state.power_b_w) <= DEFAULT_SIM_ZERO_POWER_TOL_W
+            p_app_off = math.isfinite(state.last_applied_power_w) and abs(state.last_applied_power_w) <= DEFAULT_SIM_ZERO_POWER_TOL_W
+            if branch_a_off and branch_b_off and p_app_off:
+                self._zero_cmd_since_s = min(
+                    self._zero_cmd_since_s,
+                    max(0.0, float(state.now_s) - dt_s),
+                )
+            else:
+                self._zero_cmd_since_s = math.inf
+            off_entry_ok = False
+            if p_hermite == 0.0 and branch_a_off and branch_b_off and p_app_off and math.isfinite(self._zero_cmd_since_s):
+                off_entry_ok = verify_dual_branch_off(
+                    ledger,
+                    t_off_s=self._zero_cmd_since_s,
+                    t_end_s=float(state.now_s),
+                    max_gap_s=max(2.0, 4.0 * float(self._config.keithley_poll_interval_s)),
+                    require_continuous=False,
+                ).confirmed
+            if p_hermite == 0.0 and branch_a_off and branch_b_off and p_app_off and off_entry_ok:
                 self._lifecycle_phase = "ZERO_LOAD_COOLDOWN_SETTLE"
                 t0_zl = float(state.now_s)
                 self._zero_load_start_s = t0_zl
@@ -2856,7 +3067,11 @@ class Oed2Planner(ControllerProtocol):
                 self._zl_tf_top = [(ts, v) for ts, v in self._zl_tf_top if ts >= t0_zl - 1e-9]
                 self._record_lifecycle_event(state.now_s, "ZERO_LOAD_COOLDOWN_SETTLE")
                 self._last_safe_power_w = 0.0
-                entry_witness = self._evaluate_zero_load_settlement(state, belief)
+                entry_witness = replace(
+                    self._evaluate_zero_load_settlement(state, belief, ledger),
+                    branch_a_off_confirmed=True,
+                    branch_b_off_confirmed=True,
+                )
                 action = ControlAction(
                     power_w=0.0,
                     mode="zero_load_settle",
@@ -2989,15 +3204,21 @@ class Oed2Planner(ControllerProtocol):
                 reason="horizon_reached_before_terminal_ramp",
             )
             self._settlement_witness = witness
-            stop_dec = evaluate_stopping_rule(
-                state=state,
-                belief=belief,
-                config=self._config,
-                planner_cfg=self._planner_cfg,
-                best_marginal_gain_w_per_hr=0.0,
-                has_improving_action=False,
-                observed_cooling_rate_k_per_s=obs_cool_rate,
-            )
+            if self._external_status_inhibited:
+                stop_dec = self._build_incomplete_stopping(
+                    belief,
+                    f"external_status_inhibit:{self._external_inhibit_reason}",
+                )
+            else:
+                stop_dec = evaluate_stopping_rule(
+                    state=state,
+                    belief=belief,
+                    config=self._config,
+                    planner_cfg=self._planner_cfg,
+                    best_marginal_gain_w_per_hr=0.0,
+                    has_improving_action=False,
+                    observed_cooling_rate_k_per_s=obs_cool_rate,
+                )
             self._active_stopping = stop_dec
             action = ControlAction(
                 power_w=0.0,
@@ -3033,7 +3254,9 @@ class Oed2Planner(ControllerProtocol):
                 design_cov=design_cov,
                 obs_cool_rate=obs_cool_rate,
             )
-            if should_ramp:
+            p_avail = max(0.0, float(state.last_applied_power_w))
+            join_feasible = self._applied_power_rate_w_per_s(p_avail) <= self._power_accel_limit(t2_cur) * dt_s + 1e-12
+            if should_ramp and join_feasible:
                 # Fix #3 (Astra #15 #2): strictly anchor ramp start & ceiling to actual applied power
                 # (NO 0.05 W floor — preserves power_w <= p_prev even when p_prev < 0.05 W!).
                 p_avail = max(0.0, float(state.last_applied_power_w))

@@ -1083,6 +1083,8 @@ def test_no_reversal_guard_and_warm_heater_protection() -> None:
         tf_bot_latest_k=285.0,
         t_screen_latest_k=290.0,
         heater_temp_est_k=295.0,
+        actuator_mode="TRACK",
+        tripped=False,
     )
     g_warm = apply_physical_guards(
         raw_power_w=38.0,
@@ -1111,6 +1113,8 @@ def test_no_reversal_guard_and_warm_heater_protection() -> None:
         tf_bot_latest_k=14.0,
         t_screen_latest_k=55.0,
         heater_temp_est_k=20.0,
+        actuator_mode="TRACK",
+        tripped=False,
     )
     g_cold = apply_physical_guards(
         raw_power_w=25.0,
@@ -1152,6 +1156,8 @@ def test_no_reversal_guard_and_warm_heater_protection() -> None:
         tf_bot_latest_k=299.0,
         t_screen_latest_k=298.0,
         heater_temp_est_k=303.0,
+        actuator_mode="TRACK",
+        tripped=False,
     )
     for req_p in (0.0, 0.05, 0.1, 0.5, 2.0, 10.0):
         g_zero = apply_physical_guards(
@@ -1367,6 +1373,8 @@ def test_exact_deterministic_replay_and_5hz_latency() -> None:
                 tf_bot_latest_k=None,
                 t_screen_latest_k=t_screen,
                 heater_temp_est_k=t2 + p_applied / 0.85,
+                actuator_mode="TRACK",
+                tripped=False,
             )
             t_start = time.perf_counter()
             action = planner.step(state, new_evs, ledger)
@@ -1420,6 +1428,8 @@ def test_deadline_guard_fallback() -> None:
         tf_bot_latest_k=50.0,
         t_screen_latest_k=90.0,
         heater_temp_est_k=55.0,
+        actuator_mode="TRACK",
+        tripped=False,
     )
     action = planner.step(state, [], ledger)
     assert action.fallback_used is True
@@ -2043,6 +2053,8 @@ def test_stage2b_exact_cov_interpolation_cold_no_reversal_and_trip_latching() ->
         tf_bot_latest_k=6.2,
         t_screen_latest_k=55.0,
         heater_temp_est_k=8.5,
+        actuator_mode="TRACK",
+        tripped=False,
     )
     g_cool = apply_physical_guards(
         raw_power_w=4.0,
@@ -2097,6 +2109,8 @@ def test_stage2b_exact_cov_interpolation_cold_no_reversal_and_trip_latching() ->
         tf_bot_latest_k=299.0,
         t_screen_latest_k=299.0,
         heater_temp_est_k=cfg.t_heater_max_safe_k - 2.0,  # exceeds t_heater_max_safe_k - 3.0!
+        actuator_mode="TRACK",
+        tripped=False,
     )
     g_trip = apply_physical_guards(
         raw_power_w=5.0,
@@ -2128,6 +2142,8 @@ def test_stage2b_exact_cov_interpolation_cold_no_reversal_and_trip_latching() ->
         tf_bot_latest_k=120.0,
         t_screen_latest_k=150.0,
         heater_temp_est_k=120.0,
+        actuator_mode="TRACK",
+        tripped=False,
     )
     act_latched = planner.step(cool_after, [], led)
     assert act_latched.actuator_mode == "TRIP"
@@ -2411,6 +2427,8 @@ def test_stage2c_decision_record_candidates_and_applied_interval() -> None:
         tf_bot_latest_k=200.2,
         t_screen_latest_k=220.0,
         heater_temp_est_k=202.0,
+        actuator_mode="TRACK",
+        tripped=False,
     )
     act_fb = p_fb.step(st_fb, [], ObservationLedger())
     assert act_fb.fallback_used is True
@@ -2437,6 +2455,8 @@ def test_stage2c_decision_record_candidates_and_applied_interval() -> None:
         tf_bot_latest_k=6.5,
         t_screen_latest_k=60.0,
         heater_temp_est_k=9.0,
+        actuator_mode="TRACK",
+        tripped=False,
     )
     p_lc.step(st_ramp, [], ObservationLedger())
     assert p_lc.last_decision_record["decision_kind"] == "terminal_ramp"
@@ -2453,8 +2473,11 @@ def test_stage2c_decision_record_candidates_and_applied_interval() -> None:
         tf_bot_latest_k=3.05,
         t_screen_latest_k=58.0,
         heater_temp_est_k=3.1,
+        actuator_mode="TRACK",
+        tripped=False,
     )
-    p_lc.step(st_off, [], ObservationLedger())
+    off_ledger = _settlement_off_ledger(st_off.now_s, st_off.now_s)
+    p_lc.step(st_off, list(off_ledger.events), off_ledger)
     assert p_lc.last_decision_record["decision_kind"] == "zero_load_settle"
     assert p_lc.last_decision_record["applied_interval_s"] == [110.0, 230.0]
 
@@ -2470,10 +2493,25 @@ def test_stage2c_decision_record_candidates_and_applied_interval() -> None:
         tf_bot_latest_k=3.05,
         t_screen_latest_k=58.0,
         heater_temp_est_k=cfg.t_heater_max_safe_k,
+        actuator_mode="TRACK",
+        tripped=False,
     )
     act_trip = p_lc.step(st_trip, [], ObservationLedger())
     assert act_trip.actuator_mode == "TRIP"
     assert p_lc.last_decision_record["decision_kind"] == "trip"
+
+
+def _settlement_off_ledger(start_s: float, end_s: float) -> ObservationLedger:
+    ledger = ObservationLedger()
+    ledger.ingest(
+        [
+            InputEvent(channel, i, start_s + i, start_s + i, 0.0, value, "W")
+            for i in range(math.floor(end_s - start_s) + 1)
+            for channel, value in (("P_a", 1e-5), ("P_b", -1e-5))
+        ],
+        end_s,
+    )
+    return ledger
 
 
 def test_settlement_rejects_588s_gap_and_missing_environment_astra_c5() -> None:
@@ -2489,6 +2527,9 @@ def test_settlement_rejects_588s_gap_and_missing_environment_astra_c5() -> None:
     t_now = 1600.0  # 600 s zero-load window -> L = 300 s, blocks [1000, 1300) and [1300, 1600]
     planner._lifecycle_phase = "ZERO_LOAD_COOLDOWN_SETTLE"
     planner._zero_load_start_s = t0
+    planner._ramp_start_s = t0 - 120.0
+    planner._emitted_active_tick = True
+    off_ledger = _settlement_off_ledger(t0, t_now)
     planner._t2_raw_min_k = 3.2
 
     st_no_env = PlantState(
@@ -2503,6 +2544,8 @@ def test_settlement_rejects_588s_gap_and_missing_environment_astra_c5() -> None:
         tf_bot_latest_k=None,
         t_screen_latest_k=None,
         heater_temp_est_k=None,
+        actuator_mode="TRACK",
+        tripped=False,
     )
 
     # 1. Exact Astra C5 counterexample: two clusters of 10 identical 3.2 K conversions 588 s apart,
@@ -2514,7 +2557,7 @@ def test_settlement_rejects_588s_gap_and_missing_environment_astra_c5() -> None:
     planner._zl_t1 = []
     planner._zl_tf_top = []
 
-    w_gap = planner._evaluate_zero_load_settlement(st_no_env, bel)
+    w_gap = planner._evaluate_zero_load_settlement(st_no_env, bel, off_ledger)
     assert w_gap.settled is False
     assert w_gap.status == "unresolved_settlement"
     assert w_gap.env_displacement_upper_k is None
@@ -2527,21 +2570,21 @@ def test_settlement_rejects_588s_gap_and_missing_environment_astra_c5() -> None:
     planner._zl_t1 = list(fresh_t1)
     st_with_env = replace(st_no_env, t1_latest_k=48.0, t_screen_latest_k=52.0)
 
-    w_gap_env = planner._evaluate_zero_load_settlement(st_with_env, bel)
+    w_gap_env = planner._evaluate_zero_load_settlement(st_with_env, bel, off_ledger)
     assert w_gap_env.settled is False
     assert w_gap_env.status == "unresolved_settlement"
 
     # Dense 0.6 s T2 everywhere EXCEPT a 10 s interior gap in Block 2 -> rejected!
     dense_t2 = [(t0 + 0.6 * k, 3.2) for k in range(1, 1000) if t0 + 0.6 * k <= t_now]
     planner._zl_t2 = [(ts, v) for ts, v in dense_t2 if not (1450.0 < ts < 1460.0)]
-    w_int_gap = planner._evaluate_zero_load_settlement(st_with_env, bel)
+    w_int_gap = planner._evaluate_zero_load_settlement(st_with_env, bel, off_ledger)
     assert w_int_gap.settled is False
     assert w_int_gap.status == "unresolved_settlement"
     assert "t2_block_gap_or_sparsity_violation" in w_int_gap.reason
 
     # Stale latest T2 (age 4.0 s > max_gap_s = 2.4 s) -> rejected!
     planner._zl_t2 = [(ts, v) for ts, v in dense_t2 if ts <= t_now - 4.0]
-    w_stale_t2 = planner._evaluate_zero_load_settlement(st_with_env, bel)
+    w_stale_t2 = planner._evaluate_zero_load_settlement(st_with_env, bel, off_ledger)
     assert w_stale_t2.settled is False
     assert w_stale_t2.status == "unresolved_settlement"
 
@@ -2549,7 +2592,7 @@ def test_settlement_rejects_588s_gap_and_missing_environment_astra_c5() -> None:
     planner._zl_t2 = list(dense_t2)
     planner._zl_tscr = []
     planner._zl_t1 = list(fresh_t1)
-    w_no_scr = planner._evaluate_zero_load_settlement(st_with_env, bel)
+    w_no_scr = planner._evaluate_zero_load_settlement(st_with_env, bel, off_ledger)
     assert w_no_scr.settled is False
     assert w_no_scr.status == "unresolved_settlement"
     assert w_no_scr.env_displacement_upper_k is None
@@ -2557,7 +2600,7 @@ def test_settlement_rejects_588s_gap_and_missing_environment_astra_c5() -> None:
 
     # Stale T_screen (> 60 s old) -> also rejected!
     planner._zl_tscr = [(t_now - 120.0 + 1.0 * i, 52.0) for i in range(40)]
-    w_stale_scr = planner._evaluate_zero_load_settlement(st_with_env, bel)
+    w_stale_scr = planner._evaluate_zero_load_settlement(st_with_env, bel, off_ledger)
     assert w_stale_scr.settled is False
     assert w_stale_scr.status == "unresolved_settlement"
     assert w_stale_scr.env_displacement_upper_k is None
@@ -2566,7 +2609,7 @@ def test_settlement_rejects_588s_gap_and_missing_environment_astra_c5() -> None:
     # Fresh T_screen, but T1 present in state and completely missing from settlement buffer -> rejected!
     planner._zl_tscr = list(fresh_scr)
     planner._zl_t1 = []
-    w_no_t1 = planner._evaluate_zero_load_settlement(st_with_env, bel)
+    w_no_t1 = planner._evaluate_zero_load_settlement(st_with_env, bel, off_ledger)
     assert w_no_t1.settled is False
     assert w_no_t1.status == "unresolved_settlement"
     assert w_no_t1.env_displacement_upper_k is None
@@ -2574,7 +2617,8 @@ def test_settlement_rejects_588s_gap_and_missing_environment_astra_c5() -> None:
 
     # 4. Positive control: dense gap-free T2 + fresh steady T_screen & T1 + A/B OFF -> settled!
     planner._zl_t1 = list(fresh_t1)
-    w_ok = planner._evaluate_zero_load_settlement(st_with_env, bel)
+    planner._zl_tf_top = [(ts, 3.25) for ts, _ in fresh_t1]
+    w_ok = planner._evaluate_zero_load_settlement(st_with_env, bel, off_ledger)
     assert w_ok.settled is True
     assert w_ok.status == "settled"
     assert w_ok.block_drift_k is not None and w_ok.block_drift_k <= 0.005
@@ -2612,6 +2656,8 @@ def test_deadline_fallback_all_phases_empty_corridor_and_protective_zero() -> No
         tf_bot_latest_k=61.5,
         t_screen_latest_k=100.0,
         heater_temp_est_k=72.0,
+        actuator_mode="TRACK",
+        tripped=False,
     )
 
     # (a) Active positive power: fallback computed strictly from state.last_applied_power_w
@@ -2684,6 +2730,8 @@ def test_deadline_fallback_all_phases_empty_corridor_and_protective_zero() -> No
         tf_bot_latest_k=285.0,
         t_screen_latest_k=290.0,
         heater_temp_est_k=295.0,  # below 302 K thermal trip, so empty corridor triggers TRIP!
+        actuator_mode="TRACK",
+        tripped=False,
     )
     g_emp = apply_physical_guards(
         raw_power_w=9.6,
@@ -2730,6 +2778,8 @@ def test_deadline_fallback_all_phases_empty_corridor_and_protective_zero() -> No
         tf_bot_latest_k=7.0,
         t_screen_latest_k=60.0,
         heater_temp_est_k=9.5,
+        actuator_mode="TRACK",
+        tripped=False,
     )
     a_ramp = p_ramp.step(st_ramp, [], ledger)
     assert a_ramp.fallback_used is True
@@ -2761,6 +2811,8 @@ def test_deadline_fallback_all_phases_empty_corridor_and_protective_zero() -> No
             tf_bot_latest_k=2.95,
             t_screen_latest_k=58.0,
             heater_temp_est_k=3.0,
+            actuator_mode="TRACK",
+            tripped=False,
         )
         a_zl = p_zl.step(st_zl, [], ledger)
         assert a_zl.power_w == 0.0
@@ -2810,6 +2862,8 @@ def test_b3_frozen_active_refinement_does_not_terminate_run_closed_loop_early() 
             tf_bot_latest_k=81.0,
             t_screen_latest_k=120.0,
             heater_temp_est_k=90.0,
+            actuator_mode="TRACK",
+            tripped=False,
         )
         act = pl.step(st, [], ObservationLedger())
         assert pl.refinement_diagnostic is not None
@@ -3099,8 +3153,11 @@ def test_settlement_live_witness_forwarding_and_unresolved_hit_cap_incomplete() 
         tf_bot_latest_k=3.05,
         t_screen_latest_k=58.0,
         heater_temp_est_k=3.1,
+        actuator_mode="TRACK",
+        tripped=False,
     )
-    act_entry = pl.step(st_entry, [], ObservationLedger())
+    ledger = _settlement_off_ledger(220.0, 220.0)
+    act_entry = pl.step(st_entry, list(ledger.events), ledger)
     assert act_entry.lifecycle_phase == "ZERO_LOAD_COOLDOWN_SETTLE"
     assert act_entry.settlement_witness is not None
     assert act_entry.settlement_witness.settled is False
@@ -3121,8 +3178,11 @@ def test_settlement_live_witness_forwarding_and_unresolved_hit_cap_incomplete() 
         tf_bot_latest_k=2.98,
         t_screen_latest_k=58.0,
         heater_temp_est_k=3.0,
+        actuator_mode="TRACK",
+        tripped=False,
     )
-    act_wait = pl.step(st_wait, [], ObservationLedger())
+    wait_events = ledger.ingest(list(_settlement_off_ledger(220.0, 300.0).events), st_wait.now_s)
+    act_wait = pl.step(st_wait, wait_events, ledger)
     assert act_wait.lifecycle_phase == "ZERO_LOAD_COOLDOWN_SETTLE"
     assert act_wait.settlement_witness is not None
     assert act_wait.settlement_witness.settled is False
@@ -3144,8 +3204,11 @@ def test_settlement_live_witness_forwarding_and_unresolved_hit_cap_incomplete() 
         tf_bot_latest_k=2.98,
         t_screen_latest_k=58.0,
         heater_temp_est_k=3.0,
+        actuator_mode="TRACK",
+        tripped=False,
     )
-    act_cap = pl.step(st_cap, [], ObservationLedger())
+    cap_events = ledger.ingest(list(_settlement_off_ledger(220.0, 1420.0).events), st_cap.now_s)
+    act_cap = pl.step(st_cap, cap_events, ledger)
     assert act_cap.lifecycle_phase == "RUN_COMPLETE"
     assert act_cap.settlement_witness is not None
     assert act_cap.settlement_witness.settled is False
@@ -3180,16 +3243,21 @@ def test_settlement_requires_t1_evidence_even_when_t1_never_reported() -> None:
         tf_bot_latest_k=None,
         t_screen_latest_k=52.0,
         heater_temp_est_k=None,
+        actuator_mode="TRACK",
+        tripped=False,
     )
 
     planner._lifecycle_phase = "ZERO_LOAD_COOLDOWN_SETTLE"
     planner._zero_load_start_s = t0
+    planner._ramp_start_s = t0 - 120.0
+    planner._emitted_active_tick = True
+    off_ledger = _settlement_off_ledger(t0, t_now)
     planner._t2_raw_min_k = 3.2
     planner._zl_t2 = list(dense_t2)
     planner._zl_tscr = list(fresh_scr)
     planner._zl_t1 = []
     planner._zl_tf_top = []
-    w_planner = planner._evaluate_zero_load_settlement(st_never_t1, bel)
+    w_planner = planner._evaluate_zero_load_settlement(st_never_t1, bel, off_ledger)
     assert w_planner.settled is False
     assert w_planner.status == "unresolved_settlement"
     assert w_planner.env_displacement_upper_k is None
@@ -3254,6 +3322,8 @@ def test_settlement_entry_tick_retention_and_exact_validator_parity_astra_c11() 
         tf_bot_latest_k=3.11,
         t_screen_latest_k=58.0,
         heater_temp_est_k=3.16,
+        actuator_mode="TRACK",
+        tripped=False,
     )
     pl.step(st_pre, pre_evs, ledger)
     assert pl.lifecycle_phase == "TERMINAL_RAMP_DOWN"
@@ -3267,6 +3337,8 @@ def test_settlement_entry_tick_retention_and_exact_validator_parity_astra_c11() 
             InputEvent("T1", 2, t_entry, t_entry, 0.05, 48.0, "K", "good", "c", "ls218"),
             InputEvent("T_screen", 2, t_entry, t_entry, 0.05, 58.0, "K", "good", "c", "ls218"),
             InputEvent("Tf_top", 2, t_entry, t_entry, 0.05, 3.00, "K", "good", "c", "ls218"),
+            InputEvent("P_a", 2, t_entry, t_entry, 0.0, 1e-5, "W"),
+            InputEvent("P_b", 2, t_entry, t_entry, 0.0, -1e-5, "W"),
         ],
         t_entry,
     )
@@ -3282,6 +3354,8 @@ def test_settlement_entry_tick_retention_and_exact_validator_parity_astra_c11() 
         tf_bot_latest_k=2.97,
         t_screen_latest_k=58.0,
         heater_temp_est_k=3.00,
+        actuator_mode="TRACK",
+        tripped=False,
     )
     act_entry = pl.step(st_entry, entry_evs, ledger)
     assert act_entry.lifecycle_phase == "ZERO_LOAD_COOLDOWN_SETTLE"
@@ -3309,6 +3383,8 @@ def test_settlement_entry_tick_retention_and_exact_validator_parity_astra_c11() 
                 InputEvent("T1", cid, t_k, t_k, 0.05, 48.0, "K", "good", "c", "ls218"),
                 InputEvent("T_screen", cid, t_k, t_k, 0.05, 58.0, "K", "good", "c", "ls218"),
                 InputEvent("Tf_top", cid, t_k, t_k, 0.05, 2.99, "K", "good", "c", "ls218"),
+                InputEvent("P_a", cid, t_k, t_k, 0.0, 1e-5, "W"),
+                InputEvent("P_b", cid, t_k, t_k, 0.0, -1e-5, "W"),
             ],
             t_k,
         )
@@ -3326,6 +3402,8 @@ def test_settlement_entry_tick_retention_and_exact_validator_parity_astra_c11() 
             tf_bot_latest_k=2.96,
             t_screen_latest_k=58.0,
             heater_temp_est_k=2.99,
+            actuator_mode="TRACK",
+            tripped=False,
         )
         act_k = pl.step(st_k, evs_k, ledger)
         if act_k.lifecycle_phase == "BASE_SETTLED":
@@ -3409,6 +3487,8 @@ def test_base_settled_completes_in_one_tick_despite_deadline_spike_astra_c12() -
         tf_bot_latest_k=2.92,
         t_screen_latest_k=58.0,
         heater_temp_est_k=2.95,
+        actuator_mode="TRACK",
+        tripped=False,
     )
     act = pl.step(st_next, [], ledger)
     assert act.lifecycle_phase == "RUN_COMPLETE"
@@ -3438,6 +3518,8 @@ def test_base_settled_completes_in_one_tick_despite_deadline_spike_astra_c12() -
         tf_bot_latest_k=2.92,
         t_screen_latest_k=58.0,
         heater_temp_est_k=cfg.t_heater_max_safe_k,  # thermal TRIP ceiling!
+        actuator_mode="TRACK",
+        tripped=False,
     )
     act_trip = pl_trip.step(st_hot, [], ledger)
     assert act_trip.actuator_mode == "TRIP"

@@ -3217,12 +3217,49 @@ class _CausalWindowBuilder:
         return t_clk >= float(t_target) + self._reorder_hold_s - 1e-12
 
     def latest_cooling_rate_k_per_s(self) -> float:
-        """Estimate local cooling rate -dT2/dt [K/s] (positive during cooldown)."""
-        if len(self._t2_times) < 2:
+        """Estimate local cooling rate -dT2/dt [K/s] (positive during cooldown).
+
+        Uses a causal trailing elapsed time span `>= 4.2 s` across strictly unique
+        timestamps (matching the 8-sample / 4.2 s window at 0.6 s cadence bit-for-bit
+        while spanning ~35 samples at 8 Hz so 1.2 Hz GM ripple does not alias into
+        false warming spikes). Fails closed (`NaN`) when the latest `T2` conversion is
+        stale relative to `_latest_clock_s`.
+        """
+        n_raw = len(self._t2_times)
+        if n_raw < 2:
             return 0.0
-        k = min(len(self._t2_times), 8)
-        ts = np.asarray(self._t2_times[-k:], dtype=np.float64)
-        vs = np.asarray(self._t2_vals[-k:], dtype=np.float64)
+
+        t_latest = float(self._t2_times[-1])
+        if not math.isfinite(t_latest):
+            return float("nan")
+
+        stale_limit_s = max(6.0, 10.0 * float(self._config.ls218_poll_interval_s))
+        if math.isfinite(self._latest_clock_s) and (self._latest_clock_s - t_latest) > stale_limit_s + 1e-9:
+            return float("nan")
+
+        min_span_s = 4.2
+        rev_ts: list[float] = []
+        rev_vs: list[float] = []
+        last_kept_t = math.inf
+        for i in range(n_raw - 1, -1, -1):
+            ti = float(self._t2_times[i])
+            vi = float(self._t2_vals[i])
+            if not (math.isfinite(ti) and math.isfinite(vi)):
+                continue
+            if ti < last_kept_t - 1e-12:
+                rev_ts.append(ti)
+                rev_vs.append(vi)
+                last_kept_t = ti
+                if len(rev_ts) >= 2 and (rev_ts[0] - ti) >= min_span_s - 1e-9:
+                    break
+
+        if len(rev_ts) < 2 or (rev_ts[0] - rev_ts[-1]) < min_span_s - 1e-9:
+            return 0.0
+
+        rev_ts.reverse()
+        rev_vs.reverse()
+        ts = np.asarray(rev_ts, dtype=np.float64)
+        vs = np.asarray(rev_vs, dtype=np.float64)
         _, _, slope, _ = _ols_trend_and_weights(ts, vs)
         return float(-slope)
 
@@ -7049,13 +7086,53 @@ def _make_belief_snapshot(
         if latest_window.has_fixture_sensor:
             ln_g20 = float(np.clip(theta[n + IDX_LN_G20], -4.0, 4.0))
             c_exp = float(np.clip(theta[n + IDX_CONTACT_EXP], -0.5, 2.5))
-            t34_ratio = max(latest_window.t34_mid_k / 20.0, 0.05)
-            q_c_val = math.exp(ln_g20) * (t34_ratio**c_exp) * latest_window.dt_contact_k
+            t34_mid = max(float(latest_window.t34_mid_k), 1.0)
+            t34_ratio = max(t34_mid / 20.0, 0.05)
+            g_c_eff = math.exp(ln_g20) * (t34_ratio**c_exp)
+            q_c_val = g_c_eff * latest_window.dt_contact_k
             g_qc = np.zeros(prior.dim, dtype=np.float64)
             g_qc[n + IDX_LN_G20] = q_c_val
             g_qc[n + IDX_CONTACT_EXP] = q_c_val * math.log(t34_ratio)
             qc_mean = float(q_c_val)
-            qc_var = float(g_qc @ (cov_eff @ g_qc)) + discrepancy_sd_w**2
+            # Propagate measured (Tf_bot - T2) and T34 sensor variance (independent + OU + quadrature)
+            # alongside parameter posterior covariance so qc_latest_sd_w never understates delta-T noise.
+            if (
+                latest_window.var_t2_ind_k2 is not None
+                and latest_window.var_tfb_ind_k2 is not None
+                and latest_window.var_t2_ou_k2 is not None
+                and latest_window.var_tfb_ou_k2 is not None
+            ):
+                var_t2_k2 = max(
+                    float(latest_window.var_t2_ind_k2) + float(latest_window.var_t2_ou_k2),
+                    0.0,
+                )
+                var_tfb_k2 = max(
+                    float(latest_window.var_tfb_ind_k2) + float(latest_window.var_tfb_ou_k2),
+                    0.0,
+                )
+                dq_dt34_half = 0.5 * (c_exp / t34_mid) * q_c_val
+                dq_dtfb = g_c_eff + dq_dt34_half
+                dq_dt2 = -g_c_eff + dq_dt34_half
+                var_quad_k2 = max(float(latest_window.var_qc_quad_unit_k2 or 0.0), 0.0)
+                qc_meas_var = (
+                    (dq_dtfb * dq_dtfb) * var_tfb_k2
+                    + (dq_dt2 * dq_dt2) * var_t2_k2
+                    + (g_c_eff * g_c_eff) * var_quad_k2
+                )
+            elif (
+                latest_window.var_contact_ind_k2 is not None
+                and latest_window.var_contact_ou_k2 is not None
+            ):
+                var_dt_k2 = max(
+                    float(latest_window.var_contact_ind_k2)
+                    + float(latest_window.var_contact_ou_k2)
+                    + float(latest_window.var_qc_quad_unit_k2 or 0.0),
+                    0.0,
+                )
+                qc_meas_var = (g_c_eff * g_c_eff) * var_dt_k2
+            else:
+                qc_meas_var = max(float(latest_window.var_contact_ou_w2), 0.0)
+            qc_var = float(g_qc @ (cov_eff @ g_qc)) + qc_meas_var + discrepancy_sd_w**2
             qc_sd = math.sqrt(max(qc_var, 1e-16))
         else:
             # Single-node: q_c = N + f_bg * B0 + Q_rad + C_s2 * dT2/dt

@@ -36,6 +36,7 @@ from typing import Any
 
 import numpy as np
 
+from .clock_witness import validate_clock_witnesses
 from .contracts import (
     AssemblyPriorSpec,
     ControllerProtocol,
@@ -47,8 +48,13 @@ from .contracts import (
 )
 from .evaluator import (
     DEFAULT_BASIS_KIND,
+    _trace_tick_time,
     compute_prior_spec_digest,
     extract_assembly_parameter_summary,
+    serialize_control_action,
+)
+from .evaluator import (
+    _coerce_plant_state_for_replay as _deserialize_plant_state,
 )
 from .inference import (
     IDX_LN_HEATER_G,
@@ -179,31 +185,6 @@ class ReplayResult:
     unique_conversions: int
     duplicate_polls_ignored: int
     controller_name: str
-
-
-def _deserialize_plant_state(raw: dict[str, Any]) -> PlantState:
-    raw_mode = raw.get("actuator_mode", "UNKNOWN")
-    actuator_mode = raw_mode if type(raw_mode) is str and raw_mode in ("TRACK", "TRIP", "UNKNOWN") else "UNKNOWN"
-    raw_tripped = raw.get("tripped")
-    tripped = raw_tripped if isinstance(raw_tripped, bool) else None
-    return PlantState(
-        now_s=float(raw["now_s"]),
-        last_applied_power_w=float(raw["last_applied_power_w"]),
-        power_a_w=float(raw["power_a_w"]),
-        power_b_w=float(raw["power_b_w"]),
-        t2_latest_k=None if raw.get("t2_latest_k") is None else float(raw["t2_latest_k"]),
-        t1_latest_k=None if raw.get("t1_latest_k") is None else float(raw["t1_latest_k"]),
-        tf_top_latest_k=None if raw.get("tf_top_latest_k") is None else float(raw["tf_top_latest_k"]),
-        tf_mid_latest_k=None if raw.get("tf_mid_latest_k") is None else float(raw["tf_mid_latest_k"]),
-        tf_bot_latest_k=None if raw.get("tf_bot_latest_k") is None else float(raw["tf_bot_latest_k"]),
-        t_screen_latest_k=None if raw.get("t_screen_latest_k") is None else float(raw["t_screen_latest_k"]),
-        heater_temp_est_k=None if raw.get("heater_temp_est_k") is None else float(raw["heater_temp_est_k"]),
-        virtual_body_t_k=None if raw.get("virtual_body_t_k") is None else float(raw["virtual_body_t_k"]),
-        energy_delivered_j=float(raw.get("energy_delivered_j", 0.0)),
-        done=bool(raw.get("done", False)),
-        actuator_mode=actuator_mode,  # type: ignore[arg-type]
-        tripped=tripped,
-    )
 
 
 def _deserialize_input_event(raw: dict[str, Any]) -> InputEvent:
@@ -520,6 +501,8 @@ def load_trace_bundle(path: str | Path) -> dict[str, Any]:
     """Load and strictly validate a trace JSON bundle (or legacy bare tick list) from disk."""
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     if isinstance(raw, list):
+        if len(raw) == 0:
+            raise ValueError(f"empty_trace_bundle: trace in {path} must contain at least 1 tick")
         return {
             "schema_version": "oed2_trace_v1",
             "scenario_id": "",
@@ -531,6 +514,12 @@ def load_trace_bundle(path: str | Path) -> dict[str, Any]:
         }
     if not isinstance(raw, dict) or "ticks" not in raw or not isinstance(raw["ticks"], list):
         raise ValueError(f"Invalid trace bundle format in {path}: expected dict with 'ticks' list or list")
+    if len(raw["ticks"]) == 0:
+        raise ValueError(f"empty_trace_bundle: trace in {path} must contain at least 1 tick")
+    if "schema_version" in raw and raw["schema_version"] != "oed2_trace_v1":
+        raise ValueError(
+            f"invalid_schema_version: expected 'oed2_trace_v1', got {raw['schema_version']!r}"
+        )
 
     bundle_grid: tuple[float, ...] | None = None
     if "t_grid_k" in raw:
@@ -768,16 +757,60 @@ def replay_trace(
         expected_uses_default_prior=eff_udp,
     )
     mismatches: list[dict[str, Any]] = []
+    if len(trace) == 0:
+        return ReplayResult(
+            passed=False,
+            total_ticks=0,
+            mismatches=(
+                {
+                    "tick_index": None,
+                    "now_s": None,
+                    "diffs": {"ticks": {"reason": "empty_trace"}},
+                },
+            ),
+            unique_conversions=0,
+            duplicate_polls_ignored=0,
+            controller_name=str(getattr(controller, "name", controller.__class__.__name__)),
+        )
 
+    previous_now = None
+    now_sequence: list[float] = []
     for idx, row in enumerate(trace):
-        state = _deserialize_plant_state(row["state"])
-        raw_events = [_deserialize_input_event(ev) for ev in row.get("raw_events", [])]
-        new_events = ledger.ingest(raw_events, state.now_s)
+        diffs: dict[str, dict[str, Any]] = {}
+        try:
+            now_s = _trace_tick_time(row, previous_now)
+            previous_now = now_s
+            now_sequence.append(now_s)
+            state = _deserialize_plant_state(row["state"])
+            raw_events = [_deserialize_input_event(ev) for ev in row.get("raw_events", [])]
+            new_events = ledger.ingest(raw_events, now_s)
+        except (ValueError, KeyError, TypeError, OverflowError) as exc:
+            mismatches.append(
+                {"tick_index": idx, "now_s": previous_now, "diffs": {"input": {"reason": str(exc)}}}
+            )
+            break
+
         action = controller.step(state, new_events, ledger)
 
-        rec_act = row["action"]
+        rec_act = row.get("action")
+        if not isinstance(rec_act, dict):
+            diffs["action"] = {"reason": "invalid_recorded_action"}
+            mismatches.append(
+                {
+                    "tick_index": int(row.get("tick_index", idx)),
+                    "now_s": float(state.now_s),
+                    "diffs": diffs,
+                }
+            )
+            if len(mismatches) >= max_mismatches:
+                break
+            continue
+
         rep_power = float(action.power_w)
         rep_menu = str(action.menu_id)
+        rep_mode = str(action.mode)
+        rep_act_mode = str(action.actuator_mode)
+        rep_phase = str(action.lifecycle_phase)
         rep_stop = (
             str(action.stopping_decision.status)
             if action.stopping_decision is not None
@@ -789,17 +822,27 @@ def replay_trace(
             else None
         )
 
-        rec_power = float(rec_act["power_w"])
-        rec_menu = str(rec_act["menu_id"])
-        rec_stop = str(rec_act["stopping_status"])
+        rec_power_raw = rec_act.get("power_w")
+        if (
+            isinstance(rec_power_raw, (bool, np.bool_))
+            or not isinstance(rec_power_raw, (int, float, np.number))
+            or not math.isfinite(float(rec_power_raw))
+            or float(rec_power_raw) < -1e-12
+        ):
+            diffs["power_w"] = {"reason": "invalid_recorded_power_w", "recorded": rec_power_raw}
+            rec_power = float("nan")
+        else:
+            rec_power = float(rec_power_raw)
+
+        rec_menu = str(rec_act.get("menu_id", ""))
+        rec_stop = str(rec_act.get("stopping_status", ""))
         rec_win_dur = (
             None
             if rec_act.get("window_duration_s") is None
             else float(rec_act["window_duration_s"])
         )
 
-        diffs: dict[str, dict[str, Any]] = {}
-        if not _exact_float_eq(rep_power, rec_power):
+        if math.isfinite(rec_power) and not _exact_float_eq(rep_power, rec_power):
             diffs["power_w"] = {"recorded": rec_power, "replayed": rep_power}
         if rep_menu != rec_menu:
             diffs["menu_id"] = {"recorded": rec_menu, "replayed": rep_menu}
@@ -807,6 +850,71 @@ def replay_trace(
             diffs["stopping_status"] = {"recorded": rec_stop, "replayed": rep_stop}
         if not _exact_float_eq(rep_win_dur, rec_win_dur):
             diffs["window_duration_s"] = {"recorded": rec_win_dur, "replayed": rep_win_dur}
+
+        if "mode" in rec_act and str(rec_act["mode"]) != rep_mode:
+            diffs["mode"] = {"recorded": rec_act["mode"], "replayed": rep_mode}
+
+        rec_act_mode = str(rec_act["actuator_mode"]) if "actuator_mode" in rec_act else None
+        if rec_act_mode is not None and rec_act_mode != rep_act_mode:
+            diffs["actuator_mode"] = {"recorded": rec_act_mode, "replayed": rep_act_mode}
+
+        rec_phase = str(rec_act["lifecycle_phase"]) if "lifecycle_phase" in rec_act else None
+        if rec_phase is not None and rec_phase != rep_phase:
+            diffs["lifecycle_phase"] = {"recorded": rec_phase, "replayed": rep_phase}
+
+        rep_act = serialize_control_action(action)
+        for key in ("settled", "settlement_status", "branch_a_off_confirmed", "branch_b_off_confirmed"):
+            if key in rec_act and (type(rec_act[key]) is not type(rep_act[key]) or rec_act[key] != rep_act[key]):
+                diffs[key] = {"recorded": rec_act[key], "replayed": rep_act[key]}
+
+        # Verify settlement_witness parity when recorded on action
+        if "settlement_witness" in rec_act:
+            rec_sw = rec_act["settlement_witness"]
+            rep_sw = action.settlement_witness
+            if rec_sw is None and rep_sw is not None:
+                diffs["settlement_witness"] = {"recorded": None, "replayed": rep_sw.status}
+            elif rec_sw is not None and rep_sw is None:
+                diffs["settlement_witness"] = {"recorded": rec_sw, "replayed": None}
+            elif isinstance(rec_sw, dict) and rep_sw is not None:
+                if bool(rec_sw.get("settled")) is not bool(rep_sw.settled) or str(
+                    rec_sw.get("status")
+                ) != str(rep_sw.status):
+                    diffs["settlement_witness"] = {
+                        "recorded": {"settled": rec_sw.get("settled"), "status": rec_sw.get("status")},
+                        "replayed": {"settled": rep_sw.settled, "status": rep_sw.status},
+                    }
+            elif rec_sw is not None:
+                diffs["settlement_witness"] = {"reason": "invalid_settlement_witness_type", "recorded": rec_sw}
+
+        # Fail-closed self-consistency checks on contradictory recorded actions
+        if math.isfinite(rec_power) and abs(rec_power) > 1e-12:
+            if rec_act_mode == "TRIP":
+                diffs["contradictory_action"] = {
+                    "reason": "trip_with_positive_power",
+                    "power_w": rec_power,
+                    "actuator_mode": rec_act_mode,
+                }
+            elif rec_phase in ("ZERO_LOAD_COOLDOWN_SETTLE", "BASE_SETTLED", "RUN_COMPLETE"):
+                diffs["contradictory_action"] = {
+                    "reason": "zero_load_phase_with_positive_power",
+                    "power_w": rec_power,
+                    "lifecycle_phase": rec_phase,
+                }
+        rec_sw_raw = rec_act.get("settlement_witness")
+        if (
+            (rec_act.get("settled") is True or (isinstance(rec_sw_raw, dict) and rec_sw_raw.get("settled") is True))
+            and (
+                (math.isfinite(rec_power) and abs(rec_power) > 1e-12)
+                or rec_act_mode == "TRIP"
+                or (rec_phase is not None and rec_phase not in ("BASE_SETTLED", "RUN_COMPLETE"))
+            )
+        ):
+            diffs["contradictory_settlement"] = {
+                "reason": "settled_with_trip_or_positive_power_or_bad_phase",
+                "power_w": rec_power,
+                "actuator_mode": rec_act_mode,
+                "lifecycle_phase": rec_phase,
+            }
 
         rec_uniq = row.get("ledger_unique_count")
         if rec_uniq is not None and int(rec_uniq) != ledger.unique_count:
@@ -831,6 +939,19 @@ def replay_trace(
             )
             if len(mismatches) >= max_mismatches:
                 break
+
+    if not mismatches and any("clock_witness" in row for row in trace):
+        planner_cfg = getattr(controller, "_planner_cfg", PlannerConfig())
+        audit = validate_clock_witnesses(
+            [row.get("clock_witness") for row in trace],
+            expected_deadline_budget_ms=planner_cfg.deadline_ms,
+            expected_tick_count=len(trace),
+            expected_now_s_seq=now_sequence,
+        )
+        for failure in audit["structural_failures"][:max_mismatches]:
+            mismatches.append(
+                {"tick_index": failure.get("tick_index"), "now_s": None, "diffs": {"clock_witness": failure}}
+            )
 
     return ReplayResult(
         passed=len(mismatches) == 0,
