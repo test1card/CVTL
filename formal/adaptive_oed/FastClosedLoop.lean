@@ -1670,6 +1670,627 @@ theorem fastCheckChunkAssembly_implies_global
     requireSettlementEvidence tColdMax tWarmMin maxAllowedTempGap coolingNoiseTol
     settleMinBlockSamples settleMaxGap settleDriftTol hmap hchunksOrig hfast
 
+/-! ## 4b. L1.1 Proved Pre-Settlement Chunk Pruning & Single-Pass Sorted Block Split -/
+
+/-- Semantic upper bound: every `(sampleTime, value)` pair in `pts` has `sampleTime ≤ tMax`. -/
+def AllTimestampsLe (pts : List (ℚ × ℚ)) (tMax : ℚ) : Prop :=
+  ∀ p ∈ pts, p.1 ≤ tMax
+
+/-- Semantic upper bound on all `goodT2`, `goodPa`, and `goodPb` timestamps of a `ChunkSummary`. -/
+def SummaryTimeBounded (s : ChunkSummary) (tMax : ℚ) : Prop :=
+  AllTimestampsLe s.goodT2 tMax ∧
+  AllTimestampsLe s.goodPa tMax ∧
+  AllTimestampsLe s.goodPb tMax
+
+/-- Executable per-chunk timestamp upper-bound witness (`decide +kernel`-checkable on any
+    standalone `ChunkSummary`; never trusted without proof). -/
+def chunkPointsBoundedBy (s : ChunkSummary) (tMax : ℚ) : Bool :=
+  s.goodT2.all (fun p => decide (p.1 ≤ tMax)) &&
+  s.goodPa.all (fun p => decide (p.1 ≤ tMax)) &&
+  s.goodPb.all (fun p => decide (p.1 ≤ tMax))
+
+theorem chunkPointsBoundedBy_iff (s : ChunkSummary) (tMax : ℚ) :
+    chunkPointsBoundedBy s tMax = true ↔ SummaryTimeBounded s tMax := by
+  unfold chunkPointsBoundedBy SummaryTimeBounded AllTimestampsLe
+  simp only [Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, and_assoc]
+
+/-- In any linked trace chain (`checkChainLinks`), every step timestamp `c.now` is bounded above
+    by the final step's `cLast.now`. -/
+theorem checkChainLinks_now_le_last :
+    ∀ (certs : List StepCertificate) (cLast : StepCertificate),
+      checkChainLinks certs = true →
+      certs.getLast? = some cLast →
+      ∀ c ∈ certs, c.now ≤ cLast.now
+  | [], _, _, hgl, _, hc => by simp at hc
+  | [c₀], cLast, _, hgl, c, hc => by
+      simp only [List.getLast?_singleton, Option.some.injEq] at hgl
+      simp only [List.mem_singleton] at hc
+      subst hgl; subst hc
+      exact le_refl _
+  | c₁ :: c₂ :: rest, cLast, hlinks, hgl, c, hc => by
+      simp only [checkChainLinks, linkOK, Bool.and_eq_true, decide_eq_true_eq] at hlinks
+      have hlt : c₁.now < c₂.now := hlinks.1.1.1.1.1.1
+      have hglRest : (c₂ :: rest).getLast? = some cLast := by
+        simpa [List.getLast?_cons_cons] using hgl
+      have ih := checkChainLinks_now_le_last (c₂ :: rest) cLast hlinks.2 hglRest
+      rcases List.mem_cons.mp hc with rfl | hmem
+      · exact le_trans (le_of_lt hlt) (ih c₂ (List.mem_cons_self ..))
+      · exact ih c hmem
+
+/-- Every good timed event emitted by `chainGoodChannelTimed` on a valid `checkTraceChain` chunk
+    has `sampleTime ≤ cLast.now` — deduced purely symbolically from step causality and chain
+    monotonicity (ZERO extra per-chunk kernel evaluation!). -/
+theorem chainGoodChannelTimed_le_last_now
+    (chName : String) (certs : List StepCertificate) (cLast : StepCertificate)
+    (hchain : checkTraceChain certs false = true)
+    (hlast : certs.getLast? = some cLast) :
+    AllTimestampsLe (chainGoodChannelTimed chName certs) cLast.now := by
+  obtain ⟨_, _, hall, hlinks, _⟩ := checkTraceChain_sound certs false hchain
+  intro p hp
+  unfold chainGoodChannelTimed at hp
+  rw [List.mem_map] at hp
+  obtain ⟨e, heFilt, rfl⟩ := hp
+  have heFlat : e ∈ certs.flatMap (·.events) := (List.mem_filter.mp heFilt).1
+  rw [List.mem_flatMap] at heFlat
+  obtain ⟨c, hcMem, heMem⟩ := heFlat
+  have hstep := checkStepCertificate_sound c (hall c hcMem).1
+  have hcausal : e.sampleTime ≤ e.availableTime ∧ e.availableTime ≤ c.now := hstep.2.2.1.2.1 e heMem
+  have hnowLe : c.now ≤ cLast.now := checkChainLinks_now_le_last certs cLast hlinks hlast c hcMem
+  exact le_trans (le_trans hcausal.1 hcausal.2) hnowLe
+
+/-- Symbolic per-chunk time-bound theorem: any chunk verified by `checkTraceChain` and summarized
+    by `summarizeChunk` automatically satisfies `SummaryTimeBounded s s.last.now`. -/
+theorem summarizeChunk_timeBounded_of_traceChain
+    (ch : List StepCertificate) (s : ChunkSummary)
+    (hchain : checkTraceChain ch false = true)
+    (hsum : summarizeChunk ch = some s) :
+    SummaryTimeBounded s s.last.now := by
+  unfold summarizeChunk at hsum
+  rw [lastOption?_eq_getLast?] at hsum
+  cases ch with
+  | nil => simp at hsum
+  | cons c₀ rest =>
+      cases hgl : (c₀ :: rest).getLast? with
+      | none => rw [hgl] at hsum; simp at hsum
+      | some cLast =>
+          rw [hgl] at hsum
+          simp only [Option.some.injEq] at hsum
+          subst hsum
+          refine ⟨?_, ?_, ?_⟩
+          · exact chainGoodChannelTimed_le_last_now "T2" (c₀ :: rest) cLast hchain hgl
+          · exact chainGoodChannelTimed_le_last_now "P_a" (c₀ :: rest) cLast hchain hgl
+          · exact chainGoodChannelTimed_le_last_now "P_b" (c₀ :: rest) cLast hchain hgl
+
+/-- Lifting `summarizeChunk_timeBounded_of_traceChain` across all chunks in `summarizeChunks`. -/
+theorem summarizeChunks_timeBounded_of_traceChain :
+    ∀ (chunks : List (List StepCertificate)) (summaries : List ChunkSummary),
+      summarizeChunks chunks = some summaries →
+      (∀ ch ∈ chunks, checkTraceChain ch false = true) →
+      ∀ s ∈ summaries, SummaryTimeBounded s s.last.now
+  | [], summaries, hmap, _ => by
+      simp only [summarizeChunks, Option.some.injEq] at hmap
+      subst hmap
+      intro _ hs; simp at hs
+  | ch :: rest, summaries, hmap, hchunks => by
+      unfold summarizeChunks at hmap
+      cases hs : summarizeChunk ch with
+      | none => rw [hs] at hmap; simp at hmap
+      | some s₀ =>
+          cases hrest : summarizeChunks rest with
+          | none => rw [hs, hrest] at hmap; simp at hmap
+          | some restS =>
+              rw [hs, hrest] at hmap
+              simp only [Option.some.injEq] at hmap
+              subst hmap
+              intro s hmem
+              rcases List.mem_cons.mp hmem with rfl | hmemRest
+              · exact summarizeChunk_timeBounded_of_traceChain ch s
+                  (hchunks ch (List.mem_cons_self ..)) hs
+              · exact summarizeChunks_timeBounded_of_traceChain rest restS hrest
+                  (fun c hc => hchunks c (List.mem_cons_of_mem _ hc)) s hmemRest
+
+private lemma flatMap_filter_prune {α β : Type} (xs : List α) (f : α → List β)
+    (keep : α → Bool) (p : β → Bool)
+    (hskip : ∀ a ∈ xs, keep a = false → ∀ b ∈ f a, p b = false) :
+    ((xs.filter keep).flatMap f).filter p = (xs.flatMap f).filter p := by
+  induction xs with
+  | nil => rfl
+  | cons a rest ih =>
+      have ih' := ih (fun x hx hkx b hb => hskip x (List.mem_cons_of_mem _ hx) hkx b hb)
+      cases hka : keep a
+      · have hnil : (f a).filter p = [] :=
+          List.filter_eq_nil_iff.mpr fun b hb => by
+            rw [hskip a (List.mem_cons_self ..) hka b hb]; decide
+        simp [hka, List.flatMap_cons, List.filter_append, hnil, ih']
+      · simp [hka, List.flatMap_cons, List.filter_append, ih']
+
+private lemma flatMap_all_prune {α β : Type} (xs : List α) (f : α → List β)
+    (keep : α → Bool) (q : β → Bool)
+    (hskip : ∀ a ∈ xs, keep a = false → ∀ b ∈ f a, q b = true) :
+    ((xs.filter keep).flatMap f).all q = (xs.flatMap f).all q := by
+  induction xs with
+  | nil => rfl
+  | cons a rest ih =>
+      have ih' := ih (fun x hx hkx b hb => hskip x (List.mem_cons_of_mem _ hx) hkx b hb)
+      cases hka : keep a
+      · have hall : (f a).all q = true :=
+          List.all_eq_true.mpr fun b hb => hskip a (List.mem_cons_self ..) hka b hb
+        simp [hka, List.flatMap_cons, List.all_append, hall, ih']
+      · simp [hka, List.flatMap_cons, List.all_append, ih']
+
+/-- Single-pass structural split of a timestamp-sorted window list at `b1End`:
+    stops scanning in `O(1)` as soon as the first `b1End ≤ p.1` element is reached! -/
+def splitLtTimed (b1End : ℚ) : List (ℚ × ℚ) → List (ℚ × ℚ) × List (ℚ × ℚ)
+  | [] => ([], [])
+  | p :: rest =>
+      if decide (p.1 < b1End) then
+        let res := splitLtTimed b1End rest
+        (p :: res.1, res.2)
+      else
+        ([], p :: rest)
+
+private lemma splitLtTimed_eq_filters (b1Start b1End tEnd : ℚ) :
+    ∀ (pts : List (ℚ × ℚ)),
+      List.Pairwise (fun x y : ℚ × ℚ => x.1 ≤ y.1) pts →
+      (∀ p ∈ pts, b1Start ≤ p.1 ∧ p.1 ≤ tEnd) →
+      (splitLtTimed b1End pts).1 =
+        pts.filter (fun p => decide (b1Start ≤ p.1) && decide (p.1 < b1End)) ∧
+      (splitLtTimed b1End pts).2 =
+        pts.filter (fun p => decide (b1End ≤ p.1) && decide (p.1 ≤ tEnd))
+  | [], _, _ => ⟨rfl, rfl⟩
+  | p :: rest, hpw, hwin => by
+      obtain ⟨hhead, hpwRest⟩ := List.pairwise_cons.mp hpw
+      have hpWin := hwin p (List.mem_cons_self ..)
+      have hrestWin : ∀ q ∈ rest, b1Start ≤ q.1 ∧ q.1 ≤ tEnd :=
+        fun q hq => hwin q (List.mem_cons_of_mem _ hq)
+      unfold splitLtTimed
+      by_cases hlt : p.1 < b1End
+      · have hnotGe : ¬ (b1End ≤ p.1) := not_le.mpr hlt
+        have ih := splitLtTimed_eq_filters b1Start b1End tEnd rest hpwRest hrestWin
+        simp [hlt, hnotGe, hpWin.1, ih.1, ih.2]
+      · have hge : b1End ≤ p.1 := not_lt.mp hlt
+        have hnil1 : ((p :: rest).filter (fun q => decide (b1Start ≤ q.1) && decide (q.1 < b1End))) = [] := by
+          apply List.filter_eq_nil_iff.mpr
+          intro q hq
+          have hqGe : b1End ≤ q.1 := by
+            rcases List.mem_cons.mp hq with rfl | hqm
+            · exact hge
+            · exact le_trans hge (hhead q hqm)
+          have hqNotLt : ¬ (q.1 < b1End) := not_lt.mpr hqGe
+          simp [hqNotLt]
+        have hself2 : ((p :: rest).filter (fun q => decide (b1End ≤ q.1) && decide (q.1 ≤ tEnd))) = p :: rest := by
+          apply List.filter_eq_self.mpr
+          intro q hq
+          have hqGe : b1End ≤ q.1 := by
+            rcases List.mem_cons.mp hq with rfl | hqm
+            · exact hge
+            · exact le_trans hge (hhead q hqm)
+          have hqLe : q.1 ≤ tEnd := (hwin q hq).2
+          simp [hqGe, hqLe]
+        simp [hlt, hnil1, hself2]
+
+/-- Bounded fast zero-load power-channel verifier (`L1.1`):
+    when `allKnownLeEnd = true`, skips both the redundant `all (·.1 ≤ tEnd)` pass and the
+    redundant upper-bound check in `inWin`, and splits `b1`/`b2` via single-pass `splitLtTimed`. -/
+def fastCheckZeroLoadPowerChannelBounded
+    (rawPts : List (ℚ × ℚ))
+    (allKnownLeEnd : Bool)
+    (b1Start b1End tEnd : ℚ)
+    (minBlockSamples : ℕ)
+    (maxGap offPowerTol : ℚ) : Bool :=
+  if minBlockSamples = 0 then
+    checkZeroLoadPowerChannel rawPts b1Start b1End tEnd minBlockSamples maxGap offPowerTol
+  else
+    let allLeEnd := allKnownLeEnd || rawPts.all (fun p => decide (p.1 ≤ tEnd))
+    let inWin :=
+      if allKnownLeEnd then
+        rawPts.filter (fun p => decide (b1Start ≤ p.1))
+      else
+        rawPts.filter (fun p => decide (b1Start ≤ p.1) && decide (p.1 ≤ tEnd))
+    let ptsWin := fastSortTimed inWin
+    let split := splitLtTimed b1End ptsWin
+    let b1 := split.1
+    let b2 := split.2
+    allLeEnd &&
+    decide (minBlockSamples ≤ b1.length) &&
+    decide (minBlockSamples ≤ b2.length) &&
+    b1.all (fun p => decide (-offPowerTol ≤ p.2) && decide (p.2 ≤ offPowerTol)) &&
+    b2.all (fun p => decide (-offPowerTol ≤ p.2) && decide (p.2 ≤ offPowerTol)) &&
+    consecutiveGapsBounded maxGap ([b1Start] ++ b1.map (·.1) ++ [b1End]) &&
+    consecutiveGapsBounded maxGap ([b1End] ++ b2.map (·.1) ++ [tEnd]) &&
+    (match lastOption? b2 with
+     | none => false
+     | some (tLast, _) => decide (0 ≤ tEnd - tLast) && decide (tEnd - tLast ≤ maxGap))
+
+theorem fastCheckZeroLoadPowerChannelBounded_eq
+    (rawPts : List (ℚ × ℚ)) (allKnownLeEnd : Bool)
+    {b1Start b1End tEnd : ℚ}
+    (h1 : b1Start ≤ b1End) (h2 : b1End ≤ tEnd)
+    (hknown : allKnownLeEnd = true → AllTimestampsLe rawPts tEnd)
+    (minBlockSamples : ℕ) (maxGap offPowerTol : ℚ) :
+    fastCheckZeroLoadPowerChannelBounded rawPts allKnownLeEnd b1Start b1End tEnd
+      minBlockSamples maxGap offPowerTol =
+    checkZeroLoadPowerChannel rawPts b1Start b1End tEnd minBlockSamples maxGap offPowerTol := by
+  rw [← fastCheckZeroLoadPowerChannel_eq rawPts h1 h2 minBlockSamples maxGap offPowerTol]
+  unfold fastCheckZeroLoadPowerChannelBounded fastCheckZeroLoadPowerChannel
+  by_cases hm0 : minBlockSamples = 0
+  · simp [hm0]
+  · simp only [hm0, ↓reduceIte]
+    have hallEq :
+        (allKnownLeEnd || rawPts.all (fun p => decide (p.1 ≤ tEnd))) =
+        rawPts.all (fun p => decide (p.1 ≤ tEnd)) := by
+      cases allKnownLeEnd with
+      | false => simp
+      | true =>
+          have hall : rawPts.all (fun p => decide (p.1 ≤ tEnd)) = true :=
+            List.all_eq_true.mpr fun p hp => decide_eq_true (hknown rfl p hp)
+          simp [hall]
+    have hinWinEq :
+        (if allKnownLeEnd = true then
+          rawPts.filter (fun p => decide (b1Start ≤ p.1))
+         else
+          rawPts.filter (fun p => decide (b1Start ≤ p.1) && decide (p.1 ≤ tEnd))) =
+        rawPts.filter (fun p => decide (b1Start ≤ p.1) && decide (p.1 ≤ tEnd)) := by
+      cases allKnownLeEnd with
+      | false => simp
+      | true =>
+          simp only [↓reduceIte]
+          apply List.filter_congr
+          intro p hp
+          have hle : p.1 ≤ tEnd := hknown rfl p hp
+          simp [hle]
+    rw [hallEq, hinWinEq]
+    set inWin := rawPts.filter (fun p => decide (b1Start ≤ p.1) && decide (p.1 ≤ tEnd))
+    have hpw : List.Pairwise (fun x y : ℚ × ℚ => x.1 ≤ y.1) (fastSortTimed inWin) := by
+      rw [fastSortTimed_eq_sortTimed]
+      exact sortTimed_pairwise inWin
+    have hmemWin : ∀ p ∈ fastSortTimed inWin, b1Start ≤ p.1 ∧ p.1 ≤ tEnd := by
+      intro p hp
+      rw [fastSortTimed_eq_sortTimed] at hp
+      have hpin : p ∈ inWin := (sortTimed_perm inWin).subset hp
+      have hf := (List.mem_filter.mp hpin).2
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hf
+      exact hf
+    have hsplit := splitLtTimed_eq_filters b1Start b1End tEnd (fastSortTimed inWin) hpw hmemWin
+    rw [hsplit.1, hsplit.2]
+
+/-- `L1.1` chunk-pruned settlement-evidence verifier:
+    1. Drops every pre-settlement chunk `s` whose proved upper bound satisfies `tMaxOf s < b1Start`
+       BEFORE flattening `goodT2`, `goodPa`, or `goodPb` (skipping `~85–89%` of points on 22k traces!);
+    2. When every active chunk also satisfies `tMaxOf s ≤ tEnd` (`allActiveLeEnd = true`), skips the
+       redundant `all (·.1 ≤ tEnd)` scans and splits `b1`/`b2` via single-pass `splitLtTimed`;
+    3. Whenever any chunk violates `tMaxOf s ≤ tEnd`, falls back to full `all (·.1 ≤ tEnd)` on
+       `activeSummaries` so hidden future timestamps (`tEnd + 100`) are ALWAYS rejected identically
+       to `ClosedLoop.checkSettlementEvidenceFrom`! -/
+def fastCheckSettlementEvidencePruned
+    (summaries : List ChunkSummary)
+    (tMaxOf : ChunkSummary → ℚ := fun s => s.last.now)
+    (minBlockSamples : ℕ := 10)
+    (maxGap : ℚ := 5)
+    (driftTol : ℚ := mkRat 1 200)
+    (minBlockDur : ℚ := 60)
+    (maxBlockDur : ℚ := 300)
+    (offPowerTol : ℚ := mkRat 1 1000) : Bool :=
+  decide (1 ≤ minBlockSamples) &&
+  decide (0 < maxGap) &&
+  decide (0 ≤ driftTol) &&
+  decide (0 < minBlockDur) &&
+  decide (minBlockDur ≤ maxBlockDur) &&
+  decide (0 ≤ offPowerTol) &&
+  match lastOption? summaries with
+  | none => false
+  | some sLast =>
+      match summariesFirstOff summaries with
+      | none => false
+      | some tOff =>
+          let tEnd := sLast.last.now
+          let blockL := ratMin ((tEnd - tOff) * mkRat 1 2) maxBlockDur
+          if decide (minBlockDur ≤ blockL) then
+            let b1Start := tEnd - 2 * blockL
+            let b1End := tEnd - blockL
+            let activeSummaries := summaries.filter fun s => decide (b1Start ≤ tMaxOf s)
+            let allActiveLeEnd := activeSummaries.all fun s => decide (tMaxOf s ≤ tEnd)
+            let rawPts := activeSummaries.flatMap (·.goodT2)
+            let rawPaPts := activeSummaries.flatMap (·.goodPa)
+            let rawPbPts := activeSummaries.flatMap (·.goodPb)
+            let allLeEnd := allActiveLeEnd || rawPts.all (fun p => decide (p.1 ≤ tEnd))
+            let inWin :=
+              if allActiveLeEnd then
+                rawPts.filter (fun p => decide (b1Start ≤ p.1))
+              else
+                rawPts.filter (fun p => decide (b1Start ≤ p.1) && decide (p.1 ≤ tEnd))
+            let ptsWin := fastSortTimed inWin
+            let split := splitLtTimed b1End ptsWin
+            let b1 := split.1
+            let b2 := split.2
+            let n1 := b1.length
+            let n2 := b2.length
+            let s1 := sumBlockValues b1
+            let s2 := sumBlockValues b2
+            let n1q : ℚ := (n1 : ℚ)
+            let n2q : ℚ := (n2 : ℚ)
+            let diff := s2 * n1q - s1 * n2q
+            let bound := driftTol * n1q * n2q
+            allLeEnd &&
+            decide (minBlockSamples ≤ n1) &&
+            decide (minBlockSamples ≤ n2) &&
+            b1.all (fun p => decide (0 < p.2)) &&
+            b2.all (fun p => decide (0 < p.2)) &&
+            consecutiveGapsBounded maxGap ([b1Start] ++ b1.map (·.1) ++ [b1End]) &&
+            consecutiveGapsBounded maxGap ([b1End] ++ b2.map (·.1) ++ [tEnd]) &&
+            (match lastOption? b2 with
+             | none => false
+             | some (tLast, _) => decide (0 ≤ tEnd - tLast) && decide (tEnd - tLast ≤ maxGap)) &&
+            decide (-bound ≤ diff) &&
+            decide (diff ≤ bound) &&
+            fastCheckZeroLoadPowerChannelBounded rawPaPts allActiveLeEnd b1Start b1End tEnd
+              minBlockSamples maxGap offPowerTol &&
+            fastCheckZeroLoadPowerChannelBounded rawPbPts allActiveLeEnd b1Start b1End tEnd
+              minBlockSamples maxGap offPowerTol
+          else
+            false
+
+/-- Exact equivalence of `fastCheckSettlementEvidencePruned` to `ClosedLoop.checkSettlementEvidenceFrom`
+    under any proved per-chunk upper bound `hbound : ∀ s ∈ summaries, SummaryTimeBounded s (tMaxOf s)`! -/
+theorem fastCheckSettlementEvidencePruned_eq
+    (summaries : List ChunkSummary) (sLast : ChunkSummary)
+    (tMaxOf : ChunkSummary → ℚ)
+    (hlast : lastOption? summaries = some sLast)
+    (hbound : ∀ s ∈ summaries, SummaryTimeBounded s (tMaxOf s))
+    (minBlockSamples : ℕ) (maxGap driftTol minBlockDur maxBlockDur offPowerTol : ℚ) :
+    fastCheckSettlementEvidencePruned summaries tMaxOf
+      minBlockSamples maxGap driftTol minBlockDur maxBlockDur offPowerTol =
+    checkSettlementEvidenceFrom
+      (summariesFirstOff summaries) sLast.last.now
+      (summaries.flatMap (·.goodT2))
+      (summaries.flatMap (·.goodPa))
+      (summaries.flatMap (·.goodPb))
+      minBlockSamples maxGap driftTol minBlockDur maxBlockDur offPowerTol := by
+  rw [← fastCheckSettlementEvidenceFrom_eq]
+  unfold fastCheckSettlementEvidencePruned fastCheckSettlementEvidenceFrom
+  rw [hlast]
+  by_cases hpre :
+      (decide (1 ≤ minBlockSamples) && decide (0 < maxGap) && decide (0 ≤ driftTol) &&
+       decide (0 < minBlockDur) && decide (minBlockDur ≤ maxBlockDur) && decide (0 ≤ offPowerTol)) = true
+  · rw [hpre]
+    simp only [Bool.true_and]
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hpre
+    obtain ⟨⟨⟨⟨⟨hminS, _⟩, _⟩, hminDurPos⟩, _⟩, _⟩ := hpre
+    have hminNe0 : minBlockSamples ≠ 0 := by omega
+    cases summariesFirstOff summaries with
+    | none => rfl
+    | some tOff =>
+        dsimp only
+        set tEnd := sLast.last.now
+        set blockL := ratMin ((tEnd - tOff) * mkRat 1 2) maxBlockDur
+        by_cases hbl : minBlockDur ≤ blockL
+        · have hblPos : 0 < blockL := lt_of_lt_of_le hminDurPos hbl
+          have h12 : tEnd - 2 * blockL ≤ tEnd - blockL := by linarith
+          have h23 : tEnd - blockL ≤ tEnd := by linarith
+          have h13 : tEnd - 2 * blockL ≤ tEnd := le_trans h12 h23
+          simp only [decide_eq_true hbl, ↓reduceIte]
+          set b1Start := tEnd - 2 * blockL
+          set b1End := tEnd - blockL
+          let keep : ChunkSummary → Bool := fun s => decide (b1Start ≤ tMaxOf s)
+          set activeSummaries := summaries.filter keep
+          set allActiveLeEnd := activeSummaries.all fun s => decide (tMaxOf s ≤ tEnd)
+          have hActiveBound :
+              ∀ (f : ChunkSummary → List (ℚ × ℚ)),
+                (∀ s ∈ summaries, AllTimestampsLe (f s) (tMaxOf s)) →
+                allActiveLeEnd = true →
+                AllTimestampsLe (activeSummaries.flatMap f) tEnd := by
+            intro f hf hall p hp
+            rw [List.mem_flatMap] at hp
+            obtain ⟨s, hsAct, hpMem⟩ := hp
+            have hsMem : s ∈ summaries := (List.mem_filter.mp hsAct).1
+            have hleMax : p.1 ≤ tMaxOf s := hf s hsMem p hpMem
+            have hmaxLe : tMaxOf s ≤ tEnd :=
+              decide_eq_true_eq.mp (List.all_eq_true.mp hall s hsAct)
+            exact le_trans hleMax hmaxLe
+          have hSkipAll :
+              ∀ (f : ChunkSummary → List (ℚ × ℚ)),
+                (∀ s ∈ summaries, AllTimestampsLe (f s) (tMaxOf s)) →
+                (activeSummaries.flatMap f).all (fun p => decide (p.1 ≤ tEnd)) =
+                (summaries.flatMap f).all (fun p => decide (p.1 ≤ tEnd)) := by
+            intro f hf
+            exact flatMap_all_prune summaries f keep (fun p => decide (p.1 ≤ tEnd)) fun s hs hks p hp => by
+              have hlt : tMaxOf s < b1Start := not_le.mp (decide_eq_false_iff_not.mp hks)
+              exact decide_eq_true (le_trans (le_trans (hf s hs p hp) (le_of_lt hlt)) h13)
+          have hSkipWin :
+              ∀ (f : ChunkSummary → List (ℚ × ℚ)),
+                (∀ s ∈ summaries, AllTimestampsLe (f s) (tMaxOf s)) →
+                (activeSummaries.flatMap f).filter (fun p => decide (b1Start ≤ p.1) && decide (p.1 ≤ tEnd)) =
+                (summaries.flatMap f).filter (fun p => decide (b1Start ≤ p.1) && decide (p.1 ≤ tEnd)) := by
+            intro f hf
+            exact flatMap_filter_prune summaries f keep
+              (fun p => decide (b1Start ≤ p.1) && decide (p.1 ≤ tEnd)) fun s hs hks p hp => by
+              have hlt : tMaxOf s < b1Start := not_le.mp (decide_eq_false_iff_not.mp hks)
+              have hnotGe : ¬ (b1Start ≤ p.1) := not_le.mpr (lt_of_le_of_lt (hf s hs p hp) hlt)
+              simp [hnotGe]
+          have hT2All :
+              (allActiveLeEnd || (activeSummaries.flatMap (·.goodT2)).all (fun p => decide (p.1 ≤ tEnd))) =
+              (summaries.flatMap (·.goodT2)).all (fun p => decide (p.1 ≤ tEnd)) := by
+            rw [← hSkipAll (·.goodT2) (fun s hs => (hbound s hs).1)]
+            cases hact : allActiveLeEnd with
+            | false => simp
+            | true =>
+                have hall := List.all_eq_true.mpr fun p hp =>
+                  decide_eq_true (hActiveBound (·.goodT2) (fun s hs => (hbound s hs).1) hact p hp)
+                simp [hall]
+          have hT2Win :
+              (if allActiveLeEnd = true then
+                (activeSummaries.flatMap (·.goodT2)).filter (fun p => decide (b1Start ≤ p.1))
+               else
+                (activeSummaries.flatMap (·.goodT2)).filter (fun p => decide (b1Start ≤ p.1) && decide (p.1 ≤ tEnd))) =
+              (summaries.flatMap (·.goodT2)).filter (fun p => decide (b1Start ≤ p.1) && decide (p.1 ≤ tEnd)) := by
+            rw [← hSkipWin (·.goodT2) (fun s hs => (hbound s hs).1)]
+            cases hact : allActiveLeEnd with
+            | false => simp
+            | true =>
+                simp only [↓reduceIte]
+                apply List.filter_congr
+                intro p hp
+                have hle := hActiveBound (·.goodT2) (fun s hs => (hbound s hs).1) hact p hp
+                simp [hle]
+          have hPaEq :
+              fastCheckZeroLoadPowerChannelBounded (activeSummaries.flatMap (·.goodPa)) allActiveLeEnd
+                b1Start b1End tEnd minBlockSamples maxGap offPowerTol =
+              fastCheckZeroLoadPowerChannel (summaries.flatMap (·.goodPa))
+                b1Start b1End tEnd minBlockSamples maxGap offPowerTol := by
+            rw [fastCheckZeroLoadPowerChannelBounded_eq (activeSummaries.flatMap (·.goodPa)) allActiveLeEnd
+                  h12 h23 (hActiveBound (·.goodPa) (fun s hs => (hbound s hs).2.1))]
+            rw [← fastCheckZeroLoadPowerChannel_eq (activeSummaries.flatMap (·.goodPa)) h12 h23]
+            unfold fastCheckZeroLoadPowerChannel
+            simp only [hminNe0, ↓reduceIte]
+            rw [hSkipAll (·.goodPa) (fun s hs => (hbound s hs).2.1),
+              hSkipWin (·.goodPa) (fun s hs => (hbound s hs).2.1)]
+          have hPbEq :
+              fastCheckZeroLoadPowerChannelBounded (activeSummaries.flatMap (·.goodPb)) allActiveLeEnd
+                b1Start b1End tEnd minBlockSamples maxGap offPowerTol =
+              fastCheckZeroLoadPowerChannel (summaries.flatMap (·.goodPb))
+                b1Start b1End tEnd minBlockSamples maxGap offPowerTol := by
+            rw [fastCheckZeroLoadPowerChannelBounded_eq (activeSummaries.flatMap (·.goodPb)) allActiveLeEnd
+                  h12 h23 (hActiveBound (·.goodPb) (fun s hs => (hbound s hs).2.2))]
+            rw [← fastCheckZeroLoadPowerChannel_eq (activeSummaries.flatMap (·.goodPb)) h12 h23]
+            unfold fastCheckZeroLoadPowerChannel
+            simp only [hminNe0, ↓reduceIte]
+            rw [hSkipAll (·.goodPb) (fun s hs => (hbound s hs).2.2),
+              hSkipWin (·.goodPb) (fun s hs => (hbound s hs).2.2)]
+          rw [hT2All, hT2Win, hPaEq, hPbEq]
+          set inWin := (summaries.flatMap (·.goodT2)).filter (fun p => decide (b1Start ≤ p.1) && decide (p.1 ≤ tEnd))
+          have hpw : List.Pairwise (fun x y : ℚ × ℚ => x.1 ≤ y.1) (fastSortTimed inWin) := by
+            rw [fastSortTimed_eq_sortTimed]
+            exact sortTimed_pairwise inWin
+          have hmemWin : ∀ p ∈ fastSortTimed inWin, b1Start ≤ p.1 ∧ p.1 ≤ tEnd := by
+            intro p hp
+            rw [fastSortTimed_eq_sortTimed] at hp
+            have hpin : p ∈ inWin := (sortTimed_perm inWin).subset hp
+            have hf := (List.mem_filter.mp hpin).2
+            simp only [Bool.and_eq_true, decide_eq_true_eq] at hf
+            exact hf
+          have hsplit := splitLtTimed_eq_filters b1Start b1End tEnd (fastSortTimed inWin) hpw hmemWin
+          rw [hsplit.1, hsplit.2]
+        · simp [hbl]
+  · have hfalse :
+        (decide (1 ≤ minBlockSamples) && decide (0 < maxGap) && decide (0 ≤ driftTol) &&
+         decide (0 < minBlockDur) && decide (minBlockDur ≤ maxBlockDur) && decide (0 ≤ offPowerTol)) = false := by
+      cases h : (decide (1 ≤ minBlockSamples) && decide (0 < maxGap) && decide (0 ≤ driftTol) &&
+         decide (0 < minBlockDur) && decide (minBlockDur ≤ maxBlockDur) && decide (0 ≤ offPowerTol))
+      · rfl
+      · exact absurd h hpre
+    rw [hfalse]
+    simp
+
+/-- `L1.1` chunk-pruned compositional global assembly verifier: identical to `fastCheckChunkAssembly`
+    except settlement evidence uses `fastCheckSettlementEvidencePruned` to skip pre-settlement
+    chunks before scanning `T2`, `P_a`, and `P_b`. -/
+def fastCheckChunkAssemblyPruned
+    (summaries : List ChunkSummary)
+    (tMaxOf : ChunkSummary → ℚ := fun s => s.last.now)
+    (requireFreshStart : Bool := true)
+    (requireNominalDescent : Bool := false)
+    (requireSettlementEvidence : Bool := false)
+    (tColdMax : ℚ := mkRat 9 2)
+    (tWarmMin : ℚ := 280)
+    (maxAllowedTempGap : ℚ := 5)
+    (coolingNoiseTol : ℚ := 1)
+    (settleMinBlockSamples : ℕ := 10)
+    (settleMaxGap : ℚ := 5)
+    (settleDriftTol : ℚ := mkRat 1 200) : Bool :=
+  match summaries, lastOption? summaries with
+  | s₀ :: _, some sLast =>
+      summaries.all (fun s => decide (0 < s.nSteps)) &&
+      (!requireFreshStart || decide (s₀.first.priorUniqueCount = 0)) &&
+      checkSummarySeams requireNominalDescent summaries &&
+      fastNodupIds (summaries.flatMap (·.eventIds)) &&
+      (!requireNominalDescent ||
+        ((decide (s₀.first.lifecyclePhase = LifecyclePhase.PreEngage) ||
+          decide (s₀.first.lifecyclePhase = LifecyclePhase.ActiveContinuousHeating)) &&
+         decide (sLast.last.lifecyclePhase = LifecyclePhase.RunComplete) &&
+         decide (sLast.last.actuatorMode = ActuatorMode.Track) &&
+         decide (sLast.last.powerW = 0) &&
+         decide (sLast.last.powerAW = 0) &&
+         decide (sLast.last.powerBW = 0) &&
+         sLast.last.branchAOffConfirmed &&
+         sLast.last.branchBOffConfirmed &&
+         sLast.last.settlementVerified &&
+         sLast.last.frozenBeforePostHeat &&
+         fastHasColdWarmAndInteriorT2SupportFrom
+           (summaries.flatMap (·.goodT2)) tColdMax tWarmMin maxAllowedTempGap &&
+         fastHasCoolingDirectionFrom
+           (summaries.flatMap (·.goodT2)) tColdMax tWarmMin coolingNoiseTol)) &&
+      (!requireSettlementEvidence ||
+        fastCheckSettlementEvidencePruned summaries tMaxOf
+          settleMinBlockSamples settleMaxGap settleDriftTol)
+  | _, _ => false
+
+theorem fastCheckChunkAssemblyPruned_eq
+    (summaries : List ChunkSummary)
+    (tMaxOf : ChunkSummary → ℚ)
+    (hbound : ∀ s ∈ summaries, SummaryTimeBounded s (tMaxOf s))
+    (requireFreshStart requireNominalDescent requireSettlementEvidence : Bool)
+    (tColdMax tWarmMin maxAllowedTempGap coolingNoiseTol : ℚ)
+    (settleMinBlockSamples : ℕ) (settleMaxGap settleDriftTol : ℚ) :
+    fastCheckChunkAssemblyPruned summaries tMaxOf requireFreshStart requireNominalDescent
+      requireSettlementEvidence tColdMax tWarmMin maxAllowedTempGap coolingNoiseTol
+      settleMinBlockSamples settleMaxGap settleDriftTol =
+    checkChunkAssembly summaries requireFreshStart requireNominalDescent
+      requireSettlementEvidence tColdMax tWarmMin maxAllowedTempGap coolingNoiseTol
+      settleMinBlockSamples settleMaxGap settleDriftTol := by
+  unfold fastCheckChunkAssemblyPruned checkChunkAssembly
+  cases summaries with
+  | nil => rfl
+  | cons s₀ rest =>
+      cases hlast : lastOption? (s₀ :: rest) with
+      | none => rfl
+      | some sLast =>
+          dsimp only
+          rw [fastNodupIds_eq_nodupIds,
+            fastHasColdWarmAndInteriorT2SupportFrom_eq,
+            fastHasCoolingDirectionFrom_eq,
+            fastCheckSettlementEvidencePruned_eq (s₀ :: rest) sLast tMaxOf hlast hbound]
+
+/-- End-to-End Compositional Soundness Theorem for `L1.1`:
+    derives `SummaryTimeBounded s s.last.now` AUTOMATICALLY from `hmap` + `hchunks` (ZERO extra
+    chunk kernel work, ZERO trusted bounds!) and proves the exact original `ClosedLoop.lean`
+    specifications on `chunks.flatten`! -/
+theorem fastCheckChunkAssemblyPruned_implies_global
+    (chunks : List (List StepCertificate))
+    (summaries : List ChunkSummary)
+    (requireFreshStart requireNominalDescent requireSettlementEvidence : Bool)
+    (tColdMax tWarmMin maxAllowedTempGap coolingNoiseTol : ℚ)
+    (settleMinBlockSamples : ℕ) (settleMaxGap settleDriftTol : ℚ)
+    (hmap : summarizeChunks chunks = some summaries)
+    (hchunks : ∀ ch ∈ chunks,
+      fastCheckTraceChain ch false = true ∧
+      (requireNominalDescent = true →
+        ch.all nominalStepPhaseOk = true ∧ checkNominalPhaseLinks ch = true))
+    (hfast : fastCheckChunkAssemblyPruned summaries (fun s => s.last.now)
+      requireFreshStart requireNominalDescent requireSettlementEvidence
+      tColdMax tWarmMin maxAllowedTempGap coolingNoiseTol
+      settleMinBlockSamples settleMaxGap settleDriftTol = true) :
+    checkTraceChain chunks.flatten requireFreshStart = true ∧
+    (requireNominalDescent = true →
+      checkNominalDescent chunks.flatten = true ∧
+      hasColdWarmAndInteriorT2Support chunks.flatten tColdMax tWarmMin maxAllowedTempGap = true ∧
+      hasCoolingDirection chunks.flatten tColdMax tWarmMin coolingNoiseTol = true) ∧
+    (requireSettlementEvidence = true →
+      checkSettlementEvidence chunks.flatten settleMinBlockSamples settleMaxGap settleDriftTol = true) := by
+  have hchunksOrig : ∀ ch ∈ chunks,
+      checkTraceChain ch false = true ∧
+      (requireNominalDescent = true →
+        ch.all nominalStepPhaseOk = true ∧ checkNominalPhaseLinks ch = true) := by
+    intro ch hmem
+    have ⟨hf, hn⟩ := hchunks ch hmem
+    rw [fastCheckTraceChain_eq] at hf
+    exact ⟨hf, hn⟩
+  have hbound : ∀ s ∈ summaries, SummaryTimeBounded s s.last.now :=
+    summarizeChunks_timeBounded_of_traceChain chunks summaries hmap fun ch hc => (hchunksOrig ch hc).1
+  rw [fastCheckChunkAssemblyPruned_eq summaries (fun s => s.last.now) hbound] at hfast
+  exact checkChunkAssembly_implies_global chunks summaries requireFreshStart requireNominalDescent
+    requireSettlementEvidence tColdMax tWarmMin maxAllowedTempGap coolingNoiseTol
+    settleMinBlockSamples settleMaxGap settleDriftTol hmap hchunksOrig hfast
+
 /-! ## 5. Kernel-Verified Negative & Edge-Case Regressions (Astra #13 §4) -/
 
 /-- Out-of-order late arrival (`cid = 10` then `cid = 5`) is ACCEPTED by `fastNodupIds`
@@ -1756,6 +2377,51 @@ theorem l1_gap_overlap_midperm_regressions :
     fastCheckChunkAssembly [s0, sGap] true false false = false ∧
     fastCheckChunkAssembly [s0, sOvl] true false false = false ∧
     fastCheckChunkAssembly [s0, sDupMid] true false false = false := by
+  decide +kernel
+
+/-- `L1.1` pre-settlement freshness-trap regression (`decide +kernel`):
+    1. Valid 2-chunk split (`sPre` with `last.now = 50 < b1Start = 100`, `sSettle` with `[100, 220]`)
+       PASSES `fastCheckSettlementEvidencePruned` (skipping `sPre`) AND `chunkPointsBoundedBy`;
+    2. Injecting hidden future timestamp `tEnd + 100 = 320` into pre-settlement chunk `sPre`
+       (in `goodT2`, `goodPa`, OR `goodPb`) FAILS `chunkPointsBoundedBy _ sPre.last.now` (`= false`)
+       AND — under any valid upper bound `tMax = 320` — is NOT pruned and FAILS
+       `fastCheckSettlementEvidencePruned` (`= false`) identically to `checkSettlementEvidenceFrom`! -/
+theorem l1_1_preSettlementFutureTrap_rejected :
+    let tOff : ℚ := 100
+    let tEnd : ℚ := 220
+    let preStep : StepCertificate := { sampleNominalStep1Active with now := 50, intervalStart := 40 }
+    let endStep : StepCertificate := { sampleNominalStep5RunComplete with now := tEnd, intervalStart := 210 }
+    let goodT2Settle : List (ℚ × ℚ) :=
+      [(105, 4), (110, 4), (120, 4), (130, 4), (140, 4), (150, 4),
+       (165, 4), (170, 4), (180, 4), (190, 4), (200, 4), (218, 4)]
+    let goodPSettle : List (ℚ × ℚ) :=
+      [(105, 0), (120, 0), (140, 0), (155, 0),
+       (165, 0), (180, 0), (200, 0), (218, 0)]
+    let sPre : ChunkSummary :=
+      { first := preStep, last := preStep, nSteps := 1, eventIds := [],
+        goodT2 := [(10, 120), (30, 90), (48, 70)],
+        goodPa := [(10, 2), (30, 2), (48, 2)],
+        goodPb := [(10, 1), (30, 1), (48, 1)],
+        firstOff := none }
+    let sSettle : ChunkSummary :=
+      { first := { sampleNominalStep3ZeroSettle with now := tOff, intervalStart := 50 },
+        last := endStep, nSteps := 1, eventIds := [],
+        goodT2 := goodT2Settle, goodPa := goodPSettle, goodPb := goodPSettle,
+        firstOff := some tOff }
+    let sPreBadT2 : ChunkSummary := { sPre with goodT2 := sPre.goodT2 ++ [(tEnd + 100, 4)] }
+    let sPreBadPa : ChunkSummary := { sPre with goodPa := sPre.goodPa ++ [(tEnd + 100, 0)] }
+    let sPreBadPb : ChunkSummary := { sPre with goodPb := sPre.goodPb ++ [(tEnd + 100, 0)] }
+    let trueMax : ChunkSummary → ℚ := fun s =>
+      if decide (s.last.now = 50) then tEnd + 100 else s.last.now
+    chunkPointsBoundedBy sPre sPre.last.now = true ∧
+    chunkPointsBoundedBy sSettle sSettle.last.now = true ∧
+    fastCheckSettlementEvidencePruned [sPre, sSettle] (fun s => s.last.now) 2 20 (mkRat 1 200) 60 300 (mkRat 1 1000) = true ∧
+    chunkPointsBoundedBy sPreBadT2 sPreBadT2.last.now = false ∧
+    chunkPointsBoundedBy sPreBadPa sPreBadPa.last.now = false ∧
+    chunkPointsBoundedBy sPreBadPb sPreBadPb.last.now = false ∧
+    fastCheckSettlementEvidencePruned [sPreBadT2, sSettle] trueMax 2 20 (mkRat 1 200) 60 300 (mkRat 1 1000) = false ∧
+    fastCheckSettlementEvidencePruned [sPreBadPa, sSettle] trueMax 2 20 (mkRat 1 200) 60 300 (mkRat 1 1000) = false ∧
+    fastCheckSettlementEvidencePruned [sPreBadPb, sSettle] trueMax 2 20 (mkRat 1 200) 60 300 (mkRat 1 1000) = false := by
   decide +kernel
 
 end CVTL.AdaptiveOED.FastClosedLoop

@@ -5538,10 +5538,16 @@ def generate_lean_bound_global_assembly_source(
     settle_min_block_samples: int = DEFAULT_SETTLE_MIN_BLOCK_SAMPLES,
     settle_max_gap_s: float | Fraction = DEFAULT_SETTLE_MAX_GAP_S,
     settle_drift_tol_k: float | Fraction = DEFAULT_SETTLE_DRIFT_TOL_K,
+    use_pruned_settlement: bool = False,
     max_heartbeats: int = 1_200_000,
 ) -> str:
     """Emit the compositional global assembly module composing all bound chunk `.olean` receipts
     into an unconditional proof of the original `ClosedLoop.lean` theorems over `allRawChunks.flatten`.
+
+    When `use_pruned_settlement=True` (valid ONLY here with bound raw chunks `hmap_all` + `hchunks_all`
+    per Astra #27 §4), evaluates `fastCheckChunkAssemblyPruned` in `decide +kernel` and lifts via
+    `fastCheckChunkAssemblyPruned_implies_global`, deriving `SummaryTimeBounded s s.last.now`
+    symbolically with zero extra chunk kernel work.
     """
     if not chunk_mod_names:
         raise ValueError("chunk_mod_names must be non-empty")
@@ -5614,10 +5620,16 @@ def generate_lean_bound_global_assembly_source(
         f"{fresh_lit} {nom_lit} {settle_lit} {tc_lit} {tw_lit} {gap_lit} {noise_lit} "
         f"{int(settle_min_block_samples)} {sgap_lit} {sdrift_lit}"
     )
+    if use_pruned_settlement:
+        asm_check_expr = f"fastCheckChunkAssemblyPruned allSummaries (fun s => s.last.now) {args_str}"
+        asm_lift_thm = "fastCheckChunkAssemblyPruned_implies_global"
+    else:
+        asm_check_expr = f"fastCheckChunkAssembly allSummaries {args_str}"
+        asm_lift_thm = "fastCheckChunkAssembly_implies_global"
     lines.extend([
         f"set_option maxHeartbeats {int(max_heartbeats)} in",
         "theorem global_assembly_fast_ok :",
-        f"    fastCheckChunkAssembly allSummaries {args_str} = true := by",
+        f"    {asm_check_expr} = true := by",
         "  decide +kernel",
         "",
         "theorem global_raw_trace_verified :",
@@ -5628,7 +5640,7 @@ def generate_lean_bound_global_assembly_source(
         f"      hasCoolingDirection allRawChunks.flatten {tc_lit} {tw_lit} {noise_lit} = true) ∧",
         f"    ({settle_lit} = true →",
         f"      checkSettlementEvidence allRawChunks.flatten {int(settle_min_block_samples)} {sgap_lit} {sdrift_lit} = true) := by",
-        f"  exact fastCheckChunkAssembly_implies_global allRawChunks allSummaries {args_str}",
+        f"  exact {asm_lift_thm} allRawChunks allSummaries {args_str}",
         "    hmap_all hchunks_all global_assembly_fast_ok",
         "",
         "end CVTL.AdaptiveOED.BoundGlobalAssembly",
@@ -5650,6 +5662,7 @@ def verify_chunked_trace_in_lean(
     settle_min_block_samples: int = DEFAULT_SETTLE_MIN_BLOCK_SAMPLES,
     settle_max_gap_s: float | Fraction = DEFAULT_SETTLE_MAX_GAP_S,
     settle_drift_tol_k: float | Fraction = DEFAULT_SETTLE_DRIFT_TOL_K,
+    use_pruned_settlement: bool = False,
     workers: int = 1,
     max_heartbeats_chunk: int = 600_000,
     max_heartbeats_global: int = 1_200_000,
@@ -5773,6 +5786,7 @@ def verify_chunked_trace_in_lean(
                 settle_min_block_samples=settle_min_block_samples,
                 settle_max_gap_s=settle_max_gap_s,
                 settle_drift_tol_k=settle_drift_tol_k,
+                use_pruned_settlement=use_pruned_settlement,
                 max_heartbeats=max_heartbeats_global,
             )
             glob_file = tmp_path / "BoundGlobalAssembly.lean"
@@ -6543,6 +6557,7 @@ def assemble_chunked_certificates(
     require_replay_verified: bool = False,
     run_lean: bool = False,
     verify_bound_chunks_in_lean: bool = False,
+    use_pruned_settlement: bool = False,
     lean_workers: int = 1,
     keep_witness_dir: Path | str | None = None,
     formal_dir: Path | None = None,
@@ -6557,6 +6572,11 @@ def assemble_chunked_certificates(
     and runs global `audit_certificates` on the assembled sequence — refusing to equate isolated
     chunk passes to a global terminal certificate.
     """
+    if use_pruned_settlement and not verify_bound_chunks_in_lean:
+        raise ValueError(
+            "use_pruned_settlement=True requires verify_bound_chunks_in_lean=True "
+            "(Astra #27 §4: bound raw chunks are required for symbolic SummaryTimeBounded proof)"
+        )
     if not chunks or any(len(ch) == 0 for ch in chunks):
         return ChunkedAssemblyReport(
             passed=False,
@@ -6618,6 +6638,7 @@ def assemble_chunked_certificates(
                 settle_min_block_samples=settle_min_block_samples,
                 settle_max_gap_s=settle_max_gap_s,
                 settle_drift_tol_k=settle_drift_tol_k,
+                use_pruned_settlement=use_pruned_settlement,
                 workers=lean_workers,
                 keep_witness_dir=keep_witness_dir,
                 formal_dir=formal_dir,
@@ -6830,11 +6851,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=0,
         help="Optional chunk size (> 0) to run bound compositional chunk verification via FastClosedLoop.",
     )
+    parser.add_argument(
+        "--prune-settlement-chunks",
+        action="store_true",
+        help=(
+            "Use proved L1.1 pre-settlement chunk pruning (`fastCheckChunkAssemblyPruned_implies_global`) "
+            "during bound compositional Lean assembly (requires --chunk-size > 0 and --run-lean)."
+        ),
+    )
     args = parser.parse_args(argv)
     if args.workers < 1:
         parser.error("--workers must be >= 1")
     if args.chunk_size < 0:
         parser.error("--chunk-size must be >= 0")
+    if args.prune_settlement_chunks and (args.chunk_size <= 0 or not args.run_lean):
+        parser.error("--prune-settlement-chunks requires --chunk-size > 0 and --run-lean")
 
     certs, publication = load_trace_bundle(args.trace)
     if args.chunk_size > 0:
@@ -6863,6 +6894,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             require_replay_verified=bool(args.require_replay_verified),
             run_lean=bool(args.run_lean),
             verify_bound_chunks_in_lean=bool(args.run_lean),
+            use_pruned_settlement=bool(args.prune_settlement_chunks),
             lean_workers=int(args.workers),
             keep_witness_dir=keep_witness_dir,
             use_cache=not bool(args.no_cache),
