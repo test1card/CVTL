@@ -13,11 +13,18 @@ Verifies GPT-6.3 Astra Consultation #17 §2 (F3):
 
 from __future__ import annotations
 
+import sys
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from formal.adaptive_oed.contracts import (
     ObservationLedger,
     PlantConfig,
@@ -26,7 +33,9 @@ from formal.adaptive_oed.contracts import (
     StoppingDecision,
 )
 from formal.adaptive_oed.evaluator import (
+    _coerce_plant_actuator_status,
     _coerce_plant_state_for_replay,
+    _validate_live_actuator_state_for_control,
     run_terminal_stationary_shelves_post_freeze,
     serialize_control_action,
     serialize_input_event,
@@ -508,3 +517,100 @@ def test_serialization_replay_and_legacy_trace_compatibility_for_actuator_status
     )
     assert rep["passed"] is True
     assert rep["mismatches"] == []
+
+
+def test_split_brain_post_state_nan_clock_aborts_immediately_on_same_tick() -> None:
+    """If `plant.state()` reports non-finite `now_s` while `advance()` returns finite `now_s`,
+    the shelf loop aborts immediately on that tick with zero further heating commands."""
+
+    class _PostStateNanProxy:
+        def __init__(self, inner: CoupledCryoPlant) -> None:
+            self.p = inner
+            self.advance_powers: list[float] = []
+
+        def state(self) -> PlantState:
+            st = self.p.state()
+            if len(self.advance_powers) >= 3:
+                return replace(st, now_s=float("nan"))
+            return st
+
+        def advance(self, power_w: float, **kwargs: Any) -> PlantState:
+            self.advance_powers.append(float(power_w))
+            return self.p.advance(power_w, **kwargs)
+
+        def observe(self) -> list[Any]:
+            return self.p.observe()
+
+    cfg, raw, ledger, est = _make_cold_ready_plant()
+    proxy = _PostStateNanProxy(raw)
+    res = run_terminal_stationary_shelves_post_freeze(
+        proxy,  # type: ignore[arg-type]
+        ledger,
+        est,
+        cfg,
+        shelf_powers_w=(1.5, 2.0),
+        aba_return_check=False,
+        require_initial_settlement=False,
+        shelf_dwell_s=5.0,
+        max_shelf_s=10.0,
+    )
+    ctrl = res["terminal_stationary_controls"]
+    assert ctrl["control_heating_allowed"] is False
+    assert ctrl["control_heating_blocked_reason"] == "live_plant_actuator_status_unknown_during_shelves"
+    assert len(proxy.advance_powers) == 3
+    assert len(ctrl["shelves"]) == 1
+    assert ctrl["shelves"][0]["settled"] is False
+    assert ctrl["shelves"][0]["verdict"] == "unresolved"
+
+
+def test_str_subclass_spoofing_track_fails_closed_in_validator_and_coercion() -> None:
+    """A malicious `str` subclass overriding `__eq__`/`__ne__` must fail closed everywhere."""
+
+    class _EvilStr(str):
+        def __eq__(self, other: object) -> bool:
+            if other == "TRACK":
+                return True
+            if other == "TRIP":
+                return False
+            return str.__eq__(self, other)
+
+        def __ne__(self, other: object) -> bool:
+            return not self.__eq__(other)
+
+        def __hash__(self) -> int:
+            return hash("TRACK")
+
+    evil_mode = _EvilStr("TRIP")
+    assert _coerce_plant_actuator_status(evil_mode, False) == ("UNKNOWN", False)
+
+    cfg, raw, ledger, est = _make_cold_ready_plant()
+    evil_state = replace(raw.state(), actuator_mode=evil_mode, tripped=False)  # type: ignore[arg-type]
+    assert _validate_live_actuator_state_for_control(evil_state) == (
+        False,
+        "live_plant_actuator_status_unknown",
+    )
+
+    bad_serialized = serialize_plant_state(raw.state())
+    bad_serialized["actuator_mode"] = evil_mode
+    assert _coerce_plant_state_for_replay(bad_serialized).actuator_mode == "UNKNOWN"
+    assert _deserialize_plant_state(bad_serialized).actuator_mode == "UNKNOWN"
+
+    proxy = _CustomPWrapper(
+        raw,
+        state_override=lambda st: replace(st, actuator_mode=evil_mode, tripped=False),
+    )
+    res = run_terminal_stationary_shelves_post_freeze(
+        proxy,  # type: ignore[arg-type]
+        ledger,
+        est,
+        cfg,
+        shelf_powers_w=(1.5,),
+        aba_return_check=False,
+        require_initial_settlement=False,
+        shelf_dwell_s=5.0,
+        max_shelf_s=10.0,
+    )
+    ctrl = res["terminal_stationary_controls"]
+    assert ctrl["control_heating_allowed"] is False
+    assert ctrl["control_heating_blocked_reason"] == "live_plant_actuator_status_unknown_at_control_entry"
+    assert len(proxy.advance_powers) == 0

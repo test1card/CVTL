@@ -98,7 +98,7 @@ class ReplayResult:
 
 def _deserialize_plant_state(raw: dict[str, Any]) -> PlantState:
     raw_mode = raw.get("actuator_mode", "UNKNOWN")
-    actuator_mode = raw_mode if isinstance(raw_mode, str) and raw_mode in ("TRACK", "TRIP", "UNKNOWN") else "UNKNOWN"
+    actuator_mode = raw_mode if type(raw_mode) is str and raw_mode in ("TRACK", "TRIP", "UNKNOWN") else "UNKNOWN"
     raw_tripped = raw.get("tripped")
     tripped = raw_tripped if isinstance(raw_tripped, bool) else None
     return PlantState(

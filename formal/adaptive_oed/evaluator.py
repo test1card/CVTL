@@ -161,7 +161,7 @@ def _coerce_plant_actuator_status(
     """Coerce serialized plant actuator fields fail-closed (`UNKNOWN` / `None` on missing/invalid)."""
     mode: PlantActuatorStatus = (
         raw_mode
-        if isinstance(raw_mode, str) and raw_mode in ("TRACK", "TRIP", "UNKNOWN")
+        if type(raw_mode) is str and raw_mode in ("TRACK", "TRIP", "UNKNOWN")
         else "UNKNOWN"  # type: ignore[assignment]
     )
     tripped: bool | None = raw_tripped if isinstance(raw_tripped, bool) else None
@@ -172,9 +172,9 @@ def _validate_live_actuator_state_for_control(state: Any) -> tuple[bool, str | N
     """Strictly fail-closed validator over public `PlantState` actuator status only.
 
     Never inspects private attributes (`_tripped`) or wrapper class/field names.
-    Authorizes control ONLY when `done is False`, `actuator_mode == "TRACK"`, and
-    `tripped is False`. Any `TRIP`, `done`, `UNKNOWN`, missing, or non-canonical value
-    fails closed immediately.
+    Authorizes control ONLY when `done is False`, `actuator_mode == "TRACK"` (exact `str`),
+    `tripped is False`, and `now_s` is a strict finite number. Any `TRIP`, `done`,
+    `UNKNOWN`, missing, non-finite clock, or non-canonical value fails closed immediately.
     """
     if state is None:
         return False, "live_plant_actuator_status_unknown"
@@ -188,14 +188,16 @@ def _validate_live_actuator_state_for_control(state: Any) -> tuple[bool, str | N
     mode_raw = getattr(state, "actuator_mode", None)
     tripped_raw = getattr(state, "tripped", None)
 
-    if isinstance(mode_raw, str) and mode_raw == "TRIP":
+    if type(mode_raw) is str and mode_raw == "TRIP":
         return False, "live_plant_tripped_or_done"
     if isinstance(tripped_raw, bool) and tripped_raw is True:
         return False, "live_plant_tripped_or_done"
 
-    if not isinstance(mode_raw, str) or mode_raw != "TRACK":
+    if type(mode_raw) is not str or mode_raw != "TRACK":
         return False, "live_plant_actuator_status_unknown"
     if not isinstance(tripped_raw, bool) or tripped_raw is not False:
+        return False, "live_plant_actuator_status_unknown"
+    if not _is_strict_finite_number(getattr(state, "now_s", None)):
         return False, "live_plant_actuator_status_unknown"
 
     return True, None
