@@ -27,7 +27,7 @@ import hashlib
 import json
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any, Literal
 
 from .contracts import InputEvent, PlantConfig, PlantState
@@ -618,11 +618,13 @@ def validate_clock_witnesses(
         )
 
     for idx, raw in enumerate(witnesses):
-        if isinstance(raw, TickClockWitness):
-            parsed.append(raw)
-            continue
+        raw_payload: Any = (
+            {f.name: getattr(raw, f.name) for f in fields(raw)}
+            if isinstance(raw, TickClockWitness)
+            else raw
+        )
         try:
-            parsed.append(TickClockWitness.from_dict(raw))
+            parsed.append(TickClockWitness.from_dict(raw_payload))
         except ClockWitnessError as exc:
             structural_failures.append(
                 {

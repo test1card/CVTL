@@ -49,6 +49,7 @@ from formal.adaptive_oed.evaluator import (
     _coerce_input_event_for_replay,
     _coerce_plant_state_for_replay,
     _execute_closed_loop_core,
+    run_closed_loop,
     verify_closed_loop_decisions_by_replay,
 )
 from formal.adaptive_oed.planner import B3FrozenPlanner, Oed2Planner, PlannerConfig
@@ -955,3 +956,109 @@ def test_redteam_p2_3_external_deadline_ms_constant_and_bound_to_expected() -> N
     )
     assert res_all_ok["passed"] is True
     assert res_all_ok["mismatches"] == []
+
+
+def test_codex_p2_1_typed_tick_clock_witness_rejects_nan_and_bad_types() -> None:
+    """PR #32 review P2-1: typed `TickClockWitness` instances passed directly into
+    `validate_clock_witnesses` must undergo the exact same finite/strict-type validation as
+    dict inputs (no bypass on `NaN` or bool-as-int fields).
+    """
+    _, _, dec, _, _ = _run_scripted_closed_loop(schedule={}, max_horizon_s=1.0)
+    typed_list = [TickClockWitness.from_dict(d["clock_witness"]) for d in dec]
+    assert len(typed_list) >= 2
+
+    exp_dl = float(typed_list[0].deadline_budget_ms)
+
+    # Mutate typed witness with NaN fields (matching review repro) -> structural_valid MUST be False
+    bad_nan = list(typed_list)
+    bad_nan[1] = replace(
+        bad_nan[1],
+        now_s=float("nan"),
+        t_post_infer_s=float("nan"),
+        deadline_budget_ms=float("nan"),
+    )
+    aud_nan = validate_clock_witnesses(
+        bad_nan,
+        expected_deadline_budget_ms=exp_dl,
+        expected_tick_count=len(bad_nan),
+    )
+    assert aud_nan["structural_valid"] is False
+    assert aud_nan["structural_failures"]
+
+    # Mutate typed witness with bool where strict int is required -> MUST also fail (no coercion!)
+    bad_bool = list(typed_list)
+    bad_bool[1] = replace(bad_bool[1], tick_index=True)  # type: ignore[arg-type]
+    aud_bool = validate_clock_witnesses(
+        bad_bool,
+        expected_deadline_budget_ms=exp_dl,
+        expected_tick_count=len(bad_bool),
+    )
+    assert aud_bool["structural_valid"] is False
+    assert aud_bool["structural_failures"]
+
+
+def test_codex_p2_2_deterministic_trace_ignores_monotonic_clock_offsets() -> None:
+    """PR #32 review P2-2: two identical runs with different live monotonic clock offsets/jitter
+    must produce identical `deterministic_trace()` while retaining full `clock_witness` in `trace`.
+    """
+    scenario = make_benchmark_scenarios()[0]
+    cfg = PlantConfig(dt_control_s=0.2, max_horizon_s=2.0, target_sd_w=0.25)
+
+    def _make_offset_clock(offset_s: float, step_s: float) -> Any:
+        t = [offset_s]
+
+        def _clk() -> float:
+            val = t[0]
+            t[0] += step_s
+            return val
+
+        return _clk
+
+    p1 = Oed2Planner(clock_fn=_make_offset_clock(10.0, 0.0005))
+    p2 = Oed2Planner(clock_fn=_make_offset_clock(5000.0, 0.0012))
+    run_closed_loop(scenario, cfg, p1, record_trace=False)
+    run_closed_loop(scenario, cfg, p2, record_trace=False)
+
+    assert len(p1.trace) >= 3 and len(p1.trace) == len(p2.trace)
+    # Full trace preserves distinct raw monotonic timestamps in `clock_witness`
+    assert p1.trace[0]["clock_witness"]["t_start_monotonic_s"] != pytest.approx(
+        p2.trace[0]["clock_witness"]["t_start_monotonic_s"]
+    )
+    # `deterministic_trace()` strips `tick_ms` and raw `clock_witness` so runs compare equal
+    dt1 = p1.deterministic_trace()
+    dt2 = p2.deterministic_trace()
+    assert dt1 == dt2
+    assert all("tick_ms" not in r and "clock_witness" not in r for r in dt1)
+
+
+def test_codex_p2_3_explicit_deadline_ms_200_preserved_for_oed2_planner() -> None:
+    """PR #32 review P2-3: explicitly passing `deadline_ms=200.0` (equal to `DEFAULT_DEADLINE_MS`)
+    to `run_closed_loop` must be preserved verbatim even when `Oed2Planner` has internal `180 ms`,
+    while omitting `deadline_ms` (`None`) inherits the planner's `180 ms` budget.
+    """
+    scenario = make_benchmark_scenarios()[0]
+    cfg = PlantConfig(dt_control_s=0.2, max_horizon_s=1.2, target_sd_w=0.25)
+
+    p_explicit = Oed2Planner(clock_fn=lambda: 0.0)
+    _, tr_explicit = run_closed_loop(
+        scenario, cfg, p_explicit, record_trace=True, deadline_ms=200.0
+    )
+    assert len(tr_explicit) >= 3
+    for row in tr_explicit:
+        assert row["external_deadline_ms"] == pytest.approx(200.0)
+    # Replay passes when matching expected_external_deadline_ms=200.0
+    res_200 = verify_closed_loop_decisions_by_replay(
+        tr_explicit,
+        cfg,
+        lambda _c: Oed2Planner(clock_fn=lambda: 0.0),
+        decision_records=list(p_explicit.trace),
+        use_recorded_clock=True,
+        expected_external_deadline_ms=200.0,
+    )
+    assert res_200["passed"] is True
+
+    # Omitting deadline_ms inherits Oed2Planner's internal 180.0 ms deadline
+    p_default = Oed2Planner(clock_fn=lambda: 0.0)
+    _, tr_default = run_closed_loop(scenario, cfg, p_default, record_trace=True)
+    for row in tr_default:
+        assert row["external_deadline_ms"] == pytest.approx(180.0)

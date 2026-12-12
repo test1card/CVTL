@@ -931,8 +931,11 @@ class Oed2Planner(ControllerProtocol):
         return self._estimator.snapshot()
 
     def deterministic_trace(self) -> list[dict[str, Any]]:
-        """Return trace without wall-clock `tick_ms` for exact replay verification."""
-        return [{k: v for k, v in row.items() if k != "tick_ms"} for row in self.trace]
+        """Return trace without wall-clock `tick_ms` and raw `clock_witness` timestamps."""
+        return [
+            {k: v for k, v in row.items() if k not in ("tick_ms", "clock_witness")}
+            for row in self.trace
+        ]
 
     def _record_lifecycle_event(self, now_s: float, label: str) -> None:
         if not self._lifecycle_events or self._lifecycle_events[-1][1] != label:

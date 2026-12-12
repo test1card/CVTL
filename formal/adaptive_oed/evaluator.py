@@ -4915,7 +4915,7 @@ def _execute_closed_loop_core(
     controller: ControllerProtocol,
     *,
     record_trace: bool = False,
-    deadline_ms: float = DEFAULT_DEADLINE_MS,
+    deadline_ms: float | None = None,
     checkpoint_stride_s: float = ERROR_VS_TIME_STRIDE_S,
     required_protocol_profile: str | None = None,
 ) -> tuple[BenchmarkOutcome, list[dict[str, Any]], ObservationLedger, TruthReference, list[float], float]:
@@ -4925,11 +4925,14 @@ def _execute_closed_loop_core(
     ledger = ObservationLedger()
     controller.reset(config)
     _exec_pcfg = getattr(controller, "_planner_cfg", getattr(controller, "planner_cfg", None))
-    effective_deadline_ms = (
-        float(getattr(_exec_pcfg, "deadline_ms", deadline_ms))
-        if (abs(float(deadline_ms) - DEFAULT_DEADLINE_MS) <= 1e-12 and _exec_pcfg is not None)
-        else float(deadline_ms)
-    )
+    if deadline_ms is None:
+        effective_deadline_ms = (
+            float(getattr(_exec_pcfg, "deadline_ms", DEFAULT_DEADLINE_MS))
+            if _exec_pcfg is not None
+            else float(DEFAULT_DEADLINE_MS)
+        )
+    else:
+        effective_deadline_ms = float(deadline_ms)
 
     trace: list[dict[str, Any]] = []
     latencies_ms: list[float] = []
@@ -5120,7 +5123,7 @@ def run_closed_loop(
     controller: ControllerProtocol,
     *,
     record_trace: bool = False,
-    deadline_ms: float = DEFAULT_DEADLINE_MS,
+    deadline_ms: float | None = None,
     checkpoint_stride_s: float = ERROR_VS_TIME_STRIDE_S,
     required_protocol_profile: str | None = None,
 ) -> tuple[BenchmarkOutcome, list[dict[str, Any]]]:
@@ -5143,7 +5146,7 @@ def run_closed_loop_with_oracle_bound(
     controller: ControllerProtocol,
     *,
     record_trace: bool = False,
-    deadline_ms: float = DEFAULT_DEADLINE_MS,
+    deadline_ms: float | None = None,
     checkpoint_stride_s: float = ERROR_VS_TIME_STRIDE_S,
     required_protocol_profile: str | None = None,
 ) -> tuple[BenchmarkOutcome, BenchmarkOutcome, list[dict[str, Any]]]:
