@@ -53,6 +53,7 @@ from formal.adaptive_oed.sbc_coupled import (
     PriorDrawRecord,
     PriorPredictivePlant,
     _aggregate_stage,
+    _conditional_mixture_hpd_rank_with_se,
     _evaluate_snapshot_sbc,
     _f_bg_trapezoidal_cdf,
     _f_bg_trapezoidal_cdf_and_z,
@@ -1042,3 +1043,72 @@ def test_phase2_five_blocks_analytic_multivariate_and_fail_closed_missing() -> N
     # require_mixture=True fails closed on Gaussian-only trials
     with pytest.raises(ValueError, match="Mixture SBC blocks required"):
         _aggregate_stage([tr_nomix], "stop", prior17, require_mixture=True)
+
+
+def test_conditional_mixture_pruning_occurs_after_bayesian_reweighting() -> None:
+    """Codex P2: low-prior-weight component (1e-13) favored by x_b=10 must survive reweighting."""
+    w_prior = np.array([1.0 - 1e-13, 1e-13], dtype=np.float64)
+    mu_b = np.array([[0.0, 10.0]], dtype=np.float64)
+    mu_a = np.array([[0.0, 100.0]], dtype=np.float64)
+    cov_bb = np.array([[[1.0]], [[1.0]]], dtype=np.float64)
+    cov_aa = np.array([[[1.0]], [[1.0]]], dtype=np.float64)
+    cov_ab = np.zeros((2, 1, 1), dtype=np.float64)
+    x_b = np.array([10.0], dtype=np.float64)
+
+    # Analytical posterior weight of component 1 at x_b=10:
+    # log_ratio = log(1e-13 / (1 - 1e-13)) + 0.5 * 10^2 = +20.066394 -> w_post[1] ~= 0.999999998
+    log_w0 = math.log(float(w_prior[0])) - 0.5 * (10.0**2)
+    log_w1 = math.log(float(w_prior[1]))
+    w1_post = 1.0 / (1.0 + math.exp(log_w0 - log_w1))
+    assert w1_post == pytest.approx(0.999999998074, rel=1e-9)
+
+    # At x_a = 100.0 (exact mode of favored component 1), conditional HPD rank must be ~0.0 (NOT 1.0!)
+    rank_mode, se_mode = _conditional_mixture_hpd_rank_with_se(
+        np.array([100.0], dtype=np.float64),
+        x_b,
+        w_prior,
+        mu_a,
+        mu_b,
+        cov_aa,
+        cov_bb,
+        cov_ab,
+        seed=20260899,
+        n_draws=4000,
+    )
+    assert rank_mode < 0.02
+    assert math.isfinite(se_mode)
+
+    # At x_a = 101.0 (1 sigma from component 1 mode), HPD rank matches N(100, 1) (~0.6827, NOT 1.0!)
+    rank_1sig, se_1sig = _conditional_mixture_hpd_rank_with_se(
+        np.array([101.0], dtype=np.float64),
+        x_b,
+        w_prior,
+        mu_a,
+        mu_b,
+        cov_aa,
+        cov_bb,
+        cov_ab,
+        seed=20260899,
+        n_draws=4000,
+    )
+    assert abs(rank_1sig - 0.6827) < 0.04
+    assert se_1sig == pytest.approx(math.sqrt(rank_1sig * (1.0 - rank_1sig) / 4000.0), abs=1e-12)
+
+    # Even when w_prior[1] = 1e-20 and x_b = 14 (w_post[0] ~= 2.7e-23 < 1e-12 pruned AFTER reweighting),
+    # component 1 becomes exact single surviving Gaussian -> exact chi^2 CDF with mc_se == 0.0
+    w_extreme = np.array([1.0, 1e-20], dtype=np.float64)
+    w_extreme = w_extreme / float(np.sum(w_extreme))
+    rank_ext, se_ext = _conditional_mixture_hpd_rank_with_se(
+        np.array([101.0], dtype=np.float64),
+        np.array([14.0], dtype=np.float64),
+        w_extreme,
+        mu_a,
+        np.array([[0.0, 14.0]], dtype=np.float64),
+        cov_aa,
+        cov_bb,
+        cov_ab,
+        seed=20260899,
+        n_draws=1500,
+    )
+    assert se_ext == 0.0
+    assert rank_ext == pytest.approx(0.682689492137, abs=1e-9)

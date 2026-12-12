@@ -1655,36 +1655,28 @@ def _conditional_mixture_hpd_rank_with_se(
     seed: int = 0,
     n_draws: int = 1500,
 ) -> tuple[float, float]:
-    """Exact conditional Gaussian-mixture HPD rank for `p(X_a | X_b = x_b)` via Bayesian reweighting."""
+    """Exact conditional Gaussian-mixture HPD rank for `p(X_a | X_b = x_b)` via Bayesian reweighting.
+
+    Retains ALL positive-weight prior components (`w > 0`) through log-space Bayesian reweighting
+    so a strongly favored low-prior-weight component is never discarded prematurely; negligible-weight
+    pruning (`<= 1e-12`) is applied strictly AFTER normalizing the conditional weights `w_post`.
+    """
     d_a = int(x_a.size)
     d_b = int(x_b.size)
     if d_a == 0:
         return (float("nan"), float("nan"))
-    w = np.asarray(w_norm, dtype=np.float64)
-    w = w / max(float(np.sum(w)), 1e-30)
-    keep_idx = np.flatnonzero(w > 1e-12)
-    if keep_idx.size == 0:
+    w_raw = np.asarray(w_norm, dtype=np.float64)
+    pos_idx = np.flatnonzero(np.isfinite(w_raw) & (w_raw > 0.0))
+    if pos_idx.size == 0:
         return (float("nan"), float("nan"))
 
-    k_cnt = int(keep_idx.size)
-    mu_cond_mat = np.empty((d_a, k_cnt), dtype=np.float64)
-    cov_cond_batch = np.empty((k_cnt, d_a, d_a), dtype=np.float64)
-    log_w_post = np.empty(k_cnt, dtype=np.float64)
+    k_pos = int(pos_idx.size)
+    log_w_post = np.empty(k_pos, dtype=np.float64)
     const_b = -0.5 * d_b * math.log(2.0 * math.pi)
 
-    for out_i, src_i in enumerate(keep_idx.tolist()):
-        mu_a_k = mu_a_mat[:, src_i]
+    for out_i, src_i in enumerate(pos_idx.tolist()):
         mu_b_k = mu_b_mat[:, src_i]
-        cov_aa_k = cov_aa_batch[src_i]
         cov_bb_k = cov_bb_batch[src_i]
-        cov_ab_k = cov_ab_batch[src_i]
-
-        mu_c, cov_c = _conditional_gaussian_moments(
-            x_b, mu_a_k, mu_b_k, cov_aa_k, cov_bb_k, cov_ab_k
-        )
-        mu_cond_mat[:, out_i] = mu_c
-        cov_cond_batch[out_i] = cov_c
-
         if d_b == 0:
             log_lik_b = 0.0
         else:
@@ -1713,11 +1705,36 @@ def _conditional_mixture_hpd_rank_with_se(
                 proj_b = eigvecs.T @ diff_b
                 quad_b = float(np.sum((proj_b * proj_b) / clamped))
             log_lik_b = const_b - 0.5 * logdet_b - 0.5 * quad_b
-        log_w_post[out_i] = math.log(max(float(w[src_i]), 1e-300)) + log_lik_b
+        log_w_post[out_i] = math.log(float(w_raw[src_i])) + log_lik_b
 
     log_norm = float(logsumexp(log_w_post))
-    w_post = np.exp(np.clip(log_w_post - log_norm, -700.0, 0.0))
+    if not math.isfinite(log_norm):
+        return (float("nan"), float("nan"))
+    w_post_all = np.exp(np.clip(log_w_post - log_norm, -700.0, 0.0))
+    w_post_all = w_post_all / max(float(np.sum(w_post_all)), 1e-30)
+
+    keep_post = np.flatnonzero(w_post_all > 1e-12)
+    if keep_post.size == 0:
+        keep_post = np.array([int(np.argmax(log_w_post))], dtype=int)
+    w_post = w_post_all[keep_post]
     w_post = w_post / max(float(np.sum(w_post)), 1e-30)
+
+    k_keep = int(keep_post.size)
+    mu_cond_mat = np.empty((d_a, k_keep), dtype=np.float64)
+    cov_cond_batch = np.empty((k_keep, d_a, d_a), dtype=np.float64)
+    for out_j, pos_j in enumerate(keep_post.tolist()):
+        src_i = int(pos_idx[pos_j])
+        mu_c, cov_c = _conditional_gaussian_moments(
+            x_b,
+            mu_a_mat[:, src_i],
+            mu_b_mat[:, src_i],
+            cov_aa_batch[src_i],
+            cov_bb_batch[src_i],
+            cov_ab_batch[src_i],
+        )
+        mu_cond_mat[:, out_j] = mu_c
+        cov_cond_batch[out_j] = cov_c
+
     return _mixture_hpd_rank_with_se(
         x_a,
         w_post,
