@@ -63,7 +63,7 @@ def _has_lean_mathlib() -> bool:
     try:
         resolve_lean_toolchain()
         return True
-    except RuntimeError:
+    except (FileNotFoundError, RuntimeError):
         if require_lean:
             pytest.fail("OED2_REQUIRE_LEAN=1 is set, but Lean 4 / Mathlib toolchain is unavailable")
         return False
