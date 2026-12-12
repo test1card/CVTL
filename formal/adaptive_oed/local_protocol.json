@@ -1,0 +1,18 @@
+{
+  "origin": "test_only",
+  "protocol": "local-identifiability-v1",
+  "plan_commit": "8c8b177d80d507f1080b2288c966ceb488b3e0ef",
+  "tick_s": "1/5",
+  "initial_K": "10",
+  "observation_ticks": [2, 4, 6],
+  "quantum_K": "1/50",
+  "maximum_drop_K": "3/20",
+  "target_half_width_W": "7/200",
+  "failure_cost_ticks": 12,
+  "menu_W": ["0", "1/10", "1/5", "3/10"],
+  "increase_per_tick_W": "1/10",
+  "decrease_per_tick_W": "2/5",
+  "net_W_capacity_J_per_K": [["2/5", "4"], ["4/5", "8"], ["1/2", "4"]],
+  "stage_background_corrections_W": ["1/20", "17/100"],
+  "policies": ["passive", "fixed", "ramp", "adaptive"]
+}
