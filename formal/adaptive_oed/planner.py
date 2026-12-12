@@ -48,6 +48,13 @@ from typing import Any, Literal
 import numpy as np
 from scipy.linalg import cho_factor, cho_solve, solve_triangular
 
+from .clock_witness import (
+    DEFAULT_DEFER_BUDGET_FRAC,
+    RecordedClock,
+    build_tick_clock_witness,
+    compute_clock_config_digest,
+    compute_tick_publication_digest,
+)
 from .contracts import (
     ActionMode,
     ActuatorMode,
@@ -781,13 +788,15 @@ class Oed2Planner(ControllerProtocol):
         prior: PriorSpec | None = None,
         noise_config: NoiseModelConfig | None = None,
         window_physics: WindowPhysicsConfig | None = None,
-        clock_fn: Callable[[], float] | None = None,
+        clock_fn: Callable[[], float] | RecordedClock | None = None,
     ) -> None:
         self._planner_cfg = planner_config if planner_config is not None else PlannerConfig()
         self._prior_init = prior
         self._noise_init = noise_config
         self._win_phys_init = window_physics
-        self._clock = clock_fn if clock_fn is not None else time.perf_counter
+        self._clock: Callable[[], float] | RecordedClock = (
+            clock_fn if clock_fn is not None else time.perf_counter
+        )
         self._config = PlantConfig()
         self._estimator = SequentialBayesianEstimator(
             self._config,
@@ -854,7 +863,28 @@ class Oed2Planner(ControllerProtocol):
         self._last_cold_margin_w: float = 0.0
         self._last_cold_feasible: bool = True
         self._last_decision_record: dict[str, Any] = {}
+        self._tick_counter: int = 0
+        self._active_clock_ctx: dict[str, Any] | None = None
+        if isinstance(self._clock, RecordedClock):
+            self._clock.reset()
         self.trace = []
+
+    def set_clock_fn(self, clock_fn: Callable[[], float] | RecordedClock | None) -> None:
+        """Bind a live or recorded monotonic clock source (resets `RecordedClock` cursor)."""
+        self._clock = clock_fn if clock_fn is not None else time.perf_counter
+        if isinstance(self._clock, RecordedClock):
+            self._clock.reset()
+
+    def _read_clock_stage(self, stage: str) -> float:
+        """Read monotonic clock for a named stage inside `step()`."""
+        if isinstance(self._clock, RecordedClock):
+            val = float(self._clock.read_stage(stage))
+        else:
+            val = float(self._clock())
+        if self._active_clock_ctx is not None:
+            self._active_clock_ctx["stages"].append(stage)
+            self._active_clock_ctx[stage] = val
+        return val
 
     def reset(self, config: PlantConfig) -> None:
         self._config = config
@@ -924,8 +954,11 @@ class Oed2Planner(ControllerProtocol):
         return self._estimator.snapshot()
 
     def deterministic_trace(self) -> list[dict[str, Any]]:
-        """Return trace without wall-clock `tick_ms` for exact replay verification."""
-        return [{k: v for k, v in row.items() if k != "tick_ms"} for row in self.trace]
+        """Return trace without wall-clock `tick_ms` and raw `clock_witness` timestamps."""
+        return [
+            {k: v for k, v in row.items() if k not in ("tick_ms", "clock_witness")}
+            for row in self.trace
+        ]
 
     def _record_lifecycle_event(self, now_s: float, label: str) -> None:
         if not self._lifecycle_events or self._lifecycle_events[-1][1] != label:
@@ -2173,7 +2206,7 @@ class Oed2Planner(ControllerProtocol):
         state: PlantState,
         action: ControlAction,
         belief: BeliefSnapshot,
-        elapsed_ms: float,
+        elapsed_ms: float | None = None,
         *,
         replanned: bool,
         actual_replan_dt_s: float | None,
@@ -2181,6 +2214,37 @@ class Oed2Planner(ControllerProtocol):
         applied_interval_s: tuple[float, float],
         evaluated_candidates: Sequence[dict[str, Any]] = (),
     ) -> None:
+        clock_witness_dict: dict[str, Any] | None = None
+        deadline_fb_triggered = bool(action.fallback_used)
+        deferred_for_budget = False
+        if self._active_clock_ctx is not None:
+            t_end = self._read_clock_stage("t_end")
+            if isinstance(self._clock, RecordedClock):
+                self._clock.end_tick()
+            ctx = self._active_clock_ctx
+            self._active_clock_ctx = None
+            t_start = float(ctx["t_start"])
+            elapsed_ms = (t_end - t_start) * 1000.0
+            witness = build_tick_clock_witness(
+                tick_index=int(ctx["tick_index"]),
+                now_s=float(ctx["now_s"]),
+                config_digest=str(ctx["config_digest"]),
+                publication_digest=str(ctx["publication_digest"]),
+                t_start_monotonic_s=t_start,
+                t_post_infer_s=ctx["t_post_infer"],
+                t_budget_check_s=ctx["t_budget_check"],
+                t_post_plan_s=ctx["t_post_plan"],
+                t_end_monotonic_s=t_end,
+                stage_labels=ctx["stages"],
+                deadline_budget_ms=float(self._planner_cfg.deadline_ms),
+                defer_budget_frac=DEFAULT_DEFER_BUDGET_FRAC,
+                had_prior_decision=bool(ctx["had_prior_decision"]),
+            )
+            clock_witness_dict = witness.to_dict()
+            deadline_fb_triggered = witness.deadline_fallback_triggered
+            deferred_for_budget = witness.deferred_for_budget
+        elif elapsed_ms is None:
+            elapsed_ms = 0.0
         limiting_group = ""
         limiting_gain_mw = 0.0
         if belief.q2_conditional_sd_gain_by_group_mw:
@@ -2242,6 +2306,9 @@ class Oed2Planner(ControllerProtocol):
             "evidence_event_count": int(action.evidence_event_count),
             "no_reversal_capped": bool(action.no_reversal_capped),
             "fallback_used": bool(action.fallback_used),
+            "deadline_fallback_triggered": bool(deadline_fb_triggered),
+            "deferred_for_budget": bool(deferred_for_budget),
+            "clock_witness": clock_witness_dict,
             "tick_ms": float(elapsed_ms),
         }
         self._last_decision_record = record
@@ -2344,7 +2411,6 @@ class Oed2Planner(ControllerProtocol):
             state,
             action,
             belief,
-            (self._clock() - t0) * 1000.0,
             replanned=False,
             actual_replan_dt_s=None,
             decision_kind="trip" if self._tripped else "fallback",
@@ -2387,7 +2453,40 @@ class Oed2Planner(ControllerProtocol):
         new_events: list[InputEvent],
         ledger: ObservationLedger,
     ) -> ControlAction:
-        t0 = self._clock()
+        tick_idx = self._tick_counter
+        self._tick_counter += 1
+        cfg_digest = compute_clock_config_digest(
+            self._config,
+            self._planner_cfg,
+            defer_budget_frac=DEFAULT_DEFER_BUDGET_FRAC,
+        )
+        pub_digest = compute_tick_publication_digest(
+            tick_index=tick_idx,
+            state=state,
+            new_events=new_events,
+            ledger_unique_count=ledger.unique_count,
+        )
+        if isinstance(self._clock, RecordedClock):
+            self._clock.begin_tick(
+                tick_index=tick_idx,
+                now_s=float(state.now_s),
+                config_digest=cfg_digest,
+                publication_digest=pub_digest,
+            )
+        self._active_clock_ctx = {
+            "tick_index": tick_idx,
+            "now_s": float(state.now_s),
+            "config_digest": cfg_digest,
+            "publication_digest": pub_digest,
+            "t_start": None,
+            "t_post_infer": None,
+            "t_budget_check": None,
+            "t_post_plan": None,
+            "t_end": None,
+            "stages": [],
+            "had_prior_decision": self._last_decision_t2_k is not None,
+        }
+        t0 = self._read_clock_stage("t_start")
         if self._last_tick_s is None:
             t_prev_s = (
                 max(0.0, float(state.now_s) - self._config.dt_control_s)
@@ -2478,7 +2577,6 @@ class Oed2Planner(ControllerProtocol):
                 state,
                 action,
                 belief,
-                (self._clock() - t0) * 1000.0,
                 replanned=False,
                 actual_replan_dt_s=None,
                 decision_kind="trip" if self._tripped else "zero_load_settle",
@@ -2532,7 +2630,6 @@ class Oed2Planner(ControllerProtocol):
                 state,
                 action,
                 belief,
-                (self._clock() - t0) * 1000.0,
                 replanned=False,
                 actual_replan_dt_s=None,
                 decision_kind="zero_load_settle",
@@ -2540,7 +2637,8 @@ class Oed2Planner(ControllerProtocol):
             )
             return action
 
-        if (self._clock() - t0) * 1000.0 > self._planner_cfg.deadline_ms:
+        t_post_infer = self._read_clock_stage("t_post_infer")
+        if (t_post_infer - t0) * 1000.0 > self._planner_cfg.deadline_ms:
             return self._deadline_fallback(
                 state, belief, dt_s, obs_cool_rate, ledger, t0, applied_interval
             )
@@ -2577,7 +2675,6 @@ class Oed2Planner(ControllerProtocol):
                     state,
                     action,
                     belief,
-                    (self._clock() - t0) * 1000.0,
                     replanned=False,
                     actual_replan_dt_s=None,
                     decision_kind="zero_load_settle",
@@ -2623,7 +2720,6 @@ class Oed2Planner(ControllerProtocol):
                     state,
                     action,
                     belief,
-                    (self._clock() - t0) * 1000.0,
                     replanned=False,
                     actual_replan_dt_s=None,
                     decision_kind="zero_load_settle",
@@ -2650,7 +2746,6 @@ class Oed2Planner(ControllerProtocol):
                 state,
                 action,
                 belief,
-                (self._clock() - t0) * 1000.0,
                 replanned=False,
                 actual_replan_dt_s=None,
                 decision_kind="zero_load_settle",
@@ -2701,7 +2796,6 @@ class Oed2Planner(ControllerProtocol):
                     state,
                     action,
                     belief,
-                    (self._clock() - t0) * 1000.0,
                     replanned=False,
                     actual_replan_dt_s=None,
                     decision_kind="zero_load_settle",
@@ -2750,7 +2844,6 @@ class Oed2Planner(ControllerProtocol):
                     state,
                     action,
                     belief,
-                    (self._clock() - t0) * 1000.0,
                     replanned=False,
                     actual_replan_dt_s=None,
                     decision_kind="terminal_ramp",
@@ -2785,7 +2878,6 @@ class Oed2Planner(ControllerProtocol):
                 state,
                 action,
                 belief,
-                (self._clock() - t0) * 1000.0,
                 replanned=False,
                 actual_replan_dt_s=None,
                 decision_kind="trip" if self._tripped else "terminal_ramp",
@@ -2846,7 +2938,6 @@ class Oed2Planner(ControllerProtocol):
                 state,
                 action,
                 belief,
-                (self._clock() - t0) * 1000.0,
                 replanned=False,
                 actual_replan_dt_s=None,
                 decision_kind="hold",
@@ -2904,7 +2995,6 @@ class Oed2Planner(ControllerProtocol):
                     state,
                     action,
                     belief,
-                    (self._clock() - t0) * 1000.0,
                     replanned=False,
                     actual_replan_dt_s=(
                         state.now_s - self._last_decision_s
@@ -2921,10 +3011,14 @@ class Oed2Planner(ControllerProtocol):
         since_last_replan = (
             state.now_s - self._last_decision_s if math.isfinite(self._last_decision_s) else None
         )
-        elapsed_after_est_ms = (self._clock() - t0) * 1000.0
+        had_prior = self._last_decision_t2_k is not None
+        if self._active_clock_ctx is not None:
+            self._active_clock_ctx["had_prior_decision"] = had_prior
+        t_budget_check = self._read_clock_stage("t_budget_check")
+        elapsed_after_est_ms = (t_budget_check - t0) * 1000.0
         defer_for_budget = (
-            self._last_decision_t2_k is not None
-            and elapsed_after_est_ms > 0.55 * self._planner_cfg.deadline_ms
+            had_prior
+            and elapsed_after_est_ms > DEFAULT_DEFER_BUDGET_FRAC * self._planner_cfg.deadline_ms
         )
         need_replan = (not defer_for_budget) and (
             self._last_decision_t2_k is None
@@ -2952,7 +3046,8 @@ class Oed2Planner(ControllerProtocol):
             )
             evals = self._evaluate_menu(state=state, live_belief=belief, admissible=admissible)
 
-            if (self._clock() - t0) * 1000.0 > self._planner_cfg.deadline_ms:
+            t_post_plan = self._read_clock_stage("t_post_plan")
+            if (t_post_plan - t0) * 1000.0 > self._planner_cfg.deadline_ms:
                 return self._deadline_fallback(
                     state, belief, dt_s, obs_cool_rate, ledger, t0, applied_interval
                 )
@@ -3033,7 +3128,6 @@ class Oed2Planner(ControllerProtocol):
                 state,
                 action,
                 belief,
-                (self._clock() - t0) * 1000.0,
                 replanned=True,
                 actual_replan_dt_s=since_last_replan,
                 decision_kind="trip" if self._tripped else "replan",
@@ -3081,7 +3175,6 @@ class Oed2Planner(ControllerProtocol):
             state,
             action,
             belief,
-            (self._clock() - t0) * 1000.0,
             replanned=False,
             actual_replan_dt_s=None,
             decision_kind="trip" if self._tripped else "hold",

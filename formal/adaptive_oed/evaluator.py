@@ -25,6 +25,7 @@ Strict anti-leakage boundary:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import inspect
 import json
@@ -38,6 +39,16 @@ import numpy as np
 from scipy.stats import norm
 
 from .baselines import audit_continuous_heating
+from .clock_witness import (
+    DEFAULT_DEFER_BUDGET_FRAC,
+    EXTERNAL_WALL_CLOCK_AUTHENTICITY_OFFLINE,
+    ClockWitnessError,
+    RecordedClock,
+    TickClockWitness,
+    compute_clock_config_digest,
+    compute_tick_publication_digest,
+    validate_clock_witnesses,
+)
 from .contracts import (
     AssemblyPriorSpec,
     BeliefSnapshot,
@@ -1010,19 +1021,29 @@ def verify_closed_loop_decisions_by_replay(
     controller_factory: Callable[[PlantConfig], ControllerProtocol],
     *,
     decision_records: Sequence[dict[str, Any]] | None = None,
+    clock_witnesses: Sequence[TickClockWitness | dict[str, Any]] | None = None,
+    use_recorded_clock: bool = True,
+    require_clock_witness: bool = False,
+    max_fallback_rate: float = 0.01,
+    max_consecutive_fallbacks: int = 3,
+    max_defer_rate: float = 0.02,
+    enforce_policy_diagnostics: bool = False,
+    expected_external_deadline_ms: float | None = None,
     power_tol_w: float = 1e-6,
     cost_tol: float = 1e-6,
     window_tol_s: float = 1e-6,
 ) -> dict[str, Any]:
     """Independently replay EVERY SINGLE TICK of a closed-loop trace from raw `(state, raw_events)`.
 
-    Architecture (Astra Consultation #5 — Option B + Option A, hardened per `next63` §5B):
+    Architecture (Astra Consultations #5 & #17, hardened per `next63` §5B):
     - Rebuilds a fresh `ObservationLedger` and fresh controller via `controller_factory(config)`
       from scratch (NEVER initializes from claimed posterior or controller internals).
-    - Zero sampling: verifies EVERY tick in `trace` with mandatory exact key-set and value
-      parity on `trace[i]["action"]`, `decision_records[i]`, and every `evaluated_candidates[*]`
-      dict (excluding only non-deterministic wall-clock `tick_ms` value while still checking its
-      key presence and finiteness).
+    - When `clock_witness` records are present (or explicitly provided), audits structural
+      integrity, tick/time/config/publication digest binding, stage-label ordering, and branch
+      predicate parity, then injects `RecordedClock` when `use_recorded_clock=True` to verify
+      exact staged consumption with zero overruns, underconsumes, or trailing witnesses.
+    - Explicitly separates `external_wall_clock_authenticity = "unverified_offline"` from
+      deterministic decision consequence and operational rate diagnostics.
     """
     mismatches: list[dict[str, Any]] = []
     if not trace:
@@ -1040,6 +1061,9 @@ def verify_closed_loop_decisions_by_replay(
             "decision_records_verified": False,
             "ticks_replayed": 0,
             "mismatches": mismatches,
+            "clock_replay_used": False,
+            "clock_witness_audit": None,
+            "external_wall_clock_authenticity": EXTERNAL_WALL_CLOCK_AUTHENTICITY_OFFLINE,
         }
 
     if decision_records is not None and len(decision_records) != len(trace):
@@ -1055,6 +1079,136 @@ def verify_closed_loop_decisions_by_replay(
 
     controller = controller_factory(config)
     controller.reset(config)
+
+    # Resolve structured clock witnesses (explicit arg > trace[i] > decision_records[i])
+    raw_witnesses: list[Any] | None = None
+    if clock_witnesses is not None:
+        raw_witnesses = list(clock_witnesses)
+    elif any(isinstance(row, dict) and row.get("clock_witness") is not None for row in trace):
+        raw_witnesses = [
+            row.get("clock_witness") if isinstance(row, dict) else None for row in trace
+        ]
+    elif decision_records is not None and any(
+        isinstance(dr, dict) and dr.get("clock_witness") is not None for dr in decision_records
+    ):
+        raw_witnesses = [
+            dr.get("clock_witness") if isinstance(dr, dict) else None for dr in decision_records
+        ]
+
+    clock_replay_used = False
+    clock_witness_audit: dict[str, Any] | None = None
+    recorded_clock: RecordedClock | None = None
+    clock_replay_aborted = False
+    ctrl_pcfg = getattr(controller, "_planner_cfg", getattr(controller, "planner_cfg", None))
+    exp_deadline_ms = float(getattr(ctrl_pcfg, "deadline_ms", DEFAULT_DEADLINE_MS))
+    if expected_external_deadline_ms is not None:
+        if (
+            isinstance(expected_external_deadline_ms, bool)
+            or not isinstance(expected_external_deadline_ms, (int, float))
+            or not math.isfinite(float(expected_external_deadline_ms))
+            or float(expected_external_deadline_ms) <= 0.0
+        ):
+            raise ValueError(
+                f"invalid_expected_external_deadline_ms:{expected_external_deadline_ms!r}"
+            )
+        exp_ext_deadline_ms = float(expected_external_deadline_ms)
+    else:
+        exp_ext_deadline_ms = exp_deadline_ms
+    seen_ext_deadline_ms: float | None = None
+    validated_witness_dicts: list[dict[str, Any] | None] | None = None
+
+    if require_clock_witness and raw_witnesses is None:
+        mismatches.append(
+            {
+                "tick_index": None,
+                "field": "clock_witness",
+                "reason": "missing_required_clock_witnesses",
+            }
+        )
+
+    if raw_witnesses is not None:
+        exp_cfg_digest = compute_clock_config_digest(
+            config,
+            ctrl_pcfg,
+            defer_budget_frac=DEFAULT_DEFER_BUDGET_FRAC,
+        )
+        # Precompute expected per-tick `now_s` and publication digests from immutable trace inputs
+        pre_ledger = ObservationLedger()
+        exp_now_seq: list[float] = []
+        exp_pub_digests: list[str] = []
+        for pre_idx, pre_row in enumerate(trace):
+            pre_state = _coerce_plant_state_for_replay(pre_row["state"])
+            pre_evs = [
+                _coerce_input_event_for_replay(ev) for ev in pre_row.get("raw_events", ())
+            ]
+            pre_new = pre_ledger.ingest(pre_evs, pre_state.now_s)
+            exp_now_seq.append(float(pre_state.now_s))
+            exp_pub_digests.append(
+                compute_tick_publication_digest(
+                    tick_index=pre_idx,
+                    state=pre_state,
+                    new_events=pre_new,
+                    ledger_unique_count=pre_ledger.unique_count,
+                )
+            )
+
+        clock_witness_audit = validate_clock_witnesses(
+            raw_witnesses,
+            expected_deadline_budget_ms=exp_deadline_ms,
+            expected_defer_budget_frac=DEFAULT_DEFER_BUDGET_FRAC,
+            expected_tick_count=len(trace),
+            expected_now_s_seq=exp_now_seq,
+            expected_config_digest=exp_cfg_digest,
+            expected_publication_digests=exp_pub_digests,
+            decision_records=decision_records,
+            max_fallback_rate=max_fallback_rate,
+            max_consecutive_fallbacks=max_consecutive_fallbacks,
+            max_defer_rate=max_defer_rate,
+        )
+        for sf in clock_witness_audit["structural_failures"]:
+            mismatches.append(
+                {
+                    "tick_index": sf.get("tick_index"),
+                    "field": "clock_witness",
+                    "reason": str(sf.get("reason", "clock_witness_structural_failure")),
+                    "detail": sf,
+                }
+            )
+        if enforce_policy_diagnostics and not clock_witness_audit["policy_diagnostics_ok"]:
+            for pw in clock_witness_audit["policy_diagnostic_warnings"]:
+                mismatches.append(
+                    {
+                        "tick_index": None,
+                        "field": "clock_witness.policy_diagnostic",
+                        "reason": str(pw.get("reason", "clock_witness_policy_diagnostic")),
+                        "detail": pw,
+                    }
+                )
+
+        parsed_witnesses: list[TickClockWitness] = []
+        validated_witness_dicts = []
+        parse_ok = True
+        for raw_w in raw_witnesses:
+            if isinstance(raw_w, TickClockWitness):
+                parsed_witnesses.append(raw_w)
+                validated_witness_dicts.append(raw_w.to_dict())
+            else:
+                try:
+                    pw_obj = TickClockWitness.from_dict(raw_w)
+                    parsed_witnesses.append(pw_obj)
+                    validated_witness_dicts.append(pw_obj.to_dict())
+                except ClockWitnessError:
+                    parse_ok = False
+                    validated_witness_dicts.append(None)
+
+        if use_recorded_clock and hasattr(controller, "set_clock_fn") and parse_ok:
+            recorded_clock = RecordedClock(
+                parsed_witnesses,
+                expected_config_digest=exp_cfg_digest,
+            )
+            controller.set_clock_fn(recorded_clock)
+            clock_replay_used = True
+
     ledger = ObservationLedger()
     ticks_replayed = 0
 
@@ -1089,11 +1243,23 @@ def verify_closed_loop_decisions_by_replay(
         state = _coerce_plant_state_for_replay(row["state"])
         raw_events = [_coerce_input_event_for_replay(ev) for ev in row.get("raw_events", ())]
         new_events = ledger.ingest(raw_events, state.now_s)
-        action = controller.step(state, new_events, ledger)
-        ticks_replayed += 1
-
         tick_idx = int(row.get("tick_index", idx))
         now_s = float(state.now_s)
+        try:
+            action = controller.step(state, new_events, ledger)
+        except ClockWitnessError as exc:
+            clock_replay_aborted = True
+            mismatches.append(
+                {
+                    "tick_index": tick_idx,
+                    "now_s": now_s,
+                    "field": "clock_witness.replay",
+                    "reason": str(exc),
+                }
+            )
+            break
+        ticks_replayed += 1
+
         rec_act = row.get("action")
         rep_act = serialize_control_action(action)
 
@@ -1149,6 +1315,180 @@ def verify_closed_loop_decisions_by_replay(
                             "replayed": rep_val,
                         }
                     )
+
+        # 1b. Strict parity on trace-level timing / clock / fallback metadata when present (P1-1)
+        rep_dr_live = getattr(controller, "last_decision_record", None)
+        rep_cw_live = (
+            rep_dr_live.get("clock_witness") if isinstance(rep_dr_live, dict) else None
+        )
+        val_cw_i = (
+            validated_witness_dicts[idx]
+            if (validated_witness_dicts is not None and idx < len(validated_witness_dicts))
+            else None
+        )
+        row_tick_ms_valid = False
+        row_tick_ms_val: float | None = None
+        if "tick_ms" in row:
+            raw_t_ms = row["tick_ms"]
+            if (
+                isinstance(raw_t_ms, bool)
+                or not isinstance(raw_t_ms, (int, float))
+                or not math.isfinite(float(raw_t_ms))
+            ):
+                mismatches.append(
+                    {
+                        "tick_index": tick_idx,
+                        "now_s": now_s,
+                        "field": "trace.tick_ms",
+                        "reason": "nonfinite_or_invalid_trace_tick_ms",
+                        "recorded": raw_t_ms,
+                    }
+                )
+            else:
+                row_tick_ms_valid = True
+                row_tick_ms_val = float(raw_t_ms)
+
+        row_deadline_ms = exp_ext_deadline_ms
+        if "external_deadline_ms" in row:
+            raw_ext_dl = row["external_deadline_ms"]
+            if (
+                isinstance(raw_ext_dl, bool)
+                or not isinstance(raw_ext_dl, (int, float))
+                or not math.isfinite(float(raw_ext_dl))
+                or float(raw_ext_dl) <= 0.0
+            ):
+                mismatches.append(
+                    {
+                        "tick_index": tick_idx,
+                        "now_s": now_s,
+                        "field": "trace.external_deadline_ms",
+                        "reason": "invalid_external_deadline_ms",
+                        "recorded": raw_ext_dl,
+                    }
+                )
+            else:
+                ext_dl_val = float(raw_ext_dl)
+                if seen_ext_deadline_ms is None:
+                    seen_ext_deadline_ms = ext_dl_val
+                elif abs(ext_dl_val - seen_ext_deadline_ms) > 1e-9:
+                    mismatches.append(
+                        {
+                            "tick_index": tick_idx,
+                            "now_s": now_s,
+                            "field": "trace.external_deadline_ms",
+                            "reason": "non_constant_external_deadline_ms",
+                            "recorded": ext_dl_val,
+                            "replayed": seen_ext_deadline_ms,
+                        }
+                    )
+                if abs(ext_dl_val - exp_ext_deadline_ms) > 1e-9:
+                    mismatches.append(
+                        {
+                            "tick_index": tick_idx,
+                            "now_s": now_s,
+                            "field": "trace.external_deadline_ms",
+                            "reason": "external_deadline_ms_mismatch",
+                            "recorded": ext_dl_val,
+                            "replayed": exp_ext_deadline_ms,
+                        }
+                    )
+
+        if "controller_wall_deadline_exceeded" in row:
+            raw_wall_exc = row["controller_wall_deadline_exceeded"]
+            if not isinstance(raw_wall_exc, bool) or not row_tick_ms_valid:
+                mismatches.append(
+                    {
+                        "tick_index": tick_idx,
+                        "now_s": now_s,
+                        "field": "trace.controller_wall_deadline_exceeded",
+                        "reason": "invalid_wall_deadline_flag_or_missing_tick_ms",
+                        "recorded": raw_wall_exc,
+                    }
+                )
+            else:
+                exp_wall_exc = bool(float(row_tick_ms_val) > row_deadline_ms)  # type: ignore[arg-type]
+                if raw_wall_exc != exp_wall_exc:
+                    mismatches.append(
+                        {
+                            "tick_index": tick_idx,
+                            "now_s": now_s,
+                            "field": "trace.controller_wall_deadline_exceeded",
+                            "recorded": raw_wall_exc,
+                            "replayed": exp_wall_exc,
+                        }
+                    )
+
+        if "deadline_fallback_triggered" in row:
+            raw_tr_fb = row["deadline_fallback_triggered"]
+            exp_tr_fb = (
+                bool(rep_cw_live["deadline_fallback_triggered"])
+                if isinstance(rep_cw_live, dict) and "deadline_fallback_triggered" in rep_cw_live
+                else (
+                    bool(val_cw_i["deadline_fallback_triggered"])
+                    if val_cw_i is not None
+                    else bool(action.fallback_used)
+                )
+            )
+            if (
+                not isinstance(raw_tr_fb, bool)
+                or raw_tr_fb != exp_tr_fb
+                or raw_tr_fb != bool(action.fallback_used)
+            ):
+                mismatches.append(
+                    {
+                        "tick_index": tick_idx,
+                        "now_s": now_s,
+                        "field": "trace.deadline_fallback_triggered",
+                        "recorded": raw_tr_fb,
+                        "replayed": exp_tr_fb,
+                    }
+                )
+
+        if "deferred_for_budget" in row:
+            raw_tr_def = row["deferred_for_budget"]
+            exp_tr_def = (
+                bool(rep_cw_live["deferred_for_budget"])
+                if isinstance(rep_cw_live, dict) and "deferred_for_budget" in rep_cw_live
+                else (
+                    bool(val_cw_i["deferred_for_budget"])
+                    if val_cw_i is not None
+                    else False
+                )
+            )
+            if not isinstance(raw_tr_def, bool) or raw_tr_def != exp_tr_def:
+                mismatches.append(
+                    {
+                        "tick_index": tick_idx,
+                        "now_s": now_s,
+                        "field": "trace.deferred_for_budget",
+                        "recorded": raw_tr_def,
+                        "replayed": exp_tr_def,
+                    }
+                )
+
+        if "clock_witness" in row:
+            raw_tr_cw = row["clock_witness"]
+            if clock_replay_used:
+                ok_tr_cw = _deterministic_values_match(raw_tr_cw, rep_cw_live, tol=1e-9)
+                exp_tr_cw = rep_cw_live
+            elif raw_witnesses is not None:
+                ok_tr_cw = val_cw_i is not None and _deterministic_values_match(
+                    raw_tr_cw, val_cw_i, tol=1e-9
+                )
+                exp_tr_cw = val_cw_i
+            else:
+                ok_tr_cw = raw_tr_cw is None
+                exp_tr_cw = None
+            if not ok_tr_cw:
+                mismatches.append(
+                    {
+                        "tick_index": tick_idx,
+                        "now_s": now_s,
+                        "field": "trace.clock_witness",
+                        "recorded": raw_tr_cw,
+                        "replayed": exp_tr_cw,
+                    }
+                )
 
         # 2. Strict exact key-set and value parity on `decision_record` & every candidate dict
         if decision_records is not None and idx < len(decision_records):
@@ -1223,8 +1563,40 @@ def verify_closed_loop_decisions_by_replay(
                     continue
                 rec_val = rec_dr[k]
 
-                # Only non-deterministic wall-clock timing is exempt from exact value parity;
-                # key presence and finite numeric validity are still enforced.
+                # Clock witness & tick_ms parity (P1-2):
+                # - Always bind decision_record["clock_witness"] to validated raw_witnesses[idx]
+                #   even when use_recorded_clock=False; under RecordedClock, also require exact
+                #   replayed parity on both clock_witness and tick_ms!
+                if k == "clock_witness":
+                    if clock_replay_used:
+                        ok_cw = _deterministic_values_match(rec_val, rep_val, tol=1e-9) and (
+                            val_cw_i is None
+                            or _deterministic_values_match(rec_val, val_cw_i, tol=1e-9)
+                        )
+                    elif raw_witnesses is not None:
+                        ok_cw = val_cw_i is not None and _deterministic_values_match(
+                            rec_val, val_cw_i, tol=1e-9
+                        )
+                    elif rep_val is None:
+                        ok_cw = rec_val is None
+                    else:
+                        try:
+                            TickClockWitness.from_dict(rec_val)
+                            ok_cw = True
+                        except ClockWitnessError:
+                            ok_cw = False
+                    if not ok_cw:
+                        mismatches.append(
+                            {
+                                "tick_index": tick_idx,
+                                "now_s": now_s,
+                                "field": "decision_record.clock_witness",
+                                "recorded": rec_val,
+                                "replayed": rep_val if clock_replay_used else val_cw_i,
+                            }
+                        )
+                    continue
+
                 if k == "tick_ms":
                     if (
                         isinstance(rec_val, bool)
@@ -1237,6 +1609,17 @@ def verify_closed_loop_decisions_by_replay(
                                 "now_s": now_s,
                                 "field": "decision_record.tick_ms",
                                 "reason": "nonfinite_or_invalid_tick_ms",
+                                "recorded": rec_val,
+                                "replayed": rep_val,
+                            }
+                        )
+                    elif clock_replay_used and not _opt_float_close(rec_val, rep_val, 1e-6):
+                        mismatches.append(
+                            {
+                                "tick_index": tick_idx,
+                                "now_s": now_s,
+                                "field": "decision_record.tick_ms",
+                                "reason": "recorded_clock_tick_ms_mismatch",
                                 "recorded": rec_val,
                                 "replayed": rep_val,
                             }
@@ -1405,6 +1788,18 @@ def verify_closed_loop_decisions_by_replay(
                                     }
                                 )
 
+    if recorded_clock is not None and not clock_replay_aborted:
+        try:
+            recorded_clock.assert_fully_consumed(expected_tick_count=len(trace))
+        except ClockWitnessError as exc:
+            mismatches.append(
+                {
+                    "tick_index": None,
+                    "field": "clock_witness.consumption",
+                    "reason": str(exc),
+                }
+            )
+
     no_mismatches = len(mismatches) == 0
     if not no_mismatches:
         status = "mismatch"
@@ -1420,6 +1815,9 @@ def verify_closed_loop_decisions_by_replay(
         "decision_records_verified": decision_records_verified,
         "ticks_replayed": ticks_replayed,
         "mismatches": mismatches,
+        "clock_replay_used": clock_replay_used,
+        "clock_witness_audit": clock_witness_audit,
+        "external_wall_clock_authenticity": EXTERNAL_WALL_CLOCK_AUTHENTICITY_OFFLINE,
     }
 
 
@@ -5038,7 +5436,7 @@ def _execute_closed_loop_core(
     controller: ControllerProtocol,
     *,
     record_trace: bool = False,
-    deadline_ms: float = DEFAULT_DEADLINE_MS,
+    deadline_ms: float | None = None,
     checkpoint_stride_s: float = ERROR_VS_TIME_STRIDE_S,
     required_protocol_profile: str | None = None,
 ) -> tuple[BenchmarkOutcome, list[dict[str, Any]], ObservationLedger, TruthReference, list[float], float]:
@@ -5047,6 +5445,15 @@ def _execute_closed_loop_core(
     state = plant.reset(scenario, config)
     ledger = ObservationLedger()
     controller.reset(config)
+    _exec_pcfg = getattr(controller, "_planner_cfg", getattr(controller, "planner_cfg", None))
+    if deadline_ms is None:
+        effective_deadline_ms = (
+            float(getattr(_exec_pcfg, "deadline_ms", DEFAULT_DEADLINE_MS))
+            if _exec_pcfg is not None
+            else float(DEFAULT_DEADLINE_MS)
+        )
+    else:
+        effective_deadline_ms = float(deadline_ms)
 
     trace: list[dict[str, Any]] = []
     latencies_ms: list[float] = []
@@ -5117,7 +5524,8 @@ def _execute_closed_loop_core(
             final_settlement_witness = sw
             lifecycle_events["uses_6phase_lifecycle"] = True
 
-        if tick_ms > deadline_ms:
+        controller_wall_deadline_exceeded = bool(tick_ms > effective_deadline_ms)
+        if controller_wall_deadline_exceeded:
             deadline_miss_count += 1
         if action.fallback_used:
             fallback_count += 1
@@ -5131,19 +5539,36 @@ def _execute_closed_loop_core(
         stop_reason = stop_dec.reason if stop_dec is not None else action.reason
 
         if record_trace:
-            trace.append(
-                {
-                    "tick_index": tick_index,
-                    "now_s": float(state.now_s),
-                    "state": serialize_plant_state(state),
-                    "raw_events": [serialize_input_event(ev) for ev in raw_events],
-                    "new_event_count": len(new_events),
-                    "ledger_unique_count": ledger.unique_count,
-                    "ledger_duplicate_count": ledger.duplicate_count,
-                    "action": serialize_control_action(action),
-                    "tick_ms": float(tick_ms),
-                }
+            last_dr = getattr(controller, "last_decision_record", None)
+            raw_cw = (
+                copy.deepcopy(last_dr.get("clock_witness"))
+                if isinstance(last_dr, dict) and isinstance(last_dr.get("clock_witness"), dict)
+                else None
             )
+            trace_entry: dict[str, Any] = {
+                "tick_index": tick_index,
+                "now_s": float(state.now_s),
+                "state": serialize_plant_state(state),
+                "raw_events": [serialize_input_event(ev) for ev in raw_events],
+                "new_event_count": len(new_events),
+                "ledger_unique_count": ledger.unique_count,
+                "ledger_duplicate_count": ledger.duplicate_count,
+                "action": serialize_control_action(action),
+                "tick_ms": float(tick_ms),
+                "external_deadline_ms": float(effective_deadline_ms),
+                "controller_wall_deadline_exceeded": controller_wall_deadline_exceeded,
+                "deadline_fallback_triggered": (
+                    bool(raw_cw["deadline_fallback_triggered"])
+                    if raw_cw is not None
+                    else bool(action.fallback_used)
+                ),
+                "deferred_for_budget": (
+                    bool(raw_cw["deferred_for_budget"]) if raw_cw is not None else False
+                ),
+            }
+            if raw_cw is not None:
+                trace_entry["clock_witness"] = raw_cw
+            trace.append(trace_entry)
 
         tick_index += 1
 
@@ -5219,7 +5644,7 @@ def run_closed_loop(
     controller: ControllerProtocol,
     *,
     record_trace: bool = False,
-    deadline_ms: float = DEFAULT_DEADLINE_MS,
+    deadline_ms: float | None = None,
     checkpoint_stride_s: float = ERROR_VS_TIME_STRIDE_S,
     required_protocol_profile: str | None = None,
 ) -> tuple[BenchmarkOutcome, list[dict[str, Any]]]:
@@ -5242,7 +5667,7 @@ def run_closed_loop_with_oracle_bound(
     controller: ControllerProtocol,
     *,
     record_trace: bool = False,
-    deadline_ms: float = DEFAULT_DEADLINE_MS,
+    deadline_ms: float | None = None,
     checkpoint_stride_s: float = ERROR_VS_TIME_STRIDE_S,
     required_protocol_profile: str | None = None,
 ) -> tuple[BenchmarkOutcome, BenchmarkOutcome, list[dict[str, Any]]]:
