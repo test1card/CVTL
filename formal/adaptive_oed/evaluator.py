@@ -195,6 +195,9 @@ def serialize_control_action(action: ControlAction) -> dict[str, Any]:
         "actuator_mode": str(getattr(action, "actuator_mode", "TRACK")),
         "lifecycle_phase": str(getattr(action, "lifecycle_phase", "PRE_ENGAGE")),
         "settlement_status": str(sw.status) if sw is not None else None,
+        "branch_a_off_confirmed": bool(sw.branch_a_off_confirmed) if sw is not None else None,
+        "branch_b_off_confirmed": bool(sw.branch_b_off_confirmed) if sw is not None else None,
+        "settled": bool(sw.settled) if sw is not None else None,
         "menu_id": str(action.menu_id),
         "reason": str(action.reason),
         "no_reversal_capped": bool(action.no_reversal_capped),
@@ -896,6 +899,31 @@ def _opt_float_close(a: Any, b: Any, tol: float) -> bool:
     return abs(fa - fb) <= float(tol)
 
 
+def _deterministic_values_match(a: Any, b: Any, *, tol: float = 1e-6) -> bool:
+    """Strict type- and finiteness-aware deterministic equality for replay verification."""
+    if a is None or b is None:
+        return a is None and b is None
+    if isinstance(b, bool):
+        return isinstance(a, bool) and a is b
+    if isinstance(b, int):
+        return isinstance(a, int) and not isinstance(a, bool) and a == b
+    if isinstance(b, float):
+        if isinstance(a, bool) or not isinstance(a, (int, float)):
+            return False
+        return _opt_float_close(a, b, tol)
+    if isinstance(b, str):
+        return isinstance(a, str) and a == b
+    if isinstance(b, (list, tuple)):
+        if not isinstance(a, (list, tuple)) or len(a) != len(b):
+            return False
+        return all(_deterministic_values_match(x, y, tol=tol) for x, y in zip(a, b))
+    if isinstance(b, dict):
+        if not isinstance(a, dict) or set(a.keys()) != set(b.keys()):
+            return False
+        return all(_deterministic_values_match(a[k], b[k], tol=tol) for k in b)
+    return bool(a == b)
+
+
 def verify_closed_loop_decisions_by_replay(
     trace: Sequence[dict[str, Any]],
     config: PlantConfig,
@@ -908,11 +936,13 @@ def verify_closed_loop_decisions_by_replay(
 ) -> dict[str, Any]:
     """Independently replay EVERY SINGLE TICK of a closed-loop trace from raw `(state, raw_events)`.
 
-    Architecture (Astra Consultation #5 — Option B + Option A):
+    Architecture (Astra Consultation #5 — Option B + Option A, hardened per `next63` §5B):
     - Rebuilds a fresh `ObservationLedger` and fresh controller via `controller_factory(config)`
       from scratch (NEVER initializes from claimed posterior or controller internals).
-    - Zero sampling: verifies EVERY tick in `trace` so relabeled `replan -> hold` ticks (`5a2`),
-      mutated candidate costs (`2c`), or altered `window_duration_s` (`3c`) are caught immediately.
+    - Zero sampling: verifies EVERY tick in `trace` with mandatory exact key-set and value
+      parity on `trace[i]["action"]`, `decision_records[i]`, and every `evaluated_candidates[*]`
+      dict (excluding only non-deterministic wall-clock `tick_ms` value while still checking its
+      key presence and finiteness).
     """
     mismatches: list[dict[str, Any]] = []
     if not trace:
@@ -926,6 +956,8 @@ def verify_closed_loop_decisions_by_replay(
         return {
             "decision_provenance_status": "mismatch",
             "passed": False,
+            "actions_matched": False,
+            "decision_records_verified": False,
             "ticks_replayed": 0,
             "mismatches": mismatches,
         }
@@ -946,6 +978,33 @@ def verify_closed_loop_decisions_by_replay(
     ledger = ObservationLedger()
     ticks_replayed = 0
 
+    _action_float_tols: dict[str, float] = {
+        "power_w": power_tol_w,
+        "window_duration_s": window_tol_s,
+    }
+    _dr_float_tols: dict[str, float] = {
+        "now_s": window_tol_s,
+        "dt_control_s": window_tol_s,
+        "decision_period_s": window_tol_s,
+        "actual_replan_dt_s": window_tol_s,
+        "power_w": power_tol_w,
+        "last_applied_power_w": power_tol_w,
+        "power_a_w": power_tol_w,
+        "power_b_w": power_tol_w,
+        "window_duration_s": window_tol_s,
+        "limiting_gain_mw": max(cost_tol, 1e-6),
+        "cold_margin_w": power_tol_w,
+    }
+    _cand_float_tols: dict[str, float] = {
+        "executed_power_w": power_tol_w,
+        "power_w": power_tol_w,
+        "target_power_w": power_tol_w,
+        "cost_lo": cost_tol,
+        "cost_hi": cost_tol,
+        "objective_j": cost_tol,
+        "window_duration_s": window_tol_s,
+    }
+
     for idx, row in enumerate(trace):
         state = _coerce_plant_state_for_replay(row["state"])
         raw_events = [_coerce_input_event_for_replay(ev) for ev in row.get("raw_events", ())]
@@ -955,100 +1014,63 @@ def verify_closed_loop_decisions_by_replay(
 
         tick_idx = int(row.get("tick_index", idx))
         now_s = float(state.now_s)
-        rec_act = row.get("action") or {}
+        rec_act = row.get("action")
+        rep_act = serialize_control_action(action)
 
-        # 1. Action fields on every tick
-        rep_power = float(action.power_w)
-        rec_power = rec_act.get("power_w")
-        if not _opt_float_close(rep_power, rec_power, power_tol_w):
+        # 1. Mandatory exact key-set and value parity on EVERY serialized `trace[i]["action"]` field
+        if not isinstance(rec_act, dict):
             mismatches.append(
                 {
                     "tick_index": tick_idx,
                     "now_s": now_s,
-                    "field": "power_w",
-                    "recorded": rec_power,
-                    "replayed": rep_power,
+                    "field": "action",
+                    "reason": "invalid_recorded_action",
                 }
             )
-        if "mode" in rec_act and str(action.mode) != str(rec_act["mode"]):
-            mismatches.append(
-                {
-                    "tick_index": tick_idx,
-                    "now_s": now_s,
-                    "field": "mode",
-                    "recorded": rec_act["mode"],
-                    "replayed": str(action.mode),
-                }
-            )
-        if str(action.menu_id) != str(rec_act.get("menu_id", "")):
-            mismatches.append(
-                {
-                    "tick_index": tick_idx,
-                    "now_s": now_s,
-                    "field": "menu_id",
-                    "recorded": rec_act.get("menu_id"),
-                    "replayed": str(action.menu_id),
-                }
-            )
-        rep_act_mode = str(getattr(action, "actuator_mode", "TRACK"))
-        if "actuator_mode" in rec_act and rep_act_mode != str(rec_act["actuator_mode"]):
-            mismatches.append(
-                {
-                    "tick_index": tick_idx,
-                    "now_s": now_s,
-                    "field": "actuator_mode",
-                    "recorded": rec_act["actuator_mode"],
-                    "replayed": rep_act_mode,
-                }
-            )
-        rep_lc = str(getattr(action, "lifecycle_phase", "PRE_ENGAGE"))
-        if "lifecycle_phase" in rec_act and rep_lc != str(rec_act["lifecycle_phase"]):
-            mismatches.append(
-                {
-                    "tick_index": tick_idx,
-                    "now_s": now_s,
-                    "field": "lifecycle_phase",
-                    "recorded": rec_act["lifecycle_phase"],
-                    "replayed": rep_lc,
-                }
-            )
+        else:
+            missing_act = sorted(set(rep_act.keys()) - set(rec_act.keys()))
+            if missing_act:
+                mismatches.append(
+                    {
+                        "tick_index": tick_idx,
+                        "now_s": now_s,
+                        "field": "action",
+                        "reason": f"missing_action_keys:{','.join(missing_act)}",
+                        "missing_keys": missing_act,
+                    }
+                )
+            extra_act = sorted(set(rec_act.keys()) - set(rep_act.keys()))
+            if extra_act:
+                mismatches.append(
+                    {
+                        "tick_index": tick_idx,
+                        "now_s": now_s,
+                        "field": "action",
+                        "reason": f"unexpected_action_keys:{','.join(extra_act)}",
+                        "unexpected_keys": extra_act,
+                    }
+                )
+            for k, rep_val in rep_act.items():
+                if k not in rec_act:
+                    continue
+                rec_val = rec_act[k]
+                tol = _action_float_tols.get(k)
+                if tol is not None:
+                    ok = _opt_float_close(rec_val, rep_val, tol)
+                else:
+                    ok = _deterministic_values_match(rec_val, rep_val, tol=1e-9)
+                if not ok:
+                    mismatches.append(
+                        {
+                            "tick_index": tick_idx,
+                            "now_s": now_s,
+                            "field": k,
+                            "recorded": rec_val,
+                            "replayed": rep_val,
+                        }
+                    )
 
-        # 2. Window decision parity (catches 3c on action trace)
-        rep_win_dur = (
-            float(action.window_decision.duration_s)
-            if action.window_decision is not None
-            else None
-        )
-        rep_win_status = (
-            str(action.window_decision.status)
-            if action.window_decision is not None
-            else None
-        )
-        if "window_duration_s" in rec_act and not _opt_float_close(
-            rep_win_dur, rec_act.get("window_duration_s"), window_tol_s
-        ):
-            mismatches.append(
-                {
-                    "tick_index": tick_idx,
-                    "now_s": now_s,
-                    "field": "window_duration_s",
-                    "recorded": rec_act.get("window_duration_s"),
-                    "replayed": rep_win_dur,
-                }
-            )
-        if "window_status" in rec_act and rep_win_status != rec_act.get("window_status"):
-            mismatches.append(
-                {
-                    "tick_index": tick_idx,
-                    "now_s": now_s,
-                    "field": "window_status",
-                    "recorded": rec_act.get("window_status"),
-                    "replayed": rep_win_status,
-                }
-            )
-
-        # 3. Decision-record parity (catches 5a2 relabeled replan->hold, 2c candidate costs,
-        # 3c window, and replay54 tampered executed_power_w or omitted candidate fields)
+        # 2. Strict exact key-set and value parity on `decision_record` & every candidate dict
         if decision_records is not None and idx < len(decision_records):
             rec_dr = decision_records[idx]
             rep_dr = getattr(controller, "last_decision_record", None)
@@ -1073,239 +1095,235 @@ def verify_closed_loop_decisions_by_replay(
                 )
                 continue
 
-            if "decision_kind" not in rec_dr:
+            missing_dr = sorted(set(rep_dr.keys()) - set(rec_dr.keys()))
+            if missing_dr:
                 mismatches.append(
                     {
                         "tick_index": tick_idx,
                         "now_s": now_s,
-                        "field": "decision_kind",
-                        "reason": "missing_decision_record_field:decision_kind",
-                        "recorded": None,
-                        "replayed": rep_dr.get("decision_kind"),
+                        "field": "decision_record",
+                        "reason": f"missing_decision_record_keys:{','.join(missing_dr)}",
+                        "missing_keys": missing_dr,
                     }
                 )
-            else:
-                rec_kind = str(rec_dr.get("decision_kind", "")).strip().lower()
-                rep_kind = str(rep_dr.get("decision_kind", "")).strip().lower()
-                if rec_kind != rep_kind:
-                    mismatches.append(
-                        {
-                            "tick_index": tick_idx,
-                            "now_s": now_s,
-                            "field": "decision_kind",
-                            "recorded": rec_dr.get("decision_kind"),
-                            "replayed": rep_dr.get("decision_kind"),
-                        }
-                    )
+            extra_dr = sorted(set(rec_dr.keys()) - set(rep_dr.keys()))
+            if extra_dr:
+                mismatches.append(
+                    {
+                        "tick_index": tick_idx,
+                        "now_s": now_s,
+                        "field": "decision_record",
+                        "reason": f"unexpected_decision_record_keys:{','.join(extra_dr)}",
+                        "unexpected_keys": extra_dr,
+                    }
+                )
 
-            if "replanned" in rep_dr:
-                if "replanned" not in rec_dr:
-                    mismatches.append(
-                        {
-                            "tick_index": tick_idx,
-                            "now_s": now_s,
-                            "field": "replanned",
-                            "reason": "missing_decision_record_field:replanned",
-                            "recorded": None,
-                            "replayed": rep_dr.get("replanned"),
-                        }
-                    )
-                elif bool(rec_dr["replanned"]) != bool(rep_dr.get("replanned")):
-                    mismatches.append(
-                        {
-                            "tick_index": tick_idx,
-                            "now_s": now_s,
-                            "field": "replanned",
-                            "recorded": rec_dr["replanned"],
-                            "replayed": rep_dr.get("replanned"),
-                        }
-                    )
-
-            if "window_duration_s" in rep_dr:
-                if "window_duration_s" not in rec_dr:
-                    mismatches.append(
-                        {
-                            "tick_index": tick_idx,
-                            "now_s": now_s,
-                            "field": "decision_record.window_duration_s",
-                            "reason": "missing_decision_record_field:window_duration_s",
-                            "recorded": None,
-                            "replayed": rep_dr.get("window_duration_s"),
-                        }
-                    )
-                elif not _opt_float_close(
-                    rep_dr.get("window_duration_s"), rec_dr.get("window_duration_s"), window_tol_s
+            # Explicit cross-check: decision_record["menu_id"] == action["menu_id"] == live action.menu_id
+            if "menu_id" in rec_dr:
+                rec_dr_menu = rec_dr["menu_id"]
+                rec_act_menu = rec_act.get("menu_id") if isinstance(rec_act, dict) else None
+                live_menu = str(action.menu_id)
+                if (
+                    not isinstance(rec_dr_menu, str)
+                    or rec_dr_menu != live_menu
+                    or (rec_act_menu is not None and rec_dr_menu != rec_act_menu)
                 ):
                     mismatches.append(
                         {
                             "tick_index": tick_idx,
                             "now_s": now_s,
-                            "field": "decision_record.window_duration_s",
-                            "recorded": rec_dr.get("window_duration_s"),
-                            "replayed": rep_dr.get("window_duration_s"),
+                            "field": "decision_record.menu_id",
+                            "recorded": rec_dr_menu,
+                            "replayed": live_menu,
                         }
                     )
 
-            if "window_status" in rep_dr:
-                if "window_status" not in rec_dr:
-                    mismatches.append(
-                        {
-                            "tick_index": tick_idx,
-                            "now_s": now_s,
-                            "field": "decision_record.window_status",
-                            "reason": "missing_decision_record_field:window_status",
-                            "recorded": None,
-                            "replayed": rep_dr.get("window_status"),
-                        }
-                    )
-                elif rec_dr.get("window_status") != rep_dr.get("window_status"):
-                    mismatches.append(
-                        {
-                            "tick_index": tick_idx,
-                            "now_s": now_s,
-                            "field": "decision_record.window_status",
-                            "recorded": rec_dr.get("window_status"),
-                            "replayed": rep_dr.get("window_status"),
-                        }
-                    )
+            for k, rep_val in rep_dr.items():
+                if k not in rec_dr or k in ("evaluated_candidates", "menu_id"):
+                    continue
+                rec_val = rec_dr[k]
 
-            if "evaluated_candidates" in rep_dr and "evaluated_candidates" not in rec_dr:
-                mismatches.append(
-                    {
-                        "tick_index": tick_idx,
-                        "now_s": now_s,
-                        "field": "evaluated_candidates",
-                        "reason": "missing_decision_record_field:evaluated_candidates",
-                        "recorded": None,
-                        "replayed": len(rep_dr.get("evaluated_candidates") or ()),
-                    }
-                )
-                continue
-
-            rec_cands = list(rec_dr.get("evaluated_candidates") or ())
-            rep_cands = list(rep_dr.get("evaluated_candidates") or ())
-            if len(rec_cands) != len(rep_cands):
-                mismatches.append(
-                    {
-                        "tick_index": tick_idx,
-                        "now_s": now_s,
-                        "field": "evaluated_candidates.count",
-                        "recorded": len(rec_cands),
-                        "replayed": len(rep_cands),
-                    }
-                )
-            else:
-                for c_idx, (rc, pc) in enumerate(zip(rec_cands, rep_cands)):
-                    if not isinstance(rc, dict) or not isinstance(pc, dict):
+                # Only non-deterministic wall-clock timing is exempt from exact value parity;
+                # key presence and finite numeric validity are still enforced.
+                if k == "tick_ms":
+                    if (
+                        isinstance(rec_val, bool)
+                        or not isinstance(rec_val, (int, float))
+                        or not math.isfinite(float(rec_val))
+                    ):
                         mismatches.append(
                             {
                                 "tick_index": tick_idx,
                                 "now_s": now_s,
-                                "field": f"evaluated_candidates[{c_idx}]",
-                                "reason": "invalid_candidate_entry",
+                                "field": "decision_record.tick_ms",
+                                "reason": "nonfinite_or_invalid_tick_ms",
+                                "recorded": rec_val,
+                                "replayed": rep_val,
                             }
                         )
-                        continue
+                    continue
 
-                    # Exact required discrete/categorical candidate fields whenever present in replay
-                    for str_key in ("menu_id", "mode", "guard_reason", "window_status"):
-                        if str_key in pc:
-                            if str_key not in rc or (pc[str_key] is not None and rc[str_key] is None):
-                                mismatches.append(
-                                    {
-                                        "tick_index": tick_idx,
-                                        "now_s": now_s,
-                                        "field": f"evaluated_candidates[{c_idx}].{str_key}",
-                                        "reason": f"missing_candidate_field:{str_key}",
-                                        "recorded": rc.get(str_key),
-                                        "replayed": pc.get(str_key),
-                                    }
-                                )
-                            elif (pc[str_key] is None) != (rc[str_key] is None) or (
-                                pc[str_key] is not None and str(rc[str_key]) != str(pc[str_key])
-                            ):
-                                mismatches.append(
-                                    {
-                                        "tick_index": tick_idx,
-                                        "now_s": now_s,
-                                        "field": f"evaluated_candidates[{c_idx}].{str_key}",
-                                        "recorded": rc.get(str_key),
-                                        "replayed": pc.get(str_key),
-                                    }
-                                )
+                if k == "decision_kind":
+                    if (
+                        not isinstance(rec_val, str)
+                        or rec_val.strip().lower() != str(rep_val).strip().lower()
+                    ):
+                        mismatches.append(
+                            {
+                                "tick_index": tick_idx,
+                                "now_s": now_s,
+                                "field": "decision_kind",
+                                "recorded": rec_val,
+                                "replayed": rep_val,
+                            }
+                        )
+                    continue
 
-                    if "admissible" in pc:
-                        if "admissible" not in rc or rc["admissible"] is None:
-                            mismatches.append(
-                                {
-                                    "tick_index": tick_idx,
-                                    "now_s": now_s,
-                                    "field": f"evaluated_candidates[{c_idx}].admissible",
-                                    "reason": "missing_candidate_field:admissible",
-                                    "recorded": rc.get("admissible"),
-                                    "replayed": pc.get("admissible"),
-                                }
-                            )
-                        elif bool(rc["admissible"]) != bool(pc["admissible"]):
-                            mismatches.append(
-                                {
-                                    "tick_index": tick_idx,
-                                    "now_s": now_s,
-                                    "field": f"evaluated_candidates[{c_idx}].admissible",
-                                    "recorded": rc.get("admissible"),
-                                    "replayed": pc.get("admissible"),
-                                }
-                            )
-
-                    # Strict required finite numeric candidate fields (power, costs, window)
-                    numeric_specs = (
-                        ("executed_power_w", power_tol_w),
-                        ("power_w", power_tol_w),
-                        ("target_power_w", power_tol_w),
-                        ("cost_lo", cost_tol),
-                        ("cost_hi", cost_tol),
-                        ("objective_j", cost_tol),
-                        ("window_duration_s", window_tol_s),
+                if k == "applied_interval_s":
+                    ok_iv = (
+                        isinstance(rec_val, (list, tuple))
+                        and isinstance(rep_val, (list, tuple))
+                        and len(rec_val) == 2
+                        and len(rep_val) == 2
+                        and _opt_float_close(rec_val[0], rep_val[0], window_tol_s)
+                        and _opt_float_close(rec_val[1], rep_val[1], window_tol_s)
                     )
-                    for num_key, tol in numeric_specs:
-                        in_pc = num_key in pc
-                        in_rc = num_key in rc
-                        if not in_pc and not in_rc:
-                            continue
-                        if in_pc and not in_rc:
+                    if not ok_iv:
+                        mismatches.append(
+                            {
+                                "tick_index": tick_idx,
+                                "now_s": now_s,
+                                "field": "decision_record.applied_interval_s",
+                                "recorded": rec_val,
+                                "replayed": rep_val,
+                            }
+                        )
+                    continue
+
+                if k == "window_choice":
+                    if rep_val is None:
+                        ok_wc = rec_val is None
+                    else:
+                        ok_wc = (
+                            isinstance(rec_val, dict)
+                            and isinstance(rep_val, dict)
+                            and set(rec_val.keys()) == set(rep_val.keys())
+                            and _opt_float_close(
+                                rec_val.get("duration_s"), rep_val.get("duration_s"), window_tol_s
+                            )
+                            and _deterministic_values_match(
+                                rec_val.get("status"), rep_val.get("status")
+                            )
+                        )
+                    if not ok_wc:
+                        mismatches.append(
+                            {
+                                "tick_index": tick_idx,
+                                "now_s": now_s,
+                                "field": "decision_record.window_choice",
+                                "recorded": rec_val,
+                                "replayed": rep_val,
+                            }
+                        )
+                    continue
+
+                tol = _dr_float_tols.get(k)
+                if tol is not None:
+                    ok = _opt_float_close(rec_val, rep_val, tol)
+                else:
+                    ok = _deterministic_values_match(rec_val, rep_val, tol=1e-6)
+                if not ok:
+                    field_name = "replanned" if k == "replanned" else f"decision_record.{k}"
+                    mismatches.append(
+                        {
+                            "tick_index": tick_idx,
+                            "now_s": now_s,
+                            "field": field_name,
+                            "recorded": rec_val,
+                            "replayed": rep_val,
+                        }
+                    )
+
+            # 3. Exact key-set and value parity on EVERY evaluated candidate dict
+            if "evaluated_candidates" in rec_dr and "evaluated_candidates" in rep_dr:
+                rec_raw_cands = rec_dr["evaluated_candidates"]
+                rep_raw_cands = rep_dr["evaluated_candidates"]
+                if not isinstance(rec_raw_cands, (list, tuple)):
+                    mismatches.append(
+                        {
+                            "tick_index": tick_idx,
+                            "now_s": now_s,
+                            "field": "evaluated_candidates",
+                            "reason": "invalid_evaluated_candidates_container",
+                        }
+                    )
+                    continue
+                rec_cands = list(rec_raw_cands)
+                rep_cands = list(rep_raw_cands or ())
+                if len(rec_cands) != len(rep_cands):
+                    mismatches.append(
+                        {
+                            "tick_index": tick_idx,
+                            "now_s": now_s,
+                            "field": "evaluated_candidates.count",
+                            "recorded": len(rec_cands),
+                            "replayed": len(rep_cands),
+                        }
+                    )
+                else:
+                    for c_idx, (rc, pc) in enumerate(zip(rec_cands, rep_cands)):
+                        if not isinstance(rc, dict) or not isinstance(pc, dict):
                             mismatches.append(
                                 {
                                     "tick_index": tick_idx,
                                     "now_s": now_s,
-                                    "field": f"evaluated_candidates[{c_idx}].{num_key}",
-                                    "reason": f"missing_candidate_field:{num_key}",
-                                    "recorded": None,
-                                    "replayed": pc.get(num_key),
+                                    "field": f"evaluated_candidates[{c_idx}]",
+                                    "reason": "invalid_candidate_entry",
                                 }
                             )
                             continue
-                        if in_rc and not in_pc:
+
+                        for mk in sorted(set(pc.keys()) - set(rc.keys())):
                             mismatches.append(
                                 {
                                     "tick_index": tick_idx,
                                     "now_s": now_s,
-                                    "field": f"evaluated_candidates[{c_idx}].{num_key}",
-                                    "reason": f"unexpected_candidate_field:{num_key}",
-                                    "recorded": rc.get(num_key),
+                                    "field": f"evaluated_candidates[{c_idx}].{mk}",
+                                    "reason": f"missing_candidate_field:{mk}",
+                                    "recorded": None,
+                                    "replayed": pc.get(mk),
+                                }
+                            )
+                        for ek in sorted(set(rc.keys()) - set(pc.keys())):
+                            mismatches.append(
+                                {
+                                    "tick_index": tick_idx,
+                                    "now_s": now_s,
+                                    "field": f"evaluated_candidates[{c_idx}].{ek}",
+                                    "reason": f"unexpected_candidate_field:{ek}",
+                                    "recorded": rc.get(ek),
                                     "replayed": None,
                                 }
                             )
-                            continue
-                        if not _opt_float_close(rc.get(num_key), pc.get(num_key), tol):
-                            mismatches.append(
-                                {
-                                    "tick_index": tick_idx,
-                                    "now_s": now_s,
-                                    "field": f"evaluated_candidates[{c_idx}].{num_key}",
-                                    "recorded": rc.get(num_key),
-                                    "replayed": pc.get(num_key),
-                                }
-                            )
+                        for ck, pc_val in pc.items():
+                            if ck not in rc:
+                                continue
+                            rc_val = rc[ck]
+                            tol = _cand_float_tols.get(ck)
+                            if tol is not None:
+                                ok = _opt_float_close(rc_val, pc_val, tol)
+                            else:
+                                ok = _deterministic_values_match(rc_val, pc_val, tol=1e-6)
+                            if not ok:
+                                mismatches.append(
+                                    {
+                                        "tick_index": tick_idx,
+                                        "now_s": now_s,
+                                        "field": f"evaluated_candidates[{c_idx}].{ck}",
+                                        "recorded": rc_val,
+                                        "replayed": pc_val,
+                                    }
+                                )
 
     no_mismatches = len(mismatches) == 0
     if not no_mismatches:

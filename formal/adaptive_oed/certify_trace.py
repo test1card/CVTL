@@ -877,6 +877,140 @@ def normalize_decision_kind(
     return "REPLAN"
 
 
+_CHOSEN_ID_ALIAS_KEYS: tuple[str, ...] = (
+    "chosen_mode_id",
+    "chosen_menu_id",
+    "menu_id",
+    "selected_mode_id",
+    "selected_menu_id",
+)
+_ALLOWED_TIE_BREAK_RULE: str = "deterministic_first_argmin_on_nominal_cost"
+
+
+def _require_finite_float_strict(value: Any, err_msg: str) -> float:
+    if value is None or isinstance(value, bool):
+        raise ValueError(err_msg)
+    try:
+        out = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(err_msg) from exc
+    if not math.isfinite(out):
+        raise ValueError(err_msg)
+    return out
+
+
+def _validate_decision_record_chosen_id_aliases(
+    decision_record: dict[str, Any],
+    canonical_chosen_id: str,
+) -> str:
+    """Verify every present chosen-ID alias key in `decision_record` matches `canonical_chosen_id`.
+
+    Fail-closed on ANY disagreement, blank string, or non-string alias before building certificates.
+    """
+    if not isinstance(canonical_chosen_id, str) or not canonical_chosen_id.strip():
+        raise ValueError(
+            f"conflicting_chosen_mode_id_aliases:canonical={canonical_chosen_id!r}"
+        )
+    canon = canonical_chosen_id.strip()
+    for alias_key in _CHOSEN_ID_ALIAS_KEYS:
+        if alias_key in decision_record:
+            raw_val = decision_record[alias_key]
+            if not isinstance(raw_val, str) or not raw_val.strip():
+                raise ValueError(
+                    f"conflicting_chosen_mode_id_aliases:"
+                    f"{alias_key}={raw_val!r},expected={canon!r}"
+                )
+            if raw_val.strip() != canon:
+                raise ValueError(
+                    f"conflicting_chosen_mode_id_aliases:"
+                    f"{alias_key}={raw_val.strip()!r},expected={canon!r}"
+                )
+    return canon
+
+
+def _validate_decision_record_consistency_with_action(
+    decision_record: dict[str, Any],
+    *,
+    action: ControlAction,
+    eff_decision_kind: DecisionKind,
+    actuator_mode_override: ActuatorMode | None = None,
+    lifecycle_phase_override: LifecyclePhase | None = None,
+    deadline_missed_override: bool | None = None,
+) -> None:
+    """Fail closed when `decision_record` metadata conflicts with `ControlAction` or injects shadow keys."""
+    if "cost_tol" in decision_record:
+        raise ValueError("unexpected_cost_tol_shadow_key")
+
+    canon_id = action.menu_id or action.mode
+    if canon_id:
+        _validate_decision_record_chosen_id_aliases(decision_record, canon_id)
+
+    if actuator_mode_override is None and "actuator_mode" in decision_record:
+        rec_am = decision_record["actuator_mode"]
+        if not isinstance(rec_am, str) or rec_am != action.actuator_mode:
+            raise ValueError(
+                f"conflicting_decision_record_actuator_mode:"
+                f"record={rec_am!r},action={action.actuator_mode!r}"
+            )
+
+    if lifecycle_phase_override is None and "lifecycle_phase" in decision_record:
+        rec_lp = decision_record["lifecycle_phase"]
+        if not isinstance(rec_lp, str) or rec_lp != action.lifecycle_phase:
+            raise ValueError(
+                f"conflicting_decision_record_lifecycle_phase:"
+                f"record={rec_lp!r},action={action.lifecycle_phase!r}"
+            )
+
+    if deadline_missed_override is None and "fallback_used" in decision_record:
+        rec_fb = decision_record["fallback_used"]
+        if not isinstance(rec_fb, bool) or rec_fb != bool(action.fallback_used):
+            raise ValueError(
+                f"conflicting_decision_record_fallback_used:"
+                f"record={rec_fb!r},action={action.fallback_used!r}"
+            )
+
+    if eff_decision_kind == "REPLAN" and action.window_decision is not None:
+        wd = action.window_decision
+        if "window_duration_s" in decision_record:
+            rec_dur = _require_finite_float_strict(
+                decision_record["window_duration_s"],
+                f"conflicting_decision_record_window_duration_s:"
+                f"record={decision_record['window_duration_s']!r},action={wd.duration_s!r}",
+            )
+            if abs(rec_dur - float(wd.duration_s)) > 1e-6:
+                raise ValueError(
+                    f"conflicting_decision_record_window_duration_s:"
+                    f"record={rec_dur!r},action={float(wd.duration_s)!r}"
+                )
+        if "window_status" in decision_record:
+            rec_ws = decision_record["window_status"]
+            if not isinstance(rec_ws, str) or rec_ws != str(wd.status):
+                raise ValueError(
+                    f"conflicting_decision_record_window_status:"
+                    f"record={rec_ws!r},action={wd.status!r}"
+                )
+        if isinstance(decision_record.get("window_choice"), dict):
+            wc = decision_record["window_choice"]
+            if "duration_s" in wc:
+                wc_dur = _require_finite_float_strict(
+                    wc["duration_s"],
+                    f"conflicting_decision_record_window_duration_s:"
+                    f"window_choice={wc['duration_s']!r},action={wd.duration_s!r}",
+                )
+                if abs(wc_dur - float(wd.duration_s)) > 1e-6:
+                    raise ValueError(
+                        f"conflicting_decision_record_window_duration_s:"
+                        f"window_choice={wc_dur!r},action={float(wd.duration_s)!r}"
+                    )
+            if "status" in wc:
+                wc_st = wc["status"]
+                if not isinstance(wc_st, str) or wc_st != str(wd.status):
+                    raise ValueError(
+                        f"conflicting_decision_record_window_status:"
+                        f"window_choice={wc_st!r},action={wd.status!r}"
+                    )
+
+
 def build_menu_certificate_from_decision_record(
     decision_record: dict[str, Any],
     *,
@@ -891,41 +1025,87 @@ def build_menu_certificate_from_decision_record(
 ) -> MenuCertificate | None:
     """Build a `MenuCertificate` directly from a planner's decision-time `evaluated_candidates`.
 
-    Fails closed (never zero-fills missing powers or costs): every candidate entry must supply a
-    non-empty `menu_id` (`mode_id`), finite `executed_power_w` or `power_w`, and either explicit
-    finite `(cost_lo, cost_hi)` with `cost_lo <= cost_hi` or explicit finite `objective_j` (from
-    which the symmetric interval `[objective_j - tol, objective_j + tol]` is derived).
-    Never recomputes costs post-hoc.
+    Single source of truth & fail-closed on shadow-alias conflicts (next63 §5A):
+    - `chosen_mode_id` (from `action.menu_id or action.mode`) and `chosen_power_w` are canonical;
+      every present chosen-ID alias key (`chosen_mode_id`, `chosen_menu_id`, `menu_id`,
+      `selected_mode_id`, `selected_menu_id`) MUST agree with `chosen_mode_id`.
+    - `chosen_power_w` (if present in `decision_record`) MUST agree within `1e-9 W`.
+    - `tie_break_rule` (if present) MUST equal `"deterministic_first_argmin_on_nominal_cost"`.
+    - Untrusted `"cost_tol"` shadow keys are forbidden on both `decision_record` and candidates.
+    - Candidate dicts MUST have unique non-empty `menu_id`/`mode_id` (matching if both present),
+      finite `executed_power_w` or `power_w`, and explicit finite `(cost_lo, cost_hi)` (`lo <= hi`)
+      or explicit finite `objective_j`. Genuine overlapping cost intervals are preserved!
     """
+    canon_chosen_id = _validate_decision_record_chosen_id_aliases(decision_record, chosen_mode_id)
+    canon_chosen_p = _require_finite_float_strict(
+        chosen_power_w, "missing_or_invalid_menu_candidate_power"
+    )
+
+    if "cost_tol" in decision_record:
+        raise ValueError("unexpected_cost_tol_shadow_key")
+
+    if "chosen_power_w" in decision_record:
+        rec_chosen_p = _require_finite_float_strict(
+            decision_record["chosen_power_w"],
+            f"conflicting_chosen_power_w:record={decision_record['chosen_power_w']!r},"
+            f"expected={canon_chosen_p!r}",
+        )
+        if abs(rec_chosen_p - canon_chosen_p) > 1e-9:
+            raise ValueError(
+                f"conflicting_chosen_power_w:record={rec_chosen_p!r},expected={canon_chosen_p!r}"
+            )
+
+    if "tie_break_rule" in decision_record:
+        rec_tie = decision_record["tie_break_rule"]
+        if not isinstance(rec_tie, str) or rec_tie != _ALLOWED_TIE_BREAK_RULE:
+            raise ValueError(f"unexpected_tie_break_rule:{rec_tie!r}")
+
     raw_cands = decision_record.get("evaluated_candidates")
     if not raw_cands:
         return None
 
-    def _require_finite_float(value: Any, err_msg: str) -> float:
-        if value is None or isinstance(value, bool):
-            raise ValueError(err_msg)
-        try:
-            out = float(value)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(err_msg) from exc
-        if not math.isfinite(out):
-            raise ValueError(err_msg)
-        return out
-
     candidates: list[tuple[str, float, float, float]] = []
+    seen_mids: set[str] = set()
     for item in raw_cands:
         if isinstance(item, dict):
-            raw_mid = item.get("menu_id") if "menu_id" in item else item.get("mode_id")
-            if not isinstance(raw_mid, str) or not raw_mid.strip():
+            if "cost_tol" in item:
+                raise ValueError("unexpected_cost_tol_shadow_key")
+
+            has_menu_id = "menu_id" in item
+            has_mode_id = "mode_id" in item
+            if has_menu_id and has_mode_id:
+                raw_menu = item["menu_id"]
+                raw_mode = item["mode_id"]
+                if (
+                    not isinstance(raw_menu, str)
+                    or not raw_menu.strip()
+                    or not isinstance(raw_mode, str)
+                    or not raw_mode.strip()
+                    or raw_menu.strip() != raw_mode.strip()
+                ):
+                    raise ValueError(
+                        f"conflicting_candidate_mode_id_alias:"
+                        f"menu_id={raw_menu!r},mode_id={raw_mode!r}"
+                    )
+                mid = raw_menu.strip()
+            elif has_menu_id or has_mode_id:
+                raw_mid = item["menu_id"] if has_menu_id else item["mode_id"]
+                if not isinstance(raw_mid, str) or not raw_mid.strip():
+                    raise ValueError("missing_or_empty_menu_candidate_id")
+                mid = raw_mid.strip()
+            else:
                 raise ValueError("missing_or_empty_menu_candidate_id")
-            mid = raw_mid.strip()
+
+            if mid in seen_mids:
+                raise ValueError(f"duplicate_candidate_mode_id:{mid!r}")
+            seen_mids.add(mid)
 
             if "executed_power_w" in item:
-                p_val = _require_finite_float(
+                p_val = _require_finite_float_strict(
                     item["executed_power_w"], "missing_or_invalid_menu_candidate_power"
                 )
             elif "power_w" in item:
-                p_val = _require_finite_float(
+                p_val = _require_finite_float_strict(
                     item["power_w"], "missing_or_invalid_menu_candidate_power"
                 )
             else:
@@ -934,10 +1114,10 @@ def build_menu_certificate_from_decision_record(
             has_lo = "cost_lo" in item
             has_hi = "cost_hi" in item
             if has_lo and has_hi:
-                c_lo = _require_finite_float(
+                c_lo = _require_finite_float_strict(
                     item["cost_lo"], "missing_or_incomplete_menu_candidate_costs"
                 )
-                c_hi = _require_finite_float(
+                c_hi = _require_finite_float_strict(
                     item["cost_hi"], "missing_or_incomplete_menu_candidate_costs"
                 )
                 if c_lo > c_hi:
@@ -945,15 +1125,11 @@ def build_menu_certificate_from_decision_record(
             elif has_lo or has_hi:
                 raise ValueError("missing_or_incomplete_menu_candidate_costs")
             elif "objective_j" in item:
-                obj = _require_finite_float(
+                obj = _require_finite_float_strict(
                     item["objective_j"], "missing_or_incomplete_menu_candidate_costs"
                 )
-                raw_tol = item.get("cost_tol", decision_record.get("cost_tol", 0.0))
-                tol = _require_finite_float(raw_tol, "missing_or_incomplete_menu_candidate_costs")
-                if tol < 0.0:
-                    raise ValueError("missing_or_incomplete_menu_candidate_costs")
-                c_lo = obj - tol
-                c_hi = obj + tol
+                c_lo = obj
+                c_hi = obj
             else:
                 raise ValueError("missing_or_incomplete_menu_candidate_costs")
 
@@ -961,40 +1137,33 @@ def build_menu_certificate_from_decision_record(
         elif isinstance(item, (list, tuple)) and len(item) == 4:
             if not isinstance(item[0], str) or not item[0].strip():
                 raise ValueError("missing_or_empty_menu_candidate_id")
-            p_val = _require_finite_float(item[1], "missing_or_invalid_menu_candidate_power")
-            c_lo = _require_finite_float(item[2], "missing_or_incomplete_menu_candidate_costs")
-            c_hi = _require_finite_float(item[3], "missing_or_incomplete_menu_candidate_costs")
+            mid = item[0].strip()
+            if mid in seen_mids:
+                raise ValueError(f"duplicate_candidate_mode_id:{mid!r}")
+            seen_mids.add(mid)
+            p_val = _require_finite_float_strict(item[1], "missing_or_invalid_menu_candidate_power")
+            c_lo = _require_finite_float_strict(
+                item[2], "missing_or_incomplete_menu_candidate_costs"
+            )
+            c_hi = _require_finite_float_strict(
+                item[3], "missing_or_incomplete_menu_candidate_costs"
+            )
             if c_lo > c_hi:
                 raise ValueError("missing_or_incomplete_menu_candidate_costs")
-            candidates.append((item[0].strip(), p_val, c_lo, c_hi))
+            candidates.append((mid, p_val, c_lo, c_hi))
         else:
             raise TypeError(f"unsupported evaluated_candidates entry: {item!r}")
 
-    rec_chosen_id = str(
-        decision_record.get("chosen_mode_id", decision_record.get("menu_id", chosen_mode_id))
-        or chosen_mode_id
-    )
-    if "chosen_power_w" in decision_record:
-        rec_chosen_p = _require_finite_float(
-            decision_record["chosen_power_w"], "missing_or_invalid_menu_candidate_power"
-        )
-    else:
-        rec_chosen_p = _require_finite_float(
-            chosen_power_w, "missing_or_invalid_menu_candidate_power"
-        )
-    tie_rule = str(
-        decision_record.get("tie_break_rule", "deterministic_first_argmin_on_nominal_cost")
-    )
     return build_menu_certificate(
         candidates=candidates,
-        chosen_mode_id=rec_chosen_id,
-        chosen_power_w=rec_chosen_p,
+        chosen_mode_id=canon_chosen_id,
+        chosen_power_w=canon_chosen_p,
         p_env_w=p_env_w,
         p_prev_w=p_prev_w,
         slew_up_w=slew_up_w,
         slew_down_w=slew_down_w,
         p_no_rev_w=p_no_rev_w,
-        tie_break_rule=tie_rule,
+        tie_break_rule=_ALLOWED_TIE_BREAK_RULE,
         scale=scale,
     )
 
@@ -1272,6 +1441,16 @@ def build_step_certificate(
             replanned=rec.get("replanned") if rec is not None else None,
         )
     )
+    # Fail closed on ANY decision_record <-> ControlAction disagreement even when menu_cert is not built.
+    if rec is not None:
+        _validate_decision_record_consistency_with_action(
+            rec,
+            action=action,
+            eff_decision_kind=eff_decision_kind,
+            actuator_mode_override=actuator_mode,
+            lifecycle_phase_override=lifecycle_phase,
+            deadline_missed_override=deadline_missed,
+        )
     if power_a_w_override is not None:
         p_a_val = float(power_a_w_override)
     elif applied_state is not None:
@@ -4930,6 +5109,7 @@ class TraceCertificateCollector:
         allow_diminishing_stop: bool = False,
         default_c_virt_j_per_k: float = 120.0,
         energy_tol_w: float = 1e-6,
+        window_physics: WindowPhysicsConfig | None = None,
     ) -> None:
         self._config = config
         self._min_coverage = float(min_coverage)
@@ -4938,6 +5118,7 @@ class TraceCertificateCollector:
         self._allow_diminishing_stop = bool(allow_diminishing_stop)
         self._default_c_virt = float(default_c_virt_j_per_k)
         self._energy_tol_w = float(energy_tol_w)
+        self._window_physics = window_physics
         self._certs: list[StepCertificate] = []
         self._prior_ledger_valid: bool = True
         self._prior_unique_count: int = 0
@@ -5046,6 +5227,7 @@ class TraceCertificateCollector:
             horizon_exhausted=horizon_exhausted,
             feasible_menu_nonempty=feasible_menu_nonempty,
             window_decision=window_decision,
+            window_physics=self._window_physics,
             window_cert=window_cert,
             menu_cert=menu_cert,
             step_index=len(self._certs),

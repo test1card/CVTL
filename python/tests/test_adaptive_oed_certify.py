@@ -3075,7 +3075,7 @@ def test_replay54_missing_costs_and_power_fail_closed() -> None:
 
     obj_only_cands = [
         {"menu_id": "nominal_smooth", "executed_power_w": 0.05, "objective_j": 12.0},
-        {"menu_id": "fast_smooth", "power_w": 0.05, "objective_j": 14.0, "cost_tol": 0.05},
+        {"menu_id": "fast_smooth", "power_w": 0.05, "objective_j": 14.0},
     ]
     mc_obj = build_menu_certificate_from_decision_record(
         {"evaluated_candidates": obj_only_cands}, **common_kw
@@ -3083,8 +3083,8 @@ def test_replay54_missing_costs_and_power_fail_closed() -> None:
     assert mc_obj is not None
     assert mc_obj.options[0].cost_lo == Fraction(12, 1)
     assert mc_obj.options[0].cost_hi == Fraction(12, 1)
-    assert mc_obj.options[1].cost_lo == Fraction(1395, 100)
-    assert mc_obj.options[1].cost_hi == Fraction(1405, 100)
+    assert mc_obj.options[1].cost_lo == Fraction(14, 1)
+    assert mc_obj.options[1].cost_hi == Fraction(14, 1)
 
     # 1. `replay54.py` Case (b): deleting cost_lo, cost_hi, AND objective_j -> ValueError
     missing_costs = [
@@ -3138,3 +3138,210 @@ def test_replay54_missing_costs_and_power_fail_closed() -> None:
             },
             **common_kw,
         )
+
+
+def test_next63_chosen_id_and_shadow_aliases_fail_closed_and_preserve_tie() -> None:
+    """§5A regression (`next63.py` + `field_source_audit.md`):
+    1. Positive control (Python + Lean `decide +kernel`): genuine tick-34 equal-power overlapping-cost
+       tie (`nominal_smooth` vs `fast_smooth` at 0.05 W) with consistent `action.menu_id == dr["menu_id"]`
+       PASSES both Python `check_trace_chain` and Lean 4 `verify_trace_chain_in_lean`, preserving
+       overlapping cost intervals (`len(possible_winners) >= 2`).
+    2. Negative regressions (fail-closed `ValueError` BEFORE building any certificate):
+       - `next63` case (a): `dr["menu_id"] = "fast_smooth"` (both REPLAN and HOLD);
+       - `next63` case (b): `dr["chosen_mode_id"] = "fast_smooth"` + all other chosen-ID aliases;
+       - forged `tie_break_rule`, conflicting `chosen_power_w`, candidate `mode_id` alias conflict,
+         duplicate candidate `mode_id`, injected `cost_tol`, and `window_duration_s`/action conflicts.
+    """
+    from copy import deepcopy
+
+    from formal.adaptive_oed.windows import WindowPhysicsConfig
+
+    use_lean = _has_lean_mathlib()
+    cfg = PlantConfig(dt_control_s=0.2, max_horizon_s=25.0, t_init_k=140.0, target_sd_w=0.25)
+    planner = Oed2Planner(clock_fn=lambda: 0.0)
+    planner.reset(cfg)
+    plant = CoupledCryoPlant()
+    state = plant.reset(make_benchmark_scenarios()[0], cfg)
+    ledger = ObservationLedger()
+
+    inputs: list[dict[str, object]] = []
+    recs: list[dict[str, object]] = []
+    for tick in range(125):
+        raw_events = plant.observe()
+        accepted = ledger.ingest(raw_events, state.now_s)
+        action = planner.step(state, accepted, ledger)
+        rec = deepcopy(planner.last_decision_record)
+        assert rec is not None
+        e_before = snapshot_plant_energy(plant)
+        nxt = plant.advance(action.power_w, dt_s=cfg.dt_control_s, actuator_mode=action.actuator_mode)
+        e_after = snapshot_plant_energy(plant)
+        inputs.append(
+            {
+                "state_before": state,
+                "applied_state": nxt,
+                "action": action,
+                "belief": planner.belief(),
+                "accepted_events": accepted,
+                "dt_s": cfg.dt_control_s,
+                "energy_before": e_before,
+                "energy_after": e_after,
+                "c_virt_j_per_k": 18.0,
+            }
+        )
+        recs.append(rec)
+        state = nxt
+        if (
+            str(rec.get("decision_kind", "")).lower() == "replan"
+            and action.power_w > 0.0
+            and len(rec.get("evaluated_candidates", ())) > 1
+            and tick > 10
+        ):
+            break
+
+    last_rec = recs[-1]
+    last_inp = inputs[-1]
+    last_act = last_inp["action"]
+    assert isinstance(last_act, ControlAction)
+    alt_id = next(
+        c["menu_id"] for c in last_rec["evaluated_candidates"] if c["menu_id"] != last_act.menu_id
+    )
+
+    # --- 1. Positive control: consistent genuine equal-power overlapping-cost tie PASSES Python + Lean ---
+    custom_phys = WindowPhysicsConfig(quantum_s=cfg.ls218_poll_interval_s)
+    collector = TraceCertificateCollector(
+        cfg,
+        min_required_samples=10,
+        allow_diminishing_stop=False,
+        window_physics=custom_phys,
+    )
+    for kw, rec in zip(inputs, recs, strict=True):
+        cert = collector.record_step(**kw, decision_record=rec)
+    certs = list(collector.certificates)
+    assert cert.menu_cert is not None
+    assert cert.menu_cert.chosen_mode_id == last_act.menu_id
+    assert len(cert.menu_cert.possible_winners) >= 2, (
+        "positive control must preserve genuine equal-power overlapping-cost tie"
+    )
+    ok_chain, chain_fails = check_trace_chain(certs)
+    assert ok_chain is True, f"positive control chain failed: {chain_fails}"
+    if use_lean:
+        lean_res = verify_trace_chain_in_lean(certs, require_fresh_start=True, expected=True)
+        assert lean_res.passed is True, lean_res.stderr
+
+    # Helper calling build_step_certificate on the tick-34 REPLAN step with a mutated decision_record
+    def _build_replan(mut_rec: dict[str, object]) -> StepCertificate:
+        return build_step_certificate(
+            state=last_inp["state_before"],
+            config=cfg,
+            action=last_act,
+            belief=last_inp["belief"],
+            events=last_inp["accepted_events"],
+            dt_s=cfg.dt_control_s,
+            applied_state=last_inp["applied_state"],
+            decision_record=mut_rec,
+            window_physics=custom_phys,
+        )
+
+    # --- 2a. `next63` case (a): dr["menu_id"] mutated to alt_id -> fail closed (REPLAN & HOLD!) ---
+    bad_a = deepcopy(last_rec)
+    bad_a["menu_id"] = alt_id
+    with pytest.raises(ValueError, match="conflicting_chosen_mode_id_aliases"):
+        _build_replan(bad_a)
+
+    # Also verify non-REPLAN HOLD step rejects conflicting dr["menu_id"] even when menu_cert is NOT built
+    hold_idx = next(
+        idx for idx, r in enumerate(recs) if str(r.get("decision_kind", "")).lower() == "hold"
+    )
+    bad_hold = deepcopy(recs[hold_idx])
+    bad_hold["menu_id"] = "forged_hold_menu_id"
+    with pytest.raises(ValueError, match="conflicting_chosen_mode_id_aliases"):
+        build_step_certificate(
+            state=inputs[hold_idx]["state_before"],
+            config=cfg,
+            action=inputs[hold_idx]["action"],
+            belief=inputs[hold_idx]["belief"],
+            events=inputs[hold_idx]["accepted_events"],
+            dt_s=cfg.dt_control_s,
+            applied_state=inputs[hold_idx]["applied_state"],
+            decision_record=bad_hold,
+        )
+
+    # --- 2b. `next63` case (b): ALL chosen-ID shadow aliases conflict / blank / non-string ---
+    for alias_key in (
+        "chosen_mode_id",
+        "chosen_menu_id",
+        "selected_mode_id",
+        "selected_menu_id",
+    ):
+        for bad_val in (alt_id, "", 123):
+            bad_b = deepcopy(last_rec)
+            bad_b[alias_key] = bad_val
+            with pytest.raises(ValueError, match="conflicting_chosen_mode_id_aliases"):
+                _build_replan(bad_b)
+
+    # --- 2c. Forged `tie_break_rule` ---
+    bad_tie = deepcopy(last_rec)
+    bad_tie["tie_break_rule"] = "forged_adversarial_tie_break"
+    with pytest.raises(ValueError, match="unexpected_tie_break_rule"):
+        _build_replan(bad_tie)
+
+    # --- 2d. Conflicting `chosen_power_w` ---
+    bad_cp = deepcopy(last_rec)
+    bad_cp["chosen_power_w"] = float(last_act.power_w) + 0.01
+    with pytest.raises(ValueError, match="conflicting_chosen_power_w"):
+        _build_replan(bad_cp)
+
+    # --- 2e. Candidate `mode_id` alias conflict ---
+    bad_cmid = deepcopy(last_rec)
+    cands_cmid = [dict(c) for c in bad_cmid["evaluated_candidates"]]
+    cands_cmid[0]["mode_id"] = "shadow_alias_mode"
+    bad_cmid["evaluated_candidates"] = cands_cmid
+    with pytest.raises(ValueError, match="conflicting_candidate_mode_id_alias"):
+        _build_replan(bad_cmid)
+
+    # --- 2f. Duplicate candidate `mode_id` ---
+    bad_dup = deepcopy(last_rec)
+    cands_dup = [dict(c) for c in bad_dup["evaluated_candidates"]]
+    cands_dup[1]["menu_id"] = cands_dup[0]["menu_id"]
+    bad_dup["evaluated_candidates"] = cands_dup
+    with pytest.raises(ValueError, match="duplicate_candidate_mode_id"):
+        _build_replan(bad_dup)
+
+    # --- 2g. Injected `cost_tol` shadow key (top-level AND candidate-level) ---
+    bad_tol_top = deepcopy(last_rec)
+    bad_tol_top["cost_tol"] = 1000.0
+    with pytest.raises(ValueError, match="unexpected_cost_tol_shadow_key"):
+        _build_replan(bad_tol_top)
+
+    bad_tol_cand = deepcopy(last_rec)
+    cands_tol = [dict(c) for c in bad_tol_cand["evaluated_candidates"]]
+    cands_tol[0]["cost_tol"] = 1000.0
+    bad_tol_cand["evaluated_candidates"] = cands_tol
+    with pytest.raises(ValueError, match="unexpected_cost_tol_shadow_key"):
+        _build_replan(bad_tol_cand)
+
+    # --- 2h. `window_duration_s`, `window_status`, `actuator_mode`, `lifecycle_phase`, `fallback_used` conflicts ---
+    bad_wd = deepcopy(last_rec)
+    bad_wd["window_duration_s"] = float(last_rec["window_duration_s"]) + 10.0
+    with pytest.raises(ValueError, match="conflicting_decision_record_window_duration_s"):
+        _build_replan(bad_wd)
+
+    bad_ws = deepcopy(last_rec)
+    bad_ws["window_status"] = "unresolved"
+    with pytest.raises(ValueError, match="conflicting_decision_record_window_status"):
+        _build_replan(bad_ws)
+
+    bad_am = deepcopy(last_rec)
+    bad_am["actuator_mode"] = "TRIP"
+    with pytest.raises(ValueError, match="conflicting_decision_record_actuator_mode"):
+        _build_replan(bad_am)
+
+    bad_lp = deepcopy(last_rec)
+    bad_lp["lifecycle_phase"] = "RUN_COMPLETE"
+    with pytest.raises(ValueError, match="conflicting_decision_record_lifecycle_phase"):
+        _build_replan(bad_lp)
+
+    bad_fb = deepcopy(last_rec)
+    bad_fb["fallback_used"] = not bool(last_act.fallback_used)
+    with pytest.raises(ValueError, match="conflicting_decision_record_fallback_used"):
+        _build_replan(bad_fb)

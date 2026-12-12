@@ -2692,3 +2692,210 @@ def test_verify_closed_loop_decisions_by_replay_closes_replay54_power_missing_an
     assert res_none["actions_matched"] is True
     assert res_none["decision_records_verified"] is False
     assert res_none["mismatches"] == []
+
+
+def test_verify_closed_loop_decisions_by_replay_next63_positive_tie_and_all_10_bypasses() -> None:
+    """Preserves genuine equal-power overlapping-cost tie on tick 34 while catching all 10 `probe_all_bypasses` tampers."""
+    cfg = PlantConfig(dt_control_s=0.2, max_horizon_s=25.0, t_init_k=140.0, target_sd_w=0.25)
+
+    def _factory(c: PlantConfig) -> Oed2Planner:
+        _ = c
+        return Oed2Planner(clock_fn=lambda: 0.0)
+
+    planner = _factory(cfg)
+    planner.reset(cfg)
+    plant = CoupledCryoPlant()
+    st = plant.reset(make_benchmark_scenarios()[0], cfg)
+    ledger = ObservationLedger()
+
+    trace: list[dict[str, object]] = []
+    dec: list[dict[str, object]] = []
+    for idx in range(125):
+        raw_evs = plant.observe()
+        new_evs = ledger.ingest(raw_evs, st.now_s)
+        act = planner.step(st, new_evs, ledger)
+        rec = copy.deepcopy(planner.last_decision_record)
+        trace.append(
+            {
+                "tick_index": idx,
+                "now_s": float(st.now_s),
+                "state": serialize_plant_state(st),
+                "raw_events": [serialize_input_event(e) for e in raw_evs],
+                "action": serialize_control_action(act),
+            }
+        )
+        dec.append(rec)
+        st = plant.advance(act.power_w, dt_s=cfg.dt_control_s, actuator_mode=act.actuator_mode)
+        if (
+            str(rec.get("decision_kind", "")).lower() == "replan"
+            and act.power_w > 0.0
+            and len(rec.get("evaluated_candidates") or ()) > 1
+            and idx > 10
+        ):
+            break
+
+    # Verify serialize_control_action exposes settlement booleans
+    act_dict = trace[-1]["action"]
+    assert isinstance(act_dict, dict)
+    for k in ("branch_a_off_confirmed", "branch_b_off_confirmed", "settled"):
+        assert k in act_dict
+
+    # 0. POSITIVE CONTROL: genuine equal-power overlapping-cost tie (`nominal_smooth` vs `fast_smooth`)
+    cands = dec[-1]["evaluated_candidates"]
+    assert isinstance(cands, (list, tuple)) and len(cands) > 1
+    chosen_id = str(act_dict["menu_id"])
+    chosen_c = next(c for c in cands if c["menu_id"] == chosen_id)
+    alt_c = next(c for c in cands if c["menu_id"] != chosen_id)
+    alt_menu = str(alt_c["menu_id"])
+    assert float(chosen_c["executed_power_w"]) == pytest.approx(float(alt_c["executed_power_w"]))
+    assert float(alt_c["cost_lo"]) <= float(chosen_c["cost_hi"])
+    assert float(chosen_c["cost_lo"]) <= float(alt_c["cost_hi"])
+
+    res_pos = verify_closed_loop_decisions_by_replay(trace, cfg, _factory, decision_records=dec)
+    assert res_pos["passed"] is True
+    assert res_pos["decision_provenance_status"] == "verified"
+    assert res_pos["mismatches"] == []
+
+    # Non-deterministic wall-clock `tick_ms` value variation still passes if finite, fails if NaN/missing
+    d_tick_ok = copy.deepcopy(dec)
+    d_tick_ok[-1]["tick_ms"] = 42.5
+    assert verify_closed_loop_decisions_by_replay(
+        trace, cfg, _factory, decision_records=d_tick_ok
+    )["passed"] is True
+    d_tick_nan = copy.deepcopy(dec)
+    d_tick_nan[-1]["tick_ms"] = float("nan")
+    assert verify_closed_loop_decisions_by_replay(
+        trace, cfg, _factory, decision_records=d_tick_nan
+    )["passed"] is False
+
+    # 1a. next63 (a): mutate dr["menu_id"] = alt_menu
+    d1a = copy.deepcopy(dec)
+    d1a[-1]["menu_id"] = alt_menu
+    r1a = verify_closed_loop_decisions_by_replay(trace, cfg, _factory, decision_records=d1a)
+    assert r1a["passed"] is False
+    assert r1a["decision_provenance_status"] == "mismatch"
+    assert any(m["field"] == "decision_record.menu_id" for m in r1a["mismatches"])
+
+    # 1b. next63 (b): inject dr["chosen_mode_id"] = alt_menu
+    d1b = copy.deepcopy(dec)
+    d1b[-1]["chosen_mode_id"] = alt_menu
+    r1b = verify_closed_loop_decisions_by_replay(trace, cfg, _factory, decision_records=d1b)
+    assert r1b["passed"] is False
+    assert r1b["decision_provenance_status"] == "mismatch"
+    assert any("unexpected_decision_record_keys:chosen_mode_id" in str(m.get("reason", "")) for m in r1b["mismatches"])
+
+    # 2. Inject dr["tie_break_rule"]
+    d2 = copy.deepcopy(dec)
+    d2[-1]["tie_break_rule"] = "forged_adversarial_tie_break"
+    r2 = verify_closed_loop_decisions_by_replay(trace, cfg, _factory, decision_records=d2)
+    assert r2["passed"] is False
+    assert r2["decision_provenance_status"] == "mismatch"
+    assert any("unexpected_decision_record_keys:tie_break_rule" in str(m.get("reason", "")) for m in r2["mismatches"])
+
+    # 3a. Inject dr["chosen_power_w"] = 999.0
+    d3a = copy.deepcopy(dec)
+    d3a[-1]["chosen_power_w"] = 999.0
+    r3a = verify_closed_loop_decisions_by_replay(trace, cfg, _factory, decision_records=d3a)
+    assert r3a["passed"] is False
+    assert r3a["decision_provenance_status"] == "mismatch"
+    assert any("unexpected_decision_record_keys:chosen_power_w" in str(m.get("reason", "")) for m in r3a["mismatches"])
+
+    # 3b. Inject dr["chosen_power_w"] = 0.05 (shadow equal to clipped power)
+    d3b = copy.deepcopy(dec)
+    d3b[-1]["chosen_power_w"] = 0.05
+    r3b = verify_closed_loop_decisions_by_replay(trace, cfg, _factory, decision_records=d3b)
+    assert r3b["passed"] is False
+    assert r3b["decision_provenance_status"] == "mismatch"
+    assert any("unexpected_decision_record_keys:chosen_power_w" in str(m.get("reason", "")) for m in r3b["mismatches"])
+
+    # 4. Mutate dr["applied_interval_s"]
+    d4 = copy.deepcopy(dec)
+    prev_end = d4[-2]["applied_interval_s"][1]  # type: ignore[index]
+    d4[-1]["applied_interval_s"] = [prev_end, float(prev_end) + 0.7]
+    r4 = verify_closed_loop_decisions_by_replay(trace, cfg, _factory, decision_records=d4)
+    assert r4["passed"] is False
+    assert r4["decision_provenance_status"] == "mismatch"
+    assert any(m["field"] == "decision_record.applied_interval_s" for m in r4["mismatches"])
+
+    # 5. Mutate dr["power_a_w"] and dr["power_b_w"]
+    d5 = copy.deepcopy(dec)
+    d5[-1]["power_a_w"] = 0.034
+    d5[-1]["power_b_w"] = 0.016
+    r5 = verify_closed_loop_decisions_by_replay(trace, cfg, _factory, decision_records=d5)
+    assert r5["passed"] is False
+    assert r5["decision_provenance_status"] == "mismatch"
+    f5 = {m["field"] for m in r5["mismatches"]}
+    assert "decision_record.power_a_w" in f5 and "decision_record.power_b_w" in f5
+
+    # 6. Strip optional fields + corrupt previously unchecked fields in trace[-1]["action"]
+    t6 = copy.deepcopy(trace)
+    a6 = t6[-1]["action"]
+    assert isinstance(a6, dict)
+    for k in ("mode", "actuator_mode", "lifecycle_phase", "window_duration_s", "window_status"):
+        a6.pop(k, None)
+    a6["fallback_used"] = True
+    a6["stopping_status"] = "target_reached"
+    a6["settlement_status"] = "settled"
+    a6["no_reversal_capped"] = True
+    a6["evidence_event_count"] = 999999
+    r6 = verify_closed_loop_decisions_by_replay(t6, cfg, _factory, decision_records=dec)
+    assert r6["passed"] is False
+    assert r6["decision_provenance_status"] == "mismatch"
+    assert any("missing_action_keys:" in str(m.get("reason", "")) for m in r6["mismatches"])
+    f6 = {m["field"] for m in r6["mismatches"]}
+    assert {"fallback_used", "stopping_status", "settlement_status", "no_reversal_capped", "evidence_event_count"} <= f6
+
+    # 6b. Missing menu_id + unexpected shadow key in trace[-1]["action"]
+    t6b = copy.deepcopy(trace)
+    a6b = t6b[-1]["action"]
+    assert isinstance(a6b, dict)
+    a6b.pop("menu_id")
+    a6b["shadow_action_key"] = "forged"
+    r6b = verify_closed_loop_decisions_by_replay(t6b, cfg, _factory, decision_records=dec)
+    assert r6b["passed"] is False
+    assert r6b["decision_provenance_status"] == "mismatch"
+    r6b_reasons = [str(m.get("reason", "")) for m in r6b["mismatches"]]
+    assert any("missing_action_keys:menu_id" in x for x in r6b_reasons)
+    assert any("unexpected_action_keys:shadow_action_key" in x for x in r6b_reasons)
+
+    # 7. Corrupt 9 top-level fields in decision_record
+    d7 = copy.deepcopy(dec)
+    d7[-1]["now_s"] = 9999.0
+    d7[-1]["power_w"] = 99.0
+    d7[-1]["mode"] = "stop"
+    d7[-1]["actuator_mode"] = "TRIP"
+    d7[-1]["lifecycle_phase"] = "RUN_COMPLETE"
+    d7[-1]["fallback_used"] = True
+    d7[-1]["stopping_status"] = "target_reached"
+    d7[-1]["q2_certified"] = True
+    d7[-1]["window_choice"] = {"duration_s": 999.0, "status": "unresolved"}
+    r7 = verify_closed_loop_decisions_by_replay(trace, cfg, _factory, decision_records=d7)
+    assert r7["passed"] is False
+    assert r7["decision_provenance_status"] == "mismatch"
+    f7 = {m["field"] for m in r7["mismatches"]}
+    assert {
+        "decision_record.now_s",
+        "decision_record.power_w",
+        "decision_record.mode",
+        "decision_record.actuator_mode",
+        "decision_record.lifecycle_phase",
+        "decision_record.fallback_used",
+        "decision_record.stopping_status",
+        "decision_record.q2_certified",
+        "decision_record.window_choice",
+    } <= f7
+
+    # 8. Inject shadow aliases into candidate & decision_record ("mode_id", "cost_tol")
+    d8 = copy.deepcopy(dec)
+    cands8 = [dict(c) for c in d8[-1]["evaluated_candidates"]]  # type: ignore[union-attr]
+    cands8[0]["mode_id"] = "shadow_alias_mode"
+    cands8[0]["cost_tol"] = 1000.0
+    d8[-1]["evaluated_candidates"] = tuple(cands8)
+    d8[-1]["cost_tol"] = 1000.0
+    r8 = verify_closed_loop_decisions_by_replay(trace, cfg, _factory, decision_records=d8)
+    assert r8["passed"] is False
+    assert r8["decision_provenance_status"] == "mismatch"
+    r8_reasons = {str(m.get("reason", "")) for m in r8["mismatches"]}
+    assert "unexpected_candidate_field:mode_id" in r8_reasons
+    assert "unexpected_candidate_field:cost_tol" in r8_reasons
+    assert "unexpected_decision_record_keys:cost_tol" in r8_reasons
