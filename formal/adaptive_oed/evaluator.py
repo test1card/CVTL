@@ -1521,9 +1521,12 @@ def _coerce_input_event_for_replay(raw: InputEvent | dict[str, Any]) -> InputEve
 def _opt_float_close(a: Any, b: Any, tol: float) -> bool:
     if a is None and b is None:
         return True
-    if a is None or b is None:
+    if a is None or b is None or isinstance(a, (bool, np.bool_)) or isinstance(b, (bool, np.bool_)):
         return False
-    fa, fb = float(a), float(b)
+    try:
+        fa, fb = float(a), float(b)
+    except (TypeError, ValueError, OverflowError):
+        return False
     if not (math.isfinite(fa) and math.isfinite(fb)):
         return False
     return abs(fa - fb) <= float(tol)

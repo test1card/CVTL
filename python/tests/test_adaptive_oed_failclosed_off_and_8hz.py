@@ -246,10 +246,16 @@ def test_replay_rejects_empty_broken_clock_and_contradictory_actions():
         ("window_duration_s", "invalid", "invalid_recorded_window_duration_s"),
     ):
         malformed = deepcopy(trace)
-        malformed[0]["action"][field] = value
+        tick = next(i for i, row in enumerate(trace) if row["action"][field] is not None)
+        malformed[tick]["action"][field] = value
         report = replay_trace(malformed, cfg)
         assert not report.passed
         assert report.mismatches[0]["diffs"][field]["reason"] == reason
+        strict = verify_closed_loop_decisions_by_replay(
+            trace=malformed, config=cfg, controller_factory=lambda _: Oed2Planner(clock_fn=lambda: 0.0),
+        )
+        assert not strict["passed"]
+        assert any(item["tick_index"] == tick and item["field"] == field for item in strict["mismatches"])
 
 
 def test_release_recomputes_net_contact_flux_and_assembly():
