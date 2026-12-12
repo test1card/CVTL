@@ -92,6 +92,7 @@ from .physics import (
     T_MIN_K,
     specific_enthalpy_j_kg,
     true_q2_curve_w,
+    validate_t_grid_k,
 )
 from .planner import (
     PlannerConfig,
@@ -5880,8 +5881,10 @@ def _execute_closed_loop_core(
     deadline_ms: float | None = None,
     checkpoint_stride_s: float = ERROR_VS_TIME_STRIDE_S,
     required_protocol_profile: str | None = None,
+    t_grid_k: Sequence[float] | None = None,
 ) -> tuple[BenchmarkOutcome, list[dict[str, Any]], ObservationLedger, TruthReference, list[float], float]:
     """Internal closed-loop executor returning post-hoc ledger/truth for evaluator-only diagnostics."""
+    eval_grid = None if t_grid_k is None else validate_t_grid_k(t_grid_k)
     plant = CoupledCryoPlant()
     state = plant.reset(scenario, config)
     ledger = ObservationLedger()
@@ -6035,7 +6038,7 @@ def _execute_closed_loop_core(
 
     # STRICT ANTI-LEAKAGE BOUNDARY:
     # Truth is requested ONLY AFTER the closed-loop simulation has completely terminated.
-    truth = plant.truth_for_evaluator()
+    truth = plant.truth_for_evaluator(t_grid_k=eval_grid)
     final_belief = controller.belief()
     est_obj = getattr(controller, "estimator", getattr(controller, "_estimator", None))
     post_cov = getattr(est_obj, "posterior_cov", None) if est_obj is not None else None
@@ -6088,6 +6091,7 @@ def run_closed_loop(
     deadline_ms: float | None = None,
     checkpoint_stride_s: float = ERROR_VS_TIME_STRIDE_S,
     required_protocol_profile: str | None = None,
+    t_grid_k: Sequence[float] | None = None,
 ) -> tuple[BenchmarkOutcome, list[dict[str, Any]]]:
     """Run a strict anti-leakage 5 Hz closed-loop simulation and evaluate against hidden truth."""
     outcome, trace, _, _, _, _ = _execute_closed_loop_core(
@@ -6098,6 +6102,7 @@ def run_closed_loop(
         deadline_ms=deadline_ms,
         checkpoint_stride_s=checkpoint_stride_s,
         required_protocol_profile=required_protocol_profile,
+        t_grid_k=t_grid_k,
     )
     return outcome, trace
 
@@ -6111,6 +6116,7 @@ def run_closed_loop_with_oracle_bound(
     deadline_ms: float | None = None,
     checkpoint_stride_s: float = ERROR_VS_TIME_STRIDE_S,
     required_protocol_profile: str | None = None,
+    t_grid_k: Sequence[float] | None = None,
 ) -> tuple[BenchmarkOutcome, BenchmarkOutcome, list[dict[str, Any]]]:
     """Run closed-loop simulation AND compute post-hoc evaluator-only `oracle_known_assembly` bound."""
     outcome, trace, ledger, truth, latencies_ms, wall_time_s = _execute_closed_loop_core(
@@ -6121,6 +6127,7 @@ def run_closed_loop_with_oracle_bound(
         deadline_ms=deadline_ms,
         checkpoint_stride_s=checkpoint_stride_s,
         required_protocol_profile=required_protocol_profile,
+        t_grid_k=t_grid_k,
     )
     oracle_outcome = evaluate_oracle_known_assembly(
         scenario=scenario,

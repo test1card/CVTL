@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_right
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, overload
 
@@ -130,7 +131,7 @@ SIGMA_SB: float = 5.670374419e-8
 # Minimum per-branch power (W) required to actively drive BOTH Keithley A/B branches.
 MIN_BRANCH_DRIVE_W: float = 1e-6
 
-# Shared canonical evaluation grid (K)
+# Shared canonical evaluation grid (K) — 13 knots (unchanged for backward compatibility)
 DEFAULT_T_GRID_K: tuple[float, ...] = (
     4.5,
     6.0,
@@ -146,6 +147,64 @@ DEFAULT_T_GRID_K: tuple[float, ...] = (
     240.0,
     280.0,
 )
+
+# E1b canonical 17-knot natural cubic spline grid in ln(T) (`B2a_nat17_mid`, W0 above 280 K):
+# inserts mid-range knots at 56, 88, 137, and 202 K into DEFAULT_T_GRID_K.
+B2A_NAT17_MID_T_GRID_K: tuple[float, ...] = (
+    4.5,
+    6.0,
+    8.0,
+    10.0,
+    14.0,
+    20.0,
+    30.0,
+    45.0,
+    56.0,
+    70.0,
+    88.0,
+    110.0,
+    137.0,
+    170.0,
+    202.0,
+    240.0,
+    280.0,
+)
+
+
+def validate_t_grid_k(t_grid_k: Sequence[float]) -> tuple[float, ...]:
+    """Validate a spline temperature knot grid: >= 2 finite, strictly positive, strictly increasing K."""
+    raw_items: list[Any] | None
+    if isinstance(t_grid_k, (str, bytes)):
+        raw_items = None
+    else:
+        try:
+            raw_items = list(t_grid_k)
+        except TypeError:
+            raw_items = None
+    if raw_items is None or len(raw_items) < 2:
+        raise ValueError(
+            "invalid_t_grid_k: expected sequence of >= 2 finite positive temperatures"
+        )
+    out: list[float] = []
+    prev: float | None = None
+    for idx, item in enumerate(raw_items):
+        if (
+            isinstance(item, (bool, np.bool_))
+            or not isinstance(item, (int, float, np.number))
+            or not math.isfinite(float(item))
+            or float(item) <= 0.0
+        ):
+            raise ValueError(
+                f"invalid_t_grid_k: knot[{idx}] must be a finite positive non-bool number, got {item!r}"
+            )
+        val = float(item)
+        if prev is not None and val <= prev:
+            raise ValueError(
+                f"invalid_t_grid_k: knots must be strictly increasing (knot[{idx - 1}]={prev}, knot[{idx}]={val})"
+            )
+        out.append(val)
+        prev = val
+    return tuple(out)
 
 
 def normalize_material(material: str) -> MaterialName:
@@ -1019,6 +1078,7 @@ def true_q2_curve_w(
 
 
 __all__ = [
+    "B2A_NAT17_MID_T_GRID_K",
     "DEFAULT_T_GRID_K",
     "MIN_BRANCH_DRIVE_W",
     "SIGMA_SB",
@@ -1042,4 +1102,5 @@ __all__ = [
     "temperature_from_enthalpy_j",
     "temperature_from_specific_enthalpy_k",
     "true_q2_curve_w",
+    "validate_t_grid_k",
 ]

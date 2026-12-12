@@ -1,0 +1,648 @@
+"""Regression suite for Wave C PR #40 (`E1b`: 17-knot `B2a_nat17_mid` natural cubic spline basis).
+
+Covers:
+1. Canonical 17-knot constant `B2A_NAT17_MID_T_GRID_K` geometry, `DEFAULT_T_GRID_K` preservation,
+   `W0` linear-in-log(T) continuation above 280 K, strict `validate_t_grid_k` checks, and
+   fail-closed `(prior, t_grid_k)` consistency guards.
+2. 28-D (`17 Q2 + 11 assembly`) `E1a + E1-window` (`M3_joint_2x2` + 4-state OU + `Q2'(T2)` EIV +
+   1D quadrature): online-vs-batch parity without `relinearize()` (`< 1e-9`), `[fix, s2]` vs
+   `[s2, fix]` channel-order invariance (`< 1e-11`), and clean `relinearize()`/`retrospective_map()`.
+3. End-to-end provenance (`verify_release_by_replay` + `evaluate_release_against_truth`) with
+   `expected_t_grid_k=B2A_NAT17_MID_T_GRID_K` across `online_snapshot`, `terminal_relinearize=True`,
+   and `retrospective_grid_profile="freeze"`, plus fail-closed rejection on forged knot `137 -> 140 K`
+   or default 13-knot `expected_t_grid_k=None`.
+4. Full 5 Hz closed-loop `dev_01_nominal` in 28-D with `t_grid_k=B2A_NAT17_MID_T_GRID_K` and
+   `deadline_ms=180.0`: 17/17 knots visited, `protocol_adherence.passed=True`,
+   `settlement_verified=True`, finite error metrics, and `B3FrozenPlanner` 28-D compatibility.
+5. Real 17-knot `Oed2Planner` trace slice certified through `certify_trace.py` and Lean 4
+   `FastClosedLoop` (`decide +kernel`, zero edits to `ClosedLoop.lean`; skipped cleanly in
+   Lean-less CI unless `OED2_REQUIRE_LEAN=1`).
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import sys
+from dataclasses import replace
+from itertools import pairwise
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+import formal.adaptive_oed as aoed
+from formal.adaptive_oed.certify_trace import (
+    TraceCertificateCollector,
+    audit_certificates,
+    resolve_lean_toolchain,
+    seal_publication_bundle,
+    snapshot_plant_energy,
+    verify_chunked_trace_in_lean,
+    verify_trace_chain_in_lean,
+)
+from formal.adaptive_oed.contracts import (
+    AssemblyPriorSpec,
+    ObservationLedger,
+    PlantConfig,
+    PlantState,
+)
+from formal.adaptive_oed.evaluator import (
+    DEFAULT_BASIS_KIND,
+    evaluate_release_against_truth,
+    run_closed_loop,
+    verify_release_by_replay,
+)
+from formal.adaptive_oed.inference import (
+    B2A_NAT17_MID_T_GRID_K as INFERENCE_B2A_NAT17_MID_T_GRID_K,
+)
+from formal.adaptive_oed.inference import (
+    N_ASSEMBLY_PARAMS,
+    NoiseModelConfig,
+    SequentialBayesianEstimator,
+    _CausalWindowBuilder,
+    build_default_prior,
+    build_prior_from_assembly,
+    q2_basis_deriv_weights,
+    q2_basis_weights,
+    solve_map_laplace,
+)
+from formal.adaptive_oed.physics import (
+    B2A_NAT17_MID_T_GRID_K,
+    DEFAULT_T_GRID_K,
+    validate_t_grid_k,
+)
+from formal.adaptive_oed.planner import B3FrozenPlanner, Oed2Planner, PlannerConfig
+from formal.adaptive_oed.plant import CoupledCryoPlant, make_benchmark_scenarios
+from formal.adaptive_oed.replay import replay_trace
+
+
+def _has_lean_mathlib() -> bool:
+    """Return True when Lean 4 + Mathlib are installed (or forced via OED2_REQUIRE_LEAN=1)."""
+    if os.environ.get("OED2_REQUIRE_LEAN", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    try:
+        resolve_lean_toolchain()
+    except (FileNotFoundError, RuntimeError):
+        return False
+    return True
+
+
+def _get_dev_scenario(scenario_id: str = "dev_01_nominal", *, seed: int | None = None):
+    sc = next(s for s in make_benchmark_scenarios() if s.scenario_id == scenario_id)
+    return replace(sc, seed=seed) if seed is not None else sc
+
+
+def _collect_17knot_cooldown(
+    scenario_id: str = "dev_01_nominal",
+    *,
+    seed: int = 1001,
+    t_init_k: float = 75.0,
+    n_ticks: int = 800,
+    stop_below_k: float | None = 4.35,
+) -> dict[str, Any]:
+    """Generate a deterministic short open-dev cooldown stream with real 17-knot windows."""
+    sc = _get_dev_scenario(scenario_id, seed=seed)
+    cfg = PlantConfig(t_init_k=t_init_k, dt_control_s=0.2, max_horizon_s=float(n_ticks) * 0.2)
+    plant = CoupledCryoPlant(sc, cfg)
+    nm = NoiseModelConfig(target_window_span_k=cfg.target_resolution_k)
+    builder = _CausalWindowBuilder(cfg, nm, t_grid_k=B2A_NAT17_MID_T_GRID_K)
+    ledger = ObservationLedger()
+    steps: list[tuple[PlantState, list[Any]]] = []
+    applied_powers: list[tuple[float, float]] = []
+    wins = []
+
+    st = plant.state()
+    for tick in range(n_ticks):
+        evs = ledger.ingest(plant.observe(), st.now_s)
+        steps.append((st, list(evs)))
+        applied_powers.append((float(st.now_s), float(st.last_applied_power_w)))
+        builder.push_state_context(st)
+        for ev in evs:
+            if ev.quality == "good" and math.isfinite(ev.value):
+                builder.ingest_event(ev)
+        wins.extend(builder.try_seal_windows())
+        t2_now = st.t2_latest_k if st.t2_latest_k is not None else t_init_k
+        if stop_below_k is not None and t2_now < stop_below_k and tick > 200:
+            break
+        p_cmd = 1.8 if (tick >= 30 and t2_now > 5.0) else 0.0
+        st = plant.advance(p_cmd, dt_s=cfg.dt_control_s)
+
+    wins.extend(builder.try_seal_windows(flush_final=True))
+    return {
+        "scenario": sc,
+        "config": cfg,
+        "noise": nm,
+        "truth_17": plant.truth_for_evaluator(t_grid_k=B2A_NAT17_MID_T_GRID_K),
+        "truth_13": plant.truth_for_evaluator(),
+        "ledger": ledger,
+        "steps": steps,
+        "applied_powers": applied_powers,
+        "windows": wins,
+        "t2_values": list(builder.all_t2_values),
+        "t_final_s": float(steps[-1][0].now_s),
+    }
+
+
+def test_e1b_grid_geometry_w0_continuation_and_validation() -> None:
+    """17-knot constant geometry, exports, 28-D prior, W0 derivative > 0 at 290 K, and fail-closed guards."""
+    expected_17 = (
+        4.5,
+        6.0,
+        8.0,
+        10.0,
+        14.0,
+        20.0,
+        30.0,
+        45.0,
+        56.0,
+        70.0,
+        88.0,
+        110.0,
+        137.0,
+        170.0,
+        202.0,
+        240.0,
+        280.0,
+    )
+    assert B2A_NAT17_MID_T_GRID_K == expected_17
+    assert aoed.B2A_NAT17_MID_T_GRID_K == expected_17
+    assert INFERENCE_B2A_NAT17_MID_T_GRID_K == expected_17
+    assert len(DEFAULT_T_GRID_K) == 13
+    assert aoed.DEFAULT_T_GRID_K == DEFAULT_T_GRID_K
+
+    # Strictly increasing superset of DEFAULT_T_GRID_K with exact 4 inserted mid-range knots
+    assert all(b > a > 0.0 for a, b in pairwise(B2A_NAT17_MID_T_GRID_K))
+    assert set(DEFAULT_T_GRID_K).issubset(set(B2A_NAT17_MID_T_GRID_K))
+    added_knots = tuple(sorted(set(B2A_NAT17_MID_T_GRID_K) - set(DEFAULT_T_GRID_K)))
+    assert added_knots == (56.0, 88.0, 137.0, 202.0)
+
+    # 28-D prior (17 Q2 knots + 11 assembly params) with SPD covariance
+    prior17 = build_prior_from_assembly(AssemblyPriorSpec(), t_grid_k=B2A_NAT17_MID_T_GRID_K)
+    assert prior17.n_knots == 17
+    assert prior17.dim == 17 + N_ASSEMBLY_PARAMS == 28
+    assert prior17.t_grid_k == B2A_NAT17_MID_T_GRID_K
+    eigvals = np.linalg.eigvalsh(prior17.cov)
+    assert float(np.min(eigvals)) > 0.0
+
+    # build_default_prior also supports t_grid_k=B2A_NAT17_MID_T_GRID_K and defaults to 13 knots
+    assert build_default_prior().n_knots == 13
+    assert build_default_prior(t_grid_k=B2A_NAT17_MID_T_GRID_K).dim == 28
+
+    # W0 linear-in-log(T) continuation above 280 K: derivative at 290 K > 0 and matches FD
+    q2_knots = prior17.mean[:17]
+    d_w = q2_basis_deriv_weights(290.0, B2A_NAT17_MID_T_GRID_K)
+    slope_290 = float(d_w @ q2_knots)
+    assert slope_290 > 0.0
+    eps_t = 1e-4
+    q_hi = float(q2_basis_weights(290.0 + eps_t, B2A_NAT17_MID_T_GRID_K) @ q2_knots)
+    q_lo = float(q2_basis_weights(290.0 - eps_t, B2A_NAT17_MID_T_GRID_K) @ q2_knots)
+    fd_slope_290 = (q_hi - q_lo) / (2.0 * eps_t)
+    assert abs(slope_290 - fd_slope_290) < 1e-8
+
+    # Strict validation fails closed on malformed grids
+    for bad_grid in (
+        (4.5,),
+        (4.5, 4.5, 10.0),
+        (10.0, 4.5, 20.0),
+        (0.0, 10.0, 20.0),
+        (-4.5, 10.0, 20.0),
+        (4.5, float("nan"), 20.0),
+        (4.5, float("inf"), 20.0),
+        (True, 10.0, 20.0),
+        (4.5, np.bool_(True), 20.0),
+        "4.5,10.0",
+    ):
+        with pytest.raises(ValueError):
+            validate_t_grid_k(bad_grid)  # type: ignore[arg-type]
+
+    # Fail-closed conflict checks when both prior and t_grid_k are supplied
+    prior13 = build_default_prior()
+    with pytest.raises(ValueError, match="conflicting"):
+        SequentialBayesianEstimator(prior=prior13, t_grid_k=B2A_NAT17_MID_T_GRID_K)
+    with pytest.raises(ValueError, match="conflicting"):
+        Oed2Planner(prior=prior13, t_grid_k=B2A_NAT17_MID_T_GRID_K)
+    with pytest.raises(ValueError, match="conflicting"):
+        B3FrozenPlanner(prior=prior13, t_grid_k=B2A_NAT17_MID_T_GRID_K)
+    with pytest.raises(ValueError, match="pass either controller or t_grid_k"):
+        replay_trace([], PlantConfig(), controller=Oed2Planner(), t_grid_k=B2A_NAT17_MID_T_GRID_K)
+
+
+def test_e1b_28d_online_batch_parity_and_channel_order_invariance() -> None:
+    """28-D E1a + E1-window online vs batch parity (< 1e-9) and [fix, s2] vs [s2, fix] (< 1e-11)."""
+    data = _collect_17knot_cooldown(n_ticks=700, t_init_k=75.0)
+    cfg: PlantConfig = data["config"]
+    nm: NoiseModelConfig = data["noise"]
+    steps = data["steps"]
+    wins = data["windows"]
+    assert len(wins) >= 4
+
+    # 1. Online vs batch parity WITHOUT relinearize() in 28-D
+    est = SequentialBayesianEstimator(
+        cfg,
+        t_grid_k=B2A_NAT17_MID_T_GRID_K,
+        noise=nm,
+        relin_every_windows=10_000,
+    )
+    ld = ObservationLedger()
+    for st, evs in steps:
+        est.update(st, ld.ingest(evs, st.now_s), ld)
+
+    assert len(est.windows) >= 4
+    assert est.posterior_mean.shape == (28,)
+    assert est.posterior_cov.shape == (28, 28)
+
+    prior17 = build_prior_from_assembly(cfg.assembly_prior, t_grid_k=B2A_NAT17_MID_T_GRID_K)
+    batch_no_relin = solve_map_laplace(
+        est.windows,
+        prior17,
+        nm,
+        t2_samples_k=est._builder.all_t2_values,
+        target_resolution_k=cfg.target_resolution_k,
+        now_s=est._now_s,
+        unique_conversions=est._unique_count,
+        theta_init=prior17.mean.copy(),
+        max_iters=0,
+        relin_count=0,
+        grid_profile="online",
+        use_q2_eiv=True,
+    )
+
+    # Online vs batch parity WITHOUT relinearize() across H_full, b_full, posterior_mean, raw_posterior_cov, and snapshot
+    assert est._quad_stats is not None and batch_no_relin._quad_stats is not None
+    assert float(np.max(np.abs(est._quad_stats.H_full - batch_no_relin._quad_stats.H_full))) < 1e-9
+    assert float(np.max(np.abs(est._quad_stats.b_full - batch_no_relin._quad_stats.b_full))) < 1e-9
+    assert float(np.max(np.abs(est.posterior_mean - batch_no_relin.theta_map))) < 1e-9
+    assert float(np.max(np.abs(est.raw_posterior_cov - batch_no_relin.cov))) < 1e-9
+
+    snap_online = est.snapshot()
+    snap_batch = batch_no_relin.snapshot
+    assert len(snap_online.t_grid_k) == 17
+    assert tuple(snap_online.t_grid_k) == B2A_NAT17_MID_T_GRID_K
+    assert float(np.max(np.abs(np.asarray(snap_online.q2_mean_w) - np.asarray(snap_batch.q2_mean_w)))) < 1e-9
+    assert float(np.max(np.abs(np.asarray(snap_online.q2_sd_w) - np.asarray(snap_batch.q2_sd_w)))) < 1e-9
+
+    # 2. [fix, s2] vs [s2, fix] channel-order invariance in 28-D:
+    #    (a) exact algebraic Cholesky invariance at fixed linearization (< 1e-11 on every entry)
+    res_fix_lin = solve_map_laplace(
+        est.windows,
+        prior17,
+        nm,
+        t2_samples_k=est._builder.all_t2_values,
+        target_resolution_k=cfg.target_resolution_k,
+        now_s=est._now_s,
+        unique_conversions=est._unique_count,
+        theta_init=prior17.mean.copy(),
+        max_iters=0,
+        grid_profile="freeze",
+        use_q2_eiv=True,
+        channel_order="fix_then_s2",
+    )
+    res_s2_lin = solve_map_laplace(
+        est.windows,
+        prior17,
+        nm,
+        t2_samples_k=est._builder.all_t2_values,
+        target_resolution_k=cfg.target_resolution_k,
+        now_s=est._now_s,
+        unique_conversions=est._unique_count,
+        theta_init=prior17.mean.copy(),
+        max_iters=0,
+        grid_profile="freeze",
+        use_q2_eiv=True,
+        channel_order="s2_then_fix",
+    )
+    assert abs(res_fix_lin.nis_chi2 - res_s2_lin.nis_chi2) < 1e-11
+    assert float(np.max(np.abs(res_fix_lin.theta_map - res_s2_lin.theta_map))) < 1e-11
+    assert float(np.max(np.abs(res_fix_lin.cov - res_s2_lin.cov))) / float(np.max(np.abs(res_fix_lin.cov))) < 1e-11
+    assert float(np.max(np.abs(np.asarray(res_fix_lin.snapshot.q2_mean_w) - np.asarray(res_s2_lin.snapshot.q2_mean_w)))) < 1e-11
+    sd_lin_a = np.asarray(res_fix_lin.snapshot.q2_sd_w)
+    sd_lin_b = np.asarray(res_s2_lin.snapshot.q2_sd_w)
+    assert float(np.max(np.abs(sd_lin_a - sd_lin_b) / np.maximum(sd_lin_a, 1.0))) < 1e-11
+
+    #    (b) full converged LM + freeze quadrature invariance
+    res_fix_first = solve_map_laplace(
+        est.windows,
+        prior17,
+        nm,
+        t2_samples_k=est._builder.all_t2_values,
+        target_resolution_k=cfg.target_resolution_k,
+        now_s=est._now_s,
+        unique_conversions=est._unique_count,
+        grid_profile="freeze",
+        use_q2_eiv=True,
+        channel_order="fix_then_s2",
+    )
+    res_s2_first = solve_map_laplace(
+        est.windows,
+        prior17,
+        nm,
+        t2_samples_k=est._builder.all_t2_values,
+        target_resolution_k=cfg.target_resolution_k,
+        now_s=est._now_s,
+        unique_conversions=est._unique_count,
+        grid_profile="freeze",
+        use_q2_eiv=True,
+        channel_order="s2_then_fix",
+    )
+    assert abs(res_fix_first.nis_chi2 - res_s2_first.nis_chi2) < 1e-11
+    assert float(np.max(np.abs(res_fix_first.theta_map - res_s2_first.theta_map))) < 1e-11
+    assert float(np.max(np.abs(res_fix_first.cov - res_s2_first.cov))) / float(np.max(np.abs(res_fix_first.cov))) < 1e-11
+    assert float(np.max(np.abs(np.asarray(res_fix_first.snapshot.q2_mean_w) - np.asarray(res_s2_first.snapshot.q2_mean_w)))) < 1e-11
+    sd_lm_a = np.asarray(res_fix_first.snapshot.q2_sd_w)
+    sd_lm_b = np.asarray(res_s2_first.snapshot.q2_sd_w)
+    assert float(np.max(np.abs(sd_lm_a - sd_lm_b) / np.maximum(sd_lm_a, 1.0))) < 1e-11
+
+    # 3. Clean relinearize() and retrospective_map() with zero NaN/Inf and SPD covariance
+    snap_relin = est.relinearize()
+    retro = est.retrospective_map(grid_profile="freeze")
+    for snap in (snap_online, snap_relin, retro.snapshot):
+        mean_arr = np.asarray(snap.q2_mean_w, dtype=np.float64)
+        sd_arr = np.asarray(snap.q2_sd_w, dtype=np.float64)
+        assert mean_arr.shape == (17,)
+        assert sd_arr.shape == (17,)
+        assert np.all(np.isfinite(mean_arr))
+        assert np.all(np.isfinite(sd_arr))
+        assert np.all(sd_arr > 0.0)
+    assert np.all(np.isfinite(est.posterior_cov))
+    assert float(np.min(np.linalg.eigvalsh(est.posterior_cov))) > 0.0
+    assert np.all(np.isfinite(retro.cov))
+    assert float(np.min(np.linalg.eigvalsh(retro.cov))) > 0.0
+
+
+def test_e1b_17knot_provenance_replay_and_fail_closed_tampering() -> None:
+    """Genuine 17-knot replay passes across all 3 release modes; forged 137->140 K & 13-knot default fail closed."""
+    data = _collect_17knot_cooldown(n_ticks=260, t_init_k=75.0, stop_below_k=None)
+    cfg: PlantConfig = data["config"]
+    nm: NoiseModelConfig = data["noise"]
+    ledger: ObservationLedger = data["ledger"]
+    applied_powers = data["applied_powers"]
+    steps = data["steps"]
+
+    est = SequentialBayesianEstimator(cfg, t_grid_k=B2A_NAT17_MID_T_GRID_K, noise=nm)
+    ld = ObservationLedger()
+    for st, evs in steps:
+        est.update(st, ld.ingest(evs, st.now_s), ld)
+
+    snap_online = est.snapshot()
+    snap_retro = est.retrospective_map(grid_profile="freeze").snapshot
+    snap_relin = est.relinearize()
+
+    # (a) online_snapshot
+    rep_online = verify_release_by_replay(
+        ledger,
+        applied_powers,
+        cfg,
+        snap_online,
+        expected_t_grid_k=B2A_NAT17_MID_T_GRID_K,
+        noise_config=nm,
+    )
+    assert rep_online["passed"] is True
+    assert rep_online["t_grid_k_match"] is True
+    assert rep_online["basis_kind"] == DEFAULT_BASIS_KIND
+    assert rep_online["max_mean_diff_w"] < 1e-12
+
+    # (b) terminal_relinearize=True
+    rep_relin = verify_release_by_replay(
+        ledger,
+        applied_powers,
+        cfg,
+        snap_relin,
+        expected_t_grid_k=B2A_NAT17_MID_T_GRID_K,
+        noise_config=nm,
+        terminal_relinearize=True,
+    )
+    assert rep_relin["passed"] is True
+    assert rep_relin["t_grid_k_match"] is True
+    assert rep_relin["max_mean_diff_w"] < 1e-12
+
+    # (c) retrospective_grid_profile="freeze"
+    rep_freeze = verify_release_by_replay(
+        ledger,
+        applied_powers,
+        cfg,
+        snap_retro,
+        expected_t_grid_k=B2A_NAT17_MID_T_GRID_K,
+        noise_config=nm,
+        retrospective_grid_profile="freeze",
+    )
+    assert rep_freeze["passed"] is True
+    assert rep_freeze["t_grid_k_match"] is True
+    assert rep_freeze["max_mean_diff_w"] < 1e-12
+
+    # End-to-end evaluate_release_against_truth with 17-knot truth & expected_t_grid_k
+    truth17 = data["truth_17"]
+    assert truth17.t_grid_k == B2A_NAT17_MID_T_GRID_K
+    outcome = evaluate_release_against_truth(
+        scenario=data["scenario"],
+        config=cfg,
+        method="B3_oed2_nat17",
+        stopping_status="incomplete",
+        stopping_reason="short_provenance_check",
+        total_time_s=data["t_final_s"],
+        belief=snap_online,
+        truth=truth17,
+        ledger=ledger,
+        latencies_ms=[1.0],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.1,
+        applied_powers=applied_powers,
+        expected_t_grid_k=B2A_NAT17_MID_T_GRID_K,
+        noise_config=nm,
+    )
+    assert outcome.extra["provenance_replay"]["passed"] is True
+    assert "provenance_replay_failed" not in outcome.extra.get("certification_failures", ())
+    assert len(outcome.extra["accuracy_by_temperature"]) == 17
+
+    # Negative 1: Forged knot 137.0 -> 140.0 K MUST fail closed
+    forged_grid = tuple(140.0 if t == 137.0 else t for t in B2A_NAT17_MID_T_GRID_K)
+    forged_belief = replace(snap_online, t_grid_k=forged_grid)
+    rep_forged = verify_release_by_replay(
+        ledger,
+        applied_powers,
+        cfg,
+        forged_belief,
+        expected_t_grid_k=B2A_NAT17_MID_T_GRID_K,
+        noise_config=nm,
+    )
+    assert rep_forged["passed"] is False
+    assert rep_forged["t_grid_k_match"] is False
+    assert any(r.startswith("t_grid_k_mismatch_vs_replay") for r in rep_forged["reasons"])
+
+    # Negative 2: Checking 17-knot belief against default 13-knot expected_t_grid_k=None MUST fail closed
+    rep_default13 = verify_release_by_replay(
+        ledger,
+        applied_powers,
+        cfg,
+        snap_online,
+        noise_config=nm,
+    )
+    assert rep_default13["passed"] is False
+    assert rep_default13["t_grid_k_match"] is False
+    assert "t_grid_k_shape_mismatch" in rep_default13["reasons"]
+
+
+def test_e1b_full_5hz_closed_loop_dev01_nominal_28d() -> None:
+    """Full 5 Hz closed-loop dev_01_nominal in 28-D (B2A_NAT17_MID_T_GRID_K, deadline_ms=180.0)."""
+    sc = _get_dev_scenario("dev_01_nominal", seed=1001)
+    cfg = PlantConfig()
+    planner_cfg = PlannerConfig(deadline_ms=180.0)
+    planner = Oed2Planner(
+        planner_config=planner_cfg,
+        t_grid_k=B2A_NAT17_MID_T_GRID_K,
+        clock_fn=lambda: 0.0,
+    )
+
+    outcome, _ = run_closed_loop(
+        sc,
+        cfg,
+        planner,
+        record_trace=False,
+        deadline_ms=180.0,
+        t_grid_k=B2A_NAT17_MID_T_GRID_K,
+    )
+
+    final_belief = planner.belief()
+    assert tuple(final_belief.t_grid_k) == B2A_NAT17_MID_T_GRID_K
+    assert len(final_belief.q2_mean_w) == 17
+    assert len(final_belief.q2_sd_w) == 17
+    assert sum(1 for v in final_belief.visited_mask if v) == 17
+    assert planner.estimator.posterior_cov.shape == (28, 28)
+    assert outcome.extra["protocol_adherence"]["passed"] is True
+    assert outcome.extra["protocol_adherence"]["settlement_verified"] is True
+    assert len(outcome.extra["accuracy_by_temperature"]) == 17
+    assert math.isfinite(outcome.rmse_q2_w)
+    assert outcome.rmse_q2_w < 1.0
+    assert outcome.max_sd_q2_w > 0.0 and math.isfinite(outcome.max_sd_q2_w)
+    assert planner.settlement_witness is not None and planner.settlement_witness.settled is True
+
+    # B3FrozenPlanner also runs cleanly in 28-D
+    frozen = B3FrozenPlanner(
+        planner_config=planner_cfg,
+        t_grid_k=B2A_NAT17_MID_T_GRID_K,
+        clock_fn=lambda: 0.0,
+    )
+    frozen.reset(cfg)
+    assert tuple(frozen.belief().t_grid_k) == B2A_NAT17_MID_T_GRID_K
+    assert frozen.estimator.posterior_cov.shape == (28, 28)
+
+
+def test_e1b_17knot_trace_slice_certify_and_lean_fast_closed_loop() -> None:
+    """Real 17-knot Oed2Planner trace slice passes certify_trace + Lean 4 FastClosedLoop (zero ClosedLoop edits)."""
+    sc = _get_dev_scenario("dev_01_nominal", seed=1001)
+    cfg = PlantConfig(t_init_k=140.0, dt_control_s=1.0, max_horizon_s=60.0)
+    plant = CoupledCryoPlant(sc, cfg)
+    state = plant.state()
+    ledger = ObservationLedger()
+
+    planner_cfg = PlannerConfig(
+        decision_period_s=3.0,
+        deadline_ms=2000.0,
+        engage_drop_k=0.5,
+        min_warm_dwell_s=0.0,
+    )
+    planner = Oed2Planner(
+        planner_config=planner_cfg,
+        t_grid_k=B2A_NAT17_MID_T_GRID_K,
+        clock_fn=lambda: 0.0,
+    )
+    planner.reset(cfg)
+
+    collector = TraceCertificateCollector(
+        cfg,
+        min_coverage=planner_cfg.target_coverage_frac,
+        min_required_samples=10,
+        gain_threshold=planner_cfg.min_gain_w_per_hr,
+        allow_diminishing_stop=False,
+        default_c_virt_j_per_k=max(planner_cfg.virtual_body_c_min_j_per_k, 18.0),
+    )
+
+    replan_pos_count = 0
+    hold_pos_count = 0
+    for tick in range(24):
+        raw = plant.observe()
+        accepted = ledger.ingest(raw, state.now_s)
+        action = planner.step(state, accepted, ledger)
+        belief = planner.belief()
+        assert tuple(belief.t_grid_k) == B2A_NAT17_MID_T_GRID_K
+        decision_record = planner.last_decision_record
+
+        e_before = snapshot_plant_energy(plant)
+        next_state = plant.advance(action.power_w, dt_s=cfg.dt_control_s)
+        e_after = snapshot_plant_energy(plant)
+
+        cert = collector.record_step(
+            state_before=state,
+            applied_state=next_state,
+            decision_record=decision_record,
+            action=action,
+            belief=belief,
+            accepted_events=accepted,
+            dt_s=cfg.dt_control_s,
+            energy_before=e_before,
+            energy_after=e_after,
+            c_virt_j_per_k=max(planner_cfg.virtual_body_c_min_j_per_k, 18.0),
+            label=f"e1b_nat17_tick_{tick}_{decision_record['decision_kind']}",
+        )
+        if cert.power_w > 0:
+            assert cert.power_a_w > cert.power_b_w > 0
+            if cert.decision_kind == "REPLAN":
+                replan_pos_count += 1
+            elif cert.decision_kind == "HOLD":
+                hold_pos_count += 1
+        state = next_state
+        if replan_pos_count >= 2 and hold_pos_count >= 2:
+            break
+
+    assert replan_pos_count >= 2
+    assert hold_pos_count >= 2
+
+    final_belief = planner.belief()
+    base_pub = {
+        "t_grid_k": list(final_belief.t_grid_k),
+        "q2_mean_w": list(final_belief.q2_mean_w),
+        "q2_sd_w": list(final_belief.q2_sd_w),
+        "visited_mask": list(final_belief.visited_mask),
+        "recovered_mask": list(final_belief.visited_mask),
+    }
+    sealed_certs, sealed_pub = seal_publication_bundle(list(collector.certificates), base_pub)
+    assert len(sealed_pub["t_grid_k"]) == 17
+
+    rep_py = audit_certificates(
+        sealed_certs,
+        publication=sealed_pub,
+        require_terminal_release=False,
+        run_lean=False,
+    )
+    assert rep_py.passed is True, f"Python certify_trace rejected 17-knot slice: {rep_py.chain_failures}"
+    assert rep_py.experiment_execution_ok is True
+
+    if not _has_lean_mathlib():
+        pytest.skip("Lean 4 + Mathlib toolchain unavailable in Lean-less CI environment")
+
+    # Verify via Lean 4 `FastClosedLoop` (`decide +kernel`) on both chain & chunked compositional bridge
+    lean_chain = verify_trace_chain_in_lean(
+        sealed_certs,
+        require_fresh_start=True,
+        expected=True,
+        use_fast_equivalence=True,
+    )
+    assert lean_chain.exit_code == 0, f"Lean FastClosedLoop chain rejected:\n{lean_chain.stderr}"
+    assert lean_chain.passed is True
+
+    mid = max(1, len(sealed_certs) // 2)
+    chunks = [sealed_certs[:mid], sealed_certs[mid:]]
+    lean_chunked = verify_chunked_trace_in_lean(
+        chunks,
+        require_fresh_start=True,
+        require_nominal_descent=False,
+        require_settlement_evidence=False,
+        workers=2,
+    )
+    assert lean_chunked.passed is True, f"Lean FastClosedLoop chunked bridge rejected:\n{lean_chunked.stderr}"

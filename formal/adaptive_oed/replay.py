@@ -61,7 +61,7 @@ from .inference import (
     propagate_cartridge_trajectory,
     solve_map_laplace,
 )
-from .physics import specific_enthalpy_j_kg, specific_heat_j_kg_k
+from .physics import specific_enthalpy_j_kg, specific_heat_j_kg_k, validate_t_grid_k
 from .planner import Oed2Planner, PlannerConfig
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -223,6 +223,7 @@ def replay_trace(
     *,
     controller: ControllerProtocol | None = None,
     planner_config: PlannerConfig | None = None,
+    t_grid_k: Sequence[float] | None = None,
     max_mismatches: int = 20,
 ) -> ReplayResult:
     """Replay recorded per-tick `ObservationLedger` stream and verify bit-for-bit action equality.
@@ -230,9 +231,13 @@ def replay_trace(
     Asserts exact equality of `power_w`, `menu_id`, `stopping_status`, and
     `window_duration_s` on every tick (wall-clock `tick_ms` is excluded).
     """
+    validated_grid = None if t_grid_k is None else validate_t_grid_k(t_grid_k)
+    if controller is not None and validated_grid is not None:
+        raise ValueError("replay_trace: pass either controller or t_grid_k, not both")
     if controller is None:
         controller = Oed2Planner(
             planner_config=planner_config,
+            t_grid_k=validated_grid,
             clock_fn=lambda: 0.0,
         )
 
@@ -2140,10 +2145,12 @@ def run_journal_shadow_replay_objects(
     exclude_intervals: str | list[list[float]] | list[tuple[float, float]] | None = None,
     target_window_s: float = 12.0,
     provisional_prior_masses: bool = False,
+    t_grid_k: Sequence[float] | None = None,
     input_hashes: dict[str, str] | None = None,
     cli_command: str = "",
 ) -> dict[str, Any]:
     """Run strictly offline, write-once OED2 shadow-mode replay on validated `journal v1` + `passport v1`."""
+    grid_eff = None if t_grid_k is None else validate_t_grid_k(t_grid_k)
     _ensure_cvtl_import_paths()
     from cvtl_v2.contracts import validate_journal, validate_pair, validate_passport
 
@@ -2386,7 +2393,7 @@ def run_journal_shadow_replay_objects(
         nominal_fixture_mass_cu_kg=m_fix_kg,
         assembly_prior=ap_spec,
     )
-    prior = build_default_prior(assembly_prior=ap_spec)
+    prior = build_default_prior(t_grid_k=grid_eff, assembly_prior=ap_spec)
     default_noise_cfg = NoiseModelConfig()
     # Forward tighter journal max_gap_s into NoiseModelConfig (using max across required temp
     # channels so a tighter channel never falsely breaks a looser channel's cadence, while every
@@ -2947,6 +2954,7 @@ def run_journal_shadow_replay(
     exclude_intervals: str | list[list[float]] | list[tuple[float, float]] | None = None,
     target_window_s: float = 12.0,
     provisional_prior_masses: bool = False,
+    t_grid_k: Sequence[float] | None = None,
     cli_command: str = "",
 ) -> dict[str, Any]:
     """Load/adapt public CVTL `journal v1` + `passport v1` from disk and run offline shadow replay."""
@@ -2974,6 +2982,7 @@ def run_journal_shadow_replay(
         exclude_intervals=exclude_intervals,
         target_window_s=target_window_s,
         provisional_prior_masses=provisional_prior_masses,
+        t_grid_k=t_grid_k,
         input_hashes=hashes,
         cli_command=cli_command,
     )

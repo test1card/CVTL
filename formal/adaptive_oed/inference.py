@@ -70,6 +70,7 @@ from .contracts import (
 from .physics import (
     _GL8_W,
     _GL8_X,
+    B2A_NAT17_MID_T_GRID_K,
     DEFAULT_T_GRID_K,
     SIGMA_SB,
     T_MAX_K,
@@ -79,6 +80,7 @@ from .physics import (
     prior_q2_curve_w,
     specific_enthalpy_j_kg,
     specific_heat_j_kg_k,
+    validate_t_grid_k,
 )
 
 # Canonical nominal prior mean on DEFAULT_T_GRID_K (single source of truth from physics.py)
@@ -1344,10 +1346,10 @@ class PriorSpec:
 
 def build_prior_from_assembly(
     assembly_prior: AssemblyPriorSpec,
-    t_grid_k: Sequence[float] = DEFAULT_T_GRID_K,
+    t_grid_k: Sequence[float] | None = None,
 ) -> PriorSpec:
     """Construct joint Gaussian prior directly from researcher's `AssemblyPriorSpec`."""
-    grid = tuple(float(t) for t in t_grid_k)
+    grid = DEFAULT_T_GRID_K if t_grid_k is None else validate_t_grid_k(t_grid_k)
     n = len(grid)
     q2_mean = np.array([float(prior_q2_curve_w(t)) for t in grid], dtype=np.float64)
     q2_sd = np.maximum(
@@ -1425,7 +1427,7 @@ def build_prior_from_assembly(
 
 
 def build_default_prior(
-    t_grid_k: Sequence[float] = DEFAULT_T_GRID_K,
+    t_grid_k: Sequence[float] | None = None,
     *,
     assembly_prior: AssemblyPriorSpec | None = None,
     q2_min_sd_w: float | None = None,
@@ -7654,6 +7656,7 @@ class SequentialBayesianEstimator:
         config: PlantConfig | None = None,
         *,
         prior: PriorSpec | None = None,
+        t_grid_k: Sequence[float] | None = None,
         noise: NoiseModelConfig | None = None,
         relin_every_windows: int = 24,
         relin_step_tol: float = 0.85,
@@ -7669,7 +7672,18 @@ class SequentialBayesianEstimator:
         freeze_grid_profile: QuadratureGridProfile = "freeze",
         use_q2_eiv: bool = True,
     ) -> None:
+        validated_grid = None if t_grid_k is None else validate_t_grid_k(t_grid_k)
+        if prior is not None and validated_grid is not None:
+            prior_grid = tuple(float(x) for x in prior.t_grid_k)
+            if len(prior_grid) != len(validated_grid) or any(
+                abs(a - b) > 1e-9 for a, b in zip(prior_grid, validated_grid)
+            ):
+                raise ValueError(
+                    "conflicting prior.t_grid_k and t_grid_k: "
+                    f"prior has {len(prior_grid)} knots vs t_grid_k has {len(validated_grid)} knots"
+                )
         self._explicit_prior = prior
+        self._t_grid_k: tuple[float, ...] | None = validated_grid
         self._explicit_noise = noise
         self._config = config if config is not None else PlantConfig()
         self._relin_every = max(int(relin_every_windows), 1)
@@ -7701,7 +7715,10 @@ class SequentialBayesianEstimator:
         self._prior = (
             self._explicit_prior
             if self._explicit_prior is not None
-            else build_prior_from_assembly(self._config.assembly_prior)
+            else build_prior_from_assembly(
+                self._config.assembly_prior,
+                t_grid_k=self._t_grid_k,
+            )
         )
         self._noise = (
             self._explicit_noise
@@ -9506,6 +9523,7 @@ def estimate_local_cold_tail(
 __all__ = [
     "ASSEMBLY_PARAM_GROUPS",
     "ASSEMBLY_PARAM_NAMES",
+    "B2A_NAT17_MID_T_GRID_K",
     "DEFAULT_Q2_PRIOR_MEAN_W",
     "DEFAULT_T_GRID_K",
     "IDX_B0",
@@ -9559,5 +9577,6 @@ __all__ = [
     "solve_map_laplace",
     "ss304_cp_j_per_kg_k",
     "ss304_enthalpy_j_per_kg",
+    "validate_t_grid_k",
     "window_mean_q2_slope",
 ]

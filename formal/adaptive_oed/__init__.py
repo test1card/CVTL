@@ -16,8 +16,11 @@ from .contracts import (
     TruthReference,
     WindowDecision,
 )
+from .physics import B2A_NAT17_MID_T_GRID_K, DEFAULT_T_GRID_K, validate_t_grid_k
 
 __all__ = [
+    "B2A_NAT17_MID_T_GRID_K",
+    "DEFAULT_T_GRID_K",
     "AssemblyPriorSpec",
     "BeliefSnapshot",
     "BenchmarkOutcome",
@@ -32,4 +35,5 @@ __all__ = [
     "StoppingDecision",
     "TruthReference",
     "WindowDecision",
+    "validate_t_grid_k",
 ]
