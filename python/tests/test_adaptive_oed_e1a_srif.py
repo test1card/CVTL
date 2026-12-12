@@ -45,11 +45,13 @@ from formal.adaptive_oed.inference import (
     IDX_CU_RRR,
     IDX_LN_G20,
     IDX_LN_HEATER_G,
+    SIGMA_SB,
     NoiseModelConfig,
     QuadratureMixtureSummary,
     SequentialBayesianEstimator,
     WindowSummary,
     _BilinearQuadStats,
+    _bivariate_lognormal_nref_moments,
     _compute_visited_mask,
     _cov_from_r,
     _evaluate_miscalibration,
@@ -618,8 +620,14 @@ def test_e1a_asymmetric_quantiles_clip_knots_convergence_and_api_compat() -> Non
         max(abs(a.q05 - b.q05), abs(a.q50 - b.q50), abs(a.q95 - b.q95))
         for a, b in zip(summ_fr.q2_knots, summ_ref.q2_knots)
     )
+    assert summ_ref.n_ref_knots is not None and len(summ_ref.n_ref_knots) == prior.n_knots
+    nref_err_mw = 1e3 * max(
+        max(abs(a.q05 - b.q05), abs(a.q50 - b.q50), abs(a.q95 - b.q95), abs(a.mean - b.mean))
+        for a, b in zip(summ_fr.n_ref_knots, summ_ref.n_ref_knots)
+    )
     assert b0_err_mw < 0.5
     assert q2_err_mw < 0.5
+    assert nref_err_mw < 0.5
 
     # Backward API parity: retrospective_map preserves theta_map, cov, R_factor matching mixture mean/SD
     mres = est.retrospective_map(now_s=wins[-1].t_end_s, t_screen_ref_k=95.0, grid_profile="freeze")
@@ -695,3 +703,116 @@ def test_e1a_a8a_retrospective_map_idempotence_and_fail_closed_now_s() -> None:
             est.relinearize(now_s=bad_now)
         with pytest.raises(ValueError):
             est.freeze_summary(now_s=bad_now)
+
+
+def test_e1a_nref_marginal_propagates_nonlinear_lognormal_radiation() -> None:
+    """@codex P2: `N_ref` integrates nonlinear `exp(ln_rad)` (mean shift ~47.2 vs 36.9 mW, skewness, quantiles)."""
+    from scipy.optimize import brentq
+    from scipy.special import ndtr
+
+    t_scr = 95.0
+    t_cold = 4.5
+    rad_coeff = SIGMA_SB * (t_scr**4 - t_cold**4)
+    mu_z_val = math.log(0.008)
+    sd_z_val = 0.70
+    var_z_val = sd_z_val**2
+    mu_x_val = 2.000
+    sd_x_val = 0.020
+    var_x_val = sd_x_val**2
+
+    # Uncorrelated exact @codex benchmark: stock 0.008 m^2, log-SD = 0.70, T_scr = 95 K, 4.5 K knot
+    mom = _bivariate_lognormal_nref_moments(
+        weights=np.array([1.0]),
+        mu_x=np.array([mu_x_val]),
+        var_x=np.array([var_x_val]),
+        mu_z=np.array([mu_z_val]),
+        var_z=np.array([var_z_val]),
+        cov_xz=np.array([0.0]),
+        rad_coeff=rad_coeff,
+    )
+    # Radiative mean shift is ~47.206 mW (NOT naive plugin 36.948 mW)
+    rad_mean_mw = (mu_x_val - mom.mean) * 1e3
+    naive_rad_mw = 0.008 * rad_coeff * 1e3
+    expected_rad_mw = 0.008 * math.exp(0.5 * var_z_val) * rad_coeff * 1e3
+    assert abs(naive_rad_mw - 36.948) < 0.02
+    assert abs(expected_rad_mw - 47.206) < 0.02
+    assert abs(rad_mean_mw - expected_rad_mw) < 1e-9
+    # Strong lognormal radiative tail creates left-skewed N_ref (q50 > mean, skewness < 0)
+    assert mom.q05 < mom.q50 < mom.q95
+    assert mom.q50 > mom.mean
+    assert mom.skewness < -0.5
+
+    # Correlated 2-component mixture verified against independent 4001-pt reference 2D quadrature
+    w_mix = np.array([0.35, 0.65], dtype=np.float64)
+    mx_mix = np.array([1.95, 2.05], dtype=np.float64)
+    vx_mix = np.array([0.018**2, 0.024**2], dtype=np.float64)
+    mz_mix = np.array([math.log(0.0075), math.log(0.0085)], dtype=np.float64)
+    vz_mix = np.array([0.65**2, 0.75**2], dtype=np.float64)
+    cxz_mix = np.array([-0.30 * 0.018 * 0.65, 0.25 * 0.024 * 0.75], dtype=np.float64)
+    mom_corr = _bivariate_lognormal_nref_moments(
+        w_mix, mx_mix, vx_mix, mz_mix, vz_mix, cxz_mix, rad_coeff
+    )
+
+    u_ref = np.linspace(-7.5, 7.5, 4001, dtype=np.float64)
+    w_u = np.exp(-0.5 * u_ref * u_ref)
+    w_u /= float(np.sum(w_u))
+    sz_mix = np.sqrt(vz_mix)
+    beta_mix = cxz_mix / vz_mix
+    csd_mix = np.sqrt(np.maximum(vx_mix - cxz_mix * beta_mix, 1e-18))
+    m_ref = (
+        mx_mix[:, None]
+        + (beta_mix * sz_mix)[:, None] * u_ref[None, :]
+        - rad_coeff * np.exp(mz_mix[:, None] + sz_mix[:, None] * u_ref[None, :])
+    )
+    w_ref = (w_mix[:, None] * w_u[None, :]).ravel()
+    m_flat = m_ref.ravel()
+    s_flat = np.broadcast_to(csd_mix[:, None], m_ref.shape).ravel()
+    mu_ref = float(np.dot(w_ref, m_flat))
+    dm_ref = m_flat - mu_ref
+    var_ref = float(np.dot(w_ref, dm_ref * dm_ref + s_flat * s_flat))
+    m3_ref = float(np.dot(w_ref, dm_ref**3 + 3.0 * dm_ref * (s_flat * s_flat)))
+    q_ref = [
+        float(
+            brentq(
+                lambda x, pt=p: float(np.dot(w_ref, ndtr((x - m_flat) / s_flat))) - pt,
+                -5.0,
+                5.0,
+                xtol=1e-11,
+            )
+        )
+        for p in (0.05, 0.50, 0.95)
+    ]
+    assert abs(mom_corr.mean - mu_ref) < 1e-9
+    assert abs(mom_corr.sd - math.sqrt(var_ref)) < 1e-9
+    assert abs(mom_corr.third_central_moment - m3_ref) < 1e-9
+    assert abs(mom_corr.q05 - q_ref[0]) < 1e-5
+    assert abs(mom_corr.q50 - q_ref[1]) < 1e-5
+    assert abs(mom_corr.q95 - q_ref[2]) < 1e-5
+
+    # Degenerate regimes: sd_z == 0 and rad_coeff == 0 collapse cleanly to exact Gaussian
+    mom_z0 = _bivariate_lognormal_nref_moments(
+        np.array([1.0]), np.array([2.0]), np.array([0.02**2]),
+        np.array([mu_z_val]), np.array([0.0]), np.array([0.0]), rad_coeff,
+    )
+    assert abs(mom_z0.mean - (2.0 - 0.008 * rad_coeff)) < 1e-12
+    assert abs(mom_z0.sd - 0.02) < 1e-12
+    assert abs(mom_z0.skewness) < 1e-12
+
+    mom_r0 = _bivariate_lognormal_nref_moments(
+        np.array([1.0]), np.array([2.0]), np.array([0.02**2]),
+        np.array([mu_z_val]), np.array([var_z_val]), np.array([0.0]), 0.0,
+    )
+    assert abs(mom_r0.mean - 2.0) < 1e-12
+    assert abs(mom_r0.sd - 0.02) < 1e-12
+    assert abs(mom_r0.skewness) < 1e-12
+
+    # Degenerate cond_sd == 0 (pure lognormal radiation, zero X variance) stays exact
+    mom_x0 = _bivariate_lognormal_nref_moments(
+        np.array([1.0]), np.array([2.0]), np.array([0.0]),
+        np.array([mu_z_val]), np.array([var_z_val]), np.array([0.0]), rad_coeff,
+    )
+    from scipy.special import ndtri
+    assert abs(mom_x0.mean - (2.0 - expected_rad_mw * 1e-3)) < 1e-12
+    assert abs(mom_x0.q05 - (2.0 - rad_coeff * math.exp(mu_z_val + sd_z_val * float(ndtri(0.95))))) < 2e-4
+    assert abs(mom_x0.q50 - (2.0 - rad_coeff * math.exp(mu_z_val))) < 1e-6
+    assert abs(mom_x0.q95 - (2.0 - rad_coeff * math.exp(mu_z_val + sd_z_val * float(ndtri(0.05))))) < 1e-4

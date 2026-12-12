@@ -4407,6 +4407,165 @@ def _gaussian_mixture_scalar_moments(
     )
 
 
+def _make_std_normal_grid(n_pts: int, half_span: float = 6.5) -> tuple[np.ndarray, np.ndarray, float]:
+    u = np.linspace(-half_span, half_span, n_pts, dtype=np.float64)
+    w = np.exp(-0.5 * u * u)
+    w = w / float(np.sum(w))
+    du = float(u[1] - u[0]) if n_pts > 1 else 0.0
+    return u, w, du
+
+
+_NORM_U65, _NORM_W65, _NORM_DU65 = _make_std_normal_grid(65, 6.5)
+_NORM_U201, _NORM_W201, _NORM_DU201 = _make_std_normal_grid(201, 6.5)
+_NORM_U401, _NORM_W401, _NORM_DU401 = _make_std_normal_grid(401, 7.0)
+
+
+def _bivariate_lognormal_nref_moments(
+    weights: np.ndarray,
+    mu_x: np.ndarray,
+    var_x: np.ndarray,
+    mu_z: np.ndarray,
+    var_z: np.ndarray,
+    cov_xz: np.ndarray,
+    rad_coeff: float,
+) -> ScalarMixtureMoments:
+    """Exact moments and CDF quantiles for `N_ref = X - rad_coeff * exp(Z)` under a bivariate-Gaussian mixture.
+
+    For each mixture component `m` with weight `w_m`, `(X, Z) | f_m` is bivariate Gaussian with
+    `X = Q2_k - B0` and `Z = ln_rad`. Mean, variance, and third central moment are computed in
+    exact closed form (Stein's lemma + law of total variance, using `expm1` for zero cancellation);
+    quantiles `[q05, q50, q95]` are solved from the exact 2D marginalized Gaussian-mixture CDF over
+    `Z = mu_z + sd_z * U`, collapsing to 1D when `rad_coeff == 0` or `sd_z <= 1e-9`.
+    """
+    w = np.asarray(weights, dtype=np.float64)
+    mx = np.asarray(mu_x, dtype=np.float64)
+    vx = np.maximum(np.asarray(var_x, dtype=np.float64), 0.0)
+    mz = np.asarray(mu_z, dtype=np.float64)
+    vz = np.maximum(np.asarray(var_z, dtype=np.float64), 0.0)
+    cxz = np.asarray(cov_xz, dtype=np.float64)
+
+    mask = w > 1e-15
+    if not np.any(mask):
+        mask = np.ones_like(w, dtype=bool)
+    w = w[mask]
+    w = w / float(np.sum(w))
+    mx = mx[mask]
+    vx = vx[mask]
+    mz = mz[mask]
+    vz = vz[mask]
+    cxz = cxz[mask]
+
+    r = float(rad_coeff)
+    # Guard against numerical overflow if an extreme unconstrained variance is passed
+    vz_safe = np.minimum(vz, 25.0)
+    sz = np.sqrt(vz_safe)
+
+    if abs(r) <= 1e-18 or float(np.max(sz)) <= 1e-9:
+        q_rad = r * np.exp(np.minimum(mz, 50.0))
+        return _gaussian_mixture_scalar_moments(w, mx - q_rad, np.maximum(vx, 1e-18))
+
+    # Conditional decomposition: X | Z = mx + beta * (Z - mz) + eps, eps ~ N(0, v_cond) indep of Z
+    valid_z = vz_safe > 1e-18
+    beta = np.where(valid_z, cxz / np.where(valid_z, vz_safe, 1.0), 0.0)
+    v_cond = np.maximum(vx - cxz * beta, 0.0)
+    b = beta * sz
+
+    # Exact closed-form moments via Stein's lemma (using expm1 to avoid cancellation as sz -> 0)
+    ce1 = r * np.exp(np.minimum(mz + 0.5 * vz_safe, 50.0))
+    em1 = np.expm1(vz_safe)
+    exp_s2 = np.exp(vz_safe)
+    mu_m = mx - ce1
+    var_y = (b * b) - 2.0 * b * ce1 * sz + (ce1 * ce1) * em1
+    var_m = np.maximum(var_y + v_cond, 0.0)
+    m3_m = (
+        -3.0 * (b * b) * ce1 * vz_safe
+        + 6.0 * b * (ce1 * ce1) * sz * em1
+        - (ce1**3) * (em1 * em1) * (exp_s2 + 2.0)
+    )
+
+    mu_bar = float(np.dot(w, mu_m))
+    dm = mu_m - mu_bar
+    var_bar = max(float(np.dot(w, dm * dm + var_m)), 1e-18)
+    sd_bar = math.sqrt(var_bar)
+    m3_bar = float(np.dot(w, dm * dm * dm + 3.0 * dm * var_m + m3_m))
+    skew = m3_bar / (sd_bar**3) if sd_bar > 1e-12 else 0.0
+
+    # Adaptive 2D CDF quadrature over U ~ N(0, 1)
+    cond_sd = np.sqrt(v_cond)
+    max_cond_sd = float(np.max(cond_sd))
+    min_cond_sd = float(np.min(cond_sd))
+    # Characteristic radiative step across 1 grid spacing at +1.645 sigma
+    typ_rad_slope = float(np.max(np.abs(r) * sz * np.exp(np.minimum(mz + 1.645 * sz, 50.0))))
+
+    if max_cond_sd <= 1e-12:
+        # Degenerate zero conditional-X variance: piecewise-linear CDF over fine 401-pt U grid
+        u_g, w_u = _NORM_U401, _NORM_W401
+        z_g = mz[:, None] + sz[:, None] * u_g[None, :]
+        m_g = (mx[:, None] + b[:, None] * u_g[None, :] - r * np.exp(np.minimum(z_g, 50.0))).ravel()
+        w_g = (w[:, None] * w_u[None, :]).ravel()
+        order = np.argsort(m_g)
+        ms = m_g[order]
+        ws = w_g[order]
+        ws = ws / float(np.sum(ws))
+        cum = np.cumsum(ws) - 0.5 * ws
+        qs = [float(np.interp(p, cum, ms)) for p in (0.05, 0.50, 0.95)]
+    else:
+        if min_cond_sd >= 0.25 * typ_rad_slope * _NORM_DU65:
+            u_g, w_u = _NORM_U65, _NORM_W65
+        else:
+            u_g, w_u = _NORM_U201, _NORM_W201
+        z_g = mz[:, None] + sz[:, None] * u_g[None, :]
+        m_g = (mx[:, None] + b[:, None] * u_g[None, :] - r * np.exp(np.minimum(z_g, 50.0))).ravel()
+        s_g = np.broadcast_to(np.maximum(cond_sd, 1e-9)[:, None], z_g.shape).ravel()
+        w_g = (w[:, None] * w_u[None, :]).ravel()
+        w_mask = w_g > 1e-15
+        if np.any(w_mask):
+            w_g = w_g[w_mask]
+            w_g = w_g / float(np.sum(w_g))
+            m_g = m_g[w_mask]
+            s_g = s_g[w_mask]
+
+        def _cdf(x: float) -> float:
+            return float(np.dot(w_g, ndtr((x - m_g) / s_g)))
+
+        qs = []
+        lo_base = float(np.min(m_g - 7.5 * s_g))
+        hi_base = float(np.max(m_g + 7.5 * s_g))
+        for p in (0.05, 0.50, 0.95):
+            lo = lo_base
+            hi = hi_base
+            span = max(hi - lo, sd_bar, 1e-6)
+            for _ in range(12):
+                if _cdf(lo) <= p:
+                    break
+                lo -= span
+                span *= 2.0
+            span = max(hi - lo, sd_bar, 1e-6)
+            for _ in range(12):
+                if _cdf(hi) >= p:
+                    break
+                hi += span
+                span *= 2.0
+            if _cdf(lo) >= p:
+                qs.append(lo)
+            elif _cdf(hi) <= p:
+                qs.append(hi)
+            else:
+                qs.append(
+                    float(brentq(lambda x, p_tgt=p: _cdf(x) - p_tgt, lo, hi, xtol=1e-11, rtol=1e-11))
+                )
+
+    return ScalarMixtureMoments(
+        mean=mu_bar,
+        sd=sd_bar,
+        q05=qs[0],
+        q50=qs[1],
+        q95=qs[2],
+        third_central_moment=m3_bar,
+        skewness=skew,
+    )
+
+
 def _discrete_trapezoidal_scalar_moments(
     nodes: np.ndarray,
     weights: np.ndarray,
@@ -4687,41 +4846,75 @@ def _run_1d_quadrature_from_stats(
         nref_moms: tuple[ScalarMixtureMoments, ...] | None = None
         if t_screen_ref_k is not None and math.isfinite(t_screen_ref_k):
             t_scr = float(t_screen_ref_k)
-            eps_a_arr = np.exp(np.clip(mu_mat[rad_idx, :], -14.0, 0.0))
+            mu_z_arr = mu_mat[rad_idx, :]
+            if batched_ok and cov_eta_batch is not None:
+                var_z_arr = np.maximum(cov_eta_batch[:, rad_loc, rad_loc], 0.0)
+                var_b0_arr = np.maximum(cov_eta_batch[:, b0_loc, b0_loc], 0.0)
+                cov_b0_z_arr = cov_eta_batch[:, b0_loc, rad_loc]
+            else:
+                var_z_arr = np.array(
+                    [
+                        max(float(ck[rad_loc, rad_loc]), 0.0)
+                        if (ck := _get_cov_eta(i)) is not None
+                        else 0.0
+                        for i in range(n_q)
+                    ],
+                    dtype=np.float64,
+                )
+                var_b0_arr = np.array(
+                    [
+                        max(float(ck[b0_loc, b0_loc]), 0.0)
+                        if (ck := _get_cov_eta(i)) is not None
+                        else 1e-12
+                        for i in range(n_q)
+                    ],
+                    dtype=np.float64,
+                )
+                cov_b0_z_arr = np.array(
+                    [
+                        float(ck[b0_loc, rad_loc])
+                        if (ck := _get_cov_eta(i)) is not None
+                        else 0.0
+                        for i in range(n_q)
+                    ],
+                    dtype=np.float64,
+                )
             nref_list: list[ScalarMixtureMoments] = []
             for k in range(n_knots):
                 tk = float(prior.t_grid_k[k])
                 rad_coeff = SIGMA_SB * (t_scr**4 - tk**4)
-                q_rad_arr = eps_a_arr * rad_coeff
-                nm_arr = mu_mat[k, :] - mu_mat[b0_idx, :] - q_rad_arr
+                mu_x_arr = mu_mat[k, :] - mu_mat[b0_idx, :]
                 if batched_ok and cov_eta_batch is not None:
-                    nv_arr = np.maximum(
-                        cov_eta_batch[:, k, k]
-                        + cov_eta_batch[:, b0_loc, b0_loc]
-                        + (q_rad_arr**2) * cov_eta_batch[:, rad_loc, rad_loc]
-                        - 2.0 * cov_eta_batch[:, k, b0_loc]
-                        - 2.0 * q_rad_arr * cov_eta_batch[:, k, rad_loc]
-                        + 2.0 * q_rad_arr * cov_eta_batch[:, b0_loc, rad_loc],
-                        1e-18,
+                    var_x_arr = np.maximum(
+                        cov_eta_batch[:, k, k] + var_b0_arr - 2.0 * cov_eta_batch[:, k, b0_loc],
+                        0.0,
                     )
+                    cov_xz_arr = cov_eta_batch[:, k, rad_loc] - cov_b0_z_arr
                 else:
-                    nv_arr = np.empty(n_q, dtype=np.float64)
+                    var_x_arr = np.empty(n_q, dtype=np.float64)
+                    cov_xz_arr = np.empty(n_q, dtype=np.float64)
                     for q_i in range(n_q):
                         ck = _get_cov_eta(q_i)
-                        qr_i = float(q_rad_arr[q_i])
                         if ck is not None:
-                            v_i = (
-                                ck[k, k]
-                                + ck[b0_loc, b0_loc]
-                                + (qr_i**2) * ck[rad_loc, rad_loc]
-                                - 2.0 * ck[k, b0_loc]
-                                - 2.0 * qr_i * ck[k, rad_loc]
-                                + 2.0 * qr_i * ck[b0_loc, rad_loc]
+                            var_x_arr[q_i] = max(
+                                float(ck[k, k] + var_b0_arr[q_i] - 2.0 * ck[k, b0_loc]),
+                                0.0,
                             )
-                            nv_arr[q_i] = max(float(v_i), 1e-18)
+                            cov_xz_arr[q_i] = float(ck[k, rad_loc] - cov_b0_z_arr[q_i])
                         else:
-                            nv_arr[q_i] = 1e-12
-                nref_list.append(_gaussian_mixture_scalar_moments(w_norm, nm_arr, nv_arr))
+                            var_x_arr[q_i] = 1e-12
+                            cov_xz_arr[q_i] = 0.0
+                nref_list.append(
+                    _bivariate_lognormal_nref_moments(
+                        w_norm,
+                        mu_x_arr,
+                        var_x_arr,
+                        mu_z_arr,
+                        var_z_arr,
+                        cov_xz_arr,
+                        rad_coeff,
+                    )
+                )
             nref_moms = tuple(nref_list)
 
         summary = QuadratureMixtureSummary(
