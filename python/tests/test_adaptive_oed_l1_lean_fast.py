@@ -731,6 +731,7 @@ def test_l1_cli_chunk_size_and_workers(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
+    witness_dir = tmp_path / "kept_chunk_witnesses"
     argv = [
         "--trace",
         str(trace_file),
@@ -752,6 +753,8 @@ def test_l1_cli_chunk_size_and_workers(tmp_path: Path) -> None:
         "3",
         "--workers",
         "2",
+        "--keep-witness",
+        str(witness_dir),
     ]
     if _has_lean_mathlib():
         argv.append("--run-lean")
@@ -763,3 +766,46 @@ def test_l1_cli_chunk_size_and_workers(tmp_path: Path) -> None:
     assert report["assembly_ok"] is True
     if _has_lean_mathlib():
         assert report["lean_assembly_passed"] is True
+        assert report["lean_witness_path"] == str(witness_dir)
+        for fname in ("BoundChunk0.lean", "BoundChunk1.lean", "BoundChunk2.lean", "BoundGlobalAssembly.lean"):
+            fpath = witness_dir / fname
+            assert fpath.is_file(), f"Missing preserved chunk witness: {fpath}"
+        assert "summarizeChunk_eq_of_fields" in (witness_dir / "BoundChunk0.lean").read_text(encoding="utf-8")
+        assert "fastCheckChunkAssembly_implies_global" in (witness_dir / "BoundGlobalAssembly.lean").read_text(
+            encoding="utf-8"
+        )
+
+        # Also verify `.lean`-suffixed --keep-witness maps cleanly to `<stem>_chunks/`
+        lean_file_arg = tmp_path / "trace_witness.lean"
+        out_file2 = tmp_path / "report2.json"
+        rc2 = certify_cli_main([
+            "--trace",
+            str(trace_file),
+            "--out",
+            str(out_file2),
+            "--require-terminal-release",
+            "--require-replay-verified",
+            "--t-cold-max-k",
+            "20",
+            "--t-warm-min-k",
+            "200",
+            "--max-allowed-temp-gap-k",
+            "30",
+            "--settle-min-block-samples",
+            "4",
+            "--settle-max-gap-s",
+            "20",
+            "--chunk-size",
+            "3",
+            "--workers",
+            "2",
+            "--run-lean",
+            "--keep-witness",
+            str(lean_file_arg),
+        ])
+        assert rc2 == 0
+        expected_dir = tmp_path / "trace_witness_chunks"
+        report2 = json.loads(out_file2.read_text(encoding="utf-8"))
+        assert report2["lean_witness_path"] == str(expected_dir)
+        assert (expected_dir / "BoundGlobalAssembly.lean").is_file()
+        assert (expected_dir / "BoundChunk0.lean").is_file()

@@ -6521,6 +6521,7 @@ class ChunkedAssemblyReport:
     assembly_failures: tuple[str, ...]
     global_report: TraceAuditReport | None
     lean_assembly_passed: bool | None = None
+    lean_witness_path: str | None = None
 
 
 def assemble_chunked_certificates(
@@ -6543,6 +6544,7 @@ def assemble_chunked_certificates(
     run_lean: bool = False,
     verify_bound_chunks_in_lean: bool = False,
     lean_workers: int = 1,
+    keep_witness_dir: Path | str | None = None,
     formal_dir: Path | None = None,
     mathlib_root: str | Path | None = None,
     lean_bin: str | Path | None = None,
@@ -6599,6 +6601,7 @@ def assemble_chunked_certificates(
     )
 
     lean_asm_passed: bool | None = None
+    lean_witness_path: str | None = None
     if run_lean:
         if verify_bound_chunks_in_lean:
             lean_asm_res = verify_chunked_trace_in_lean(
@@ -6616,12 +6619,17 @@ def assemble_chunked_certificates(
                 settle_max_gap_s=settle_max_gap_s,
                 settle_drift_tol_k=settle_drift_tol_k,
                 workers=lean_workers,
+                keep_witness_dir=keep_witness_dir,
                 formal_dir=formal_dir,
                 mathlib_root=mathlib_root,
                 lean_bin=lean_bin,
                 use_cache=use_cache,
             )
         else:
+            asm_witness_path: Path | None = None
+            if keep_witness_dir is not None:
+                kw = Path(keep_witness_dir)
+                asm_witness_path = kw if kw.suffix == ".lean" else (kw / "ChunkAssemblyWitness.lean")
             lean_asm_res = verify_chunk_assembly_in_lean(
                 summaries,
                 require_fresh_start=require_fresh_start,
@@ -6637,12 +6645,14 @@ def assemble_chunked_certificates(
                 settle_max_gap_s=settle_max_gap_s,
                 settle_drift_tol_k=settle_drift_tol_k,
                 expected=True,
+                keep_witness_path=asm_witness_path,
                 formal_dir=formal_dir,
                 mathlib_root=mathlib_root,
                 lean_bin=lean_bin,
                 use_cache=use_cache,
             )
         lean_asm_passed = lean_asm_res.passed
+        lean_witness_path = lean_asm_res.witness_path
 
     flat_certs = [c for ch in chunks for c in ch]
     global_rep = audit_certificates(
@@ -6678,6 +6688,7 @@ def assemble_chunked_certificates(
         assembly_failures=asm_fails,
         global_report=global_rep,
         lean_assembly_passed=lean_asm_passed,
+        lean_witness_path=lean_witness_path,
     )
 
 
@@ -6797,7 +6808,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--keep-witness",
         default=None,
-        help="Optional path to save the generated Lean 4 witness file.",
+        help=(
+            "Optional path to save the generated Lean 4 witness file (or directory when --chunk-size > 0; "
+            "a `.lean` path with --chunk-size > 0 writes chunk & global witnesses into `<stem>_chunks/`)."
+        ),
     )
     parser.add_argument(
         "--no-cache",
@@ -6825,6 +6839,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     certs, publication = load_trace_bundle(args.trace)
     if args.chunk_size > 0:
         chunks = [certs[i : i + args.chunk_size] for i in range(0, len(certs), args.chunk_size)]
+        keep_witness_dir: Path | None = None
+        if args.keep_witness:
+            kw_raw = Path(args.keep_witness)
+            keep_witness_dir = (
+                kw_raw.with_name(f"{kw_raw.stem}_chunks")
+                if kw_raw.suffix == ".lean"
+                else kw_raw
+            )
         asm_report = assemble_chunked_certificates(
             chunks,
             require_terminal_release=bool(args.require_terminal_release),
@@ -6842,6 +6864,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             run_lean=bool(args.run_lean),
             verify_bound_chunks_in_lean=bool(args.run_lean),
             lean_workers=int(args.workers),
+            keep_witness_dir=keep_witness_dir,
             use_cache=not bool(args.no_cache),
         )
         payload: dict[str, Any] = {
@@ -6851,6 +6874,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "assembly_ok": asm_report.assembly_ok,
             "assembly_failures": list(asm_report.assembly_failures),
             "lean_assembly_passed": asm_report.lean_assembly_passed,
+            "lean_witness_path": asm_report.lean_witness_path,
             "global_report": asm_report.global_report.to_dict() if asm_report.global_report is not None else None,
         }
         out_path = Path(args.out)
