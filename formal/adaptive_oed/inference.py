@@ -1951,6 +1951,7 @@ class _CausalWindowBuilder:
         self._p_a_vals: list[float] = []
         self._p_b_times: list[float] = []
         self._p_b_vals: list[float] = []
+        self._declared_power_channels: set[str] = set()
         self._state_power_times: list[float] = []
         self._state_power_vals: list[float] = []
         self._state_screen_last: float | None = None
@@ -1984,17 +1985,18 @@ class _CausalWindowBuilder:
         if state.t_screen_latest_k is not None and math.isfinite(state.t_screen_latest_k):
             self._state_screen_last = float(state.t_screen_latest_k)
 
-    def _insert_chronological(self, times: list[float], vals: list[float], t: float, v: float) -> None:
+    def _insert_chronological(self, times: list[float], vals: list[float], t: float, v: float) -> int:
         if not times or t >= times[-1]:
             times.append(t)
             vals.append(v)
-            return
+            return len(times) - 1
         # Handle rare late-arriving out-of-order causal sample cleanly
         idx = len(times)
         while idx > 0 and times[idx - 1] > t:
             idx -= 1
         times.insert(idx, t)
         vals.insert(idx, v)
+        return idx
 
     def record_bad_events(self, bad_events: Sequence[tuple[str, float]]) -> None:
         """Record bad-quality sample timestamps (normalized channels) for strict window gating."""
@@ -2002,6 +2004,8 @@ class _CausalWindowBuilder:
             if not math.isfinite(t_bad):
                 continue
             ch = _normalize_channel(ch_raw)
+            if ch in ("power_total", "power_a", "power_b"):
+                self._declared_power_channels.add(ch)
             key = (ch, round(float(t_bad) * 1e6))
             if key not in self._bad_seen:
                 self._bad_seen.add(key)
@@ -2012,7 +2016,11 @@ class _CausalWindowBuilder:
         t = float(ev.sample_time_s)
         v = float(ev.value)
         if ch == "t2":
-            self._insert_chronological(self._t2_times, self._t2_vals, t, v)
+            idx = self._insert_chronological(self._t2_times, self._t2_vals, t, v)
+            if idx < self._cursor or (
+                self._last_sealed_t_end is not None and t <= self._last_sealed_t_end + 1e-12
+            ):
+                self._cursor = max(self._cursor + (1 if idx < self._cursor else 0), idx + 1)
         elif ch == "t1":
             self._insert_chronological(self._t1_times, self._t1_vals, t, v)
         elif ch in self._tf_series:
@@ -2021,14 +2029,18 @@ class _CausalWindowBuilder:
         elif ch == "t_screen":
             self._insert_chronological(self._screen_times, self._screen_vals, t, v)
         elif ch == "power_total":
+            self._declared_power_channels.add("power_total")
             self._insert_chronological(self._p_tot_times, self._p_tot_vals, t, v)
         elif ch == "power_a":
+            self._declared_power_channels.add("power_a")
             self._insert_chronological(self._p_a_times, self._p_a_vals, t, v)
         elif ch == "power_b":
+            self._declared_power_channels.add("power_b")
             self._insert_chronological(self._p_b_times, self._p_b_vals, t, v)
 
     def _window_power(self, t_start: float, t_end: float) -> PowerIntegralResult:
         gap = max(5.0 * self._config.keithley_poll_interval_s, 3.0)
+        span = max(float(t_end) - float(t_start), 0.0)
         mode = self._noise.power_reconstruction
         if mode == "trapezoidal":
             integrator = integrate_power_trapezoidal
@@ -2038,19 +2050,24 @@ class _CausalWindowBuilder:
             raise ValueError(
                 f"Unsupported power_reconstruction={mode!r}; expected 'trapezoidal' or 'zoh'"
             )
-        if self._p_tot_times:
-            return integrator(
-                self._p_tot_times,
-                self._p_tot_vals,
-                t_start,
-                t_end,
-                power_noise_w=self._noise.power_noise_w,
-                power_rel_noise=self._noise.power_rel_noise,
-                max_hold_gap_s=gap,
-            )
-        if self._p_a_times or self._p_b_times:
-            res_a = (
-                integrator(
+        has_tot = bool(self._p_tot_times) or ("power_total" in self._declared_power_channels)
+        has_a = bool(self._p_a_times) or ("power_a" in self._declared_power_channels)
+        has_b = bool(self._p_b_times) or ("power_b" in self._declared_power_channels)
+        if has_tot:
+            if self._p_tot_times:
+                return integrator(
+                    self._p_tot_times,
+                    self._p_tot_vals,
+                    t_start,
+                    t_end,
+                    power_noise_w=self._noise.power_noise_w,
+                    power_rel_noise=self._noise.power_rel_noise,
+                    max_hold_gap_s=gap,
+                )
+            return PowerIntegralResult(0.0, self._noise.power_noise_w**2, 0.0, span, 0)
+        if has_a or has_b:
+            if self._p_a_times:
+                res_a = integrator(
                     self._p_a_times,
                     self._p_a_vals,
                     t_start,
@@ -2059,11 +2076,13 @@ class _CausalWindowBuilder:
                     power_rel_noise=self._noise.power_rel_noise,
                     max_hold_gap_s=gap,
                 )
-                if self._p_a_times
-                else PowerIntegralResult(0.0, 0.0, 1.0, 0.0, 0)
-            )
-            res_b = (
-                integrator(
+            elif "power_a" in self._declared_power_channels:
+                res_a = PowerIntegralResult(0.0, self._noise.power_noise_w**2, 0.0, span, 0)
+            else:
+                res_a = PowerIntegralResult(0.0, 0.0, 1.0, 0.0, 0)
+
+            if self._p_b_times:
+                res_b = integrator(
                     self._p_b_times,
                     self._p_b_vals,
                     t_start,
@@ -2072,9 +2091,11 @@ class _CausalWindowBuilder:
                     power_rel_noise=self._noise.power_rel_noise,
                     max_hold_gap_s=gap,
                 )
-                if self._p_b_times
-                else PowerIntegralResult(0.0, 0.0, 1.0, 0.0, 0)
-            )
+            elif "power_b" in self._declared_power_channels:
+                res_b = PowerIntegralResult(0.0, self._noise.power_noise_w**2, 0.0, span, 0)
+            else:
+                res_b = PowerIntegralResult(0.0, 0.0, 1.0, 0.0, 0)
+
             return PowerIntegralResult(
                 power_avg_w=res_a.power_avg_w + res_b.power_avg_w,
                 var_w2=res_a.var_w2 + res_b.var_w2,
@@ -2360,11 +2381,11 @@ class _CausalWindowBuilder:
         for zname, (ts, _) in self._tf_series.items():
             if len(ts) >= 2:
                 req.add(zname)
-        if self._p_tot_times:
+        if self._p_tot_times or "power_total" in self._declared_power_channels:
             req.add("power_total")
-        if self._p_a_times:
+        if self._p_a_times or "power_a" in self._declared_power_channels:
             req.add("power_a")
-        if self._p_b_times:
+        if self._p_b_times or "power_b" in self._declared_power_channels:
             req.add("power_b")
         return req
 

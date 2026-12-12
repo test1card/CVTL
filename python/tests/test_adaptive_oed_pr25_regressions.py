@@ -1140,3 +1140,117 @@ def test_shadow_replay_uses_zoh_previous_power_matching_contact_flow(tmp_path: P
     assert float(win0["t_end_s"]) == pytest.approx(11.0, abs=1e-9)
     assert float(win0["power_avg_w"]) == pytest.approx(1.0, abs=1e-12)
     assert abs(float(win0["residual_vs_measurable_comb_w"])) <= 1e-6
+
+
+def test_pr25_codex_p1_declared_unmeasured_branch_power_stays_unknown_and_blocks_sealing() -> None:
+    """A branch with only bad power events stays unknown (never 0 W covered) and breaks windows."""
+    from formal.adaptive_oed.inference import _CausalWindowBuilder
+
+    cfg = PlantConfig(dt_control_s=0.2)
+    noise = NoiseModelConfig(min_window_samples=4, min_window_s=4.0, max_gap_s=5.0)
+    t_grid = (4.5, 10.0, 50.0, 280.0)
+
+    # 1. Two-branch case: good P_a = 1.0 W, ONLY bad P_b events over [0, 10]
+    wb = _CausalWindowBuilder(cfg, noise, t_grid)
+    cid = 1
+    for t_s in (0.0, 2.0, 4.0, 6.0, 8.0, 10.0):
+        wb.ingest_event(
+            InputEvent(
+                channel="T2",
+                value=100.0 - 0.1 * t_s,
+                unit="K",
+                sample_time_s=t_s,
+                available_time_s=t_s,
+                aperture_s=0.1,
+                quality="good",
+                conversion_id=cid,
+            )
+        )
+        cid += 1
+        wb.ingest_event(
+            InputEvent(
+                channel="P_a",
+                value=1.0,
+                unit="W",
+                sample_time_s=t_s,
+                available_time_s=t_s,
+                aperture_s=0.0,
+                quality="good",
+                conversion_id=cid,
+            )
+        )
+        cid += 1
+    wb.record_bad_events([("P_b", float(t_s)) for t_s in (0.0, 2.0, 4.0, 6.0, 8.0, 10.0)])
+
+    assert "power_b" in wb._required_channels()
+    pwr = wb._window_power(0.0, 10.0)
+    assert pwr.covered_frac == 0.0
+    assert pwr.unknown_duration_s == pytest.approx(10.0, abs=1e-9)
+    assert wb.try_seal_windows(target_duration_s=6.0) == []
+
+    # 2. Single-branch control: only P_a declared (P_b never seen good or bad) -> covered 1.0 W
+    wb_single = _CausalWindowBuilder(cfg, noise, t_grid)
+    for k, t_s in enumerate((0.0, 2.0, 4.0, 6.0, 8.0, 10.0), start=1):
+        wb_single.ingest_event(
+            InputEvent(
+                channel="P_a",
+                value=1.0,
+                unit="W",
+                sample_time_s=t_s,
+                available_time_s=t_s,
+                aperture_s=0.0,
+                quality="good",
+                conversion_id=k,
+            )
+        )
+    assert "power_b" not in wb_single._required_channels()
+    pwr_single = wb_single._window_power(0.0, 10.0)
+    assert pwr_single.covered_frac == pytest.approx(1.0, abs=1e-12)
+    assert pwr_single.power_avg_w == pytest.approx(1.0, abs=1e-12)
+
+
+def test_pr25_codex_p2_delayed_t2_insertion_preserves_nonoverlapping_sealing_cursor() -> None:
+    """Delayed T2 insertions into the consumed prefix advance `_cursor` and prevent overlap."""
+    from formal.adaptive_oed.inference import _CausalWindowBuilder
+
+    cfg = PlantConfig(dt_control_s=0.2)
+    noise = NoiseModelConfig(min_window_samples=4, min_window_s=6.0, max_gap_s=10.0)
+    t_grid = (4.5, 10.0, 50.0, 280.0)
+    wb = _CausalWindowBuilder(cfg, noise, t_grid)
+
+    def _add_t2(t_s: float, cid: int) -> None:
+        wb.ingest_event(
+            InputEvent(
+                channel="T2",
+                value=100.0 - 0.1 * t_s,
+                unit="K",
+                sample_time_s=t_s,
+                available_time_s=t_s,
+                aperture_s=0.1,
+                quality="good",
+                conversion_id=cid,
+            )
+        )
+
+    for cid, t_s in enumerate((0.0, 2.0, 4.0, 6.0, 8.0, 10.0), start=1):
+        _add_t2(t_s, cid)
+    sealed1 = wb.try_seal_windows(target_duration_s=6.0)
+    assert len(sealed1) == 1
+    assert sealed1[0].t_start_s == pytest.approx(0.0, abs=1e-9)
+    assert sealed1[0].t_end_s == pytest.approx(6.0, abs=1e-9)
+    assert wb._cursor == 4
+    assert wb._t2_times[wb._cursor] == pytest.approx(8.0, abs=1e-9)
+
+    # Deliver delayed conversions inside consumed prefix [0, 6]
+    _add_t2(1.0, 101)
+    _add_t2(3.0, 102)
+    _add_t2(6.0, 103)
+    assert wb._t2_times[wb._cursor] == pytest.approx(8.0, abs=1e-9)
+
+    # Deliver new future samples and seal next window -> strictly non-overlapping (starts at 8.0 s!)
+    for cid, t_s in enumerate((12.0, 14.0, 16.0), start=201):
+        _add_t2(t_s, cid)
+    sealed2 = wb.try_seal_windows(target_duration_s=6.0)
+    assert len(sealed2) == 1
+    assert sealed2[0].t_start_s == pytest.approx(8.0, abs=1e-9)
+    assert sealed2[0].t_start_s > sealed1[0].t_end_s
