@@ -2269,6 +2269,17 @@ def validate_settlement_witness(
     ):
         return False, "settlement_clock_gap_to_completion", None
 
+    if lc_tb is not None and belief is not None:
+        belief_now_raw = getattr(belief, "now_s", None)
+        if not isinstance(belief, BeliefSnapshot) or not _is_strict_finite_number(belief_now_raw):
+            return False, "settlement_belief_clock_mismatch", None
+        belief_now_s = float(belief_now_raw)
+        if not (
+            abs(belief_now_s - lc_tb) <= clock_eps
+            or abs(belief_now_s - (lc_tb + dt_ctrl)) <= clock_eps
+        ):
+            return False, "settlement_belief_clock_mismatch", None
+
     effective_zl_dur = (
         float(lc_tb - lc_t0) if (lc_t0 is not None and lc_tb is not None) else zl_dur
     )
@@ -2767,6 +2778,7 @@ def run_terminal_stationary_shelves_post_freeze(
     slope_limit_k_per_min: float = 0.04,
     tol_w: float = 0.05,
     settlement_witness: SettlementWitness | None = None,
+    settlement_belief: BeliefSnapshot | None = None,
     require_initial_settlement: bool = True,
     planner_config: Any | None = None,
     applied_powers: Sequence[tuple[float, float]] | None = None,
@@ -2854,23 +2866,50 @@ def run_terminal_stationary_shelves_post_freeze(
 
     # 3. UNCONDITIONAL STRICT INITIAL-WITNESS CERTIFICATION (require_tail_binding=True ALWAYS!)
     est_noise = getattr(estimator, "noise", None)
-    (
-        initial_witness_valid,
-        initial_witness_block_reason,
-        validated_initial_witness,
-    ) = validate_settlement_witness(
-        settlement_witness,
-        config=config,
-        planner_config=planner_config,
-        noise_config=est_noise if isinstance(est_noise, NoiseModelConfig) else None,
-        ledger=ledger,
-        applied_powers=applied_powers,
-        branch_powers=branch_powers,
-        lifecycle_events=lifecycle_events,
-        belief=frozen_descent,
-        total_time_s=float(entry_state.now_s) if entry_clock_ok else None,
-        require_tail_binding=True,
-    )
+    settlement_belief_valid = True
+    if settlement_belief is not None:
+        if not (
+            isinstance(settlement_belief, BeliefSnapshot)
+            and _is_strict_finite_number(settlement_belief.now_s)
+            and _is_strict_finite_number(frozen_descent.now_s)
+            and float(settlement_belief.now_s) <= float(frozen_descent.now_s) + 1e-9
+            and isinstance(settlement_belief.unique_conversions, int)
+            and not isinstance(settlement_belief.unique_conversions, bool)
+            and 0 <= settlement_belief.unique_conversions <= frozen_descent.unique_conversions
+            and tuple(settlement_belief.t_grid_k) == tuple(frozen_descent.t_grid_k)
+        ):
+            settlement_belief_valid = False
+        elif isinstance(lifecycle_events, dict) and lifecycle_events.get("base_settled_s") is not None:
+            raw_lc_tb = lifecycle_events.get("base_settled_s")
+            if (
+                _is_strict_finite_number(raw_lc_tb)
+                and abs(float(settlement_belief.now_s) - float(raw_lc_tb)) > 1e-6
+            ):
+                settlement_belief_valid = False
+
+    if not settlement_belief_valid:
+        initial_witness_valid = False
+        initial_witness_block_reason: str | None = "settlement_belief_clock_mismatch"
+        validated_initial_witness: SettlementWitness | None = None
+    else:
+        witness_belief = settlement_belief if settlement_belief is not None else frozen_descent
+        (
+            initial_witness_valid,
+            initial_witness_block_reason,
+            validated_initial_witness,
+        ) = validate_settlement_witness(
+            settlement_witness,
+            config=config,
+            planner_config=planner_config,
+            noise_config=est_noise if isinstance(est_noise, NoiseModelConfig) else None,
+            ledger=ledger,
+            applied_powers=applied_powers,
+            branch_powers=branch_powers,
+            lifecycle_events=lifecycle_events,
+            belief=witness_belief,
+            total_time_s=float(entry_state.now_s) if entry_clock_ok else None,
+            require_tail_binding=True,
+        )
 
     def _fail_closed_entry(blocked_reason: str, *, witness_reason: str | None) -> dict[str, Any]:
         if aba_return_check:
