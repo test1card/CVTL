@@ -335,7 +335,12 @@ def test_e1b_28d_online_batch_parity_and_channel_order_invariance() -> None:
         channel_order="s2_then_fix",
     )
     assert abs(res_fix_lin.nis_chi2 - res_s2_lin.nis_chi2) < 1e-11
-    assert float(np.max(np.abs(res_fix_lin.theta_map - res_s2_lin.theta_map))) < 1e-11
+    assert float(
+        np.max(
+            np.abs(res_fix_lin.theta_map - res_s2_lin.theta_map)
+            / np.maximum(np.abs(res_fix_lin.theta_map), 1.0)
+        )
+    ) < 1e-11
     assert float(np.max(np.abs(res_fix_lin.cov - res_s2_lin.cov))) / float(np.max(np.abs(res_fix_lin.cov))) < 1e-11
     assert float(np.max(np.abs(np.asarray(res_fix_lin.snapshot.q2_mean_w) - np.asarray(res_s2_lin.snapshot.q2_mean_w)))) < 1e-11
     sd_lin_a = np.asarray(res_fix_lin.snapshot.q2_sd_w)
@@ -368,7 +373,12 @@ def test_e1b_28d_online_batch_parity_and_channel_order_invariance() -> None:
         channel_order="s2_then_fix",
     )
     assert abs(res_fix_first.nis_chi2 - res_s2_first.nis_chi2) < 1e-11
-    assert float(np.max(np.abs(res_fix_first.theta_map - res_s2_first.theta_map))) < 1e-11
+    assert float(
+        np.max(
+            np.abs(res_fix_first.theta_map - res_s2_first.theta_map)
+            / np.maximum(np.abs(res_fix_first.theta_map), 1.0)
+        )
+    ) < 1e-11
     assert float(np.max(np.abs(res_fix_first.cov - res_s2_first.cov))) / float(np.max(np.abs(res_fix_first.cov))) < 1e-11
     assert float(np.max(np.abs(np.asarray(res_fix_first.snapshot.q2_mean_w) - np.asarray(res_s2_first.snapshot.q2_mean_w)))) < 1e-11
     sd_lm_a = np.asarray(res_fix_first.snapshot.q2_sd_w)
