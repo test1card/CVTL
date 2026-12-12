@@ -4048,6 +4048,22 @@ def evaluate_belief_against_truth(
                 protocol_violations.append("premature_zero_or_step_violation")
         if ledger.unique_count < EXT_CERT_MIN_LEDGER_T2_SAMPLES:
             protocol_violations.append("missing_ledger_evidence")
+        # Track 8 F2 guard: reject illegal PRE_ENGAGE -> TERMINAL_RAMP_DOWN jump with 0 active ticks
+        if uses_6phase:
+            phases_norm = [str(p).strip().upper() for p in phases_seen_raw if str(p).strip()]
+            direct_pre_to_ramp = any(
+                phases_norm[i] == "PRE_ENGAGE" and phases_norm[i + 1] == "TERMINAL_RAMP_DOWN"
+                for i in range(len(phases_norm) - 1)
+            )
+            ramp_without_active = (
+                ("TERMINAL_RAMP_DOWN" in phases_norm or lc_ev.get("ramp_begin_s") is not None)
+                and ("ACTIVE_CONTINUOUS_HEATING" not in phases_norm)
+                and (lc_ev.get("engage_time_s") is None)
+                and (lc_ev.get("engage_s") is None)
+            )
+            if direct_pre_to_ramp or ramp_without_active:
+                continuity_passed = False
+                protocol_violations.append("illegal_pre_engage_to_terminal_ramp_skip")
     if (
         settle_gate_required
         and stopping_status in ("target_reached", "diminishing_returns")
