@@ -68,6 +68,7 @@ from formal.adaptive_oed.inference import (
     B2A_NAT17_MID_T_GRID_K as INFERENCE_B2A_NAT17_MID_T_GRID_K,
 )
 from formal.adaptive_oed.inference import (
+    IDX_CU_RRR,
     N_ASSEMBLY_PARAMS,
     NoiseModelConfig,
     SequentialBayesianEstimator,
@@ -250,6 +251,22 @@ def test_e1b_grid_geometry_w0_continuation_and_validation() -> None:
         replay_trace([], PlantConfig(), controller=Oed2Planner(), t_grid_k=B2A_NAT17_MID_T_GRID_K)
 
 
+def _assert_theta_channel_order_invariant(
+    theta_a: np.ndarray,
+    theta_b: np.ndarray,
+    *,
+    n_knots: int = 17,
+    tol: float = 1e-11,
+) -> None:
+    """Enforce strict `< tol` absolute on all non-`cu_rrr` coordinates and `< tol` relative on `cu_rrr`."""
+    diff = np.abs(np.asarray(theta_a, dtype=np.float64) - np.asarray(theta_b, dtype=np.float64))
+    rrr_idx = n_knots + IDX_CU_RRR
+    non_rrr_diff = np.delete(diff, rrr_idx)
+    assert float(np.max(non_rrr_diff)) < tol
+    rrr_scale = max(abs(float(theta_a[rrr_idx])), abs(float(theta_b[rrr_idx])), 1.0)
+    assert float(diff[rrr_idx]) / rrr_scale < tol
+
+
 def test_e1b_28d_online_batch_parity_and_channel_order_invariance() -> None:
     """28-D E1a + E1-window online vs batch parity (< 1e-9) and [fix, s2] vs [s2, fix] (< 1e-11)."""
     data = _collect_17knot_cooldown(n_ticks=700, t_init_k=75.0)
@@ -335,12 +352,7 @@ def test_e1b_28d_online_batch_parity_and_channel_order_invariance() -> None:
         channel_order="s2_then_fix",
     )
     assert abs(res_fix_lin.nis_chi2 - res_s2_lin.nis_chi2) < 1e-11
-    assert float(
-        np.max(
-            np.abs(res_fix_lin.theta_map - res_s2_lin.theta_map)
-            / np.maximum(np.abs(res_fix_lin.theta_map), 1.0)
-        )
-    ) < 1e-11
+    _assert_theta_channel_order_invariant(res_fix_lin.theta_map, res_s2_lin.theta_map, n_knots=17)
     assert float(np.max(np.abs(res_fix_lin.cov - res_s2_lin.cov))) / float(np.max(np.abs(res_fix_lin.cov))) < 1e-11
     assert float(np.max(np.abs(np.asarray(res_fix_lin.snapshot.q2_mean_w) - np.asarray(res_s2_lin.snapshot.q2_mean_w)))) < 1e-11
     sd_lin_a = np.asarray(res_fix_lin.snapshot.q2_sd_w)
@@ -373,12 +385,13 @@ def test_e1b_28d_online_batch_parity_and_channel_order_invariance() -> None:
         channel_order="s2_then_fix",
     )
     assert abs(res_fix_first.nis_chi2 - res_s2_first.nis_chi2) < 1e-11
-    assert float(
-        np.max(
-            np.abs(res_fix_first.theta_map - res_s2_first.theta_map)
-            / np.maximum(np.abs(res_fix_first.theta_map), 1.0)
-        )
-    ) < 1e-11
+    _assert_theta_channel_order_invariant(res_fix_first.theta_map, res_s2_first.theta_map, n_knots=17)
+    # Negative check: degradation > 1e-11 on any non-cu_rrr coordinate (e.g. Q2(280 K) or B0) MUST fail
+    for idx_probe in (16, 17):
+        degraded = res_s2_first.theta_map.copy()
+        degraded[idx_probe] += 2e-11
+        with pytest.raises(AssertionError):
+            _assert_theta_channel_order_invariant(res_fix_first.theta_map, degraded, n_knots=17)
     assert float(np.max(np.abs(res_fix_first.cov - res_s2_first.cov))) / float(np.max(np.abs(res_fix_first.cov))) < 1e-11
     assert float(np.max(np.abs(np.asarray(res_fix_first.snapshot.q2_mean_w) - np.asarray(res_s2_first.snapshot.q2_mean_w)))) < 1e-11
     sd_lm_a = np.asarray(res_fix_first.snapshot.q2_sd_w)
