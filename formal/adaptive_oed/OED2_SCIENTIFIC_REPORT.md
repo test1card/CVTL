@@ -284,7 +284,7 @@ $$\texttt{PRE\_ENGAGE} \longrightarrow \texttt{ACTIVE\_CONTINUOUS\_HEATING} \lon
 
 | Модуль | SHA-256 (`650e25d`, исторический снимок) | SHA-256 (финальная рабочая ревизия) |
 |---|---|---|
-| [inference.py](inference.py) | `6d34be8efc381c341d9d020a3337e40ce14b8c2a734de340aab2518e7f22f814` | `0fbd6be611099a51e0f808d75fa5b8c33e0a6510abbf28029e939dde76e9cbc8` |
+| [inference.py](inference.py) | `6d34be8efc381c341d9d020a3337e40ce14b8c2a734de340aab2518e7f22f814` | `3ece21a802e3167b11d0ca8e5878b423fa9c0f70331d9e31804f8ca62098febc` |
 | [planner.py](planner.py) | `0c60312c51edb81e66ffe5b5f0a9dff6ec413d14e20c764ec5ffad6f492a05fa` | `ac9bbf881ab9df736ecdfaa85f1bc1f8ec516b680560b64ef678164cee301ad3` |
 | [evaluator.py](evaluator.py) | `313fd3247f44742772abf8bfed2f6323642d6f172c3562c4bfea93b609426d31` | `5cfeb4da17503d31c8020adb68d1fe002593c35b4861c6a3edc67fe3728ea586` |
 | [benchmark.py](benchmark.py) | `04b4698c26d41043f2cf5e2f35b29f7c4ca3bc620a02ddf53d66c947625eb952` | `8e8d6b4b55eba1a59ab127ace4669068f23258e000242a1e5afb6a59758d6add` |

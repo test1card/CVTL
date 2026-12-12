@@ -46,6 +46,7 @@ modules=(
     ControlPolicy
     OptimalStopping
     ClosedLoop
+    FastClosedLoop
     RepeatPass
 )
 
@@ -63,7 +64,7 @@ if grep -En '\b(sorry|admit)\b|^[[:space:]]*axiom[[:space:]]' "$script_dir"/*.le
     exit 1
 fi
 
-# 2. Compile all 9 modules in dependency order with -DwarningAsError=true
+# 2. Compile all 10 modules in dependency order with -DwarningAsError=true
 #    and verify via Lean.collectAxioms that ZERO declarations depend on sorryAx,
 #    Lean.ofReduceBool, Lean.trustCompiler (native_decide), or custom axioms.
 build=$(mktemp -d "${TMPDIR:-/tmp}/cvtl-oed2-lean.XXXXXXXX")
