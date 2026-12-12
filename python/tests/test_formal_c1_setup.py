@@ -1,0 +1,195 @@
+"""Synthetic source-to-journal rehearsal of the C1 mounting cross-check."""
+
+import copy
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from cvtl_v2._c1_cryodaq_v1 import adapt_cryodaq_v1_to_journal
+
+with pytest.MonkeyPatch.context() as monkeypatch:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
+    from formal.c1_setup import check as c1
+
+
+@pytest.fixture
+def bundle(tmp_path):
+    plan, _ = c1.read(c1.PROFILE)
+    setup = c1.template()
+    setup.update(
+        run_id="rehearsal",
+        assembly_id="synthetic",
+        evidence_id="fixture-demo",
+        weighing_id="scale-demo",
+        jumper_A_spec_id="jumper-demo",
+        jumper_A_length_m=0.04,
+        jumper_A_area_mm2=0.12,
+        anchor_spec_id="anchor-demo",
+        radiation_config_id="screen-demo",
+        observed=plan["target"],
+    )
+    ids = setup["instrument_ids"]
+    for key in ids:
+        ids[key] = "demo-" + key
+    counters = dict.fromkeys(ids, 0)
+    for role, expected in plan["temperature_roles"].items():
+        monitor = expected["monitor"]
+        counters[monitor] += 1
+        setup["sensors"][role] = dict(
+            expected,
+            input=expected["input"] or counters[monitor],
+            sensor_id=role,
+            pin_map_id=role,
+            curve_id="demo-4",
+            lead_spec_id="demo-sensor-wire",
+        )
+    for name, lead in setup["leads"].items():
+        lead.update(plan["owner_report"]["force_order"])
+        if "_Sense_" in name:
+            lead.update(type="demo-sense", material="demo-alloy", nominal_area_mm2=0.02)
+        lead.update(
+            thermal_to="fixture",
+            post_anchor_length_m=0,
+            R_lead_ambient_ohm=0.2,
+            length_uncertainty_m=0.002,
+            measurement_K=295,
+            evidence_id=name,
+        )
+        lead["lengths_m"] = dict(zip(lead["lengths_m"], [0.26, 0.1, 0.25, 0.1, 0.30]))
+
+    mapping = {
+        "assembly_id": setup["assembly_id"],
+        "run_id": setup["run_id"],
+        "snapshot": {
+            "assembly": "synthetic",
+            "scheme": "new_50_25_ln2",
+            "clock": "UTC",
+            "software": "demo",
+            "calibration": {"aperture": "point"},
+        },
+        "origin": {
+            "kind": "external",
+            "description": "synthetic adapter rehearsal only",
+        },
+        "channels": {},
+    }
+    csv = ["timestamp,instrument_id,channel,value,unit,status"]
+    for role, src in setup["sources"].items():
+        ch = "raw_" + role
+        monitor = setup["sensors"].get(role, {}).get("monitor", "smu")
+        src.update(channel=ch, source_channel="src_" + role)
+        unit = c1.POWER.get(role, "K")
+        mapping["channels"][ch] = {
+            "instrument_id": ids[monitor],
+            "source_channel": src["source_channel"],
+            "unit": unit,
+            "location": role,
+            "max_gap_s": 2,
+            "reconstruction": "linear",
+            "aperture_model": "point",
+            "aperture_s": 0,
+        }
+        csv.append(f"2026-01-01T00:00:00Z,{ids[monitor]},src_{role},1,{unit},ok")
+    source = tmp_path / "demo.csv"
+    source.write_text("\n".join(csv))
+    digest = hashlib.sha256(json.dumps(setup).encode()).hexdigest()
+    mapping["snapshot"]["c1_setup_sha256"] = digest
+    path = tmp_path / "mapping.json"
+    path.write_text(json.dumps(mapping))
+    journal = adapt_cryodaq_v1_to_journal(source, path)
+    passport, _ = c1.read(c1.PROFILE.with_name("c1-fixture-passport.template.json"))
+    passport.update(
+        status="owner_accepted",
+        assembly_id="synthetic",
+        temperatures={
+            "T1": "raw_T1",
+            "T2": "raw_T2_primary",
+            "Tf": "raw_Tf_mid",
+            "screens": ["raw_T_screen"],
+        },
+        branches=[
+            {
+                "id": "branch_" + b,
+                "voltage_channel": f"raw_smu{b}_U",
+                "current_channel": f"raw_smu{b}_I",
+                "current_sign": 1,
+                "physical_boundary": "heater_sense",
+            }
+            for b in "ab"
+        ],
+    )
+    for part in passport["parts"]:
+        part["temperature_channel"] = "raw_" + part["temperature_channel"]
+    return setup, mapping, journal, passport
+
+
+def run(bundle):
+    return c1.check(*bundle, setup_sha256=bundle[1]["snapshot"]["c1_setup_sha256"])
+
+
+def test_configured_input(bundle, tmp_path, monkeypatch, capsys):
+    report = run(bundle)
+    assert report["status"] == "CONFIG_MATCH_ONLY"
+    assert report["lengths_m"]["A_Force_HI"] == pytest.approx(1.01)
+    assert report["holdout"] == "raw_Tf_check"
+    files = [tmp_path / f"{i}.json" for i in range(4)]
+    for path, obj in zip(files, bundle):
+        path.write_text(json.dumps(obj))
+    monkeypatch.setattr(sys, "argv", ["check", *map(str, files)])
+    assert c1.main() == 0
+    assert "sha256" in json.loads(capsys.readouterr().out)
+    files[0].write_text(files[0].read_text() + " ")
+    assert c1.main() == 1
+    assert "setup_sha256" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("i", "path", "value"),
+    [
+        (0, "observed.branches.A.nominal_ohm", 44),
+        (0, "jumper_A_length_m", 0),
+        (0, "anchor_spec_id", None),
+        (0, "observed.branches.A.sense", "H1_only"),
+        (0, "sensors.T2_primary.input", 5),
+        (0, "sensors.T2_primary.input", True),
+        (0, "sensors.Tf_mid.input", 1),
+        (0, "sensors.Tf_check.sensor_id", "T2_opp"),
+        (0, "leads.A_Force_HI.nominal_area_mm2", 0.35),
+        (0, "leads.B_Force_LO.lengths_m.screen_to_stage1", None),
+        (0, "leads.B_Sense_LO.lengths_m.in_screen_clamp", True),
+        (0, "leads.B_Sense_LO.thermal_to", "stage2"),
+        (0, "profile_sha256", "0" * 64),
+        (1, "channels.raw_T2_primary.source_channel", "src_T2_opp"),
+        (1, "channels.raw_smua_I.scale", 2),
+        (2, "assembly_id", "other"),
+        (2, "origin.kind", "test_only"),
+        (2, "records.0.quality", "bad"),
+        (3, "branches.0.current_channel", "raw_smub_I"),
+        (3, "parts.0.temperature_channel", "raw_Tf_check"),
+        (3, "temperatures.T2", "raw_T2_opp"),
+    ],
+)
+def test_mismatch(bundle, i, path, value):
+    doc = copy.deepcopy(bundle[i])
+    obj = doc
+    keys = path.split(".")
+    for key in keys[:-1]:
+        obj = obj[int(key)] if isinstance(obj, list) else obj[key]
+    obj[keys[-1]] = value
+    with pytest.raises(ValueError):
+        run((*bundle[:i], doc, *bundle[i + 1 :]))
+
+
+def test_project_is_not_as_built(tmp_path):
+    plan, _ = c1.read(c1.PROFILE)
+    assert not any(plan["as_built"].values())
+    assert plan["owner_report"]["force_order"]["nominal_area_mm2"] == 0.12
+    assert sum(plan["route_candidate"]["lengths_m"]) == pytest.approx(1.0)
+    assert c1.template()["leads"]["A_Force_HI"]["lengths_m"]["stage1_to_load"] is None
+    path = tmp_path / "duplicate.json"
+    path.write_text('{"run_id":"A","run_id":"B"}')
+    with pytest.raises(ValueError):
+        c1.read(path)
