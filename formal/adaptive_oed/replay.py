@@ -44,7 +44,11 @@ from .contracts import (
     PlantState,
     QualityFlag,
 )
-from .evaluator import extract_assembly_parameter_summary
+from .evaluator import (
+    DEFAULT_BASIS_KIND,
+    compute_prior_spec_digest,
+    extract_assembly_parameter_summary,
+)
 from .inference import (
     _HEATER_CU_KG,
     IDX_LN_HEATER_G,
@@ -58,10 +62,16 @@ from .inference import (
     _normalize_channel,
     _validate_exclude_intervals,
     build_default_prior,
+    build_prior_from_assembly,
     propagate_cartridge_trajectory,
     solve_map_laplace,
 )
-from .physics import specific_enthalpy_j_kg, specific_heat_j_kg_k
+from .physics import (
+    DEFAULT_T_GRID_K,
+    specific_enthalpy_j_kg,
+    specific_heat_j_kg_k,
+    validate_t_grid_k,
+)
 from .planner import Oed2Planner, PlannerConfig
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -156,12 +166,158 @@ def _deserialize_plant_config(raw: dict[str, Any] | None) -> PlantConfig:
     return PlantConfig(**filtered)
 
 
-def _deserialize_planner_config(raw: dict[str, Any] | None) -> PlannerConfig | None:
-    if not raw:
+def _grids_equal(
+    a: Sequence[float],
+    b: Sequence[float],
+    *,
+    tol_k: float = 1e-9,
+) -> bool:
+    return len(a) == len(b) and all(
+        abs(float(x) - float(y)) <= tol_k for x, y in zip(a, b)
+    )
+
+
+def _validate_basis_kind(raw: Any) -> str:
+    if not isinstance(raw, str) or raw != DEFAULT_BASIS_KIND:
+        raise ValueError(
+            f"unsupported_basis_kind:{raw!r}; supported={(DEFAULT_BASIS_KIND,)}"
+        )
+    return raw
+
+
+_PLANNER_ALLOWED_LITERALS: dict[str, tuple[str, ...]] = {
+    "engagement_mode": ("190K", "causal_cooling_onset"),
+}
+_NOISE_ALLOWED_LITERALS: dict[str, tuple[str, ...]] = {
+    "power_reconstruction": ("trapezoidal", "zoh"),
+}
+
+
+def _is_strict_real_number(val: Any) -> bool:
+    return (
+        not isinstance(val, (bool, np.bool_))
+        and isinstance(val, (int, float, np.integer, np.floating))
+        and math.isfinite(float(val))
+    )
+
+
+def _is_strict_int_number(val: Any) -> bool:
+    return not isinstance(val, (bool, np.bool_)) and isinstance(val, (int, np.integer))
+
+
+def _deserialize_strict_dataclass(
+    raw: Any,
+    cls: type[Any],
+    *,
+    config_name: str,
+    allowed_literals: Mapping[str, tuple[str, ...]] = (),  # type: ignore[assignment]
+) -> Any:
+    if raw is None:
         return None
-    valid_names = {f.name for f in fields(PlannerConfig)}
-    filtered = {k: v for k, v in raw.items() if k in valid_names}
-    return PlannerConfig(**filtered)
+    if not isinstance(raw, dict) or any(not isinstance(k, str) for k in raw):
+        raise ValueError(
+            f"invalid_{config_name}: expected dict[str, Any] or None, got {type(raw).__name__}"
+        )
+    defaults = cls()
+    valid_names = {f.name for f in fields(cls)}
+    unknown = sorted(set(raw.keys()) - valid_names)
+    if unknown:
+        raise ValueError(f"invalid_{config_name}: unknown keys {unknown!r}")
+    coerced: dict[str, Any] = {}
+    lit_map = dict(allowed_literals)
+    for key, val in raw.items():
+        default_val = getattr(defaults, key)
+        if isinstance(default_val, bool):
+            if type(val) is not bool:
+                raise ValueError(
+                    f"invalid_{config_name}: field {key!r} must be bool, got {val!r}"
+                )
+            coerced[key] = val
+        elif isinstance(default_val, int):
+            if not _is_strict_int_number(val):
+                raise ValueError(
+                    f"invalid_{config_name}: field {key!r} must be strict int, got {val!r}"
+                )
+            coerced[key] = int(val)
+        elif isinstance(default_val, float):
+            if not _is_strict_real_number(val):
+                raise ValueError(
+                    f"invalid_{config_name}: field {key!r} must be finite non-bool float, got {val!r}"
+                )
+            coerced[key] = float(val)
+        elif isinstance(default_val, tuple):
+            if not isinstance(val, (list, tuple)) or any(
+                not _is_strict_real_number(elem) for elem in val
+            ):
+                raise ValueError(
+                    f"invalid_{config_name}: field {key!r} must be sequence of finite non-bool floats, got {val!r}"
+                )
+            coerced[key] = tuple(float(elem) for elem in val)
+        elif isinstance(default_val, str):
+            allowed = lit_map.get(key)
+            if not isinstance(val, str) or (allowed is not None and val not in allowed):
+                raise ValueError(
+                    f"invalid_{config_name}: field {key!r} has invalid string value {val!r}"
+                )
+            coerced[key] = str(val)
+        else:
+            coerced[key] = val
+    return cls(**coerced)
+
+
+def _deserialize_planner_config(raw: Any) -> PlannerConfig | None:
+    return _deserialize_strict_dataclass(
+        raw,
+        PlannerConfig,
+        config_name="planner_config",
+        allowed_literals=_PLANNER_ALLOWED_LITERALS,
+    )
+
+
+def _deserialize_noise_config(raw: Any) -> NoiseModelConfig | None:
+    return _deserialize_strict_dataclass(
+        raw,
+        NoiseModelConfig,
+        config_name="noise_config",
+        allowed_literals=_NOISE_ALLOWED_LITERALS,
+    )
+
+
+def _validate_prior_digest(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if (
+        not isinstance(raw, str)
+        or len(raw) != 64
+        or any(ch not in "0123456789abcdef" for ch in raw)
+    ):
+        raise ValueError(
+            f"invalid_prior_digest: expected 64-char lowercase hex SHA-256 or None, got {raw!r}"
+        )
+    return raw
+
+
+def _validate_uses_default_prior(raw: Any) -> bool | None:
+    if raw is None:
+        return None
+    if type(raw) is not bool:
+        raise ValueError(
+            f"invalid_uses_default_prior: expected bool or None, got {raw!r}"
+        )
+    return raw
+
+
+def _extract_trace_metadata(trace: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not trace or not isinstance(trace[0], dict) or "trace_metadata" not in trace[0]:
+        return None
+    meta = trace[0]["trace_metadata"]
+    if meta is None:
+        return None
+    if not isinstance(meta, dict) or any(not isinstance(k, str) for k in meta):
+        raise ValueError(
+            f"invalid_trace_metadata: expected dict, got {type(meta).__name__}"
+        )
+    return meta
 
 
 def save_trace_bundle(
@@ -172,16 +328,113 @@ def save_trace_bundle(
     scenario_id: str = "",
     controller_name: str = "B3_oed2",
     planner_config: PlannerConfig | None = None,
+    t_grid_k: Sequence[float] | None = None,
+    basis_kind: str | None = None,
+    noise_config: NoiseModelConfig | None = None,
 ) -> Path:
-    """Write a self-contained replayable JSON trace bundle."""
+    """Write a self-contained replayable JSON trace bundle preserving grid/basis/prior/noise metadata."""
+    meta = _extract_trace_metadata(trace)
+    arg_grid = None if t_grid_k is None else validate_t_grid_k(t_grid_k)
+    meta_grid = (
+        validate_t_grid_k(meta["t_grid_k"])
+        if meta is not None and "t_grid_k" in meta
+        else None
+    )
+    if arg_grid is not None and meta_grid is not None and not _grids_equal(arg_grid, meta_grid):
+        raise ValueError(
+            "conflicting_t_grid_k: explicit t_grid_k disagrees with trace_metadata.t_grid_k"
+        )
+    eff_grid = arg_grid if arg_grid is not None else (meta_grid if meta_grid is not None else DEFAULT_T_GRID_K)
+
+    arg_basis = None if basis_kind is None else _validate_basis_kind(basis_kind)
+    meta_basis = (
+        _validate_basis_kind(meta["basis_kind"])
+        if meta is not None and "basis_kind" in meta
+        else None
+    )
+    if arg_basis is not None and meta_basis is not None and arg_basis != meta_basis:
+        raise ValueError(
+            f"conflicting_basis_kind: explicit {arg_basis!r} vs trace_metadata {meta_basis!r}"
+        )
+    eff_basis = arg_basis if arg_basis is not None else (meta_basis if meta_basis is not None else DEFAULT_BASIS_KIND)
+
+    meta_pcfg = (
+        _deserialize_planner_config(meta.get("planner_config"))
+        if meta is not None and "planner_config" in meta
+        else None
+    )
+    if planner_config is not None:
+        if not isinstance(planner_config, PlannerConfig):
+            raise ValueError(
+                f"invalid_planner_config: expected PlannerConfig or None, got {type(planner_config).__name__}"
+            )
+        if meta_pcfg is not None and planner_config != meta_pcfg:
+            raise ValueError(
+                "conflicting_planner_config: explicit planner_config disagrees with trace_metadata.planner_config"
+            )
+        planner_cfg_payload: dict[str, Any] | None = asdict(planner_config)
+    elif meta_pcfg is not None:
+        planner_cfg_payload = asdict(meta_pcfg)
+    else:
+        planner_cfg_payload = None
+
+    meta_ncfg = (
+        _deserialize_noise_config(meta.get("noise_config"))
+        if meta is not None and "noise_config" in meta
+        else None
+    )
+    if noise_config is not None:
+        if not isinstance(noise_config, NoiseModelConfig):
+            raise ValueError(
+                f"invalid_noise_config: expected NoiseModelConfig or None, got {type(noise_config).__name__}"
+            )
+        if meta_ncfg is not None and noise_config != meta_ncfg:
+            raise ValueError(
+                "conflicting_noise_config: explicit noise_config disagrees with trace_metadata.noise_config"
+            )
+        noise_cfg_payload: dict[str, Any] | None = asdict(noise_config)
+    elif meta_ncfg is not None:
+        noise_cfg_payload = asdict(meta_ncfg)
+    else:
+        noise_cfg_payload = None
+
+    meta_prior_digest = (
+        _validate_prior_digest(meta.get("prior_digest"))
+        if meta is not None and "prior_digest" in meta
+        else None
+    )
+    meta_uses_default_prior = (
+        _validate_uses_default_prior(meta.get("uses_default_prior"))
+        if meta is not None and "uses_default_prior" in meta
+        else None
+    )
+    default_prior_digest = compute_prior_spec_digest(
+        build_prior_from_assembly(config.assembly_prior, t_grid_k=eff_grid)
+    )
+    if meta_prior_digest is not None:
+        eff_prior_digest = meta_prior_digest
+        eff_uses_default_prior = (
+            meta_uses_default_prior
+            if meta_uses_default_prior is not None
+            else bool(meta_prior_digest == default_prior_digest)
+        )
+    else:
+        eff_prior_digest = default_prior_digest
+        eff_uses_default_prior = True
+
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     bundle: dict[str, Any] = {
         "schema_version": "oed2_trace_v1",
         "scenario_id": str(scenario_id),
         "controller_name": str(controller_name),
+        "t_grid_k": [float(t) for t in eff_grid],
+        "basis_kind": str(eff_basis),
+        "prior_digest": eff_prior_digest,
+        "uses_default_prior": bool(eff_uses_default_prior),
         "config": asdict(config),
-        "planner_config": asdict(planner_config) if planner_config is not None else None,
+        "planner_config": planner_cfg_payload,
+        "noise_config": noise_cfg_payload,
         "ticks": trace,
     }
     out_path.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
@@ -189,7 +442,7 @@ def save_trace_bundle(
 
 
 def load_trace_bundle(path: str | Path) -> dict[str, Any]:
-    """Load a trace JSON bundle (or bare tick list) from disk."""
+    """Load and strictly validate a trace JSON bundle (or legacy bare tick list) from disk."""
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     if isinstance(raw, list):
         return {
@@ -198,10 +451,84 @@ def load_trace_bundle(path: str | Path) -> dict[str, Any]:
             "controller_name": "B3_oed2",
             "config": asdict(PlantConfig()),
             "planner_config": None,
+            "noise_config": None,
             "ticks": raw,
         }
-    if not isinstance(raw, dict) or "ticks" not in raw:
-        raise ValueError(f"Invalid trace bundle format in {path}: expected dict with 'ticks' or list")
+    if not isinstance(raw, dict) or "ticks" not in raw or not isinstance(raw["ticks"], list):
+        raise ValueError(f"Invalid trace bundle format in {path}: expected dict with 'ticks' list or list")
+
+    bundle_grid: tuple[float, ...] | None = None
+    if "t_grid_k" in raw:
+        bundle_grid = validate_t_grid_k(raw["t_grid_k"])
+    if "basis_kind" in raw:
+        _validate_basis_kind(raw["basis_kind"])
+    bundle_pcfg = (
+        _deserialize_planner_config(raw["planner_config"])
+        if "planner_config" in raw
+        else None
+    )
+    bundle_ncfg = (
+        _deserialize_noise_config(raw["noise_config"])
+        if "noise_config" in raw
+        else None
+    )
+    bundle_pd = (
+        _validate_prior_digest(raw["prior_digest"])
+        if "prior_digest" in raw
+        else None
+    )
+    bundle_udp = (
+        _validate_uses_default_prior(raw["uses_default_prior"])
+        if "uses_default_prior" in raw
+        else None
+    )
+
+    meta = _extract_trace_metadata(raw["ticks"])
+    if meta is not None:
+        if "basis_kind" in meta:
+            _validate_basis_kind(meta["basis_kind"])
+        if "t_grid_k" in meta:
+            meta_grid = validate_t_grid_k(meta["t_grid_k"])
+            if bundle_grid is not None and not _grids_equal(bundle_grid, meta_grid):
+                raise ValueError(
+                    "conflicting_t_grid_k: bundle t_grid_k disagrees with trace_metadata.t_grid_k"
+                )
+        meta_pcfg = (
+            _deserialize_planner_config(meta["planner_config"])
+            if "planner_config" in meta
+            else None
+        )
+        if bundle_pcfg is not None and meta_pcfg is not None and bundle_pcfg != meta_pcfg:
+            raise ValueError(
+                "conflicting_planner_config: bundle planner_config disagrees with trace_metadata.planner_config"
+            )
+        meta_ncfg = (
+            _deserialize_noise_config(meta["noise_config"])
+            if "noise_config" in meta
+            else None
+        )
+        if bundle_ncfg is not None and meta_ncfg is not None and bundle_ncfg != meta_ncfg:
+            raise ValueError(
+                "conflicting_noise_config: bundle noise_config disagrees with trace_metadata.noise_config"
+            )
+        meta_pd = (
+            _validate_prior_digest(meta["prior_digest"])
+            if "prior_digest" in meta
+            else None
+        )
+        if bundle_pd is not None and meta_pd is not None and bundle_pd != meta_pd:
+            raise ValueError(
+                "conflicting_prior_digest: bundle prior_digest disagrees with trace_metadata.prior_digest"
+            )
+        meta_udp = (
+            _validate_uses_default_prior(meta["uses_default_prior"])
+            if "uses_default_prior" in meta
+            else None
+        )
+        if bundle_udp is not None and meta_udp is not None and bundle_udp != meta_udp:
+            raise ValueError(
+                "conflicting_uses_default_prior: bundle uses_default_prior disagrees with trace_metadata.uses_default_prior"
+            )
     return raw
 
 
@@ -217,12 +544,69 @@ def _exact_float_eq(a: float | None, b: float | None) -> bool:
     return fa == fb
 
 
+def _verify_controller_prior_binding(
+    controller: ControllerProtocol,
+    *,
+    explicit_controller: bool,
+    expected_prior_digest: str | None,
+    expected_uses_default_prior: bool | None,
+) -> None:
+    """Fail closed when recorded custom `PriorSpec` or `prior_digest` disagrees with replay controller."""
+    if not explicit_controller and expected_uses_default_prior is False:
+        raise ValueError(
+            "custom_prior_requires_explicit_controller: trace was recorded with a non-default "
+            "PriorSpec; pass controller= explicitly to replay_trace/replay_trace_file"
+        )
+    if expected_prior_digest is None:
+        return
+    est_obj = getattr(controller, "estimator", getattr(controller, "_estimator", None))
+    prior_obj = getattr(est_obj, "_prior", None) if est_obj is not None else None
+    if isinstance(prior_obj, PriorSpec):
+        actual_digest = compute_prior_spec_digest(prior_obj)
+        if actual_digest != expected_prior_digest:
+            raise ValueError(
+                "prior_digest_mismatch: controller PriorSpec digest "
+                f"{actual_digest[:12]} disagrees with recorded {expected_prior_digest[:12]}"
+            )
+
+
+def _verify_controller_config_binding(
+    controller: ControllerProtocol,
+    *,
+    expected_planner_config: PlannerConfig | None,
+    expected_noise_config: NoiseModelConfig | None,
+) -> None:
+    """Fail closed when controller's actual `PlannerConfig` or `NoiseModelConfig` disagrees with trace."""
+    if expected_planner_config is not None:
+        ctrl_pcfg = getattr(controller, "_planner_cfg", getattr(controller, "planner_cfg", None))
+        if isinstance(ctrl_pcfg, PlannerConfig) and ctrl_pcfg != expected_planner_config:
+            raise ValueError(
+                "conflicting_planner_config: controller PlannerConfig disagrees with recorded planner_config"
+            )
+    if expected_noise_config is not None:
+        est_obj = getattr(controller, "estimator", getattr(controller, "_estimator", None))
+        ctrl_ncfg = (
+            getattr(est_obj, "noise", getattr(est_obj, "_noise", None))
+            if est_obj is not None
+            else None
+        )
+        if isinstance(ctrl_ncfg, NoiseModelConfig) and ctrl_ncfg != expected_noise_config:
+            raise ValueError(
+                "conflicting_noise_config: controller estimator NoiseModelConfig disagrees with recorded noise_config"
+            )
+
+
 def replay_trace(
     trace: list[dict[str, Any]],
     config: PlantConfig,
     *,
     controller: ControllerProtocol | None = None,
     planner_config: PlannerConfig | None = None,
+    noise_config: NoiseModelConfig | None = None,
+    t_grid_k: Sequence[float] | None = None,
+    basis_kind: str | None = None,
+    expected_prior_digest: str | None = None,
+    expected_uses_default_prior: bool | None = None,
     max_mismatches: int = 20,
 ) -> ReplayResult:
     """Replay recorded per-tick `ObservationLedger` stream and verify bit-for-bit action equality.
@@ -230,14 +614,84 @@ def replay_trace(
     Asserts exact equality of `power_w`, `menu_id`, `stopping_status`, and
     `window_duration_s` on every tick (wall-clock `tick_ms` is excluded).
     """
+    validated_grid = None if t_grid_k is None else validate_t_grid_k(t_grid_k)
+    if basis_kind is not None:
+        _validate_basis_kind(basis_kind)
+    exp_pd = _validate_prior_digest(expected_prior_digest)
+    exp_udp = _validate_uses_default_prior(expected_uses_default_prior)
+    meta = _extract_trace_metadata(trace)
+    meta_grid: tuple[float, ...] | None = None
+    meta_pcfg: PlannerConfig | None = None
+    meta_ncfg: NoiseModelConfig | None = None
+    meta_pd: str | None = None
+    meta_udp: bool | None = None
+    if meta is not None:
+        if "basis_kind" in meta:
+            _validate_basis_kind(meta["basis_kind"])
+        if "t_grid_k" in meta:
+            meta_grid = validate_t_grid_k(meta["t_grid_k"])
+        if "planner_config" in meta:
+            meta_pcfg = _deserialize_planner_config(meta["planner_config"])
+        if "noise_config" in meta:
+            meta_ncfg = _deserialize_noise_config(meta["noise_config"])
+        if "prior_digest" in meta:
+            meta_pd = _validate_prior_digest(meta["prior_digest"])
+        if "uses_default_prior" in meta:
+            meta_udp = _validate_uses_default_prior(meta["uses_default_prior"])
+    if validated_grid is not None and meta_grid is not None and not _grids_equal(validated_grid, meta_grid):
+        raise ValueError(
+            "conflicting_t_grid_k: explicit t_grid_k disagrees with trace_metadata.t_grid_k"
+        )
+    if planner_config is not None and meta_pcfg is not None and planner_config != meta_pcfg:
+        raise ValueError(
+            "conflicting_planner_config: explicit planner_config disagrees with trace_metadata.planner_config"
+        )
+    if noise_config is not None and meta_ncfg is not None and noise_config != meta_ncfg:
+        raise ValueError(
+            "conflicting_noise_config: explicit noise_config disagrees with trace_metadata.noise_config"
+        )
+    if exp_pd is not None and meta_pd is not None and exp_pd != meta_pd:
+        raise ValueError(
+            "conflicting_prior_digest: explicit prior_digest disagrees with trace_metadata.prior_digest"
+        )
+    if exp_udp is not None and meta_udp is not None and exp_udp != meta_udp:
+        raise ValueError(
+            "conflicting_uses_default_prior: explicit uses_default_prior disagrees with trace_metadata.uses_default_prior"
+        )
+    eff_pd = exp_pd if exp_pd is not None else meta_pd
+    eff_udp = exp_udp if exp_udp is not None else meta_udp
+    eff_planner_cfg = planner_config if planner_config is not None else meta_pcfg
+    eff_noise_cfg = noise_config if noise_config is not None else meta_ncfg
+
+    explicit_controller = controller is not None
+    if controller is not None and validated_grid is not None:
+        raise ValueError("replay_trace: pass either controller or t_grid_k, not both")
     if controller is None:
+        eff_grid = validated_grid if validated_grid is not None else meta_grid
         controller = Oed2Planner(
-            planner_config=planner_config,
+            planner_config=eff_planner_cfg,
+            noise_config=eff_noise_cfg,
+            t_grid_k=eff_grid,
             clock_fn=lambda: 0.0,
         )
 
     ledger = ObservationLedger()
     controller.reset(config)
+    if meta_grid is not None and not _grids_equal(controller.belief().t_grid_k, meta_grid):
+        raise ValueError(
+            "conflicting_t_grid_k: controller belief grid disagrees with trace_metadata.t_grid_k"
+        )
+    _verify_controller_config_binding(
+        controller,
+        expected_planner_config=eff_planner_cfg,
+        expected_noise_config=eff_noise_cfg,
+    )
+    _verify_controller_prior_binding(
+        controller,
+        explicit_controller=explicit_controller,
+        expected_prior_digest=eff_pd,
+        expected_uses_default_prior=eff_udp,
+    )
     mismatches: list[dict[str, Any]] = []
 
     for idx, row in enumerate(trace):
@@ -313,15 +767,53 @@ def replay_trace(
     )
 
 
-def replay_trace_file(path: str | Path) -> ReplayResult:
+def replay_trace_file(
+    path: str | Path,
+    *,
+    t_grid_k: Sequence[float] | None = None,
+    basis_kind: str | None = None,
+    controller: ControllerProtocol | None = None,
+    max_mismatches: int = 20,
+) -> ReplayResult:
     """Load a trace JSON bundle and verify exact bit-for-bit replay through `Oed2Planner`."""
     bundle = load_trace_bundle(path)
+    arg_grid = None if t_grid_k is None else validate_t_grid_k(t_grid_k)
+    arg_basis = None if basis_kind is None else _validate_basis_kind(basis_kind)
+    bundle_grid = validate_t_grid_k(bundle["t_grid_k"]) if "t_grid_k" in bundle else None
+    if arg_grid is not None and bundle_grid is not None and not _grids_equal(arg_grid, bundle_grid):
+        raise ValueError(
+            "conflicting_t_grid_k: explicit t_grid_k disagrees with bundle t_grid_k"
+        )
+    if controller is not None and arg_grid is not None:
+        raise ValueError("replay_trace_file: pass either controller or t_grid_k, not both")
+
+    eff_grid = arg_grid if arg_grid is not None else bundle_grid
     config = _deserialize_plant_config(bundle.get("config"))
     planner_cfg = _deserialize_planner_config(bundle.get("planner_config"))
+    noise_cfg = _deserialize_noise_config(bundle.get("noise_config"))
+    bundle_pd = _validate_prior_digest(bundle.get("prior_digest")) if "prior_digest" in bundle else None
+    bundle_udp = (
+        _validate_uses_default_prior(bundle.get("uses_default_prior"))
+        if "uses_default_prior" in bundle
+        else None
+    )
+    if controller is not None and bundle_grid is not None:
+        controller.reset(config)
+        if not _grids_equal(controller.belief().t_grid_k, bundle_grid):
+            raise ValueError(
+                "conflicting_t_grid_k: controller belief grid disagrees with bundle t_grid_k"
+            )
     return replay_trace(
         bundle["ticks"],
         config,
+        controller=controller,
         planner_config=planner_cfg,
+        noise_config=noise_cfg,
+        t_grid_k=(None if controller is not None else eff_grid),
+        basis_kind=arg_basis,
+        expected_prior_digest=bundle_pd,
+        expected_uses_default_prior=bundle_udp,
+        max_mismatches=max_mismatches,
     )
 
 
@@ -2140,10 +2632,12 @@ def run_journal_shadow_replay_objects(
     exclude_intervals: str | list[list[float]] | list[tuple[float, float]] | None = None,
     target_window_s: float = 12.0,
     provisional_prior_masses: bool = False,
+    t_grid_k: Sequence[float] | None = None,
     input_hashes: dict[str, str] | None = None,
     cli_command: str = "",
 ) -> dict[str, Any]:
     """Run strictly offline, write-once OED2 shadow-mode replay on validated `journal v1` + `passport v1`."""
+    grid_eff = None if t_grid_k is None else validate_t_grid_k(t_grid_k)
     _ensure_cvtl_import_paths()
     from cvtl_v2.contracts import validate_journal, validate_pair, validate_passport
 
@@ -2386,7 +2880,7 @@ def run_journal_shadow_replay_objects(
         nominal_fixture_mass_cu_kg=m_fix_kg,
         assembly_prior=ap_spec,
     )
-    prior = build_default_prior(assembly_prior=ap_spec)
+    prior = build_default_prior(t_grid_k=grid_eff, assembly_prior=ap_spec)
     default_noise_cfg = NoiseModelConfig()
     # Forward tighter journal max_gap_s into NoiseModelConfig (using max across required temp
     # channels so a tighter channel never falsely breaks a looser channel's cadence, while every
@@ -2947,6 +3441,7 @@ def run_journal_shadow_replay(
     exclude_intervals: str | list[list[float]] | list[tuple[float, float]] | None = None,
     target_window_s: float = 12.0,
     provisional_prior_masses: bool = False,
+    t_grid_k: Sequence[float] | None = None,
     cli_command: str = "",
 ) -> dict[str, Any]:
     """Load/adapt public CVTL `journal v1` + `passport v1` from disk and run offline shadow replay."""
@@ -2974,6 +3469,7 @@ def run_journal_shadow_replay(
         exclude_intervals=exclude_intervals,
         target_window_s=target_window_s,
         provisional_prior_masses=provisional_prior_masses,
+        t_grid_k=t_grid_k,
         input_hashes=hashes,
         cli_command=cli_command,
     )

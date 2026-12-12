@@ -91,6 +91,7 @@ from .inference import (
     predict_information_gain,
     q2_basis_weights,
     ss304_cp_j_per_kg_k,
+    validate_t_grid_k,
 )
 from .windows import WindowPhysicsConfig, select_window
 
@@ -786,12 +787,24 @@ class Oed2Planner(ControllerProtocol):
         *,
         planner_config: PlannerConfig | None = None,
         prior: PriorSpec | None = None,
+        t_grid_k: Sequence[float] | None = None,
         noise_config: NoiseModelConfig | None = None,
         window_physics: WindowPhysicsConfig | None = None,
         clock_fn: Callable[[], float] | RecordedClock | None = None,
     ) -> None:
+        validated_grid = None if t_grid_k is None else validate_t_grid_k(t_grid_k)
+        if prior is not None and validated_grid is not None:
+            prior_grid = tuple(float(x) for x in prior.t_grid_k)
+            if len(prior_grid) != len(validated_grid) or any(
+                abs(a - b) > 1e-9 for a, b in zip(prior_grid, validated_grid)
+            ):
+                raise ValueError(
+                    "conflicting prior.t_grid_k and t_grid_k: "
+                    f"prior has {len(prior_grid)} knots vs t_grid_k has {len(validated_grid)} knots"
+                )
         self._planner_cfg = planner_config if planner_config is not None else PlannerConfig()
         self._prior_init = prior
+        self._t_grid_k: tuple[float, ...] | None = validated_grid
         self._noise_init = noise_config
         self._win_phys_init = window_physics
         self._clock: Callable[[], float] | RecordedClock = (
@@ -801,6 +814,7 @@ class Oed2Planner(ControllerProtocol):
         self._estimator = SequentialBayesianEstimator(
             self._config,
             prior=self._prior_init,
+            t_grid_k=self._t_grid_k,
             noise=self._noise_init,
             relin_every_windows=36,
         )
@@ -898,8 +912,12 @@ class Oed2Planner(ControllerProtocol):
             prior=(
                 self._prior_init
                 if self._prior_init is not None
-                else build_prior_from_assembly(config.assembly_prior)
+                else build_prior_from_assembly(
+                    config.assembly_prior,
+                    t_grid_k=self._t_grid_k,
+                )
             ),
+            t_grid_k=self._t_grid_k,
             noise=(
                 self._noise_init
                 if self._noise_init is not None

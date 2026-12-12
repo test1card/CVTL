@@ -75,6 +75,7 @@ from .inference import (
     N_ASSEMBLY_PARAMS,
     NUISANCE_NAMES,
     NoiseModelConfig,
+    PriorSpec,
     QuadratureGridProfile,
     SequentialBayesianEstimator,
     _weighted_temp_noise_var,
@@ -92,6 +93,7 @@ from .physics import (
     T_MIN_K,
     specific_enthalpy_j_kg,
     true_q2_curve_w,
+    validate_t_grid_k,
 )
 from .planner import (
     PlannerConfig,
@@ -299,8 +301,17 @@ def serialize_control_action(action: ControlAction) -> dict[str, Any]:
 def _align_belief_to_grid(
     belief: BeliefSnapshot,
     target_grid_k: tuple[float, ...],
+    *,
+    grid_tol_k: float = 1e-9,
+    allow_diagnostic_interpolation: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, tuple[bool, ...]]:
-    """Align belief Q2 mean, SD, and visited mask onto `target_grid_k` (log-T interpolation if needed)."""
+    """Extract belief Q2 mean, SD, and visited mask on `target_grid_k`.
+
+    Fail-closed by default (`allow_diagnostic_interpolation=False`): any grid mismatch
+    returns `(NaN, NaN, (False, ...))` rather than silently interpolating certified scores.
+    Use `project_belief_to_diagnostic_grid` when an explicit opt-in diagnostic projection
+    onto a common comparison grid is intended.
+    """
     t_grid = tuple(float(t) for t in target_grid_k)
     n_tgt = len(t_grid)
     b_grid_arr = _strict_float_array(belief.t_grid_k)
@@ -326,11 +337,18 @@ def _align_belief_to_grid(
         )
 
     b_grid = tuple(float(t) for t in b_grid_arr)
-    if len(b_grid) == n_tgt and all(abs(a - b) <= 1e-9 for a, b in zip(b_grid, t_grid)):
+    if len(b_grid) == n_tgt and all(abs(a - b) <= float(grid_tol_k) for a, b in zip(b_grid, t_grid)):
         vis = tuple(bool(v) for v in belief.visited_mask)
         if len(vis) != n_tgt:
             vis = tuple(False for _ in t_grid)
         return mean_arr.copy(), np.maximum(sd_arr, 1e-12), vis
+
+    if not allow_diagnostic_interpolation:
+        return (
+            np.full(n_tgt, float("nan"), dtype=np.float64),
+            np.full(n_tgt, float("nan"), dtype=np.float64),
+            tuple(False for _ in t_grid),
+        )
 
     log_src = np.log(b_grid_arr)
     log_dst = np.log(np.asarray(t_grid, dtype=np.float64))
@@ -343,6 +361,15 @@ def _align_belief_to_grid(
         idx = int(np.argmin(np.abs(log_src - lt)))
         vis_aligned.append(bool(b_vis[idx]) if idx < len(b_vis) else False)
     return mean_aligned, sd_aligned, tuple(vis_aligned)
+
+
+def project_belief_to_diagnostic_grid(
+    belief: BeliefSnapshot,
+    target_grid_k: Sequence[float],
+) -> tuple[np.ndarray, np.ndarray, tuple[bool, ...]]:
+    """Opt-in diagnostic-only log-T projection onto a common comparison grid (never for certification)."""
+    grid = validate_t_grid_k(target_grid_k)
+    return _align_belief_to_grid(belief, grid, allow_diagnostic_interpolation=True)
 
 
 def _merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
@@ -795,6 +822,26 @@ def _sanitized_dataclass_dict(obj: Any) -> dict[str, Any]:
     """Convert dataclass fields to RFC-8259 JSON-safe primitives."""
     raw = asdict(obj)
     return {k: (_json_float(v) if isinstance(v, float) else v) for k, v in raw.items()}
+
+
+def compute_prior_spec_digest(prior: PriorSpec) -> str:
+    """Compute canonical SHA-256 digest binding a `PriorSpec`'s `(t_grid_k, mean, cov, assembly_prior)`."""
+    ap = getattr(prior, "assembly_prior", None)
+    ap_payload = (
+        _sanitized_dataclass_dict(ap)
+        if isinstance(ap, AssemblyPriorSpec)
+        else None
+    )
+    payload = {
+        "t_grid_k": [float(x) for x in prior.t_grid_k],
+        "mean": [float(x) for x in np.asarray(prior.mean, dtype=np.float64).ravel()],
+        "cov": [
+            [float(v) for v in row]
+            for row in np.asarray(prior.cov, dtype=np.float64)
+        ],
+        "assembly_prior": ap_payload,
+    }
+    return _sha256_json(payload)
 
 
 def compute_provenance_digests(
@@ -4924,8 +4971,22 @@ def evaluate_belief_against_truth(
         and np.all(raw_sd > 0.0)
     )
 
-    if raw_shape_ok:
-        q2_mean, q2_sd, belief_visited = _align_belief_to_grid(belief, t_grid)
+    raw_grid_matches_truth = bool(
+        raw_grid_ok
+        and raw_t_grid_arr is not None
+        and raw_t_grid_arr.size == len(t_grid)
+        and all(
+            abs(float(a) - float(b)) <= float(grid_tol_k)
+            for a, b in zip(raw_t_grid_arr, t_grid)
+        )
+    )
+    if raw_shape_ok and raw_grid_matches_truth:
+        q2_mean, q2_sd, belief_visited = _align_belief_to_grid(
+            belief,
+            t_grid,
+            grid_tol_k=float(grid_tol_k),
+            allow_diagnostic_interpolation=False,
+        )
     else:
         n_tgt = len(t_grid)
         q2_mean = np.full(n_tgt, float("nan"), dtype=np.float64)
@@ -5055,6 +5116,8 @@ def evaluate_belief_against_truth(
 
     # Single unified external certification rule across ALL methods
     cert_failures: list[str] = []
+    if raw_shape_ok and not raw_grid_matches_truth:
+        cert_failures.append("t_grid_k_mismatch_vs_truth")
     if not metrics_finite:
         cert_failures.append("nonfinite_or_invalid_belief")
     if int(belief.unique_conversions) > ledger.unique_count:
@@ -5664,6 +5727,13 @@ def evaluate_belief_against_truth(
         "truth_knot_visited_frac": truth_knot_visited_frac,
         "obs_knot_visited_frac": obs_knot_visited_frac,
         "belief_visited_frac": belief_visited_frac,
+        "grid_match_vs_truth": bool(raw_grid_matches_truth),
+        "evaluation_t_grid_k": [float(t) for t in t_grid],
+        "belief_t_grid_k": (
+            [float(t) for t in raw_t_grid_arr]
+            if raw_grid_ok and raw_t_grid_arr is not None
+            else None
+        ),
         "miscalibration_flag": bool(belief.miscalibration_flag),
         "covariance_inflated": bool(belief.covariance_inflated),
         "nis_chi2": float(belief.nis_chi2),
@@ -5880,13 +5950,48 @@ def _execute_closed_loop_core(
     deadline_ms: float | None = None,
     checkpoint_stride_s: float = ERROR_VS_TIME_STRIDE_S,
     required_protocol_profile: str | None = None,
+    t_grid_k: Sequence[float] | None = None,
 ) -> tuple[BenchmarkOutcome, list[dict[str, Any]], ObservationLedger, TruthReference, list[float], float]:
     """Internal closed-loop executor returning post-hoc ledger/truth for evaluator-only diagnostics."""
+    eval_grid = None if t_grid_k is None else validate_t_grid_k(t_grid_k)
     plant = CoupledCryoPlant()
     state = plant.reset(scenario, config)
     ledger = ObservationLedger()
     controller.reset(config)
     _exec_pcfg = getattr(controller, "_planner_cfg", getattr(controller, "planner_cfg", None))
+    _trace_meta: dict[str, Any] | None = None
+    if record_trace:
+        _init_bel = controller.belief()
+        _est0 = getattr(controller, "estimator", getattr(controller, "_estimator", None))
+        _noise0 = getattr(_est0, "noise", None) if _est0 is not None else None
+        _prior0 = getattr(_est0, "_prior", None) if _est0 is not None else None
+        _prior_digest: str | None = None
+        _uses_default_prior: bool | None = None
+        if isinstance(_prior0, PriorSpec):
+            _prior_digest = compute_prior_spec_digest(_prior0)
+            _default_prior0 = build_prior_from_assembly(
+                config.assembly_prior,
+                t_grid_k=_prior0.t_grid_k,
+            )
+            _uses_default_prior = bool(
+                _prior_digest == compute_prior_spec_digest(_default_prior0)
+            )
+        _trace_meta = {
+            "t_grid_k": [float(t) for t in _init_bel.t_grid_k],
+            "basis_kind": DEFAULT_BASIS_KIND,
+            "prior_digest": _prior_digest,
+            "uses_default_prior": _uses_default_prior,
+            "planner_config": (
+                _sanitized_dataclass_dict(_exec_pcfg)
+                if isinstance(_exec_pcfg, PlannerConfig)
+                else None
+            ),
+            "noise_config": (
+                _sanitized_dataclass_dict(_noise0)
+                if isinstance(_noise0, NoiseModelConfig)
+                else None
+            ),
+        }
     if deadline_ms is None:
         effective_deadline_ms = (
             float(getattr(_exec_pcfg, "deadline_ms", DEFAULT_DEADLINE_MS))
@@ -6009,6 +6114,8 @@ def _execute_closed_loop_core(
             }
             if raw_cw is not None:
                 trace_entry["clock_witness"] = raw_cw
+            if tick_index == 0 and _trace_meta is not None:
+                trace_entry["trace_metadata"] = copy.deepcopy(_trace_meta)
             trace.append(trace_entry)
 
         tick_index += 1
@@ -6035,7 +6142,11 @@ def _execute_closed_loop_core(
 
     # STRICT ANTI-LEAKAGE BOUNDARY:
     # Truth is requested ONLY AFTER the closed-loop simulation has completely terminated.
-    truth = plant.truth_for_evaluator()
+    truth = (
+        plant.truth_for_evaluator()
+        if t_grid_k is None
+        else plant.truth_for_evaluator(t_grid_k=eval_grid)
+    )
     final_belief = controller.belief()
     est_obj = getattr(controller, "estimator", getattr(controller, "_estimator", None))
     post_cov = getattr(est_obj, "posterior_cov", None) if est_obj is not None else None
@@ -6088,6 +6199,7 @@ def run_closed_loop(
     deadline_ms: float | None = None,
     checkpoint_stride_s: float = ERROR_VS_TIME_STRIDE_S,
     required_protocol_profile: str | None = None,
+    t_grid_k: Sequence[float] | None = None,
 ) -> tuple[BenchmarkOutcome, list[dict[str, Any]]]:
     """Run a strict anti-leakage 5 Hz closed-loop simulation and evaluate against hidden truth."""
     outcome, trace, _, _, _, _ = _execute_closed_loop_core(
@@ -6098,6 +6210,7 @@ def run_closed_loop(
         deadline_ms=deadline_ms,
         checkpoint_stride_s=checkpoint_stride_s,
         required_protocol_profile=required_protocol_profile,
+        t_grid_k=t_grid_k,
     )
     return outcome, trace
 
@@ -6111,6 +6224,7 @@ def run_closed_loop_with_oracle_bound(
     deadline_ms: float | None = None,
     checkpoint_stride_s: float = ERROR_VS_TIME_STRIDE_S,
     required_protocol_profile: str | None = None,
+    t_grid_k: Sequence[float] | None = None,
 ) -> tuple[BenchmarkOutcome, BenchmarkOutcome, list[dict[str, Any]]]:
     """Run closed-loop simulation AND compute post-hoc evaluator-only `oracle_known_assembly` bound."""
     outcome, trace, ledger, truth, latencies_ms, wall_time_s = _execute_closed_loop_core(
@@ -6121,6 +6235,7 @@ def run_closed_loop_with_oracle_bound(
         deadline_ms=deadline_ms,
         checkpoint_stride_s=checkpoint_stride_s,
         required_protocol_profile=required_protocol_profile,
+        t_grid_k=t_grid_k,
     )
     oracle_outcome = evaluate_oracle_known_assembly(
         scenario=scenario,
@@ -6440,6 +6555,7 @@ __all__ = [
     "compute_achievability_map",
     "compute_continuous_domain_coverage",
     "compute_knot_mask_continuous_coverage",
+    "compute_prior_spec_digest",
     "compute_provenance_digests",
     "compute_schur_conditional_sd_gain_mw",
     "evaluate_belief_against_truth",
@@ -6447,6 +6563,7 @@ __all__ = [
     "evaluate_release_against_truth",
     "extract_assembly_parameter_summary",
     "outcome_to_flat_dict",
+    "project_belief_to_diagnostic_grid",
     "resolve_controller_protocol_profile",
     "run_closed_loop",
     "run_closed_loop_with_oracle_bound",

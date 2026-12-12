@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_right
+from collections.abc import Sequence
 
 import numpy as np
 
@@ -37,6 +38,7 @@ from .physics import (
     specific_enthalpy_j_kg,
     specific_heat_j_kg_k,
     true_q2_curve_w,
+    validate_t_grid_k,
 )
 
 # Alexander 2-stage L-stable SDIRK2 parameter: gamma = 1 - sqrt(2) / 2
@@ -1021,15 +1023,19 @@ class CoupledCryoPlant:
             tripped=bool(self._tripped),
         )
 
-    def truth_for_evaluator(self) -> TruthReference:
+    def truth_for_evaluator(
+        self,
+        t_grid_k: Sequence[float] | None = None,
+    ) -> TruthReference:
         """Return evaluator-only hidden ground truth and exact signed energy ledger residual."""
         sc = self._require_scenario()
-        q2_true = tuple(true_q2_curve_w(t, sc) for t in DEFAULT_T_GRID_K)
+        grid = DEFAULT_T_GRID_K if t_grid_k is None else validate_t_grid_k(t_grid_k)
+        q2_true = tuple(true_q2_curve_w(t, sc) for t in grid)
         rad_cold = sum(_RAD_EPS_A_M2) * SIGMA_SB * (sc.screen_final_k**4 - 4.5**4)
         rad_leak_cold = max(0.0, float(sc.warm_rad_leak_eps_a_m2)) * SIGMA_SB * (300.0**4 - 4.5**4)
         return TruthReference(
             scenario_id=sc.scenario_id,
-            t_grid_k=DEFAULT_T_GRID_K,
+            t_grid_k=grid,
             q2_true_w=q2_true,
             background_true_w=sc.background_b0_w + rad_cold + rad_leak_cold,
             contact_g20_w_per_k=sc.contact_g20_w_per_k,
