@@ -10,9 +10,9 @@ git archive "$sha" | tar -xf - -C "$snapshot"
 cd "$snapshot"
 
 # Read only the managed interpreter and the disposable checkout during tests.
-python=$(realpath "$(uv python find --offline --managed-python 3.12)")
-runtime=$(dirname "$(dirname "$python")")
-uv sync --project python --locked --offline --dev --python "$python"
+python=$(uv python find --offline --managed-python 3.12)
+uv sync --project python --locked --offline --dev --python "$python" --link-mode copy --quiet
+runtime=$(dirname "$(dirname "$(readlink python/.venv/bin/python)")")
 export snapshot runtime
 run_suite() {
   echo "Starting $1"
@@ -24,7 +24,8 @@ run_suite() {
     --setenv PATH "$snapshot/python/.venv/bin:/usr/bin" --setenv PYTHONDONTWRITEBYTECODE 1 \
     --setenv OPENBLAS_NUM_THREADS 1 --setenv OMP_NUM_THREADS 1 \
     --setenv MKL_NUM_THREADS 1 --setenv NUMEXPR_NUM_THREADS 1 \
-    -- python tools/ci/scientific.py "$1"
+    --setenv RUFF_CACHE_DIR /tmp/ruff \
+    -- "$snapshot/python/.venv/bin/python" tools/ci/scientific.py "$1"
 }
 export -f run_suite
 if (( $# == 0 )); then
