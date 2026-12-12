@@ -43,8 +43,26 @@ jobs:
       - run: npm test
       - run: npm run build:operator
       - run: npm run test:operator
-  python-scientific:
+  python-plan:
     runs-on: ubuntu-22.04
+    outputs:
+      suites: ${{ steps.plan.outputs.suites }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: plan
+        run: |
+          suites=$(python3 tools/ci/scientific.py matrix)
+          echo "suites=$suites" >> "$GITHUB_OUTPUT"
+
+  python-tests:
+    needs: python-plan
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(needs.python-plan.outputs.suites) }}
     env:
       OPENBLAS_NUM_THREADS: "1"
       OMP_NUM_THREADS: "1"
@@ -59,9 +77,18 @@ jobs:
           enable-cache: true
       - working-directory: python
         run: uv sync --locked --dev
-      - run: uv run --project python --locked python -B -m unittest tools/contact_flow/test_analyze.py tools/phase_b/test_cryodaq_check.py
-      - working-directory: python
-        run: |
-          uv run --locked ruff check src tests ../tools/phase_b/cryodaq_check.py ../tools/phase_b/test_cryodaq_check.py
-          uv run --locked pytest -p no:cacheprovider --ignore=tests/test_bayes_v2.py
-          uv run --locked pytest -p no:cacheprovider tests/test_bayes_v2.py -k "not double_likelihood_sbc and not round2_audit"
+      - env:
+          SUITE: ${{ matrix.suite }}
+        run: uv run --project python --locked python tools/ci/scientific.py "$SUITE"
+
+  # Preserve the original check name and fail closed on missing/cancelled jobs.
+  python-scientific:
+    if: always()
+    needs: [python-plan, python-tests]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Require every scientific check
+        env:
+          PLAN: ${{ needs.python-plan.result }}
+          TESTS: ${{ needs.python-tests.result }}
+        run: test "$PLAN" = success && test "$TESTS" = success
