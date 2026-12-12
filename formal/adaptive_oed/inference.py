@@ -56,6 +56,8 @@ from typing import Literal
 import numpy as np
 from scipy.interpolate import CubicSpline, PchipInterpolator
 from scipy.linalg import cho_factor, cho_solve, solve_triangular
+from scipy.optimize import brentq
+from scipy.special import ndtr
 
 from .contracts import (
     AssemblyPriorSpec,
@@ -1497,6 +1499,71 @@ class ColdTailEstimate:
     t_min_loaded_is_projected: bool = True
 
 
+QuadratureGridProfile = Literal["stock_e0", "online", "freeze", "ref_1501", "ref_3001"]
+
+
+@dataclass(frozen=True)
+class ScalarMixtureMoments:
+    """Exact moments and asymmetric quantiles `[q05, q50, q95]` of a 1D posterior marginal."""
+
+    mean: float
+    sd: float
+    q05: float
+    q50: float
+    q95: float
+    third_central_moment: float
+    skewness: float
+
+
+@dataclass(frozen=True)
+class QuadratureMixtureSummary:
+    """Asymmetric posterior summary from the exact 1D conditional-Gaussian quadrature mixture.
+
+    Preserves `(theta_map, cov, R_factor)` separately on `MapLaplaceResult` for full
+    backward compatibility while exposing exact `[q05, q50, q95]` and skewness at freeze.
+    """
+
+    grid_profile: str
+    n_quad_nodes: int
+    ess_q: float
+    includes_clip_knots: bool
+    b0: ScalarMixtureMoments
+    bg_fix_frac: ScalarMixtureMoments
+    q2_knots: tuple[ScalarMixtureMoments, ...]
+    n_ref_knots: tuple[ScalarMixtureMoments, ...] | None
+    t_screen_ref_k: float | None
+
+
+@dataclass
+class _BilinearQuadStats:
+    """Fixed-size O(dim^2) sufficient statistics of `(A, rhs_0, g_nl)` around `theta_lin`."""
+
+    H_full: np.ndarray
+    b_full: np.ndarray
+    v_ag_full: np.ndarray
+    r0_r0: float
+    g2: float
+    g_r0: float
+
+    def copy(self) -> _BilinearQuadStats:
+        return _BilinearQuadStats(
+            self.H_full.copy(),
+            self.b_full.copy(),
+            self.v_ag_full.copy(),
+            float(self.r0_r0),
+            float(self.g2),
+            float(self.g_r0),
+        )
+
+    def add_rows(self, G_w: np.ndarray, z_rel_w: np.ndarray, g_nl_w: np.ndarray) -> None:
+        self.H_full += G_w.T @ G_w
+        self.b_full += G_w.T @ z_rel_w
+        self.v_ag_full += G_w.T @ g_nl_w
+        self.r0_r0 += float(np.dot(z_rel_w, z_rel_w))
+        self.g2 += float(np.dot(g_nl_w, g_nl_w))
+        self.g_r0 += float(np.dot(g_nl_w, z_rel_w))
+
+
 @dataclass(frozen=True)
 class MapLaplaceResult:
     """Full MAP + Laplace posterior result for both online relin and retrospective batch."""
@@ -1514,6 +1581,10 @@ class MapLaplaceResult:
     visited_mask: tuple[bool, ...]
     snapshot: BeliefSnapshot
     theta_mode: np.ndarray | None = None
+    R_lin_factor: np.ndarray | None = None
+    mixture_summary: QuadratureMixtureSummary | None = None
+    monotone_descent: bool = True
+    _quad_stats: _BilinearQuadStats | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -2158,6 +2229,38 @@ class _CausalWindowBuilder:
         t = float(now_s)
         if math.isfinite(t):
             self._latest_clock_s = max(self._latest_clock_s, t)
+
+    def max_ingested_time_s(self) -> float:
+        """Return maximum finite timestamp across all ingested channel buffers & clocks."""
+        tmax = -math.inf
+        for seq in (
+            self._t2_times,
+            self._t1_times,
+            self._screen_times,
+            self._p_tot_times,
+            self._p_a_times,
+            self._p_b_times,
+            self._state_power_times,
+        ):
+            if seq:
+                v = float(seq[-1])
+                if math.isfinite(v):
+                    tmax = max(tmax, v)
+        for tf_times, _ in self._tf_series.values():
+            if tf_times:
+                v = float(tf_times[-1])
+                if math.isfinite(v):
+                    tmax = max(tmax, v)
+        for v in self._latest_sample_time_by_channel.values():
+            fv = float(v)
+            if math.isfinite(fv):
+                tmax = max(tmax, fv)
+        for opt_t in (self._latest_clock_s, self._last_sealed_t_end, self._sealed_raw_t_end):
+            if opt_t is not None:
+                fv = float(opt_t)
+                if math.isfinite(fv):
+                    tmax = max(tmax, fv)
+        return tmax
 
     def _reorder_clock_s(self) -> float:
         t_t2 = float(self._t2_times[-1]) if self._t2_times else -math.inf
@@ -3760,6 +3863,9 @@ def _forward_window_channels(
     sigma_th0_k: float = 0.5,
     table: FastNode0EnthalpyTable = _DEFAULT_NODE0_TABLE,
     q01_out: list[float] | None = None,
+    is_restart_seg: bool = False,
+    clear_gap: bool = False,
+    gnl_out: list[float] | None = None,
 ) -> list[tuple[str, float, float, np.ndarray, float, float]]:
     """Evaluate all independent zero-EIV observation channels for one window.
 
@@ -3825,6 +3931,8 @@ def _forward_window_channels(
         jac[n_knots + IDX_LN_POWER_GAIN] = -p_in * inv_k
         jac[n_knots + IDX_CP_SCALE] -= pred * dk_tot_dcp * inv_k
         jac[n_knots + IDX_STAGE2_MASS] -= pred * dk_tot_dms2 * inv_k
+        if gnl_out is not None:
+            gnl_out.append(0.0)
         return [("tot", window.y_obs_w, float(pred), jac, window.var_tot_w2, window.var_corr_w2)]
 
     # Multi-node: propagate Node-0 heater cartridge with exact L-stable SDIRK2/BE + IFT
@@ -3836,11 +3944,11 @@ def _forward_window_channels(
             tf_top_start_k=window.tf_top_start_k,
             tf_top_end_k=window.tf_top_end_k,
             power_avg_w=window.power_avg_w,
-            gap_power_w=window.gap_power_w,
+            gap_power_w=None if clear_gap else window.gap_power_w,
             power_first_half_w=window.power_first_half_w,
             power_second_half_w=window.power_second_half_w,
             substep_profile=window.substep_profile,
-            gap_profile=window.gap_profile,
+            gap_profile=None if clear_gap else window.gap_profile,
         ),
         s_cp,
         ln_gh,
@@ -3887,6 +3995,8 @@ def _forward_window_channels(
             0.25 * window.var_corr_w2 + window.var_contact_ou_w2,
         ),
     ]
+    if gnl_out is not None:
+        gnl_out.append(-inv_scp)
 
     # Channel 2: Stage-2 enthalpy balance ONLY when full [t_a, t_b] is inside declared Q2 domain
     if window.in_q2_domain:
@@ -3912,6 +4022,8 @@ def _forward_window_channels(
                 window.var_corr_w2 + window.var_contact_ou_w2,
             )
         )
+        if gnl_out is not None:
+            gnl_out.append(inv_ks2)
 
     # Channel 3: Internal copper bar conduction drop y_grad = mean(Tf_top - Tf_bot)
     if window.has_internal_grad:
@@ -3932,6 +4044,7 @@ def _forward_window_channels(
             dt23 = q23 * inv_g23
             pred_grad = dt12 + dt23
 
+            c_q01 = inv_g12
             c_bg = _BG1_REL * inv_g12 - _BG3_REL * inv_g23
             jac_grad = np.zeros(dim, dtype=np.float64)
             jac_grad[n_knots + IDX_B0] = c_bg * f_bg
@@ -3979,16 +4092,24 @@ def _forward_window_channels(
             jac_grad[n_knots + IDX_CU_RRR] = -(
                 dt12 * (dk12_drrr / max(k12_base, 1e-9)) + dt23 * (dk23_drrr / max(k23_base, 1e-9))
             )
+        var_grad_eff = (
+            window.var_grad_k2
+            + (c_q01 * cart_out.dq01_dth0 * max(float(sigma_th0_k), 0.0)) ** 2
+            if is_restart_seg
+            else window.var_grad_k2
+        )
         out.append(
             (
                 "grad",
                 window.y_grad_k,
                 float(pred_grad),
                 jac_grad,
-                window.var_grad_k2,
+                var_grad_eff,
                 window.var_grad_corr_k2,
             )
         )
+        if gnl_out is not None:
+            gnl_out.append(float(c_bg))
 
     return out
 
@@ -4096,6 +4217,899 @@ def _srif_qr_update(
     return r_new, rhs_new
 
 
+def _srif_qr_update_batch(
+    R_prev: np.ndarray,
+    rhs_prev: np.ndarray,
+    g_mat: np.ndarray,
+    d_vec: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Batched square-root QR information update preserving positive diagonal of R."""
+    aug_a = np.vstack([R_prev, g_mat])
+    aug_b = np.concatenate([rhs_prev, d_vec])
+    q_m, r_new = np.linalg.qr(aug_a, mode="reduced")
+    rhs_new = q_m.T @ aug_b
+    signs = np.where(np.diag(r_new) >= 0.0, 1.0, -1.0)
+    return signs[:, None] * r_new, signs * rhs_new
+
+
+def _restart_sigma_th0(sigma_th0_k: float, first_power_w: float, gh_prior: float) -> float:
+    """Restart-segment initial cartridge temperature uncertainty (`segment_id != 0`)."""
+    return math.hypot(
+        sigma_th0_k,
+        max(2.0, abs(float(first_power_w)) / max(gh_prior, 0.1) + 2.0),
+    )
+
+
+def _build_quadrature_nodes(
+    *,
+    f_pr_mu: float,
+    f_pr_sd: float,
+    f_hat_raw: float,
+    f_lap_sd: float,
+    grid_profile: QuadratureGridProfile,
+) -> tuple[np.ndarray, bool]:
+    """Build sorted 1D quadrature nodes over `bg_fix_frac` with explicit `{0.05, 0.95}` knots."""
+    if grid_profile == "stock_e0":
+        f_lo = min(f_pr_mu - 4.0 * f_pr_sd, f_hat_raw - 3.0 * f_pr_sd, f_hat_raw - 5.0 * f_lap_sd)
+        f_hi = max(f_pr_mu + 4.0 * f_pr_sd, f_hat_raw + 3.0 * f_pr_sd, f_hat_raw + 5.0 * f_lap_sd)
+        grid_prior = np.linspace(f_lo, f_hi, 35, dtype=np.float64)
+        loc_lo = max(f_lo, f_hat_raw - 5.0 * f_lap_sd)
+        loc_hi = min(f_hi, f_hat_raw + 5.0 * f_lap_sd)
+        grid_local = (
+            np.linspace(loc_lo, loc_hi, 25, dtype=np.float64)
+            if loc_hi > loc_lo + 1e-15
+            else np.array([min(max(f_hat_raw, f_lo), f_hi)], dtype=np.float64)
+        )
+        raw_nodes = np.sort(np.concatenate([grid_prior, grid_local]))
+        tol_dedup = max(1e-12, 1e-4 * min(f_lap_sd, f_pr_sd))
+        dedup = [float(raw_nodes[0])]
+        for xn in raw_nodes[1:]:
+            if float(xn) - dedup[-1] > tol_dedup:
+                dedup.append(float(xn))
+        if float(raw_nodes[-1]) - dedup[-1] > 1e-15:
+            dedup.append(float(raw_nodes[-1]))
+        return np.asarray(dedup, dtype=np.float64), False
+
+    sigma_mult = 5.5 if grid_profile in ("ref_1501", "ref_3001") else 5.0
+    f_lo = min(
+        f_pr_mu - sigma_mult * f_pr_sd,
+        f_hat_raw - 3.5 * f_pr_sd,
+        f_hat_raw - 5.5 * f_lap_sd,
+    )
+    f_hi = max(
+        f_pr_mu + sigma_mult * f_pr_sd,
+        f_hat_raw + 3.5 * f_pr_sd,
+        f_hat_raw + 5.5 * f_lap_sd,
+    )
+
+    clip_pts = [c for c in (0.05, 0.95) if f_lo < c < f_hi]
+    if grid_profile == "ref_1501":
+        parts = [np.linspace(f_lo, f_hi, 1501, dtype=np.float64)]
+    elif grid_profile == "ref_3001":
+        parts = [np.linspace(f_lo, f_hi, 3001, dtype=np.float64)]
+    elif grid_profile == "freeze":
+        loc_lo = max(f_lo, f_hat_raw - 5.5 * f_lap_sd)
+        loc_hi = min(f_hi, f_hat_raw + 5.5 * f_lap_sd)
+        lowf_lo = max(f_lo, 0.05)
+        lowf_hi = min(f_hi, 0.35)
+        parts = [
+            np.linspace(f_lo, f_hi, 81, dtype=np.float64),
+            np.linspace(loc_lo, loc_hi, 41, dtype=np.float64)
+            if loc_hi > loc_lo + 1e-15
+            else np.array([f_hat_raw], dtype=np.float64),
+        ]
+        if lowf_hi > lowf_lo + 1e-9:
+            parts.append(np.linspace(lowf_lo, lowf_hi, 41, dtype=np.float64))
+    else:  # "online"
+        loc_lo = max(f_lo, f_hat_raw - 5.0 * f_lap_sd)
+        loc_hi = min(f_hi, f_hat_raw + 5.0 * f_lap_sd)
+        lowf_lo = max(f_lo, 0.05)
+        lowf_hi = min(f_hi, 0.35)
+        parts = [
+            np.linspace(f_lo, f_hi, 49, dtype=np.float64),
+            np.linspace(loc_lo, loc_hi, 25, dtype=np.float64)
+            if loc_hi > loc_lo + 1e-15
+            else np.array([f_hat_raw], dtype=np.float64),
+        ]
+        if lowf_hi > lowf_lo + 1e-9:
+            parts.append(np.linspace(lowf_lo, lowf_hi, 21, dtype=np.float64))
+
+    if clip_pts:
+        parts.append(np.asarray(clip_pts, dtype=np.float64))
+
+    raw_nodes = np.sort(np.concatenate(parts))
+    tol_dedup = (
+        1e-10
+        if grid_profile in ("ref_1501", "ref_3001")
+        else max(1e-12, 1e-5 * min(f_lap_sd, f_pr_sd))
+    )
+    dedup = [float(raw_nodes[0])]
+    for xn in raw_nodes[1:]:
+        fx = float(xn)
+        if any(abs(fx - c) <= 1e-14 for c in clip_pts):
+            if abs(fx - dedup[-1]) <= tol_dedup:
+                dedup[-1] = fx
+            else:
+                dedup.append(fx)
+        elif fx - dedup[-1] > tol_dedup:
+            dedup.append(fx)
+    if float(raw_nodes[-1]) - dedup[-1] > 1e-15:
+        dedup.append(float(raw_nodes[-1]))
+    f_nodes = np.asarray(dedup, dtype=np.float64)
+    has_clips = all(bool(np.any(np.abs(f_nodes - c) <= 1e-12)) for c in clip_pts)
+    return f_nodes, has_clips
+
+
+def _gaussian_mixture_scalar_moments(
+    weights: np.ndarray,
+    means: np.ndarray,
+    variances: np.ndarray,
+) -> ScalarMixtureMoments:
+    """Exact mean, SD, 3rd central moment, skewness, and `[q05, q50, q95]` via CDF brentq."""
+    w = np.asarray(weights, dtype=np.float64)
+    m = np.asarray(means, dtype=np.float64)
+    v = np.maximum(np.asarray(variances, dtype=np.float64), 1e-18)
+    s = np.sqrt(v)
+
+    mask = w > 1e-15
+    if not np.any(mask):
+        mask = np.ones_like(w, dtype=bool)
+    w = w[mask]
+    w = w / float(np.sum(w))
+    m = m[mask]
+    v = v[mask]
+    s = s[mask]
+
+    mu_bar = float(np.dot(w, m))
+    dm = m - mu_bar
+    var_bar = max(float(np.dot(w, dm * dm + v)), 1e-18)
+    sd_bar = math.sqrt(var_bar)
+    m3 = float(np.dot(w, dm * dm * dm + 3.0 * dm * v))
+    skew = m3 / (sd_bar**3) if sd_bar > 1e-12 else 0.0
+
+    def _cdf(x: float) -> float:
+        return float(np.dot(w, ndtr((x - m) / s)))
+
+    qs: list[float] = []
+    lo_base = float(np.min(m - 7.5 * s))
+    hi_base = float(np.max(m + 7.5 * s))
+    for p in (0.05, 0.50, 0.95):
+        lo = lo_base
+        hi = hi_base
+        span = max(hi - lo, sd_bar, 1e-6)
+        for _ in range(12):
+            if _cdf(lo) <= p:
+                break
+            lo -= span
+            span *= 2.0
+        span = max(hi - lo, sd_bar, 1e-6)
+        for _ in range(12):
+            if _cdf(hi) >= p:
+                break
+            hi += span
+            span *= 2.0
+        if _cdf(lo) >= p:
+            qs.append(lo)
+        elif _cdf(hi) <= p:
+            qs.append(hi)
+        else:
+            qs.append(
+                float(brentq(lambda x, p_tgt=p: _cdf(x) - p_tgt, lo, hi, xtol=1e-11, rtol=1e-11))
+            )
+    return ScalarMixtureMoments(
+        mean=mu_bar,
+        sd=sd_bar,
+        q05=qs[0],
+        q50=qs[1],
+        q95=qs[2],
+        third_central_moment=m3,
+        skewness=skew,
+    )
+
+
+def _make_std_normal_grid(n_pts: int, half_span: float = 8.0) -> tuple[np.ndarray, np.ndarray]:
+    u = np.linspace(-half_span, half_span, n_pts, dtype=np.float64)
+    w = np.exp(-0.5 * u * u)
+    w = w / float(np.sum(w))
+    return u, w
+
+
+_NORM_GRIDS: tuple[tuple[np.ndarray, np.ndarray], ...] = tuple(
+    _make_std_normal_grid(n_pts, 8.0) for n_pts in (65, 129, 257, 513, 1025)
+)
+
+
+def _exact_1d_concave_lognormal_cdf(
+    y: float,
+    a: float,
+    b: float,
+    r: float,
+    mz: float,
+    sz: float,
+) -> float:
+    """Exact CDF `P(a + b * U - r * exp(mz + sz * U) <= y)` for `U ~ N(0, 1)` (`|rho| = 1`)."""
+    c = r * math.exp(min(mz, 50.0))
+
+    def _f(u: float) -> float:
+        return a + b * u - r * math.exp(min(mz + sz * u, 50.0))
+
+    if b * c * sz <= 0.0:
+        # Strictly monotone in U
+        lo, hi = -20.0, 20.0
+        while (_f(lo) - y) * (_f(hi) - y) > 0.0 and hi < 1e4:
+            lo *= 2.0
+            hi *= 2.0
+        if (_f(lo) - y) * (_f(hi) - y) > 0.0:
+            return 1.0 if _f(0.0) <= y else 0.0
+        u0 = float(brentq(lambda u: _f(u) - y, lo, hi, xtol=1e-12, rtol=1e-12))
+        return float(ndtr(-u0)) if c > 0.0 else float(ndtr(u0))
+
+    u_star = math.log(b / (c * sz)) / sz
+    y_ext = _f(u_star)
+    if c > 0.0:
+        if y >= y_ext:
+            return 1.0
+        lo = u_star - 1.0
+        while _f(lo) > y and lo > -1e4:
+            lo = u_star - 2.0 * (u_star - lo)
+        hi = u_star + 1.0
+        while _f(hi) > y and hi < 1e4:
+            hi = u_star + 2.0 * (hi - u_star)
+        u_lo = (
+            float(brentq(lambda u: _f(u) - y, lo, u_star, xtol=1e-12, rtol=1e-12))
+            if _f(lo) <= y
+            else -math.inf
+        )
+        u_hi = (
+            float(brentq(lambda u: _f(u) - y, u_star, hi, xtol=1e-12, rtol=1e-12))
+            if _f(hi) <= y
+            else math.inf
+        )
+        return float(ndtr(u_lo) + ndtr(-u_hi))
+
+    if y <= y_ext:
+        return 0.0
+    lo = u_star - 1.0
+    while _f(lo) < y and lo > -1e4:
+        lo = u_star - 2.0 * (u_star - lo)
+    hi = u_star + 1.0
+    while _f(hi) < y and hi < 1e4:
+        hi = u_star + 2.0 * (hi - u_star)
+    u_lo = (
+        float(brentq(lambda u: _f(u) - y, lo, u_star, xtol=1e-12, rtol=1e-12))
+        if _f(lo) >= y
+        else -math.inf
+    )
+    u_hi = (
+        float(brentq(lambda u: _f(u) - y, u_star, hi, xtol=1e-12, rtol=1e-12))
+        if _f(hi) >= y
+        else math.inf
+    )
+    return float(ndtr(u_hi) - ndtr(u_lo))
+
+
+def _bivariate_lognormal_nref_moments(
+    weights: np.ndarray,
+    mu_x: np.ndarray,
+    var_x: np.ndarray,
+    mu_z: np.ndarray,
+    var_z: np.ndarray,
+    cov_xz: np.ndarray,
+    rad_coeff: float,
+) -> ScalarMixtureMoments:
+    """Exact moments and CDF quantiles for `N_ref = X - rad_coeff * exp(Z)` under a bivariate-Gaussian mixture.
+
+    For each mixture component `m` with weight `w_m`, `(X, Z) | f_m` is bivariate Gaussian with
+    `X = Q2_k - B0` and `Z = ln_rad`. Mean, variance, and third central moment are computed in
+    exact closed form (Stein's lemma + law of total variance, using `expm1` for zero cancellation);
+    quantiles `[q05, q50, q95]` use dual conditioning (`X | Z` for wide conditional `X` variance,
+    `Z | X` for narrow conditional `X` variance, exact 1D formulas for `sd_x = 0` and `|rho| = 1`)
+    with adaptive grid refinement until the CDF at `(q05, q50, q95)` converges to `<= 1e-7`.
+    """
+    w = np.asarray(weights, dtype=np.float64)
+    mx = np.asarray(mu_x, dtype=np.float64)
+    vx = np.maximum(np.asarray(var_x, dtype=np.float64), 0.0)
+    mz = np.asarray(mu_z, dtype=np.float64)
+    vz = np.maximum(np.asarray(var_z, dtype=np.float64), 0.0)
+    cxz = np.asarray(cov_xz, dtype=np.float64)
+
+    mask = w > 1e-15
+    if not np.any(mask):
+        mask = np.ones_like(w, dtype=bool)
+    w = w[mask]
+    w = w / float(np.sum(w))
+    mx = mx[mask]
+    vx = vx[mask]
+    mz = mz[mask]
+    vz = vz[mask]
+    cxz = cxz[mask]
+
+    r = float(rad_coeff)
+    # Guard against numerical overflow if an extreme unconstrained variance is passed
+    vz_safe = np.minimum(vz, 25.0)
+    sz = np.sqrt(vz_safe)
+    sx = np.sqrt(vx)
+
+    if abs(r) <= 1e-18 or float(np.max(sz)) <= 1e-9:
+        q_rad = r * np.exp(np.minimum(mz, 50.0))
+        return _gaussian_mixture_scalar_moments(w, mx - q_rad, np.maximum(vx, 1e-18))
+
+    # Clamp cov_xz to Cauchy-Schwarz envelope for numerical safety
+    max_cov = sx * sz
+    cxz_safe = np.clip(cxz, -max_cov, max_cov)
+
+    # Conditional decomposition X | Z and dual Z | X
+    valid_z = vz_safe > 1e-18
+    beta = np.where(valid_z, cxz_safe / np.where(valid_z, vz_safe, 1.0), 0.0)
+    v_xz = np.maximum(vx - cxz_safe * beta, 0.0)
+    s_xz = np.sqrt(v_xz)
+    b = beta * sz
+
+    valid_x = vx > 1e-18
+    gamma = np.where(valid_x, cxz_safe / np.where(valid_x, vx, 1.0), 0.0)
+    v_zx = np.maximum(vz_safe - cxz_safe * gamma, 0.0)
+    s_zx = np.sqrt(v_zx)
+
+    # Exact closed-form moments via Stein's lemma (using expm1 to avoid cancellation as sz -> 0)
+    ce1 = r * np.exp(np.minimum(mz + 0.5 * vz_safe, 50.0))
+    em1 = np.expm1(vz_safe)
+    exp_s2 = np.exp(vz_safe)
+    mu_m = mx - ce1
+    var_y = (b * b) - 2.0 * b * ce1 * sz + (ce1 * ce1) * em1
+    var_m = np.maximum(var_y + v_xz, 0.0)
+    m3_m = (
+        -3.0 * (b * b) * ce1 * vz_safe
+        + 6.0 * b * (ce1 * ce1) * sz * em1
+        - (ce1**3) * (em1 * em1) * (exp_s2 + 2.0)
+    )
+
+    mu_bar = float(np.dot(w, mu_m))
+    dm = mu_m - mu_bar
+    var_bar = max(float(np.dot(w, dm * dm + var_m)), 1e-18)
+    sd_bar = math.sqrt(var_bar)
+    m3_bar = float(np.dot(w, dm * dm * dm + 3.0 * dm * var_m + m3_m))
+    skew = m3_bar / (sd_bar**3) if sd_bar > 1e-12 else 0.0
+
+    # Partition components into exact analytical vs Path B (cond on X) vs Path A (cond on Z)
+    rad_scale = np.abs(ce1) * np.maximum(sz, 1e-6)
+    is_zero_z = sz <= 1e-9
+    is_zero_z_pt = is_zero_z & (sx <= 1e-12)
+    is_zero_z_gauss = is_zero_z & (sx > 1e-12)
+    is_zero_x = (~is_zero_z) & (sx <= 1e-12)
+    is_collinear = (~is_zero_z) & (~is_zero_x) & (s_xz <= 1e-7 * sx) & (s_zx <= 1e-7 * sz)
+    is_cond_x = (
+        (~is_zero_z)
+        & (~is_zero_x)
+        & (~is_collinear)
+        & (s_zx > 1e-7 * sz)
+        & (s_xz < 0.5 * rad_scale)
+    )
+    is_cond_z = (~is_zero_z) & (~is_zero_x) & (~is_collinear) & (~is_cond_x)
+
+    idx_zz_pt = np.flatnonzero(is_zero_z_pt)
+    idx_zz_g = np.flatnonzero(is_zero_z_gauss)
+    idx_zx = np.flatnonzero(is_zero_x)
+    idx_col = np.flatnonzero(is_collinear)
+    idx_cx = np.flatnonzero(is_cond_x)
+    idx_cz = np.flatnonzero(is_cond_z)
+    r_pos = r > 0.0
+    r_abs = abs(r)
+
+    def _cdf_exact_part(y: float) -> float:
+        acc = 0.0
+        if idx_zz_pt.size > 0:
+            q_pt = mx[idx_zz_pt] - r * np.exp(np.minimum(mz[idx_zz_pt], 50.0))
+            acc += float(np.dot(w[idx_zz_pt], (y >= q_pt).astype(np.float64)))
+        if idx_zz_g.size > 0:
+            q_g = mx[idx_zz_g] - r * np.exp(np.minimum(mz[idx_zz_g], 50.0))
+            acc += float(np.dot(w[idx_zz_g], ndtr((y - q_g) / sx[idx_zz_g])))
+        if idx_zx.size > 0:
+            mx_0 = mx[idx_zx]
+            mz_0 = mz[idx_zx]
+            sz_0 = sz[idx_zx]
+            if r_pos:
+                pos = mx_0 > y
+                out = np.ones(idx_zx.size, dtype=np.float64)
+                if np.any(pos):
+                    out[pos] = ndtr((mz_0[pos] - np.log((mx_0[pos] - y) / r_abs)) / sz_0[pos])
+            else:
+                pos = mx_0 < y
+                out = np.zeros(idx_zx.size, dtype=np.float64)
+                if np.any(pos):
+                    out[pos] = ndtr((np.log((y - mx_0[pos]) / r_abs) - mz_0[pos]) / sz_0[pos])
+            acc += float(np.dot(w[idx_zx], out))
+        for m_i in idx_col.tolist():
+            sgn = 1.0 if float(cxz_safe[m_i]) >= 0.0 else -1.0
+            acc += float(w[m_i]) * _exact_1d_concave_lognormal_cdf(
+                y,
+                float(mx[m_i]),
+                sgn * float(sx[m_i]),
+                r,
+                float(mz[m_i]),
+                float(sz[m_i]),
+            )
+        return acc
+
+    has_grid_comps = idx_cx.size > 0 or idx_cz.size > 0
+
+    def _make_cdf_fn(g_idx: int):
+        u_g, w_u = _NORM_GRIDS[g_idx]
+        if idx_cx.size > 0:
+            w_cx = (w[idx_cx, None] * w_u[None, :]).ravel()
+            x_cx = (mx[idx_cx, None] + sx[idx_cx, None] * u_g[None, :]).ravel()
+            mu_zx_cx = (mz[idx_cx, None] + (gamma[idx_cx] * sx[idx_cx])[:, None] * u_g[None, :]).ravel()
+            s_zx_cx = np.broadcast_to(s_zx[idx_cx, None], (idx_cx.size, u_g.size)).ravel()
+            keep_x = w_cx > 1e-15
+            if np.any(keep_x):
+                w_cx = w_cx[keep_x]
+                x_cx = x_cx[keep_x]
+                mu_zx_cx = mu_zx_cx[keep_x]
+                s_zx_cx = s_zx_cx[keep_x]
+        else:
+            w_cx = x_cx = mu_zx_cx = s_zx_cx = np.empty(0, dtype=np.float64)
+
+        if idx_cz.size > 0:
+            w_cz = (w[idx_cz, None] * w_u[None, :]).ravel()
+            z_cz = mz[idx_cz, None] + sz[idx_cz, None] * u_g[None, :]
+            m_cz = (
+                mx[idx_cz, None]
+                + b[idx_cz, None] * u_g[None, :]
+                - r * np.exp(np.minimum(z_cz, 50.0))
+            ).ravel()
+            s_cz = np.broadcast_to(
+                np.maximum(s_xz[idx_cz], 1e-12)[:, None], z_cz.shape
+            ).ravel()
+            keep_z = w_cz > 1e-15
+            if np.any(keep_z):
+                w_cz = w_cz[keep_z]
+                m_cz = m_cz[keep_z]
+                s_cz = s_cz[keep_z]
+        else:
+            w_cz = m_cz = s_cz = np.empty(0, dtype=np.float64)
+
+        def _cdf(y: float) -> float:
+            acc = _cdf_exact_part(y)
+            if w_cx.size > 0:
+                if r_pos:
+                    pos = x_cx > y
+                    out = np.ones(w_cx.size, dtype=np.float64)
+                    if np.any(pos):
+                        out[pos] = ndtr((mu_zx_cx[pos] - np.log((x_cx[pos] - y) / r_abs)) / s_zx_cx[pos])
+                else:
+                    pos = x_cx < y
+                    out = np.zeros(w_cx.size, dtype=np.float64)
+                    if np.any(pos):
+                        out[pos] = ndtr((np.log((y - x_cx[pos]) / r_abs) - mu_zx_cx[pos]) / s_zx_cx[pos])
+                acc += float(np.dot(w_cx, out))
+            if w_cz.size > 0:
+                acc += float(np.dot(w_cz, ndtr((y - m_cz) / s_cz)))
+            return acc
+
+        return _cdf
+
+    probs = (0.05, 0.50, 0.95)
+    lo_init = mu_bar - 8.0 * sd_bar
+    hi_init = mu_bar + 8.0 * sd_bar
+    qs: list[float] = [mu_bar, mu_bar, mu_bar]
+
+    for g_idx in range(len(_NORM_GRIDS)):
+        cdf_cur = _make_cdf_fn(g_idx) if has_grid_comps else _cdf_exact_part
+        solved: list[float] = []
+        for p in probs:
+            lo = lo_init
+            hi = hi_init
+            span = max(hi - lo, sd_bar, 1e-6)
+            for _ in range(16):
+                if cdf_cur(lo) <= p:
+                    break
+                lo -= span
+                span *= 2.0
+            span = max(hi - lo, sd_bar, 1e-6)
+            for _ in range(16):
+                if cdf_cur(hi) >= p:
+                    break
+                hi += span
+                span *= 2.0
+            if cdf_cur(lo) >= p:
+                solved.append(lo)
+            elif cdf_cur(hi) <= p:
+                solved.append(hi)
+            else:
+                solved.append(
+                    float(
+                        brentq(
+                            lambda x, p_tgt=p, _cdf=cdf_cur: _cdf(x) - p_tgt,
+                            lo,
+                            hi,
+                            xtol=1e-11,
+                            rtol=1e-11,
+                        )
+                    )
+                )
+        qs = solved
+        if not has_grid_comps or g_idx == len(_NORM_GRIDS) - 1:
+            break
+        cdf_next = _make_cdf_fn(g_idx + 1)
+        if max(abs(cdf_next(q_val) - p) for q_val, p in zip(qs, probs)) <= 1e-7:
+            break
+
+    return ScalarMixtureMoments(
+        mean=mu_bar,
+        sd=sd_bar,
+        q05=qs[0],
+        q50=qs[1],
+        q95=qs[2],
+        third_central_moment=m3_bar,
+        skewness=skew,
+    )
+
+
+def _discrete_trapezoidal_scalar_moments(
+    nodes: np.ndarray,
+    weights: np.ndarray,
+    log_density_unnorm: np.ndarray,
+) -> ScalarMixtureMoments:
+    """Exact moments and piecewise-linear trapezoidal CDF quantiles for `bg_fix_frac`."""
+    f = np.asarray(nodes, dtype=np.float64)
+    w = np.asarray(weights, dtype=np.float64)
+    w = w / float(np.sum(w))
+    mu_bar = float(np.dot(w, f))
+    df = f - mu_bar
+    var_bar = max(float(np.dot(w, df * df)), 1e-18)
+    sd_bar = math.sqrt(var_bar)
+    m3 = float(np.dot(w, df * df * df))
+    skew = m3 / (sd_bar**3) if sd_bar > 1e-12 else 0.0
+
+    finite = np.isfinite(log_density_unnorm)
+    if np.count_nonzero(finite) >= 2:
+        ml = float(np.max(log_density_unnorm[finite]))
+        p_raw = np.where(finite, np.exp(np.clip(log_density_unnorm - ml, -700.0, 0.0)), 0.0)
+        seg_dx = np.diff(f)
+        seg_area = 0.5 * (p_raw[:-1] + p_raw[1:]) * seg_dx
+        tot_area = float(np.sum(seg_area))
+    else:
+        tot_area = 0.0
+
+    qs: list[float] = []
+    if tot_area > 1e-30:
+        cum = np.concatenate([[0.0], np.cumsum(seg_area) / tot_area])
+        for p in (0.05, 0.50, 0.95):
+            idx = int(np.searchsorted(cum, p, side="right")) - 1
+            idx = max(0, min(idx, f.size - 2))
+            c0 = float(cum[idx])
+            c1 = float(cum[idx + 1])
+            if c1 <= c0 + 1e-18:
+                qs.append(float(f[idx]))
+            else:
+                frac = (p - c0) / (c1 - c0)
+                qs.append(float(f[idx] + frac * (f[idx + 1] - f[idx])))
+    else:
+        cum = np.cumsum(w)
+        for p in (0.05, 0.50, 0.95):
+            idx = int(np.searchsorted(cum, p, side="left"))
+            idx = max(0, min(idx, f.size - 1))
+            qs.append(float(f[idx]))
+
+    return ScalarMixtureMoments(
+        mean=mu_bar,
+        sd=sd_bar,
+        q05=qs[0],
+        q50=qs[1],
+        q95=qs[2],
+        third_central_moment=m3,
+        skewness=skew,
+    )
+
+
+def _run_1d_quadrature_from_stats(
+    *,
+    stats: _BilinearQuadStats,
+    theta_lin: np.ndarray,
+    cov_laplace: np.ndarray,
+    prior: PriorSpec,
+    grid_profile: QuadratureGridProfile = "online",
+    compute_mixture_summary: bool = False,
+    t_screen_ref_k: float | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool, QuadratureMixtureSummary | None]:
+    """Compute exact 1D-quadrature marginalized `(theta_marg, cov_marg, R_marg, applied, summary)`."""
+    dim = prior.dim
+    n_knots = prior.n_knots
+    b0_idx = n_knots + IDX_B0
+    f_idx = n_knots + IDX_BG_FIX_FRAC
+    rad_idx = n_knots + IDX_LN_RAD
+    if (
+        not (math.isfinite(float(stats.g2)) and float(stats.g2) > 1e-12)
+        or not (math.isfinite(float(stats.g_r0)) and math.isfinite(float(stats.r0_r0)))
+        or not (
+            np.all(np.isfinite(stats.H_full))
+            and np.all(np.isfinite(stats.v_ag_full))
+            and np.all(np.isfinite(stats.b_full))
+        )
+        or not (np.all(np.isfinite(theta_lin)) and np.all(np.isfinite(cov_laplace)))
+    ):
+        return theta_lin.copy(), cov_laplace.copy(), np.zeros((dim, dim)), False, None
+
+    eta_idx = np.array([k for k in range(dim) if k != f_idx], dtype=int)
+    b0_loc = int(np.nonzero(eta_idx == b0_idx)[0][0])
+    rad_loc = int(np.nonzero(eta_idx == rad_idx)[0][0])
+    n_eta = int(eta_idx.size)
+    eye_eta = np.eye(n_eta, dtype=np.float64)
+
+    P0 = 0.5 * (stats.H_full[np.ix_(eta_idx, eta_idx)] + stats.H_full[np.ix_(eta_idx, eta_idx)].T)
+    v_ag = stats.v_ag_full[eta_idx]
+    at_r0 = stats.b_full[eta_idx]
+    at_af = stats.H_full[eta_idx, f_idx]
+    g_af = float(stats.v_ag_full[f_idx])
+    r0_af = float(stats.b_full[f_idx])
+    af_af = float(stats.H_full[f_idx, f_idx])
+    g2 = float(stats.g2)
+    g_r0 = float(stats.g_r0)
+    r0_r0 = float(stats.r0_r0)
+
+    b0_hat = float(theta_lin[b0_idx])
+    f_hat_raw = float(theta_lin[f_idx])
+    f_hat_eff = float(np.clip(f_hat_raw, 0.05, 0.95))
+    df_hat = 1.0 if 0.05 < f_hat_raw < 0.95 else 0.0
+
+    f_pr_mu = float(prior.mean[f_idx])
+    f_pr_sd = math.sqrt(max(float(prior.cov[f_idx, f_idx]), 1e-12))
+    raw_f_lap_var = float(cov_laplace[f_idx, f_idx])
+    if not (math.isfinite(raw_f_lap_var) and raw_f_lap_var > 0.0):
+        return theta_lin.copy(), cov_laplace.copy(), np.zeros((dim, dim)), False, None
+    f_lap_var = max(raw_f_lap_var, 1e-18)
+    f_lap_sd = math.sqrt(f_lap_var)
+
+    f_nodes, has_clips = _build_quadrature_nodes(
+        f_pr_mu=f_pr_mu,
+        f_pr_sd=f_pr_sd,
+        f_hat_raw=f_hat_raw,
+        f_lap_sd=f_lap_sd,
+        grid_profile=grid_profile,
+    )
+    n_q = f_nodes.size
+    trapz_w = np.empty(n_q, dtype=np.float64)
+    if n_q >= 3:
+        trapz_w[0] = 0.5 * (f_nodes[1] - f_nodes[0])
+        trapz_w[1:-1] = 0.5 * (f_nodes[2:] - f_nodes[:-2])
+        trapz_w[-1] = 0.5 * (f_nodes[-1] - f_nodes[-2])
+    else:
+        trapz_w[:] = 1.0
+
+    log_dens_arr = np.full(n_q, -np.inf, dtype=np.float64)
+    log_w_arr = np.full(n_q, -np.inf, dtype=np.float64)
+    mu_mat = np.zeros((dim, n_q), dtype=np.float64)
+    cov_eta_batch: np.ndarray | None = None
+    cov_eta_list: list[np.ndarray | None] = [None] * n_q
+
+    df_arr = f_nodes - f_hat_raw
+    fe_arr = np.clip(f_nodes, 0.05, 0.95)
+    dfe_arr = fe_arr - f_hat_eff
+    c_off_arr = b0_hat * (dfe_arr - df_hat * df_arr)
+
+    P_batch = np.broadcast_to(P0, (n_q, n_eta, n_eta)).copy()
+    P_batch[:, :, b0_loc] += dfe_arr[:, None] * v_ag[None, :]
+    P_batch[:, b0_loc, :] += dfe_arr[:, None] * v_ag[None, :]
+    P_batch[:, b0_loc, b0_loc] += (dfe_arr * dfe_arr) * g2
+    P_batch = 0.5 * (P_batch + np.swapaxes(P_batch, 1, 2))
+    P_batch += 1e-12 * eye_eta[None, :, :]
+
+    b_batch = at_r0[None, :] - df_arr[:, None] * at_af[None, :] - c_off_arr[:, None] * v_ag[None, :]
+    b_batch[:, b0_loc] += dfe_arr * (g_r0 - df_arr * g_af - c_off_arr * g2)
+    r_norm2_arr = (
+        r0_r0
+        + (df_arr * df_arr) * af_af
+        + (c_off_arr * c_off_arr) * g2
+        - 2.0 * df_arr * r0_af
+        - 2.0 * c_off_arr * g_r0
+        + 2.0 * df_arr * c_off_arr * g_af
+    )
+
+    batched_ok = False
+    try:
+        L_batch = np.linalg.cholesky(P_batch)
+        eye_b = np.broadcast_to(eye_eta, (n_q, n_eta, n_eta))
+        L_inv = np.linalg.solve(L_batch, eye_b)
+        cov_eta_batch = np.matmul(np.swapaxes(L_inv, 1, 2), L_inv)
+        cov_eta_batch = 0.5 * (cov_eta_batch + np.swapaxes(cov_eta_batch, 1, 2))
+        y_tmp = np.linalg.solve(L_batch, b_batch[:, :, None])[:, :, 0]
+        d_eta_batch = np.linalg.solve(np.swapaxes(L_batch, 1, 2), y_tmp[:, :, None])[:, :, 0]
+        quad_arr = np.maximum(r_norm2_arr - np.einsum("qi,qi->q", b_batch, d_eta_batch), 0.0)
+        logdet_arr = 2.0 * np.sum(
+            np.log(np.maximum(np.diagonal(L_batch, axis1=1, axis2=2), 1e-30)), axis=1
+        )
+        log_dens_arr = -0.5 * quad_arr - 0.5 * logdet_arr
+        log_w_arr = log_dens_arr + np.log(np.maximum(trapz_w, 1e-300))
+        mu_mat[eta_idx, :] = theta_lin[eta_idx, None] + d_eta_batch.T
+        mu_mat[f_idx, :] = f_nodes
+        batched_ok = True
+    except np.linalg.LinAlgError:
+        batched_ok = False
+
+    if not batched_ok:
+        for q_i in range(n_q):
+            try:
+                c_k = cho_factor(P_batch[q_i], lower=True)
+                d_eta_k = cho_solve(c_k, b_batch[q_i])
+                cov_eta_k = cho_solve(c_k, eye_eta)
+                cov_eta_k = 0.5 * (cov_eta_k + cov_eta_k.T)
+            except np.linalg.LinAlgError:
+                continue
+            quad_k = max(float(r_norm2_arr[q_i]) - float(np.dot(b_batch[q_i], d_eta_k)), 0.0)
+            logdet_k = 2.0 * float(np.sum(np.log(np.maximum(np.diag(c_k[0]), 1e-30))))
+            ld = -0.5 * quad_k - 0.5 * logdet_k
+            log_dens_arr[q_i] = ld
+            log_w_arr[q_i] = ld + math.log(max(float(trapz_w[q_i]), 1e-300))
+            mu_mat[eta_idx, q_i] = theta_lin[eta_idx] + d_eta_k
+            mu_mat[f_idx, q_i] = float(f_nodes[q_i])
+            cov_eta_list[q_i] = cov_eta_k
+
+    max_lw = float(np.max(log_w_arr))
+    if not math.isfinite(max_lw):
+        return theta_lin.copy(), cov_laplace.copy(), np.zeros((dim, dim)), False, None
+    w_norm = np.exp(log_w_arr - max_lw)
+    w_sum = float(np.sum(w_norm))
+    if not math.isfinite(w_sum) or w_sum <= 1e-30:
+        return theta_lin.copy(), cov_laplace.copy(), np.zeros((dim, dim)), False, None
+    w_norm /= w_sum
+    ess_q = 1.0 / max(float(np.dot(w_norm, w_norm)), 1e-30)
+    f_marg_mean = float(np.dot(w_norm, f_nodes))
+    f_marg_var = float(np.dot(w_norm, (f_nodes - f_marg_mean) ** 2))
+    if (
+        not math.isfinite(ess_q)
+        or not math.isfinite(f_marg_var)
+        or ess_q < 3.0
+        or f_marg_var < 0.25 * f_lap_var
+    ):
+        return theta_lin.copy(), cov_laplace.copy(), np.zeros((dim, dim)), False, None
+
+    theta_marg = mu_mat @ w_norm
+    diff_m = mu_mat - theta_marg[:, None]
+    cov_between = (diff_m * w_norm[None, :]) @ diff_m.T
+    if batched_ok and cov_eta_batch is not None:
+        cov_within = np.tensordot(w_norm, cov_eta_batch, axes=(0, 0))
+    else:
+        cov_within = np.zeros((n_eta, n_eta), dtype=np.float64)
+        for q_i in range(n_q):
+            wk = float(w_norm[q_i])
+            ck = cov_eta_list[q_i]
+            if wk > 1e-15 and ck is not None:
+                cov_within += wk * ck
+    cov_marg = cov_between.copy()
+    cov_marg[np.ix_(eta_idx, eta_idx)] += cov_within
+    cov_marg = 0.5 * (cov_marg + cov_marg.T)
+    if not (np.all(np.isfinite(theta_marg)) and np.all(np.isfinite(cov_marg))):
+        return theta_lin.copy(), cov_laplace.copy(), np.zeros((dim, dim)), False, None
+    try:
+        c_m = cho_factor(cov_marg + 1e-12 * np.eye(dim), lower=True)
+        inv_l_m = solve_triangular(c_m[0], np.eye(dim), lower=True)
+        _, r_m = np.linalg.qr(inv_l_m, mode="reduced")
+        r_m = np.where(np.diag(r_m) >= 0.0, 1.0, -1.0)[:, None] * r_m
+    except np.linalg.LinAlgError:
+        return theta_lin.copy(), cov_laplace.copy(), np.zeros((dim, dim)), False, None
+
+    _clip_physical_theta(theta_marg, n_knots)
+
+    summary: QuadratureMixtureSummary | None = None
+    if compute_mixture_summary:
+        def _get_cov_eta(qi: int) -> np.ndarray | None:
+            return cov_eta_batch[qi] if (batched_ok and cov_eta_batch is not None) else cov_eta_list[qi]
+
+        if batched_ok and cov_eta_batch is not None:
+            b0_vars = cov_eta_batch[:, b0_loc, b0_loc]
+        else:
+            b0_vars = np.array(
+                [
+                    float(cov_eta_list[i][b0_loc, b0_loc]) if cov_eta_list[i] is not None else 1e-12
+                    for i in range(n_q)
+                ],
+                dtype=np.float64,
+            )
+        b0_mom = _gaussian_mixture_scalar_moments(w_norm, mu_mat[b0_idx, :], b0_vars)
+        f_mom = _discrete_trapezoidal_scalar_moments(f_nodes, w_norm, log_dens_arr)
+
+        q2_moms: list[ScalarMixtureMoments] = []
+        for k in range(n_knots):
+            if batched_ok and cov_eta_batch is not None:
+                qk_vars = cov_eta_batch[:, k, k]
+            else:
+                qk_vars = np.array(
+                    [
+                        float(cov_eta_list[i][k, k]) if cov_eta_list[i] is not None else 1e-12
+                        for i in range(n_q)
+                    ],
+                    dtype=np.float64,
+                )
+            q2_moms.append(_gaussian_mixture_scalar_moments(w_norm, mu_mat[k, :], qk_vars))
+
+        nref_moms: tuple[ScalarMixtureMoments, ...] | None = None
+        if t_screen_ref_k is not None and math.isfinite(t_screen_ref_k):
+            t_scr = float(t_screen_ref_k)
+            mu_z_arr = mu_mat[rad_idx, :]
+            if batched_ok and cov_eta_batch is not None:
+                var_z_arr = np.maximum(cov_eta_batch[:, rad_loc, rad_loc], 0.0)
+                var_b0_arr = np.maximum(cov_eta_batch[:, b0_loc, b0_loc], 0.0)
+                cov_b0_z_arr = cov_eta_batch[:, b0_loc, rad_loc]
+            else:
+                var_z_arr = np.array(
+                    [
+                        max(float(ck[rad_loc, rad_loc]), 0.0)
+                        if (ck := _get_cov_eta(i)) is not None
+                        else 0.0
+                        for i in range(n_q)
+                    ],
+                    dtype=np.float64,
+                )
+                var_b0_arr = np.array(
+                    [
+                        max(float(ck[b0_loc, b0_loc]), 0.0)
+                        if (ck := _get_cov_eta(i)) is not None
+                        else 1e-12
+                        for i in range(n_q)
+                    ],
+                    dtype=np.float64,
+                )
+                cov_b0_z_arr = np.array(
+                    [
+                        float(ck[b0_loc, rad_loc])
+                        if (ck := _get_cov_eta(i)) is not None
+                        else 0.0
+                        for i in range(n_q)
+                    ],
+                    dtype=np.float64,
+                )
+            nref_list: list[ScalarMixtureMoments] = []
+            for k in range(n_knots):
+                tk = float(prior.t_grid_k[k])
+                rad_coeff = SIGMA_SB * (t_scr**4 - tk**4)
+                mu_x_arr = mu_mat[k, :] - mu_mat[b0_idx, :]
+                if batched_ok and cov_eta_batch is not None:
+                    var_x_arr = np.maximum(
+                        cov_eta_batch[:, k, k] + var_b0_arr - 2.0 * cov_eta_batch[:, k, b0_loc],
+                        0.0,
+                    )
+                    cov_xz_arr = cov_eta_batch[:, k, rad_loc] - cov_b0_z_arr
+                else:
+                    var_x_arr = np.empty(n_q, dtype=np.float64)
+                    cov_xz_arr = np.empty(n_q, dtype=np.float64)
+                    for q_i in range(n_q):
+                        ck = _get_cov_eta(q_i)
+                        if ck is not None:
+                            var_x_arr[q_i] = max(
+                                float(ck[k, k] + var_b0_arr[q_i] - 2.0 * ck[k, b0_loc]),
+                                0.0,
+                            )
+                            cov_xz_arr[q_i] = float(ck[k, rad_loc] - cov_b0_z_arr[q_i])
+                        else:
+                            var_x_arr[q_i] = 1e-12
+                            cov_xz_arr[q_i] = 0.0
+                nref_list.append(
+                    _bivariate_lognormal_nref_moments(
+                        w_norm,
+                        mu_x_arr,
+                        var_x_arr,
+                        mu_z_arr,
+                        var_z_arr,
+                        cov_xz_arr,
+                        rad_coeff,
+                    )
+                )
+            nref_moms = tuple(nref_list)
+
+        summary = QuadratureMixtureSummary(
+            grid_profile=grid_profile,
+            n_quad_nodes=int(n_q),
+            ess_q=float(ess_q),
+            includes_clip_knots=bool(has_clips),
+            b0=b0_mom,
+            bg_fix_frac=f_mom,
+            q2_knots=tuple(q2_moms),
+            n_ref_knots=nref_moms,
+            t_screen_ref_k=float(t_screen_ref_k) if t_screen_ref_k is not None else None,
+        )
+
+    return theta_marg, cov_marg, r_m, True, summary
+
+
 def _cov_from_r(R_mat: np.ndarray) -> np.ndarray:
     """Compute strictly symmetric positive-definite covariance (R^T R)^{-1} from upper R."""
     dim = R_mat.shape[0]
@@ -4149,37 +5163,72 @@ def _compute_visited_mask(
     t2_samples_k: Sequence[float],
     target_resolution_k: float,
 ) -> tuple[bool, ...]:
-    """Strict coverage mask: a knot is visited only if T2 passed near it with readout support."""
+    """Strict non-extrapolated physical & local `in_q2_domain`-window support mask.
+
+    Enforces:
+      1. Zero exterior cold/warm extrapolation: `t_obs_min <= tk + 1e-9` and
+         `t_obs_max >= tk - 1e-9`.
+      2. Strictly local `in_q2_domain` basis support: sums `max(w.phi_bar[i], 0)` ONLY over
+         `in_q2_domain` windows overlapping the knot's adjacent interval `[left_bound, right_bound]`.
+      3. Requires a local `in_q2_domain` window within `tol = max(0.05, min(0.5*res, 0.75*local_half_gap))`
+         of `tk` (with bounded span `<= max(2.5*res, 10.0, 0.5*min(left_gap, right_gap))`).
+    """
     n = len(t_grid_k)
     if not windows or not t2_samples_k:
         return tuple(False for _ in range(n))
 
     t_arr = np.asarray(t2_samples_k, dtype=np.float64)
+    finite_t = t_arr[np.isfinite(t_arr)]
+    if finite_t.size == 0:
+        return tuple(False for _ in range(n))
+    t_obs_min = float(np.min(finite_t))
+    t_obs_max = float(np.max(finite_t))
+
     grid = np.asarray(t_grid_k, dtype=np.float64)
+    dom_wins = [w for w in windows if w.in_q2_domain]
+    if not dom_wins:
+        return tuple(False for _ in range(n))
+
     visited = [False] * n
+    max_span = max(2.5 * float(target_resolution_k), 10.0)
 
-    basis_support = np.zeros(n, dtype=np.float64)
-    for w in windows:
-        if w.in_q2_domain:
-            basis_support += np.maximum(w.phi_bar, 0.0)
+    for i, tk_val in enumerate(grid):
+        tk = float(tk_val)
+        if t_obs_min > tk + 1e-9 or t_obs_max < tk - 1e-9:
+            continue
 
-    for i, tk in enumerate(grid):
-        left_gap = (tk - grid[i - 1]) if i > 0 else (grid[1] - grid[0])
-        right_gap = (grid[i + 1] - tk) if i + 1 < n else (grid[-1] - grid[-2])
+        if n == 1:
+            left_gap = max(float(target_resolution_k), 1.0)
+            right_gap = left_gap
+            left_bound = tk - left_gap
+            right_bound = tk + right_gap
+        else:
+            left_gap = float(tk - grid[i - 1]) if i > 0 else float(grid[1] - grid[0])
+            right_gap = float(grid[i + 1] - tk) if i + 1 < n else float(grid[-1] - grid[-2])
+            left_bound = float(grid[i - 1]) if i > 0 else tk
+            right_bound = float(grid[i + 1]) if i + 1 < n else tk
         local_half_gap = 0.5 * min(left_gap, right_gap)
-        tol = max(0.65, min(0.5 * target_resolution_k, max(0.55, 0.55 * local_half_gap)))
+        knot_max_span = max(max_span, 0.5 * min(left_gap, right_gap))
+        tol = max(0.05, min(0.5 * float(target_resolution_k), 0.75 * local_half_gap))
 
-        near_sample = bool(np.any(np.abs(t_arr - tk) <= tol))
-        spanned_window = False
-        for w in windows:
-            lo = min(w.t2_start_k, w.t2_end_k)
-            hi = max(w.t2_start_k, w.t2_end_k)
-            if (lo - 0.25 * tol) <= tk <= (hi + 0.25 * tol) and (hi - lo) <= max(
-                2.5 * target_resolution_k, 10.0
-            ):
-                spanned_window = True
-                break
-        if (near_sample or spanned_window) and basis_support[i] >= 0.15:
+        local_basis_support = 0.0
+        has_local_window_near = False
+        for w in dom_wins:
+            t_start = float(w.t2_start_k)
+            t_end = float(w.t2_end_k)
+            t_mid = float(getattr(w, "t2_mid_k", 0.5 * (t_start + t_end)))
+            w_lo = min(t_start, t_end, t_mid)
+            w_hi = max(t_start, t_end, t_mid)
+            if w_hi < left_bound - 1e-9 or w_lo > right_bound + 1e-9:
+                continue
+            local_basis_support += max(float(w.phi_bar[i]), 0.0)
+            if (w_hi - w_lo) <= knot_max_span:
+                if (w_lo - tol) <= tk <= (w_hi + tol):
+                    has_local_window_near = True
+            elif w_lo <= tk <= w_hi and abs(t_mid - tk) <= tol:
+                has_local_window_near = True
+
+        if has_local_window_near and local_basis_support >= 0.15:
             visited[i] = True
     return tuple(visited)
 
@@ -4525,13 +5574,17 @@ def solve_map_laplace(
     now_s: float = 0.0,
     unique_conversions: int = 0,
     theta_init: np.ndarray | None = None,
-    max_iters: int = 14,
-    tol: float = 1e-7,
+    max_iters: int = 16,
+    tol: float = 1e-6,
     relin_count: int = 1,
+    grid_profile: QuadratureGridProfile = "freeze",
+    compute_mixture_summary: bool = False,
+    t_screen_ref_k: float | None = None,
 ) -> MapLaplaceResult:
-    """Exact damped Gauss-Newton MAP + Laplace with square-root QR factor.
+    """Exact prior-whitened Nielsen LM MAP + Laplace + 1D conditional-Gaussian quadrature.
 
     Adds `prior.R_prior` EXACTLY ONCE and every window observation EXACTLY ONCE.
+    Preserves `R_lin_factor` (pure Laplace factor) separately from marginalized `R_factor`.
     """
     n_knots = prior.n_knots
     theta = (
@@ -4573,6 +5626,11 @@ def solve_map_laplace(
             n_windows=0,
             visited_mask=visited,
             snapshot=snap,
+            theta_mode=theta.copy(),
+            R_lin_factor=prior.R_prior.copy(),
+            mixture_summary=None,
+            monotone_descent=True,
+            _quad_stats=None,
         )
 
     # Pre-stack window arrays ONCE before Gauss-Newton iterations for fast vectorized eval
@@ -4959,57 +6017,118 @@ def solve_map_laplace(
         p_diff = prior.R_prior @ (theta_cur - prior.mean)
         return 0.5 * (float(np.dot(p_diff, p_diff)) + float(np.dot(z_vec, z_vec)))
 
+    # Prior-whitened Nielsen Levenberg-Marquardt damping with active-bound projection:
+    # A_lm = [R_prior; G_mat; sqrt(lam) * R_prior]
     G_mat, z_vec, nis_z, nis_raw, nis_vars = _eval_whitened(theta)
     accepted_q01 = last_q01_box[0]
     accepted_dq01_dth0 = last_dq01_dth0_box[0]
     obj_cur = _objective(theta, z_vec)
+    obj_hist: list[float] = [obj_cur]
+    lam = 1e-3
     iters = 0
+    _zero_jac_bounds = (
+        (n_knots + IDX_CU_RRR, 10.0, 500.0, 1e-2),
+        (n_knots + IDX_BG_FIX_FRAC, 0.05, 0.95, 1e-4),
+    )
 
     for it in range(1, max_iters + 1):
         iters = it
-        A_stack = np.vstack([prior.R_prior, G_mat])
-        rhs_stack = np.concatenate([-prior.R_prior @ (theta - prior.mean), z_vec])
-        q_mat, r_mat = np.linalg.qr(A_stack, mode="reduced")
-        step = solve_triangular(r_mat, q_mat.T @ rhs_stack, lower=False)
-
-        alpha = 1.0
         accepted = False
-        for _ in range(8):
-            cand = theta + alpha * step
+        step_norm = 0.0
+        A_base = np.vstack([prior.R_prior, G_mat])
+        rhs_base = np.concatenate([-prior.R_prior @ (theta - prior.mean), z_vec])
+
+        active_locked: set[int] = set()
+        for col_idx, lo_b, hi_b, eps_probe in _zero_jac_bounds:
+            val_c = float(theta[col_idx])
+            if val_c <= lo_b + 1e-12:
+                probe = theta.copy()
+                probe[col_idx] = lo_b + eps_probe
+                _, z_p, _, _, _ = _eval_whitened(probe)
+                if _objective(probe, z_p) >= obj_cur:
+                    active_locked.add(col_idx)
+            elif val_c >= hi_b - 1e-12:
+                probe = theta.copy()
+                probe[col_idx] = hi_b - eps_probe
+                _, z_p, _, _, _ = _eval_whitened(probe)
+                if _objective(probe, z_p) >= obj_cur:
+                    active_locked.add(col_idx)
+
+        free_cols = [c for c in range(dim) if c not in active_locked]
+        if not free_cols:
+            break
+
+        nu = 2.0
+        for _ in range(18):
+            A_lm = np.vstack([A_base, math.sqrt(lam) * prior.R_prior])
+            rhs_lm = np.concatenate([rhs_base, np.zeros(dim, dtype=np.float64)])
+            if len(free_cols) == dim:
+                q_mat, r_mat = np.linalg.qr(A_lm, mode="reduced")
+                step = solve_triangular(r_mat, q_mat.T @ rhs_lm, lower=False)
+            else:
+                A_sub = A_lm[:, free_cols]
+                q_mat, r_mat = np.linalg.qr(A_sub, mode="reduced")
+                step_sub = solve_triangular(r_mat, q_mat.T @ rhs_lm, lower=False)
+                step = np.zeros(dim, dtype=np.float64)
+                step[free_cols] = step_sub
+
+            cand = theta + step
             _clip_physical_theta(cand, n_knots)
+            d_eff = cand - theta
+            step_norm_cand = float(np.linalg.norm(prior.R_prior @ d_eff))
+            if step_norm_cand == 0.0:
+                break
+
             G_new, z_new, nz_new, nr_new, nv_new = _eval_whitened(cand)
             obj_new = _objective(cand, z_new)
-            if obj_new <= obj_cur + 1e-12:
+            if obj_new < obj_cur:
+                ad = A_base @ d_eff
+                pred_red = float(np.dot(rhs_base, ad) - 0.5 * np.dot(ad, ad))
+                actual_red = obj_cur - obj_new
+                rho = actual_red / max(pred_red, 1e-18) if pred_red > 0.0 else 0.0
+                step_norm = step_norm_cand
                 theta = cand
                 G_mat, z_vec, nis_z, nis_raw, nis_vars = G_new, z_new, nz_new, nr_new, nv_new
                 accepted_q01 = last_q01_box[0]
                 accepted_dq01_dth0 = last_dq01_dth0_box[0]
                 obj_cur = obj_new
+                obj_hist.append(obj_cur)
+                if rho > 0.90:
+                    lam = max(lam * 0.05, 1e-12)
+                elif rho > 0.75:
+                    lam = max(lam * 0.10, 1e-12)
+                else:
+                    nielsen_scale = max(1.0 / 3.0, 1.0 - (2.0 * rho - 1.0) ** 3)
+                    lam = min(max(lam * nielsen_scale, 1e-12), 1e12)
                 accepted = True
                 break
-            alpha *= 0.5
+            lam = min(max(lam * nu, 1e-9), 1e12)
+            nu = min(nu * 2.0, 64.0)
 
-        step_norm = float(np.linalg.norm(prior.R_prior @ (alpha * step)))
-        if not accepted or step_norm < tol:
+        if not accepted:
             break
+        if step_norm < tol and lam <= 1.0:
+            break
+
+    monotone_ok = all(obj_hist[i + 1] <= obj_hist[i] for i in range(len(obj_hist) - 1))
 
     last_q01_box[0] = accepted_q01
     last_dq01_dth0_box[0] = accepted_dq01_dth0
 
     A_final = np.vstack([prior.R_prior, G_mat])
-    _, R_final = np.linalg.qr(A_final, mode="reduced")
-    signs = np.where(np.diag(R_final) >= 0.0, 1.0, -1.0)
-    R_final = signs[:, None] * R_final
-    cov_raw = _cov_from_r(R_final)
+    _, R_laplace = np.linalg.qr(A_final, mode="reduced")
+    signs = np.where(np.diag(R_laplace) >= 0.0, 1.0, -1.0)
+    R_laplace = signs[:, None] * R_laplace
+    cov_laplace = _cov_from_r(R_laplace)
     theta_mode_saved = theta.copy()
+    R_final = R_laplace.copy()
+    cov_raw = cov_laplace.copy()
 
-    # Exact 1D numerical marginalization over the bilinear (B0, bg_fix_frac) hyperbola when
-    # fixture-sensored channels are active so curved likelihoods near B0 ~ 0 keep calibrated
-    # marginal & joint covariance (Law of Total Covariance, < 0.5 ms).
+    # Build exact O(dim^2) bilinear sufficient statistics (aligned row-for-row with A_final)
+    g_nl_blocks: list[np.ndarray] = []
+    if idx_tot.size > 0:
+        g_nl_blocks.append(np.zeros(idx_tot.size, dtype=np.float64))
     if idx_fix.size > 0:
-        b0_idx = n_knots + IDX_B0
-        f_idx = n_knots + IDX_BG_FIX_FRAC
-        # Compute exact whitened sensitivity vector g_nl to the bilinear remainder Delta(f * B0)
         s_cp_m = max(float(theta[n_knots + IDX_CP_SCALE]), 0.25)
         m_s2_m = max(float(theta[n_knots + IDX_STAGE2_MASS]), 0.02)
         k_scale_m = math.exp(float(np.clip(theta[n_knots + IDX_LN_K_SCALE], -3.0, 3.0)))
@@ -5017,12 +6136,6 @@ def solve_map_laplace(
         c_s2_true_m = m_s2_m * c_s2_cu_arr + s_cp_m * c_s2_ss_arr
         kappa_s2_m = np.maximum(c_s2_true_m / c_s2_nom_arr, 0.1)
 
-        # Build whitened nonlinear sensitivity vector g_nl aligned row-for-row with G_mat / z_vec
-        g_nl_blocks: list[np.ndarray] = []
-        if idx_tot.size > 0:
-            g_nl_blocks.append(np.zeros(idx_tot.size, dtype=np.float64))
-
-        # Reuse cached cartridge dth0 sensitivities from converged theta (exact match to var_fix_eff)
         if last_dq01_dth0_box[0] is not None:
             dq01_dth0_m = last_dq01_dth0_box[0]
         else:
@@ -5042,8 +6155,10 @@ def solve_map_laplace(
                 dq01_dth0_m[k_int] = co_m.dq01_dth0
                 prev_m_seg = cur_seg_m
         inv_scp_m = 1.0 / s_cp_m
-        var_fix_eff_m = var_fix_arr[idx_fix] + ((dq01_dth0_m[idx_fix] * inv_scp_m) * sigma_th0_arr[idx_fix]) ** 2
-        # Channel fix: pred_fix = (... - f*B0 ...) / s_cp -> d(pred_fix)/d(f*B0) = -1/s_cp
+        var_fix_eff_m = (
+            var_fix_arr[idx_fix]
+            + ((dq01_dth0_m[idx_fix] * inv_scp_m) * sigma_th0_arr[idx_fix]) ** 2
+        )
         _, g_nl_fix, _ = _whiten_channel(
             idx_fix,
             np.zeros(idx_fix.size, dtype=np.float64),
@@ -5055,7 +6170,6 @@ def solve_map_laplace(
         g_nl_blocks.append(g_nl_fix[:, 0])
 
         if idx_s2.size > 0:
-            # Channel s2: pred_s2 = (... - (1-f)*B0 ...) / kappa_s2 -> d(pred_s2)/d(f*B0) = +1/kappa_s2
             _, g_nl_s2, _ = _whiten_channel(
                 idx_s2,
                 np.zeros(idx_s2.size, dtype=np.float64),
@@ -5073,7 +6187,9 @@ def solve_map_laplace(
             inv_g12_m = 1.0 / np.maximum(_G12_GEOM_M * k_scale_m * k12_m, 1e-6)
             inv_g23_m = 1.0 / np.maximum(_G23_GEOM_M * k_scale_m * k23_m, 1e-6)
             use_z_m = has_zone_dh_arr[g_i]
-            c_net_m = np.where(use_z_m, 0.0, w_top_arr[g_i] * inv_g12_m - w_bot_arr[g_i] * inv_g23_m)
+            c_net_m = np.where(
+                use_z_m, 0.0, w_top_arr[g_i] * inv_g12_m - w_bot_arr[g_i] * inv_g23_m
+            )
             c_q01_m = inv_g12_m - c_net_m
             c_bg_m = _BG1_REL * inv_g12_m - _BG3_REL * inv_g23_m - c_net_m
             var_grad_eff_m = np.where(
@@ -5091,161 +6207,32 @@ def solve_map_laplace(
             )
             g_nl_blocks.append(g_nl_grad[:, 0])
 
-        g_nl_vec = np.concatenate(g_nl_blocks)
-        if float(np.dot(g_nl_vec, g_nl_vec)) > 1e-12:
-            # Exact 1D quadrature over bg_fix_frac f: conditioned on f_k, the remaining 23-D
-            # state eta = (Q2, B0, ..., ln_power_gain) is EXACTLY conditional-Gaussian even along
-            # arbitrarily thin hyperbolas f*B0 = B_fix (zero 2D grid-miss, < 0.5 ms total).
-            eta_idx = np.array([k for k in range(dim) if k != f_idx], dtype=int)
-            b0_loc = int(np.nonzero(eta_idx == b0_idx)[0][0])
-            n_eta = int(eta_idx.size)
-            eye_eta = np.eye(n_eta, dtype=np.float64)
+    g_nl_vec = np.concatenate(g_nl_blocks) if g_nl_blocks else np.zeros(0, dtype=np.float64)
+    g_nl_full = np.concatenate([np.zeros(dim, dtype=np.float64), g_nl_vec])
+    rhs_0 = np.concatenate([-prior.R_prior @ (theta - prior.mean), z_vec])
+    h_raw = A_final.T @ A_final
+    quad_stats = _BilinearQuadStats(
+        H_full=0.5 * (h_raw + h_raw.T),
+        b_full=A_final.T @ rhs_0,
+        v_ag_full=A_final.T @ g_nl_full,
+        r0_r0=float(np.dot(rhs_0, rhs_0)),
+        g2=float(np.dot(g_nl_full, g_nl_full)),
+        g_r0=float(np.dot(g_nl_full, rhs_0)),
+    )
 
-            A_eta = A_final[:, eta_idx]
-            a_f = A_final[:, f_idx]
-            g_nl_full = np.concatenate([np.zeros(dim, dtype=np.float64), g_nl_vec])
-            rhs_0 = np.concatenate([-prior.R_prior @ (theta - prior.mean), z_vec])
-
-            # Precompute O(M * 23^2) inner products once outside the 1D quadrature loop
-            P0 = A_eta.T @ A_eta
-            P0 = 0.5 * (P0 + P0.T)
-            v_ag = A_eta.T @ g_nl_full
-            g2 = float(np.dot(g_nl_full, g_nl_full))
-            at_r0 = A_eta.T @ rhs_0
-            at_af = A_eta.T @ a_f
-            g_r0 = float(np.dot(g_nl_full, rhs_0))
-            g_af = float(np.dot(g_nl_full, a_f))
-            r0_r0 = float(np.dot(rhs_0, rhs_0))
-            r0_af = float(np.dot(rhs_0, a_f))
-            af_af = float(np.dot(a_f, a_f))
-
-            b0_hat = float(theta[b0_idx])
-            f_hat_raw = float(theta[f_idx])
-            f_hat_eff = float(np.clip(f_hat_raw, 0.05, 0.95))
-            df_hat = 1.0 if 0.05 < f_hat_raw < 0.95 else 0.0
-
-            f_pr_mu = float(prior.mean[f_idx])
-            f_pr_sd = math.sqrt(max(float(prior.cov[f_idx, f_idx]), 1e-12))
-            f_lap_var = max(float(cov_raw[f_idx, f_idx]), 1e-18)
-            f_lap_sd = math.sqrt(f_lap_var)
-            f_lo = min(f_pr_mu - 4.0 * f_pr_sd, f_hat_raw - 3.0 * f_pr_sd, f_hat_raw - 5.0 * f_lap_sd)
-            f_hi = max(f_pr_mu + 4.0 * f_pr_sd, f_hat_raw + 3.0 * f_pr_sd, f_hat_raw + 5.0 * f_lap_sd)
-
-            # Adaptive non-uniform grid: broad prior support + dense local mesh around Laplace mode
-            grid_prior = np.linspace(f_lo, f_hi, 35, dtype=np.float64)
-            loc_lo = max(f_lo, f_hat_raw - 5.0 * f_lap_sd)
-            loc_hi = min(f_hi, f_hat_raw + 5.0 * f_lap_sd)
-            if loc_hi > loc_lo + 1e-15:
-                grid_local = np.linspace(loc_lo, loc_hi, 25, dtype=np.float64)
-            else:
-                grid_local = np.array([min(max(f_hat_raw, f_lo), f_hi)], dtype=np.float64)
-            raw_nodes = np.sort(np.concatenate([grid_prior, grid_local]))
-            tol_dedup = max(1e-12, 1e-4 * min(f_lap_sd, f_pr_sd))
-            dedup_nodes: list[float] = [float(raw_nodes[0])]
-            for x_nd in raw_nodes[1:]:
-                xf = float(x_nd)
-                if xf - dedup_nodes[-1] > tol_dedup:
-                    dedup_nodes.append(xf)
-            if float(raw_nodes[-1]) - dedup_nodes[-1] > 1e-15:
-                dedup_nodes.append(float(raw_nodes[-1]))
-            f_nodes = np.asarray(dedup_nodes, dtype=np.float64)
-            n_q = int(f_nodes.size)
-            if n_q >= 3:
-                trapz_w = np.empty(n_q, dtype=np.float64)
-                trapz_w[0] = 0.5 * (f_nodes[1] - f_nodes[0])
-                trapz_w[1:-1] = 0.5 * (f_nodes[2:] - f_nodes[:-2])
-                trapz_w[-1] = 0.5 * (f_nodes[-1] - f_nodes[-2])
-            else:
-                trapz_w = np.ones(n_q, dtype=np.float64)
-
-            log_w_arr = np.full(n_q, -np.inf, dtype=np.float64)
-            mu_mat = np.zeros((dim, n_q), dtype=np.float64)
-            cov_eta_list: list[np.ndarray | None] = [None] * n_q
-
-            for q_i in range(n_q):
-                fk = float(f_nodes[q_i])
-                df_k = fk - f_hat_raw
-                fe_k = min(max(fk, 0.05), 0.95)
-                dfe = fe_k - f_hat_eff
-                c_off = b0_hat * (dfe - df_hat * df_k)
-
-                Pk = P0.copy()
-                if dfe != 0.0:
-                    Pk[:, b0_loc] += dfe * v_ag
-                    Pk[b0_loc, :] += dfe * v_ag
-                    Pk[b0_loc, b0_loc] += (dfe * dfe) * g2
-                    Pk = 0.5 * (Pk + Pk.T)
-
-                bk = at_r0 - df_k * at_af - c_off * v_ag
-                if dfe != 0.0:
-                    bk[b0_loc] += dfe * (g_r0 - df_k * g_af - c_off * g2)
-
-                r_norm2 = (
-                    r0_r0
-                    + (df_k * df_k) * af_af
-                    + (c_off * c_off) * g2
-                    - 2.0 * df_k * r0_af
-                    - 2.0 * c_off * g_r0
-                    + 2.0 * df_k * c_off * g_af
-                )
-                try:
-                    c_k = cho_factor(Pk + 1e-12 * eye_eta, lower=True)
-                    d_eta_k = cho_solve(c_k, bk)
-                    cov_eta_k = cho_solve(c_k, eye_eta)
-                    cov_eta_k = 0.5 * (cov_eta_k + cov_eta_k.T)
-                except np.linalg.LinAlgError:
-                    continue
-
-                quad_k = max(r_norm2 - float(np.dot(bk, d_eta_k)), 0.0)
-                logdet_k = 2.0 * float(np.sum(np.log(np.maximum(np.diag(c_k[0]), 1e-30))))
-                log_w_arr[q_i] = (
-                    -0.5 * quad_k
-                    - 0.5 * logdet_k
-                    + math.log(max(float(trapz_w[q_i]), 1e-300))
-                )
-
-                mu_k = theta.copy()
-                mu_k[eta_idx] += d_eta_k
-                mu_k[f_idx] = fk
-                mu_mat[:, q_i] = mu_k
-                cov_eta_list[q_i] = cov_eta_k
-
-            max_lw = float(np.max(log_w_arr))
-            if math.isfinite(max_lw):
-                w_norm = np.exp(log_w_arr - max_lw)
-                w_sum = float(np.sum(w_norm))
-                if w_sum > 1e-30 and math.isfinite(w_sum):
-                    w_norm /= w_sum
-                    ess_q = 1.0 / max(float(np.dot(w_norm, w_norm)), 1e-30)
-                    f_marg_mean = float(np.dot(w_norm, f_nodes))
-                    f_marg_var = float(np.dot(w_norm, (f_nodes - f_marg_mean) ** 2))
-                    if ess_q >= 3.0 and f_marg_var >= 0.25 * f_lap_var:
-                        theta_marg = mu_mat @ w_norm
-                        diff_m = mu_mat - theta_marg[:, None]
-                        cov_between = (diff_m * w_norm[None, :]) @ diff_m.T
-                        cov_within_eta = np.zeros((n_eta, n_eta), dtype=np.float64)
-                        for q_i in range(n_q):
-                            wk = float(w_norm[q_i])
-                            ck = cov_eta_list[q_i]
-                            if wk > 1e-15 and ck is not None:
-                                cov_within_eta += wk * ck
-                        cov_marg = cov_between.copy()
-                        cov_marg[np.ix_(eta_idx, eta_idx)] += cov_within_eta
-                        cov_marg = 0.5 * (cov_marg + cov_marg.T)
-
-                        try:
-                            c_m = cho_factor(cov_marg + 1e-12 * np.eye(dim), lower=True)
-                            inv_l_m = solve_triangular(
-                                c_m[0], np.eye(dim, dtype=np.float64), lower=True
-                            )
-                            _, r_m = np.linalg.qr(inv_l_m, mode="reduced")
-                            s_m = np.where(np.diag(r_m) >= 0.0, 1.0, -1.0)
-                            R_final = s_m[:, None] * r_m
-                            cov_raw = cov_marg
-                            theta = theta_marg
-                            _clip_physical_theta(theta, n_knots)
-                        except np.linalg.LinAlgError:
-                            pass
+    mixture_summary: QuadratureMixtureSummary | None = None
+    if idx_fix.size > 0:
+        th_q, cov_q, r_q, applied, mixture_summary = _run_1d_quadrature_from_stats(
+            stats=quad_stats,
+            theta_lin=theta,
+            cov_laplace=cov_laplace,
+            prior=prior,
+            grid_profile=grid_profile,
+            compute_mixture_summary=compute_mixture_summary,
+            t_screen_ref_k=t_screen_ref_k,
+        )
+        if applied:
+            theta, cov_raw, R_final = th_q, cov_q, r_q
 
     nis_chi2, miscal, inflated, infl_factor, disc_sd = _evaluate_miscalibration(
         nis_z,
@@ -5286,6 +6273,10 @@ def solve_map_laplace(
         visited_mask=visited,
         snapshot=snap,
         theta_mode=theta_mode_saved,
+        R_lin_factor=R_laplace,
+        mixture_summary=mixture_summary,
+        monotone_descent=monotone_ok,
+        _quad_stats=quad_stats,
     )
 
 
@@ -5448,6 +6439,8 @@ class SequentialBayesianEstimator:
         reorder_hold_s: float = 0.0,
         edge_period_s: float = 1.0,
         symmetric_tf_edge: bool = True,
+        online_grid_profile: QuadratureGridProfile = "online",
+        freeze_grid_profile: QuadratureGridProfile = "freeze",
     ) -> None:
         self._explicit_prior = prior
         self._explicit_noise = noise
@@ -5469,6 +6462,9 @@ class SequentialBayesianEstimator:
         self._reorder_hold_s: float = _require_non_negative_finite("reorder_hold_s", reorder_hold_s)
         self._edge_period_s: float = _require_non_negative_finite("edge_period_s", edge_period_s)
         self._symmetric_tf_edge: bool = bool(symmetric_tf_edge)
+        self._online_grid_profile: QuadratureGridProfile = online_grid_profile
+        self._freeze_grid_profile: QuadratureGridProfile = freeze_grid_profile
+        self._latest_mixture_summary: QuadratureMixtureSummary | None = None
         self.reset(self._config)
 
     def reset(self, config: PlantConfig | None = None) -> None:
@@ -5506,22 +6502,46 @@ class SequentialBayesianEstimator:
             "s2": _OuWhitenerState(),
             "grad": _OuWhitenerState(),
         }
+        self._g_nl_whiteners: dict[str, _OuWhitenerState] = {
+            "tot": _OuWhitenerState(),
+            "fix": _OuWhitenerState(),
+            "s2": _OuWhitenerState(),
+            "grad": _OuWhitenerState(),
+        }
+        self._last_seg_id: int | None = None
+        self._last_fix_seg_id: int | None = None
+        self._last_chan_seg_id: dict[str, int] = {}
+        self._seg_first_power: dict[int, float] = {}
         fix_scale = max(float(self._prior.assembly_prior.fixture_mass_cu_kg_mean), 1e-6) / 0.972
         self._node0_table: FastNode0EnthalpyTable = _get_node0_table(
             _HEATER_CU_KG * fix_scale, self._noise.ss304_fixture_kg
         )
         self._sigma_th0_k: float = max(float(self._prior.assembly_prior.initial_heater_temp_sd_k), 0.0)
         self._cart_state: UnifiedCartridgeState = UnifiedCartridgeState()
-        self._last_segment_id: int | None = None
-        self._seg_first_power: dict[int, float] = {}
         self._latest_q01_bar_w: float | None = None
 
-        # Square-root information state for delta = theta - prior.mean
+        # Strictly separated internal linearized SRIF vs published marginalized posterior
+        self._R_lin: np.ndarray = self._prior.R_prior.copy()
+        self._rhs_lin: np.ndarray = np.zeros(dim, dtype=np.float64)
+        self._cov_lin: np.ndarray = _cov_from_r(self._R_lin)
+        self._theta_lin: np.ndarray = self._prior.mean.copy()
+        self._theta_lin_post: np.ndarray = self._prior.mean.copy()
+        self._theta_lin_post_at_relin: np.ndarray = self._prior.mean.copy()
+        h0 = self._prior.R_prior.T @ self._prior.R_prior
+        self._quad_stats: _BilinearQuadStats = _BilinearQuadStats(
+            H_full=0.5 * (h0 + h0.T),
+            b_full=np.zeros(dim, dtype=np.float64),
+            v_ag_full=np.zeros(dim, dtype=np.float64),
+            r0_r0=0.0,
+            g2=0.0,
+            g_r0=0.0,
+        )
+
         self._R: np.ndarray = self._prior.R_prior.copy()
         self._rhs: np.ndarray = np.zeros(dim, dtype=np.float64)
-        self._theta_lin: np.ndarray = self._prior.mean.copy()
         self._theta_mean: np.ndarray = self._prior.mean.copy()
         self._cov_raw: np.ndarray = _cov_from_r(self._R)
+        self._latest_mixture_summary = None
 
         self._nis_history: list[float] = []
         self._raw_resids: list[float] = []
@@ -5537,6 +6557,87 @@ class SequentialBayesianEstimator:
         self._now_s: float = 0.0
         self._visited_mask: tuple[bool, ...] = tuple(False for _ in self._prior.t_grid_k)
         self._cached_snapshot: BeliefSnapshot = self._build_snapshot()
+
+    @property
+    def latest_mixture_summary(self) -> QuadratureMixtureSummary | None:
+        return self._latest_mixture_summary
+
+    def _min_valid_now_s(self, *, extra_windows: Sequence[WindowSummary] = ()) -> float:
+        """Causal lower bound on valid `now_s`: max of live clock, windows, and builder buffers."""
+        lb = float(self._now_s)
+        if self._windows:
+            w_end = max(float(w.t_end_s) for w in self._windows)
+            if math.isfinite(w_end):
+                lb = max(lb, w_end)
+        if extra_windows:
+            ex_end = max(float(w.t_end_s) for w in extra_windows)
+            if math.isfinite(ex_end):
+                lb = max(lb, ex_end)
+        b_max = self._builder.max_ingested_time_s()
+        if math.isfinite(b_max):
+            lb = max(lb, b_max)
+        return lb
+
+    def _validate_causal_now_s(
+        self,
+        now_s: float | None,
+        *,
+        caller: str,
+        extra_windows: Sequence[WindowSummary] = (),
+    ) -> float:
+        """Validate `now_s` against bool/non-finite inputs and causal backdating."""
+        min_valid = self._min_valid_now_s(extra_windows=extra_windows)
+        if now_s is None:
+            return max(float(self._now_s), min_valid)
+        if (
+            isinstance(now_s, bool)
+            or not isinstance(now_s, (int, float))
+            or not math.isfinite(float(now_s))
+        ):
+            raise ValueError(f"{caller}_nonfinite_or_invalid_now_s: got {now_s!r}")
+        t_now = float(now_s)
+        if t_now < min_valid - 1e-9:
+            raise ValueError(
+                f"{caller}_backdated_now_s: {t_now:.9f} < causal floor {min_valid:.9f}"
+            )
+        return t_now
+
+    def freeze_summary(
+        self,
+        *,
+        now_s: float | None = None,
+        t_screen_ref_k: float | None = None,
+        grid_profile: QuadratureGridProfile | None = None,
+        relinearize_first: bool = False,
+    ) -> QuadratureMixtureSummary | None:
+        """Compute exact freeze-time asymmetric quantiles `[q05, q50, q95]` & 3rd moments."""
+        t_now = self._validate_causal_now_s(now_s, caller="freeze_summary")
+        prof = grid_profile if grid_profile is not None else self._freeze_grid_profile
+        if relinearize_first and self._windows:
+            saved_freeze = self._freeze_grid_profile
+            self._freeze_grid_profile = prof
+            try:
+                self.relinearize(
+                    now_s=t_now,
+                    compute_mixture_summary=True,
+                    t_screen_ref_k=t_screen_ref_k,
+                )
+            finally:
+                self._freeze_grid_profile = saved_freeze
+            return self._latest_mixture_summary
+        cov_lap = _cov_from_r(self._R_lin)
+        _, _, _, applied, summary = _run_1d_quadrature_from_stats(
+            stats=self._quad_stats,
+            theta_lin=self._theta_lin,
+            cov_laplace=cov_lap,
+            prior=self._prior,
+            grid_profile=prof,
+            compute_mixture_summary=True,
+            t_screen_ref_k=t_screen_ref_k,
+        )
+        if applied:
+            self._latest_mixture_summary = summary
+        return summary if applied else None
 
     @property
     def prior(self) -> PriorSpec:
@@ -5618,20 +6719,31 @@ class SequentialBayesianEstimator:
     def snapshot(self) -> BeliefSnapshot:
         return self._cached_snapshot
 
-    def retrospective_map(self, now_s: float | None = None) -> MapLaplaceResult:
-        """Compute exact retrospective full-record MAP + Laplace (uses prior ONCE).
+    def retrospective_map(
+        self,
+        now_s: float | None = None,
+        *,
+        t_screen_ref_k: float | None = None,
+        grid_profile: QuadratureGridProfile | None = None,
+        compute_mixture_summary: bool = True,
+    ) -> MapLaplaceResult:
+        """Compute exact retrospective full-record MAP + Laplace + 1D quadrature (uses prior ONCE).
 
         Operates strictly on a deep copy of `_builder` so final-window flushing NEVER mutates
         the live online builder, cursor, sealed boundaries, or `_windows` state.
         """
-        t_now = float(now_s) if now_s is not None else self._now_s
+        t_now = self._validate_causal_now_s(now_s, caller="retrospective_map")
         builder_copy = copy.deepcopy(self._builder)
         builder_copy.advance_clock_s(t_now)
         extra = builder_copy.try_seal_windows(
             target_duration_s=self._target_window_s, flush_final=True
         )
+        t_now = self._validate_causal_now_s(
+            now_s, caller="retrospective_map", extra_windows=extra
+        )
         all_windows = list(self._windows) + extra
-        return solve_map_laplace(
+        prof = grid_profile if grid_profile is not None else self._freeze_grid_profile
+        res = solve_map_laplace(
             windows=all_windows,
             prior=self._prior,
             noise=self._noise,
@@ -5639,21 +6751,30 @@ class SequentialBayesianEstimator:
             target_resolution_k=self._config.target_resolution_k,
             now_s=t_now,
             unique_conversions=self._unique_count,
-            theta_init=self._theta_mean,
+            theta_init=self._theta_lin_post,
             relin_count=max(self._relin_count, 1) if all_windows else 0,
+            grid_profile=prof,
+            compute_mixture_summary=compute_mixture_summary,
+            t_screen_ref_k=t_screen_ref_k,
         )
+        if compute_mixture_summary and res.mixture_summary is not None:
+            self._latest_mixture_summary = res.mixture_summary
+        return res
 
     def relinearize(
         self,
         now_s: float | None = None,
         *,
-        max_iters: int = 6,
+        max_iters: int = 12,
         tol: float = 1e-6,
+        compute_mixture_summary: bool = False,
+        t_screen_ref_k: float | None = None,
     ) -> BeliefSnapshot:
-        """Run exact damped Gauss-Newton MAP re-linearization without double-counting prior."""
+        """Run exact prior-whitened LM MAP re-linearization without polluting `_R_lin`."""
+        t_now = self._validate_causal_now_s(now_s, caller="relinearize")
         if not self._windows:
             return self._cached_snapshot
-        t_now = float(now_s) if now_s is not None else self._now_s
+        prof = self._freeze_grid_profile if compute_mixture_summary else self._online_grid_profile
         res = solve_map_laplace(
             windows=self._windows,
             prior=self._prior,
@@ -5662,10 +6783,13 @@ class SequentialBayesianEstimator:
             target_resolution_k=self._config.target_resolution_k,
             now_s=t_now,
             unique_conversions=self._unique_count,
-            theta_init=self._theta_mean,
+            theta_init=self._theta_lin_post,
             max_iters=max_iters,
             tol=tol,
             relin_count=self._relin_count + 1,
+            grid_profile=prof,
+            compute_mixture_summary=compute_mixture_summary,
+            t_screen_ref_k=t_screen_ref_k,
         )
         self._theta_mean = res.theta_map.copy()
         self._theta_lin = (
@@ -5674,6 +6798,37 @@ class SequentialBayesianEstimator:
         self._R = res.R_factor.copy()
         self._rhs = self._R @ (self._theta_mean - self._prior.mean)
         self._cov_raw = res.cov.copy()
+
+        # Strictly initialize linearized SRIF state from pure Laplace factor + residual gradient
+        self._R_lin = (
+            res.R_lin_factor.copy() if res.R_lin_factor is not None else res.R_factor.copy()
+        )
+        if res._quad_stats is not None:
+            self._rhs_lin = self._R_lin @ (self._theta_lin - self._prior.mean) + solve_triangular(
+                self._R_lin.T, res._quad_stats.b_full, lower=True
+            )
+            self._quad_stats = res._quad_stats.copy()
+        else:
+            self._rhs_lin = self._R_lin @ (self._theta_lin - self._prior.mean)
+            h_pr = self._prior.R_prior.T @ self._prior.R_prior
+            pd0 = -self._prior.R_prior @ (self._theta_lin - self._prior.mean)
+            self._quad_stats = _BilinearQuadStats(
+                H_full=0.5 * (h_pr + h_pr.T),
+                b_full=self._prior.R_prior.T @ pd0,
+                v_ag_full=np.zeros(self._prior.dim, dtype=np.float64),
+                r0_r0=float(np.dot(pd0, pd0)),
+                g2=0.0,
+                g_r0=0.0,
+            )
+        self._cov_lin = _cov_from_r(self._R_lin)
+        self._theta_lin_post = self._prior.mean + solve_triangular(
+            self._R_lin, self._rhs_lin, lower=False
+        )
+        _clip_physical_theta(self._theta_lin_post, self._prior.n_knots)
+        self._theta_lin_post_at_relin = self._theta_lin_post.copy()
+        if compute_mixture_summary:
+            self._latest_mixture_summary = res.mixture_summary
+
         self._visited_mask = res.visited_mask
         self._nis_chi2 = res.nis_chi2
         self._miscalibration_flag = res.miscalibration_flag
@@ -5684,8 +6839,14 @@ class SequentialBayesianEstimator:
         self._last_relin_s = t_now
         self._windows_since_relin = 0
 
-        # Synchronize online whiteners & unified cartridge state to the relinearized trajectory
+        # Synchronize online whiteners, g_nl whiteners & cartridge state (with segment resets)
         whiteners: dict[str, _OuWhitenerState] = {
+            "tot": _OuWhitenerState(),
+            "fix": _OuWhitenerState(),
+            "s2": _OuWhitenerState(),
+            "grad": _OuWhitenerState(),
+        }
+        gnl_whiteners: dict[str, _OuWhitenerState] = {
             "tot": _OuWhitenerState(),
             "fix": _OuWhitenerState(),
             "s2": _OuWhitenerState(),
@@ -5699,38 +6860,47 @@ class SequentialBayesianEstimator:
         tau_ou_eff = max(float(self._noise.ou_tau_s), 0.0)
         tau_fix_s2 = max(float(self._noise.corr_residual_tau_s), tau_ou_eff)
         gh_prior = max(float(self._prior.assembly_prior.heater_contact_w_per_k_mean), 0.1)
-        prev_sid: int | None = None
         seg_first_power: dict[int, float] = {}
+        last_seg: int | None = None
+        last_fix_seg: int | None = None
+        last_chan_seg: dict[str, int] = {}
+
         for w in self._windows:
-            sid = int(w.segment_id)
-            if sid not in seg_first_power:
-                seg_first_power[sid] = float(w.power_avg_w)
-            if prev_sid is not None and sid != prev_sid:
+            cur_seg = int(w.segment_id)
+            if cur_seg not in seg_first_power:
+                seg_first_power[cur_seg] = float(w.power_avg_w)
+            is_break = last_seg is not None and cur_seg != last_seg
+            if w.has_fixture_sensor and last_fix_seg is not None and cur_seg != last_fix_seg:
                 cart_state = UnifiedCartridgeState()
-                whiteners = {
-                    "tot": _OuWhitenerState(),
-                    "fix": _OuWhitenerState(),
-                    "s2": _OuWhitenerState(),
-                    "grad": _OuWhitenerState(),
-                }
-            prev_sid = sid
-            sigma_seg = (
+            sigma_th0_eff = (
                 self._sigma_th0_k
-                if sid == 0
-                else math.hypot(
-                    self._sigma_th0_k,
-                    max(2.0, abs(seg_first_power[sid]) / gh_prior + 2.0),
-                )
+                if cur_seg == 0
+                else _restart_sigma_th0(self._sigma_th0_k, seg_first_power[cur_seg], gh_prior)
             )
+            q01_box: list[float] = []
+            gnl_raw_list: list[float] = []
             chans = _forward_window_channels(
                 self._theta_lin,
                 w,
                 n_knots,
                 cart_state,
-                sigma_th0_k=sigma_seg,
+                sigma_th0_k=sigma_th0_eff,
                 table=self._node0_table,
+                q01_out=q01_box,
+                is_restart_seg=(cur_seg != 0),
+                clear_gap=is_break,
+                gnl_out=gnl_raw_list,
             )
-            for tag, y_obs, y_pred, jac, v_ind, v_corr in chans:
+            if w.has_fixture_sensor:
+                last_fix_seg = cur_seg
+            last_seg = cur_seg
+            if q01_box:
+                self._latest_q01_bar_w = q01_box[-1]
+            for (tag, y_obs, y_pred, jac, v_ind, v_corr), g_nl_raw in zip(chans, gnl_raw_list):
+                if tag in last_chan_seg and last_chan_seg[tag] != cur_seg:
+                    whiteners[tag] = _OuWhitenerState()
+                    gnl_whiteners[tag] = _OuWhitenerState()
+                last_chan_seg[tag] = cur_seg
                 r_raw = y_obs - y_pred
                 tau_ch = (
                     tau_ou_eff
@@ -5745,6 +6915,14 @@ class SequentialBayesianEstimator:
                     v_corr,
                     tau_ch,
                 )
+                gnl_whiteners[tag].step(
+                    w.t_mid_s,
+                    0.0,
+                    np.array([g_nl_raw], dtype=np.float64),
+                    v_ind,
+                    v_corr,
+                    tau_ch,
+                )
                 if tag in ("tot", "s2"):
                     self._nis_history.append(z_k * z_k)
                     self._raw_resids.append(r_raw)
@@ -5752,11 +6930,141 @@ class SequentialBayesianEstimator:
                 elif tag == "grad":
                     self._nis_history.append(z_k * z_k)
         self._whiteners = whiteners
+        self._g_nl_whiteners = gnl_whiteners
         self._cart_state = cart_state
-        self._last_segment_id = prev_sid
+        self._last_seg_id = last_seg
+        self._last_fix_seg_id = last_fix_seg
+        self._last_chan_seg_id = last_chan_seg
         self._seg_first_power = seg_first_power
         self._cached_snapshot = res.snapshot
         return self._cached_snapshot
+
+    def _apply_window_online(self, w: WindowSummary) -> None:
+        """Apply one sealed window to `_R_lin` and `_quad_stats`, publishing marginalized moments."""
+        prior_mu = self._prior.mean
+        n_knots = self._prior.n_knots
+        tau_ou_eff = max(float(self._noise.ou_tau_s), 0.0)
+        tau_fix_s2 = max(float(self._noise.corr_residual_tau_s), tau_ou_eff)
+        gh_prior = max(float(self._prior.assembly_prior.heater_contact_w_per_k_mean), 0.1)
+
+        cur_seg = int(w.segment_id)
+        is_break = self._last_seg_id is not None and cur_seg != self._last_seg_id
+        if cur_seg not in self._seg_first_power:
+            self._seg_first_power[cur_seg] = float(w.power_avg_w)
+        if w.has_fixture_sensor and self._last_fix_seg_id is not None and cur_seg != self._last_fix_seg_id:
+            self._cart_state = UnifiedCartridgeState()
+        sigma_th0_eff = (
+            self._sigma_th0_k
+            if cur_seg == 0
+            else _restart_sigma_th0(self._sigma_th0_k, self._seg_first_power[cur_seg], gh_prior)
+        )
+
+        self._windows.append(w)
+        q01_box: list[float] = []
+        gnl_raw_list: list[float] = []
+        chans = _forward_window_channels(
+            self._theta_lin,
+            w,
+            n_knots,
+            self._cart_state,
+            sigma_th0_k=sigma_th0_eff,
+            table=self._node0_table,
+            q01_out=q01_box,
+            is_restart_seg=(cur_seg != 0),
+            clear_gap=is_break,
+            gnl_out=gnl_raw_list,
+        )
+        if w.has_fixture_sensor:
+            self._last_fix_seg_id = cur_seg
+        self._last_seg_id = cur_seg
+        if q01_box:
+            self._latest_q01_bar_w = q01_box[-1]
+        if not chans:
+            return
+
+        # Pre-update linearized predictive state for exact online predictive NIS
+        delta_cur = self._theta_lin_post - self._theta_lin
+        cov_prev = self._cov_lin
+
+        g_rows: list[np.ndarray] = []
+        z_srif_rows: list[float] = []
+        z_rel_rows: list[float] = []
+        gnl_rows: list[float] = []
+        for (tag, y_obs, pred_lin, jac, v_ind, v_corr), g_nl_raw in zip(chans, gnl_raw_list):
+            if tag in self._last_chan_seg_id and self._last_chan_seg_id[tag] != cur_seg:
+                self._whiteners[tag] = _OuWhitenerState()
+                self._g_nl_whiteners[tag] = _OuWhitenerState()
+            self._last_chan_seg_id[tag] = cur_seg
+            r_lin = y_obs - pred_lin
+            tau_ch = (
+                tau_ou_eff
+                if tag == "grad"
+                else (tau_fix_s2 if tag in ("fix", "s2") else self._noise.corr_residual_tau_s)
+            )
+            z_k, g_k, s_k = self._whiteners[tag].step(
+                w.t_mid_s,
+                r_lin,
+                jac,
+                v_ind,
+                v_corr,
+                tau_ch,
+            )
+            _, gnl_k, _ = self._g_nl_whiteners[tag].step(
+                w.t_mid_s,
+                0.0,
+                np.array([g_nl_raw], dtype=np.float64),
+                v_ind,
+                v_corr,
+                tau_ch,
+            )
+            if tag in ("tot", "s2", "grad"):
+                innov_pred = z_k - float(np.dot(g_k, delta_cur))
+                pred_var_norm = 1.0 + float(g_k @ (cov_prev @ g_k))
+                nis_k = (innov_pred * innov_pred) / max(pred_var_norm, 1e-12)
+                self._nis_history.append(nis_k)
+                if tag in ("tot", "s2"):
+                    self._raw_resids.append(r_lin - float(np.dot(jac, delta_cur)))
+                    self._var_totals.append(s_k)
+            g_rows.append(g_k)
+            z_rel_rows.append(z_k)
+            z_srif_rows.append(z_k + float(np.dot(g_k, self._theta_lin - prior_mu)))
+            gnl_rows.append(float(gnl_k[0]))
+
+        G_win = np.vstack(g_rows)
+        z_srif = np.asarray(z_srif_rows, dtype=np.float64)
+        z_rel = np.asarray(z_rel_rows, dtype=np.float64)
+        gnl_vec = np.asarray(gnl_rows, dtype=np.float64)
+
+        # 1. Pure linearized SRIF update (zero double-linearization!)
+        self._R_lin, self._rhs_lin = _srif_qr_update_batch(self._R_lin, self._rhs_lin, G_win, z_srif)
+        delta_lin = solve_triangular(self._R_lin, self._rhs_lin, lower=False)
+        self._theta_lin_post = prior_mu + delta_lin
+        _clip_physical_theta(self._theta_lin_post, n_knots)
+        cov_lap = _cov_from_r(self._R_lin)
+        self._cov_lin = cov_lap
+
+        # 2. Exact O(dim^2) incremental 1D quadrature -> published marginalized moments
+        self._quad_stats.add_rows(G_win, z_rel, gnl_vec)
+        th_q, cov_q, r_q, applied, _ = _run_1d_quadrature_from_stats(
+            stats=self._quad_stats,
+            theta_lin=self._theta_lin,
+            cov_laplace=cov_lap,
+            prior=self._prior,
+            grid_profile=self._online_grid_profile,
+            compute_mixture_summary=False,
+        )
+        if applied:
+            self._theta_mean = th_q
+            self._cov_raw = cov_q
+            self._R = r_q
+            self._rhs = self._R @ (self._theta_mean - prior_mu)
+        else:
+            self._theta_mean = self._theta_lin_post.copy()
+            self._cov_raw = cov_lap
+            self._R = self._R_lin.copy()
+            self._rhs = self._rhs_lin.copy()
+
+        self._windows_since_relin += 1
 
     def update(
         self,
@@ -5818,83 +7126,14 @@ class SequentialBayesianEstimator:
                 self._cached_snapshot = self._build_snapshot()
             return self._cached_snapshot
 
-        prior_mu = self._prior.mean
         n_knots = self._prior.n_knots
         need_relin = False
 
-        gh_prior = max(float(self._prior.assembly_prior.heater_contact_w_per_k_mean), 0.1)
         for w in new_windows:
-            sid = int(w.segment_id)
-            if sid not in self._seg_first_power:
-                self._seg_first_power[sid] = float(w.power_avg_w)
-            if self._last_segment_id is not None and sid != self._last_segment_id:
-                self._cart_state = UnifiedCartridgeState()
-                self._whiteners = {
-                    "tot": _OuWhitenerState(),
-                    "fix": _OuWhitenerState(),
-                    "s2": _OuWhitenerState(),
-                    "grad": _OuWhitenerState(),
-                }
-            self._last_segment_id = sid
-            sigma_seg = (
-                self._sigma_th0_k
-                if sid == 0
-                else math.hypot(
-                    self._sigma_th0_k,
-                    max(2.0, abs(self._seg_first_power[sid]) / gh_prior + 2.0),
-                )
-            )
-            self._windows.append(w)
-            q01_box: list[float] = []
-            chans = _forward_window_channels(
-                self._theta_lin,
-                w,
-                n_knots,
-                self._cart_state,
-                sigma_th0_k=sigma_seg,
-                table=self._node0_table,
-                q01_out=q01_box,
-            )
-            if q01_box:
-                self._latest_q01_bar_w = q01_box[-1]
-            tau_ou_eff = max(float(self._noise.ou_tau_s), 0.0)
-            tau_fix_s2 = max(float(self._noise.corr_residual_tau_s), tau_ou_eff)
-            for tag, y_obs, pred_lin, jac, v_ind, v_corr in chans:
-                r_lin = y_obs - pred_lin
-                tau_ch = (
-                    tau_ou_eff
-                    if tag == "grad"
-                    else (tau_fix_s2 if tag in ("fix", "s2") else self._noise.corr_residual_tau_s)
-                )
-                z_k, g_k, s_k = self._whiteners[tag].step(
-                    w.t_mid_s,
-                    r_lin,
-                    jac,
-                    v_ind,
-                    v_corr,
-                    tau_ch,
-                )
-                if tag in ("tot", "s2", "grad"):
-                    delta_cur = self._theta_mean - self._theta_lin
-                    innov_pred = z_k - float(np.dot(g_k, delta_cur))
-                    pred_var_norm = 1.0 + float(g_k @ (self._cov_raw @ g_k))
-                    nis_k = (innov_pred * innov_pred) / max(pred_var_norm, 1e-12)
-                    self._nis_history.append(nis_k)
-                    if tag in ("tot", "s2"):
-                        self._raw_resids.append(r_lin - float(np.dot(jac, delta_cur)))
-                        self._var_totals.append(s_k)
+            self._apply_window_online(w)
 
-                d_k = z_k + float(np.dot(g_k, self._theta_lin - prior_mu))
-                self._R, self._rhs = _srif_qr_update(self._R, self._rhs, g_k, d_k)
-
-            delta_hat = solve_triangular(self._R, self._rhs, lower=False)
-            self._theta_mean = prior_mu + delta_hat
-            _clip_physical_theta(self._theta_mean, n_knots)
-            self._cov_raw = _cov_from_r(self._R)
-            self._windows_since_relin += 1
-
-            # Check drift specifically on the nonlinear assembly parameters
-            nl_diff = self._theta_mean[n_knots:] - self._theta_lin[n_knots:]
+            # Check drift on linearized nonlinear assembly parameters since last relinearization
+            nl_diff = self._theta_lin_post[n_knots:] - self._theta_lin_post_at_relin[n_knots:]
             nl_sd = np.sqrt(np.maximum(np.diag(self._prior.cov[n_knots:, n_knots:]), 1e-12))
             nonlin_drift = float(np.linalg.norm(nl_diff / nl_sd))
             if (
