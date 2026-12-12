@@ -570,6 +570,32 @@ def _verify_controller_prior_binding(
             )
 
 
+def _verify_controller_config_binding(
+    controller: ControllerProtocol,
+    *,
+    expected_planner_config: PlannerConfig | None,
+    expected_noise_config: NoiseModelConfig | None,
+) -> None:
+    """Fail closed when controller's actual `PlannerConfig` or `NoiseModelConfig` disagrees with trace."""
+    if expected_planner_config is not None:
+        ctrl_pcfg = getattr(controller, "_planner_cfg", getattr(controller, "planner_cfg", None))
+        if isinstance(ctrl_pcfg, PlannerConfig) and ctrl_pcfg != expected_planner_config:
+            raise ValueError(
+                "conflicting_planner_config: controller PlannerConfig disagrees with recorded planner_config"
+            )
+    if expected_noise_config is not None:
+        est_obj = getattr(controller, "estimator", getattr(controller, "_estimator", None))
+        ctrl_ncfg = (
+            getattr(est_obj, "noise", getattr(est_obj, "_noise", None))
+            if est_obj is not None
+            else None
+        )
+        if isinstance(ctrl_ncfg, NoiseModelConfig) and ctrl_ncfg != expected_noise_config:
+            raise ValueError(
+                "conflicting_noise_config: controller estimator NoiseModelConfig disagrees with recorded noise_config"
+            )
+
+
 def replay_trace(
     trace: list[dict[str, Any]],
     config: PlantConfig,
@@ -634,14 +660,14 @@ def replay_trace(
         )
     eff_pd = exp_pd if exp_pd is not None else meta_pd
     eff_udp = exp_udp if exp_udp is not None else meta_udp
+    eff_planner_cfg = planner_config if planner_config is not None else meta_pcfg
+    eff_noise_cfg = noise_config if noise_config is not None else meta_ncfg
 
     explicit_controller = controller is not None
     if controller is not None and validated_grid is not None:
         raise ValueError("replay_trace: pass either controller or t_grid_k, not both")
     if controller is None:
         eff_grid = validated_grid if validated_grid is not None else meta_grid
-        eff_planner_cfg = planner_config if planner_config is not None else meta_pcfg
-        eff_noise_cfg = noise_config if noise_config is not None else meta_ncfg
         controller = Oed2Planner(
             planner_config=eff_planner_cfg,
             noise_config=eff_noise_cfg,
@@ -655,6 +681,11 @@ def replay_trace(
         raise ValueError(
             "conflicting_t_grid_k: controller belief grid disagrees with trace_metadata.t_grid_k"
         )
+    _verify_controller_config_binding(
+        controller,
+        expected_planner_config=eff_planner_cfg,
+        expected_noise_config=eff_noise_cfg,
+    )
     _verify_controller_prior_binding(
         controller,
         explicit_controller=explicit_controller,

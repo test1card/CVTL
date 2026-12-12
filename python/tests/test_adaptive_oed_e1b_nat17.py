@@ -1265,3 +1265,84 @@ def test_e1b_trace_bundle_strict_config_validation_and_custom_prior_digest(
     assert rep_custom.passed is True
     assert rep_custom.mismatches == ()
     assert rep_custom.total_ticks == len(trace_custom)
+
+    # 5. Codex P2-1: PriorSpec differing ONLY in assembly_prior fields that do not alter
+    #    (mean, cov) — e.g. initial_heater_temp_sd_k & fixture_mass_cu_kg_mean — MUST yield
+    #    a distinct prior_digest, uses_default_prior=False, and fail closed without matching controller!
+    alt_ap = replace(
+        cfg.assembly_prior,
+        initial_heater_temp_sd_k=float(cfg.assembly_prior.initial_heater_temp_sd_k) + 12.0,
+        fixture_mass_cu_kg_mean=float(cfg.assembly_prior.fixture_mass_cu_kg_mean) + 0.15,
+    )
+    prior_alt_ap = build_prior_from_assembly(alt_ap, t_grid_k=B2A_NAT17_MID_T_GRID_K)
+    assert np.array_equal(prior_alt_ap.mean, default_prior17.mean)
+    assert np.array_equal(prior_alt_ap.cov, default_prior17.cov)
+    alt_ap_digest = compute_prior_spec_digest(prior_alt_ap)
+    assert alt_ap_digest != compute_prior_spec_digest(default_prior17)
+    # Also verify assembly_prior=None hashes canonically and distinctly
+    prior_none_ap = replace(default_prior17, assembly_prior=None)  # type: ignore[arg-type]
+    assert compute_prior_spec_digest(prior_none_ap) != compute_prior_spec_digest(default_prior17)
+
+    p_alt_ap = Oed2Planner(prior=prior_alt_ap, clock_fn=lambda: 0.0)
+    _, trace_alt_ap = run_closed_loop(
+        sc,
+        cfg,
+        p_alt_ap,
+        record_trace=True,
+        t_grid_k=B2A_NAT17_MID_T_GRID_K,
+    )
+    alt_ap_path = save_trace_bundle(
+        tmp_path / "alt_assembly_prior_17.json",
+        config=cfg,
+        trace=trace_alt_ap,
+        scenario_id=sc.scenario_id,
+        controller_name=p_alt_ap.name,
+    )
+    loaded_alt_ap = load_trace_bundle(alt_ap_path)
+    assert loaded_alt_ap["uses_default_prior"] is False
+    assert loaded_alt_ap["prior_digest"] == alt_ap_digest
+
+    with pytest.raises(ValueError, match="custom_prior_requires_explicit_controller"):
+        replay_trace_file(alt_ap_path)
+    with pytest.raises(ValueError, match="prior_digest_mismatch"):
+        replay_trace_file(
+            alt_ap_path,
+            controller=Oed2Planner(t_grid_k=B2A_NAT17_MID_T_GRID_K, clock_fn=lambda: 0.0),
+        )
+    rep_alt_ap = replay_trace_file(
+        alt_ap_path,
+        controller=Oed2Planner(prior=prior_alt_ap, clock_fn=lambda: 0.0),
+    )
+    assert rep_alt_ap.passed is True
+    assert rep_alt_ap.mismatches == ()
+
+    # 6. Codex P2-2: Explicit controller with matching PriorSpec and t_grid_k, but mismatched
+    #    noise_config OR planner_config (e.g. terminal_ramp_durations_s), MUST fail closed even on a short prefix!
+    with pytest.raises(ValueError, match="conflicting_noise_config"):
+        replay_trace_file(
+            bundle_path,
+            controller=Oed2Planner(
+                t_grid_k=B2A_NAT17_MID_T_GRID_K,
+                noise_config=NoiseModelConfig(
+                    target_window_span_k=cfg.target_resolution_k,
+                    white_k=0.075,
+                ),
+                clock_fn=lambda: 0.0,
+            ),
+        )
+    with pytest.raises(ValueError, match="conflicting_planner_config"):
+        replay_trace_file(
+            bundle_path,
+            controller=Oed2Planner(
+                t_grid_k=B2A_NAT17_MID_T_GRID_K,
+                planner_config=PlannerConfig(terminal_ramp_durations_s=(180.0, 240.0, 300.0)),
+                clock_fn=lambda: 0.0,
+            ),
+        )
+    # Matching explicit controller passes cleanly
+    rep_match_explicit = replay_trace_file(
+        bundle_path,
+        controller=Oed2Planner(t_grid_k=B2A_NAT17_MID_T_GRID_K, clock_fn=lambda: 0.0),
+    )
+    assert rep_match_explicit.passed is True
+    assert rep_match_explicit.mismatches == ()

@@ -825,7 +825,13 @@ def _sanitized_dataclass_dict(obj: Any) -> dict[str, Any]:
 
 
 def compute_prior_spec_digest(prior: PriorSpec) -> str:
-    """Compute canonical SHA-256 digest binding a `PriorSpec`'s `(t_grid_k, mean, cov)`."""
+    """Compute canonical SHA-256 digest binding a `PriorSpec`'s `(t_grid_k, mean, cov, assembly_prior)`."""
+    ap = getattr(prior, "assembly_prior", None)
+    ap_payload = (
+        _sanitized_dataclass_dict(ap)
+        if isinstance(ap, AssemblyPriorSpec)
+        else None
+    )
     payload = {
         "t_grid_k": [float(x) for x in prior.t_grid_k],
         "mean": [float(x) for x in np.asarray(prior.mean, dtype=np.float64).ravel()],
@@ -833,6 +839,7 @@ def compute_prior_spec_digest(prior: PriorSpec) -> str:
             [float(v) for v in row]
             for row in np.asarray(prior.cov, dtype=np.float64)
         ],
+        "assembly_prior": ap_payload,
     }
     return _sha256_json(payload)
 
