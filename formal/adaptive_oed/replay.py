@@ -1964,6 +1964,104 @@ def _render_shadow_markdown(summary: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+class MonotonicLatestGoodTracker:
+    """Track `latest_good[channel]` monotonically by `(sample_time_s, conversion_id)`.
+
+    Rejects non-finite/None timestamps and values without crashing, enforces order-independent
+    `bad`-dominance on power channels at equal `(channel, sample_time_s)`, and breaks equal-time
+    ties on `good` events identically to `ObservationLedger` (ignoring duplicates with
+    `conversion_id <= prev_cid`).
+    """
+
+    def __init__(self) -> None:
+        self.latest_good: dict[str, float] = {}
+        self.latest_sample_time_s: dict[str, float] = {}
+        self.latest_key: dict[str, tuple[float, int]] = {}
+        self._bad_at_sample_time: dict[str, float] = {}
+        self.stale_ignored_count: int = 0
+        self.invalid_ignored_count: int = 0
+
+    def ingest_event(self, ev: Any) -> bool:
+        """Process one event; returns True if `latest_good` state was updated."""
+        raw_t = getattr(ev, "sample_time_s", None)
+        if raw_t is None or isinstance(raw_t, bool):
+            self.invalid_ignored_count += 1
+            return False
+        try:
+            t_s = float(raw_t)
+        except (TypeError, ValueError):
+            self.invalid_ignored_count += 1
+            return False
+        if not math.isfinite(t_s):
+            self.invalid_ignored_count += 1
+            return False
+
+        raw_cid = getattr(ev, "conversion_id", 0)
+        if raw_cid is None or isinstance(raw_cid, bool):
+            cid = 0
+        else:
+            try:
+                cid = int(raw_cid)
+            except (TypeError, ValueError):
+                self.invalid_ignored_count += 1
+                return False
+
+        ch = str(ev.channel)
+        prev_t, prev_cid = self.latest_key.get(ch, (-math.inf, -1))
+        if math.isfinite(prev_t) and t_s < prev_t - 1e-12:
+            self.stale_ignored_count += 1
+            return False
+
+        equal_t = math.isfinite(prev_t) and abs(t_s - prev_t) <= 1e-12
+        val_f: float | None = None
+        raw_val = getattr(ev, "value", None)
+        if raw_val is not None and not isinstance(raw_val, bool):
+            try:
+                cand_v = float(raw_val)
+            except (TypeError, ValueError):
+                cand_v = float("nan")
+            if math.isfinite(cand_v):
+                val_f = cand_v
+        quality = getattr(ev, "quality", None)
+        is_good = quality == "good" and val_f is not None
+        is_power = ch in ("P_a", "P_b", "P_total")
+
+        if not is_good:
+            if quality == "good" and val_f is None:
+                self.invalid_ignored_count += 1
+            if is_power:
+                # Bad power dominates at equal (channel, sample_time_s) regardless of delivery order
+                prev_bad_t = self._bad_at_sample_time.get(ch, -math.inf)
+                if not math.isfinite(prev_bad_t) or t_s >= prev_bad_t - 1e-12:
+                    self._bad_at_sample_time[ch] = (
+                        max(t_s, prev_bad_t) if math.isfinite(prev_bad_t) else t_s
+                    )
+                self.latest_good.pop(ch, None)
+                self.latest_sample_time_s[ch] = max(t_s, prev_t) if equal_t else t_s
+                self.latest_key[ch] = (
+                    self.latest_sample_time_s[ch],
+                    max(prev_cid, cid) if equal_t else cid,
+                )
+                return True
+            return False
+
+        # Good event: reject if a bad event already poisoned this exact timestamp (for power channels)
+        prev_bad_t = self._bad_at_sample_time.get(ch, -math.inf)
+        if is_power and math.isfinite(prev_bad_t) and abs(t_s - prev_bad_t) <= 1e-12:
+            self.stale_ignored_count += 1
+            return False
+        # At equal sample_time_s, match ObservationLedger tie-break and ignore duplicate cids
+        if equal_t and cid <= prev_cid:
+            self.stale_ignored_count += 1
+            return False
+
+        assert val_f is not None
+        self.latest_good[ch] = val_f
+        self.latest_sample_time_s[ch] = t_s
+        self.latest_key[ch] = (t_s, cid)
+        return True
+
+
 def run_journal_shadow_replay_objects(
     journal: dict[str, Any],
     passport: dict[str, Any],
@@ -2260,7 +2358,8 @@ def run_journal_shadow_replay_objects(
         [*temp_events, *power_events],
         key=lambda e: (e.available_time_s, e.sample_time_s, e.channel, e.conversion_id),
     )
-    latest_good: dict[str, float] = {}
+    latest_tracker = MonotonicLatestGoodTracker()
+    latest_good = latest_tracker.latest_good
     last_avail_s = 0.0
     idx = 0
     n_ev = len(all_events)
@@ -2268,16 +2367,17 @@ def run_journal_shadow_replay_objects(
         t_avail = float(all_events[idx].available_time_s)
         batch: list[InputEvent] = []
         while idx < n_ev and abs(float(all_events[idx].available_time_s) - t_avail) <= 1e-12:
-            ev = all_events[idx]
-            batch.append(ev)
-            if ev.quality == "good" and math.isfinite(ev.value):
-                latest_good[ev.channel] = float(ev.value)
-            elif ev.channel in ("P_a", "P_b", "P_total"):
-                # Clear expired/bad branch power so stale values never persist in PlantState
-                latest_good.pop(ev.channel, None)
+            batch.append(all_events[idx])
             idx += 1
 
         accepted = ledger.ingest(batch, t_avail)
+        for ev in accepted:
+            latest_tracker.ingest_event(ev)
+        for ev in batch:
+            if ev.channel in ("P_a", "P_b", "P_total") and (
+                ev.quality != "good" or not math.isfinite(ev.value)
+            ):
+                latest_tracker.ingest_event(ev)
         p_a = latest_good.get("P_a", 0.0)
         p_b = latest_good.get("P_b", 0.0)
         p_tot = latest_good.get("P_total", p_a + p_b)
@@ -2636,6 +2736,14 @@ def run_journal_shadow_replay_objects(
         "ledger_unique_conversions": ledger.unique_count,
         "ledger_duplicate_polls_ignored": ledger.duplicate_count,
         "ledger_rejected_bad": ledger.rejected_bad_count,
+        "acquisition_sealing": {
+            "late_after_seal_count": estimator.late_after_seal_count,
+            "late_after_seal_t2_count": estimator.late_after_seal_t2_count,
+            "late_after_seal_aux_count": estimator.late_after_seal_aux_count,
+            "late_sample_order_count": estimator.late_sample_order_count,
+            "stale_latest_good_ignored": latest_tracker.stale_ignored_count,
+            "invalid_latest_good_ignored": latest_tracker.invalid_ignored_count,
+        },
         "windows_sealed": len(retro_sealed_wins),
         "windows_clean": clean_count,
         "windows_spanning_gap_or_bad": bad_or_gap_count,
