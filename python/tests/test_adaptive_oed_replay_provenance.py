@@ -582,3 +582,222 @@ def test_2e_forged_background_unique_conversions_and_basis_kind_rejected(
             snap,
             expected_basis_kind="piecewise_linear_t",
         )
+
+
+def test_p1_1_strict_numeric_type_rejection_without_type_error(
+    short_trace: dict[str, Any],
+) -> None:
+    """Bool/str/float/None tampering in scalar and array fields returns structured `passed=False`."""
+    est = _run_estimator(short_trace)
+    snap = est.snapshot()
+
+    # 1. unique_conversions: reject bool, float, None, str without TypeError
+    for bad_uc in (False, True, 540.5, None, "540"):
+        rep = verify_release_by_replay(
+            short_trace["ledger"],
+            short_trace["applied_powers"],
+            short_trace["config"],
+            replace(snap, unique_conversions=bad_uc),  # type: ignore[arg-type]
+        )
+        assert rep["passed"] is False
+        assert rep["unique_conversions_match"] is False
+        assert any("invalid_unique_conversions_type" in r for r in rep["reasons"])
+        json.dumps(rep, allow_nan=False)
+
+    # 2. background_mean_w / background_sd_w: reject bool, None, str without TypeError
+    for bad_bg in (False, True, None, "0.1"):
+        rep_m = verify_release_by_replay(
+            short_trace["ledger"],
+            short_trace["applied_powers"],
+            short_trace["config"],
+            replace(snap, background_mean_w=bad_bg),  # type: ignore[arg-type]
+        )
+        assert rep_m["passed"] is False
+        assert rep_m["background_match"] is False
+        assert "nonfinite_or_nonpositive_claimed_background" in rep_m["reasons"]
+        json.dumps(rep_m, allow_nan=False)
+
+        rep_s = verify_release_by_replay(
+            short_trace["ledger"],
+            short_trace["applied_powers"],
+            short_trace["config"],
+            replace(snap, background_sd_w=bad_bg),  # type: ignore[arg-type]
+        )
+        assert rep_s["passed"] is False
+        assert rep_s["background_match"] is False
+        assert "nonfinite_or_nonpositive_claimed_background" in rep_s["reasons"]
+        json.dumps(rep_s, allow_nan=False)
+
+    # 3. t_grid_k with str, bool, None -> structured nonfinite_or_nonmonotonic_t_grid_k
+    for bad_elem in ("4.5", False, None):
+        bad_grid = (bad_elem, *snap.t_grid_k[1:])
+        rep_g = verify_release_by_replay(
+            short_trace["ledger"],
+            short_trace["applied_powers"],
+            short_trace["config"],
+            replace(snap, t_grid_k=bad_grid),  # type: ignore[arg-type]
+        )
+        assert rep_g["passed"] is False
+        assert rep_g["t_grid_k_match"] is False
+        assert "nonfinite_or_nonmonotonic_t_grid_k" in rep_g["reasons"]
+        json.dumps(rep_g, allow_nan=False)
+
+    # 4. q2_mean_w / q2_sd_w with str, bool, None -> structured nonfinite_or_nonpositive_claimed_belief
+    for bad_elem in ("1.0", False, None):
+        rep_qm = verify_release_by_replay(
+            short_trace["ledger"],
+            short_trace["applied_powers"],
+            short_trace["config"],
+            replace(snap, q2_mean_w=(bad_elem, *snap.q2_mean_w[1:])),  # type: ignore[arg-type]
+        )
+        assert rep_qm["passed"] is False
+        assert "nonfinite_or_nonpositive_claimed_belief" in rep_qm["reasons"]
+        json.dumps(rep_qm, allow_nan=False)
+
+        rep_qs = verify_release_by_replay(
+            short_trace["ledger"],
+            short_trace["applied_powers"],
+            short_trace["config"],
+            replace(snap, q2_sd_w=(bad_elem, *snap.q2_sd_w[1:])),  # type: ignore[arg-type]
+        )
+        assert rep_qs["passed"] is False
+        assert "nonfinite_or_nonpositive_claimed_belief" in rep_qs["reasons"]
+        json.dumps(rep_qs, allow_nan=False)
+
+
+def test_p1_2_evaluate_release_and_belief_fail_closed_on_malformed_t_grid_k(
+    short_trace: dict[str, Any],
+) -> None:
+    """Empty, 1-knot, non-monotonic, bool, and str `t_grid_k` fail closed without `ValueError`."""
+    est = _run_estimator(short_trace)
+    snap = est.snapshot()
+    non_mono = tuple(50.0 if abs(x - 110.0) < 1e-9 else x for x in snap.t_grid_k)
+    bool_grid = (True, *snap.t_grid_k[1:])
+    str_grid = ("4.5", *snap.t_grid_k[1:])
+
+    malformed_beliefs = [
+        replace(snap, t_grid_k=(), q2_mean_w=(), q2_sd_w=(), visited_mask=()),
+        replace(
+            snap,
+            t_grid_k=(4.5,),
+            q2_mean_w=(snap.q2_mean_w[0],),
+            q2_sd_w=(snap.q2_sd_w[0],),
+            visited_mask=(True,),
+        ),
+        replace(snap, t_grid_k=non_mono),
+        replace(snap, t_grid_k=bool_grid),  # type: ignore[arg-type]
+        replace(snap, t_grid_k=str_grid),  # type: ignore[arg-type]
+    ]
+
+    for bad_belief in malformed_beliefs:
+        out_rel = evaluate_release_against_truth(
+            scenario=short_trace["scenario"],
+            config=short_trace["config"],
+            method="malformed_grid_release",
+            stopping_status="target_reached",
+            stopping_reason="test",
+            total_time_s=short_trace["t_final_s"],
+            belief=bad_belief,
+            truth=short_trace["truth"],
+            ledger=short_trace["ledger"],
+            latencies_ms=[1.0],
+            deadline_miss_count=0,
+            fallback_count=0,
+            wall_time_s=0.1,
+            applied_powers=short_trace["applied_powers"],
+        )
+        assert out_rel.succeeded is False
+        assert out_rel.extra["provenance_replay"]["passed"] is False
+        assert "nonfinite_or_invalid_belief" in out_rel.extra["certification_failures"]
+        assert "provenance_replay_mismatch" in out_rel.extra["certification_failures"]
+
+        out_bel = evaluate_belief_against_truth(
+            scenario=short_trace["scenario"],
+            config=short_trace["config"],
+            method="malformed_grid_belief",
+            stopping_status="target_reached",
+            stopping_reason="test",
+            total_time_s=short_trace["t_final_s"],
+            belief=bad_belief,
+            truth=short_trace["truth"],
+            ledger=short_trace["ledger"],
+            latencies_ms=[1.0],
+            deadline_miss_count=0,
+            fallback_count=0,
+            wall_time_s=0.1,
+            applied_powers=short_trace["applied_powers"],
+        )
+        assert out_bel.succeeded is False
+        assert "nonfinite_or_invalid_belief" in out_bel.extra["certification_failures"]
+
+
+def test_p2_1_compute_provenance_digests_binds_window_options(
+    short_trace: dict[str, Any],
+) -> None:
+    """Window/sealing options (`online_grid_profile`, `reorder_hold_s`, `edge_period_s`, `symmetric_tf_edge`) change SHA-256."""
+    est = _run_estimator(short_trace)
+    snap = est.snapshot()
+    cfg = short_trace["config"]
+
+    dig_default = compute_provenance_digests(
+        ledger=short_trace["ledger"],
+        applied_powers=short_trace["applied_powers"],
+        config=cfg,
+        belief=snap,
+    )
+    dig_explicit_online = compute_provenance_digests(
+        ledger=short_trace["ledger"],
+        applied_powers=short_trace["applied_powers"],
+        config=cfg,
+        belief=snap,
+        online_grid_profile="online",
+    )
+    assert dig_default["provenance_digest"] == dig_explicit_online["provenance_digest"]
+
+    for label, kwargs in (
+        ("reorder_hold_s", {"reorder_hold_s": 1.0}),
+        ("online_grid_profile", {"online_grid_profile": "freeze"}),
+        ("edge_period_s", {"edge_period_s": 0.5}),
+        ("symmetric_tf_edge", {"symmetric_tf_edge": False}),
+    ):
+        dig_var = compute_provenance_digests(
+            ledger=short_trace["ledger"],
+            applied_powers=short_trace["applied_powers"],
+            config=cfg,
+            belief=snap,
+            **kwargs,
+        )
+        assert dig_var["provenance_digest"] != dig_default["provenance_digest"], label
+
+    # evaluate_release_against_truth forwards window options into provenance_digests
+    est_hold = _run_estimator(short_trace, reorder_hold_s=1.0, online_grid_profile="freeze")
+    snap_hold = est_hold.snapshot()
+    out_hold = evaluate_release_against_truth(
+        scenario=short_trace["scenario"],
+        config=cfg,
+        method="hold_digest_check",
+        stopping_status="target_reached",
+        stopping_reason="test",
+        total_time_s=short_trace["t_final_s"],
+        belief=snap_hold,
+        truth=short_trace["truth"],
+        ledger=short_trace["ledger"],
+        latencies_ms=[1.0],
+        deadline_miss_count=0,
+        fallback_count=0,
+        wall_time_s=0.1,
+        applied_powers=short_trace["applied_powers"],
+        reorder_hold_s=1.0,
+        online_grid_profile="freeze",
+    )
+    expected_dig = compute_provenance_digests(
+        ledger=short_trace["ledger"],
+        applied_powers=short_trace["applied_powers"],
+        config=cfg,
+        belief=snap_hold,
+        reorder_hold_s=1.0,
+        online_grid_profile="freeze",
+    )
+    assert out_hold.extra["provenance_replay"]["passed"] is True
+    assert out_hold.extra["provenance_digests"]["provenance_digest"] == expected_dig["provenance_digest"]
+

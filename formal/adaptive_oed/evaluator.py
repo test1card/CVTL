@@ -301,18 +301,38 @@ def _align_belief_to_grid(
     target_grid_k: tuple[float, ...],
 ) -> tuple[np.ndarray, np.ndarray, tuple[bool, ...]]:
     """Align belief Q2 mean, SD, and visited mask onto `target_grid_k` (log-T interpolation if needed)."""
-    b_grid = tuple(float(t) for t in belief.t_grid_k)
     t_grid = tuple(float(t) for t in target_grid_k)
-    mean_arr = np.asarray(belief.q2_mean_w, dtype=np.float64)
-    sd_arr = np.asarray(belief.q2_sd_w, dtype=np.float64)
+    n_tgt = len(t_grid)
+    b_grid_arr = _strict_float_array(belief.t_grid_k)
+    mean_arr = _strict_float_array(belief.q2_mean_w)
+    sd_arr = _strict_float_array(belief.q2_sd_w)
+    if (
+        b_grid_arr is None
+        or mean_arr is None
+        or sd_arr is None
+        or b_grid_arr.size < 2
+        or mean_arr.size != b_grid_arr.size
+        or sd_arr.size != b_grid_arr.size
+        or not (
+            np.all(np.isfinite(b_grid_arr))
+            and np.all(b_grid_arr > 0.0)
+            and np.all(np.diff(b_grid_arr) > 0.0)
+        )
+    ):
+        return (
+            np.full(n_tgt, float("nan"), dtype=np.float64),
+            np.full(n_tgt, float("nan"), dtype=np.float64),
+            tuple(False for _ in t_grid),
+        )
 
-    if len(b_grid) == len(t_grid) and all(abs(a - b) <= 1e-9 for a, b in zip(b_grid, t_grid)):
+    b_grid = tuple(float(t) for t in b_grid_arr)
+    if len(b_grid) == n_tgt and all(abs(a - b) <= 1e-9 for a, b in zip(b_grid, t_grid)):
         vis = tuple(bool(v) for v in belief.visited_mask)
-        if len(vis) != len(t_grid):
+        if len(vis) != n_tgt:
             vis = tuple(False for _ in t_grid)
         return mean_arr.copy(), np.maximum(sd_arr, 1e-12), vis
 
-    log_src = np.log(np.asarray(b_grid, dtype=np.float64))
+    log_src = np.log(b_grid_arr)
     log_dst = np.log(np.asarray(t_grid, dtype=np.float64))
     mean_aligned = np.interp(log_dst, log_src, mean_arr)
     sd_aligned = np.maximum(np.interp(log_dst, log_src, sd_arr), 1e-12)
@@ -701,23 +721,52 @@ _VALID_QUADRATURE_GRID_PROFILES: frozenset[str] = frozenset(
 )
 
 
+def _is_strict_number(value: Any) -> bool:
+    """Return True iff `value` is a real int/float/np.number and NOT a bool/np.bool_."""
+    return isinstance(value, (int, float, np.number)) and not isinstance(value, (bool, np.bool_))
+
+
+def _is_strict_int(value: Any) -> bool:
+    """Return True iff `value` is an int/np.integer and NOT a bool/np.bool_."""
+    return isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_))
+
+
+def _strict_float_array(seq: Any) -> np.ndarray | None:
+    """Convert a 1D sequence of strict non-bool numbers to float64 ndarray, or return None."""
+    if isinstance(seq, (str, bytes)):
+        return None
+    try:
+        items = list(seq)
+    except TypeError:
+        return None
+    if not all(_is_strict_number(x) for x in items):
+        return None
+    arr = np.asarray([float(x) for x in items], dtype=np.float64)
+    return arr if arr.ndim == 1 else None
+
+
+def _digest_float(value: Any) -> float | None:
+    """Strict numeric float coercion for canonical digest payloads (rejects bool/str/NaN -> None)."""
+    return _json_float(float(value)) if _is_strict_number(value) else None
+
+
+def _digest_int(value: Any) -> int | None:
+    """Strict integer coercion for canonical digest payloads (rejects bool/float/str -> None)."""
+    return int(value) if _is_strict_int(value) else None
+
+
 def _validate_expected_t_grid_k(grid: Sequence[float]) -> tuple[float, ...]:
     """Validate frozen replay temperature grid is >=2 finite positive strictly increasing knots."""
-    raw_items = list(grid)
-    if any(isinstance(x, bool) for x in raw_items):
-        raise ValueError("invalid_expected_t_grid_k: boolean knot values are not permitted")
-    try:
-        vals = tuple(float(x) for x in raw_items)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"invalid_expected_t_grid_k: {exc}") from exc
-    if len(vals) < 2:
-        raise ValueError(f"invalid_expected_t_grid_k: expected >= 2 knots, got {len(vals)}")
-    arr = np.asarray(vals, dtype=np.float64)
+    arr = _strict_float_array(grid)
+    if arr is None or arr.size < 2:
+        raise ValueError(
+            "invalid_expected_t_grid_k: expected >= 2 strict non-bool numeric knots"
+        )
     if not (np.all(np.isfinite(arr)) and np.all(arr > 0.0) and np.all(np.diff(arr) > 0.0)):
         raise ValueError(
             "invalid_expected_t_grid_k: knots must be finite, strictly positive, and strictly increasing"
         )
-    return vals
+    return tuple(float(x) for x in arr)
 
 
 def _resolve_release_mode(
@@ -757,6 +806,10 @@ def compute_provenance_digests(
     basis_kind: str = DEFAULT_BASIS_KIND,
     noise_config: NoiseModelConfig | None = None,
     release_mode: str = "online_snapshot",
+    online_grid_profile: QuadratureGridProfile | None = None,
+    reorder_hold_s: float = 0.0,
+    edge_period_s: float = 1.0,
+    symmetric_tf_edge: bool = True,
 ) -> dict[str, str]:
     """Compute canonical SHA-256 provenance digests binding inputs, config, grid/basis, and belief."""
     ledger_payload = [
@@ -783,15 +836,27 @@ def compute_provenance_digests(
         else NoiseModelConfig(target_window_span_k=config.target_resolution_k)
     )
     noise_digest = _sha256_json(_sanitized_dataclass_dict(eff_noise))
+    raw_grid = belief.t_grid_k if isinstance(belief.t_grid_k, Sequence) and not isinstance(belief.t_grid_k, (str, bytes)) else ()
+    raw_mean = belief.q2_mean_w if isinstance(belief.q2_mean_w, Sequence) and not isinstance(belief.q2_mean_w, (str, bytes)) else ()
+    raw_sd = belief.q2_sd_w if isinstance(belief.q2_sd_w, Sequence) and not isinstance(belief.q2_sd_w, (str, bytes)) else ()
+    raw_vis = belief.visited_mask if isinstance(belief.visited_mask, Sequence) and not isinstance(belief.visited_mask, (str, bytes)) else ()
     belief_payload = {
-        "t_grid_k": [_json_float(x) for x in belief.t_grid_k],
+        "t_grid_k": [_digest_float(x) for x in raw_grid],
         "basis_kind": str(basis_kind),
-        "q2_mean_w": [_json_float(x) for x in belief.q2_mean_w],
-        "q2_sd_w": [_json_float(x) for x in belief.q2_sd_w],
-        "visited_mask": [bool(v) for v in belief.visited_mask],
-        "unique_conversions": int(belief.unique_conversions),
-        "background_mean_w": _json_float(belief.background_mean_w),
-        "background_sd_w": _json_float(belief.background_sd_w),
+        "q2_mean_w": [_digest_float(x) for x in raw_mean],
+        "q2_sd_w": [_digest_float(x) for x in raw_sd],
+        "visited_mask": [bool(v) for v in raw_vis],
+        "unique_conversions": _digest_int(belief.unique_conversions),
+        "background_mean_w": _digest_float(belief.background_mean_w),
+        "background_sd_w": _digest_float(belief.background_sd_w),
+    }
+    window_options = {
+        "online_grid_profile": (
+            str(online_grid_profile) if online_grid_profile is not None else "online"
+        ),
+        "reorder_hold_s": _digest_float(reorder_hold_s),
+        "edge_period_s": _digest_float(edge_period_s),
+        "symmetric_tf_edge": bool(symmetric_tf_edge),
     }
     provenance_digest = _sha256_json(
         {
@@ -800,6 +865,7 @@ def compute_provenance_digests(
             "config_digest": config_digest,
             "noise_digest": noise_digest,
             "release_mode": str(release_mode),
+            "window_options": window_options,
             "belief": belief_payload,
         }
     )
@@ -975,16 +1041,9 @@ def verify_release_by_replay(
     r_grid = np.asarray(replayed.t_grid_k, dtype=np.float64)
     t_grid_k_match = False
     max_t_grid_diff_k: float | None = None
-    try:
-        raw_grid_items = list(claimed_belief.t_grid_k)
-        if any(isinstance(x, bool) for x in raw_grid_items):
-            c_grid = np.asarray([], dtype=np.float64)
-        else:
-            c_grid = np.asarray(raw_grid_items, dtype=np.float64)
-    except (TypeError, ValueError):
-        c_grid = np.asarray([], dtype=np.float64)
+    c_grid = _strict_float_array(claimed_belief.t_grid_k)
     if (
-        c_grid.ndim != 1
+        c_grid is None
         or c_grid.size < 2
         or not (
             np.all(np.isfinite(c_grid))
@@ -1011,10 +1070,30 @@ def verify_release_by_replay(
             f"basis_kind_mismatch_vs_replay:{claimed_basis_kind}!={expected_basis_kind}"
         )
 
-    c_mean = np.asarray(claimed_belief.q2_mean_w, dtype=np.float64)
-    c_sd = np.asarray(claimed_belief.q2_sd_w, dtype=np.float64)
+    c_mean = _strict_float_array(claimed_belief.q2_mean_w)
+    c_sd = _strict_float_array(claimed_belief.q2_sd_w)
     r_mean = np.asarray(replayed.q2_mean_w, dtype=np.float64)
     r_sd = np.asarray(replayed.q2_sd_w, dtype=np.float64)
+
+    if c_mean is None or c_sd is None:
+        return {
+            "passed": False,
+            "reasons": ["nonfinite_or_nonpositive_claimed_belief", *reasons],
+            "max_mean_diff_w": None,
+            "min_sd_ratio": None,
+            "max_sd_ratio": None,
+            "min_sd_ratio_vs_replay": None,
+            "max_sd_ratio_vs_replay": None,
+            "visited_mask_match": False,
+            "t_grid_k_match": t_grid_k_match,
+            "max_t_grid_diff_k": max_t_grid_diff_k,
+            "basis_kind": str(expected_basis_kind),
+            "basis_kind_match": basis_kind_match,
+            "unique_conversions_match": False,
+            "background_match": False,
+            "release_mode": release_mode,
+            "replayed_windows": len(est.windows),
+        }
 
     if c_mean.shape != r_mean.shape or c_sd.shape != r_sd.shape:
         return {
@@ -1084,43 +1163,52 @@ def verify_release_by_replay(
         ]
         reasons.append(f"visited_mask_mismatch_vs_replay:{diff_idxs}")
 
-    unique_conversions_match = int(claimed_belief.unique_conversions) == int(
-        replayed.unique_conversions
-    )
-    if not unique_conversions_match:
-        reasons.append(
-            f"unique_conversions_mismatch_vs_replay:"
-            f"{int(claimed_belief.unique_conversions)}!={int(replayed.unique_conversions)}"
-        )
+    raw_uc = claimed_belief.unique_conversions
+    if not _is_strict_int(raw_uc):
+        unique_conversions_match = False
+        reasons.append(f"invalid_unique_conversions_type:{type(raw_uc).__name__}")
+    else:
+        unique_conversions_match = int(raw_uc) == int(replayed.unique_conversions)
+        if not unique_conversions_match:
+            reasons.append(
+                f"unique_conversions_mismatch_vs_replay:"
+                f"{int(raw_uc)}!={int(replayed.unique_conversions)}"
+            )
 
-    c_bg_mean = float(claimed_belief.background_mean_w)
-    c_bg_sd = float(claimed_belief.background_sd_w)
+    raw_bg_mean = claimed_belief.background_mean_w
+    raw_bg_sd = claimed_belief.background_sd_w
     r_bg_mean = float(replayed.background_mean_w)
     r_bg_sd = float(replayed.background_sd_w)
     background_match = True
-    if not (math.isfinite(c_bg_mean) and math.isfinite(c_bg_sd) and c_bg_sd > 0.0):
+    if not (_is_strict_number(raw_bg_mean) and _is_strict_number(raw_bg_sd)):
         background_match = False
         reasons.append("nonfinite_or_nonpositive_claimed_background")
     else:
-        bg_mean_diff = abs(c_bg_mean - r_bg_mean)
-        bg_sd_ratio = c_bg_sd / max(r_bg_sd, 1e-12)
-        if bg_mean_diff > float(tol_w):
+        c_bg_mean = float(raw_bg_mean)
+        c_bg_sd = float(raw_bg_sd)
+        if not (math.isfinite(c_bg_mean) and math.isfinite(c_bg_sd) and c_bg_sd > 0.0):
             background_match = False
-            reasons.append(
-                f"background_mean_diverges_from_replay:{bg_mean_diff:.6f}W>{float(tol_w):.6f}W"
-            )
-        if bg_sd_ratio < 1.0 - float(sd_rel_tol):
-            background_match = False
-            reasons.append(
-                f"background_sd_understated_vs_replay:"
-                f"ratio={bg_sd_ratio:.6f}<{1.0 - float(sd_rel_tol):.6f}"
-            )
-        if bg_sd_ratio > 1.0 + float(sd_rel_tol):
-            background_match = False
-            reasons.append(
-                f"background_sd_inflated_vs_replay:"
-                f"ratio={bg_sd_ratio:.6f}>{1.0 + float(sd_rel_tol):.6f}"
-            )
+            reasons.append("nonfinite_or_nonpositive_claimed_background")
+        else:
+            bg_mean_diff = abs(c_bg_mean - r_bg_mean)
+            bg_sd_ratio = c_bg_sd / max(r_bg_sd, 1e-12)
+            if bg_mean_diff > float(tol_w):
+                background_match = False
+                reasons.append(
+                    f"background_mean_diverges_from_replay:{bg_mean_diff:.6f}W>{float(tol_w):.6f}W"
+                )
+            if bg_sd_ratio < 1.0 - float(sd_rel_tol):
+                background_match = False
+                reasons.append(
+                    f"background_sd_understated_vs_replay:"
+                    f"ratio={bg_sd_ratio:.6f}<{1.0 - float(sd_rel_tol):.6f}"
+                )
+            if bg_sd_ratio > 1.0 + float(sd_rel_tol):
+                background_match = False
+                reasons.append(
+                    f"background_sd_inflated_vs_replay:"
+                    f"ratio={bg_sd_ratio:.6f}>{1.0 + float(sd_rel_tol):.6f}"
+                )
 
     return {
         "passed": len(reasons) == 0,
@@ -4807,24 +4895,42 @@ def evaluate_belief_against_truth(
     t_grid = truth.t_grid_k
     q2_true = np.asarray(truth.q2_true_w, dtype=np.float64)
 
-    # Strict raw belief shape, finiteness, and positive-SD validation BEFORE any clamping!
-    raw_t_grid = tuple(belief.t_grid_k)
-    raw_mean = np.asarray(belief.q2_mean_w, dtype=np.float64)
-    raw_sd = np.asarray(belief.q2_sd_w, dtype=np.float64)
-    raw_shape_ok = (
-        len(raw_t_grid) >= 2
-        and raw_mean.size == len(raw_t_grid)
-        and raw_sd.size == len(raw_t_grid)
-        and len(belief.visited_mask) == len(raw_t_grid)
+    # Strict raw belief grid, shape, finiteness, and positive-SD validation BEFORE any alignment!
+    raw_t_grid_arr = _strict_float_array(belief.t_grid_k)
+    raw_mean = _strict_float_array(belief.q2_mean_w)
+    raw_sd = _strict_float_array(belief.q2_sd_w)
+    raw_grid_ok = bool(
+        raw_t_grid_arr is not None
+        and raw_t_grid_arr.size >= 2
+        and np.all(np.isfinite(raw_t_grid_arr))
+        and np.all(raw_t_grid_arr > 0.0)
+        and np.all(np.diff(raw_t_grid_arr) > 0.0)
+    )
+    raw_shape_ok = bool(
+        raw_grid_ok
+        and raw_t_grid_arr is not None
+        and raw_mean is not None
+        and raw_sd is not None
+        and raw_mean.size == raw_t_grid_arr.size
+        and raw_sd.size == raw_t_grid_arr.size
+        and len(belief.visited_mask) == raw_t_grid_arr.size
     )
     raw_finite_and_pos_sd = bool(
         raw_shape_ok
+        and raw_mean is not None
+        and raw_sd is not None
         and np.all(np.isfinite(raw_mean))
         and np.all(np.isfinite(raw_sd))
         and np.all(raw_sd > 0.0)
     )
 
-    q2_mean, q2_sd, belief_visited = _align_belief_to_grid(belief, t_grid)
+    if raw_shape_ok:
+        q2_mean, q2_sd, belief_visited = _align_belief_to_grid(belief, t_grid)
+    else:
+        n_tgt = len(t_grid)
+        q2_mean = np.full(n_tgt, float("nan"), dtype=np.float64)
+        q2_sd = np.full(n_tgt, float("nan"), dtype=np.float64)
+        belief_visited = (False,) * n_tgt
 
     err = q2_mean - q2_true
     abs_err = np.abs(err)
@@ -5609,6 +5715,10 @@ def evaluate_belief_against_truth(
                 terminal_relinearize=bool(terminal_relinearize),
                 retrospective_grid_profile=retrospective_grid_profile,
             ),
+            online_grid_profile=online_grid_profile,
+            reorder_hold_s=reorder_hold_s,
+            edge_period_s=edge_period_s,
+            symmetric_tf_edge=symmetric_tf_edge,
         ),
         "provenance_replay": provenance_replay_res,
         "prior_vs_posterior_assembly": extract_assembly_parameter_summary(
