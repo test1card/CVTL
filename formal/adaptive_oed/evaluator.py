@@ -2031,6 +2031,199 @@ def _is_strict_finite_number(value: Any) -> bool:
     return math.isfinite(float(value))
 
 
+def _is_valid_numeric_seq(seq: Any, *, min_len: int = 0) -> bool:
+    """Return True iff `seq` is a 1D non-string sequence of strict finite non-bool scalars."""
+    if isinstance(seq, (str, bytes, bytearray)):
+        return False
+    if isinstance(seq, np.ndarray):
+        if seq.ndim != 1:
+            return False
+        items: Any = seq.tolist()
+    elif isinstance(seq, Sequence):
+        items = seq
+    else:
+        return False
+    if len(items) < min_len:
+        return False
+    return all(_is_strict_finite_number(v) for v in items)
+
+
+def _validate_settlement_belief_structure(belief: Any) -> bool:
+    """Fail-closed structural & strict numeric validation of a `BeliefSnapshot`."""
+    if not isinstance(belief, BeliefSnapshot):
+        return False
+    if not _is_strict_finite_number(belief.now_s):
+        return False
+    if not _is_strict_finite_number(belief.background_mean_w):
+        return False
+    if not (_is_strict_finite_number(belief.background_sd_w) and float(belief.background_sd_w) >= 0.0):
+        return False
+    if belief.stage2_mass_post_mean_kg is not None and not (
+        _is_strict_finite_number(belief.stage2_mass_post_mean_kg)
+        and float(belief.stage2_mass_post_mean_kg) > 0.0
+    ):
+        return False
+    if type(belief.unique_conversions) is not int or belief.unique_conversions < 0:
+        return False
+    if not _is_valid_numeric_seq(belief.t_grid_k, min_len=2):
+        return False
+    t_grid = [float(v) for v in belief.t_grid_k]
+    if any(t_grid[i] <= t_grid[i - 1] for i in range(1, len(t_grid))):
+        return False
+    if not _is_valid_numeric_seq(belief.q2_mean_w, min_len=2):
+        return False
+    if not _is_valid_numeric_seq(belief.q2_sd_w, min_len=2):
+        return False
+    if len(belief.q2_mean_w) != len(t_grid) or len(belief.q2_sd_w) != len(t_grid):
+        return False
+    if any(float(v) < 0.0 for v in belief.q2_sd_w):
+        return False
+    if not _is_valid_numeric_seq(belief.param_post_mean, min_len=0):
+        return False
+    return len(belief.param_post_mean) in (0, N_ASSEMBLY_PARAMS)
+
+
+def _recompute_env_displacement_upper_k(
+    belief: BeliefSnapshot,
+    config: PlantConfig,
+    *,
+    scr_recent: Sequence[tuple[float, float]],
+    t1_recent: Sequence[tuple[float, float]],
+    tf_recent: Sequence[tuple[float, float]],
+    recomp_t_min: float,
+) -> float:
+    """Recompute environmental displacement upper bound [K] from settlement-time belief & tail."""
+    eps_a = (
+        math.exp(float(np.clip(belief.param_post_mean[IDX_LN_RAD], -14.0, 0.0)))
+        if len(belief.param_post_mean) == N_ASSEMBLY_PARAMS
+        else float(config.assembly_prior.rad_eps_a_m2_mean)
+    )
+    dt_scr_s = scr_recent[-1][0] - scr_recent[0][0]
+    scr_cool_rate = max(0.0, (scr_recent[0][1] - scr_recent[-1][1]) / dt_scr_s)
+    t_scr_mean = float(np.mean([v for _, v in scr_recent]))
+    dt_scr_rem = min(25.0, scr_cool_rate * 180.0)
+    dq_rad_rem = eps_a * SIGMA_SB * 4.0 * (max(t_scr_mean, 20.0) ** 3) * dt_scr_rem
+
+    dt_t1_s = t1_recent[-1][0] - t1_recent[0][0]
+    t1_cool_rate = max(0.0, (t1_recent[0][1] - t1_recent[-1][1]) / dt_t1_s)
+    dq_t1_rem = 0.002 * min(10.0, t1_cool_rate * 120.0)
+
+    tf_head = float(np.mean([v for _, v in tf_recent[: len(tf_recent) // 2]]))
+    tf_tail = float(np.mean([v for _, v in tf_recent[len(tf_recent) // 2 :]]))
+    dt_tf_s = max(0.5 * (tf_recent[-1][0] - tf_recent[0][0]), 5.0)
+    tf_cool_rate = max(0.0, (tf_head - tf_tail) / dt_tf_s)
+    c_fix_cold = _local_updated_capacity_for_settlement(max(recomp_t_min, 2.5), belief, config)
+    dq_tail_rem = c_fix_cold * tf_cool_rate
+
+    phi_4p5 = np.asarray(q2_basis_weights(4.5, belief.t_grid_k), dtype=np.float64)
+    q2_4p5 = float(phi_4p5 @ np.asarray(belief.q2_mean_w, dtype=np.float64))
+    s_cold = max(
+        0.5,
+        max(q2_4p5 - max(float(belief.background_mean_w), 0.0), 0.5)
+        / max(4.5 - recomp_t_min, 0.5),
+    )
+    return float((dq_rad_rem + dq_t1_rem + dq_tail_rem) / s_cold)
+
+
+def _validate_settlement_belief_params_against_frozen(
+    settlement_belief: BeliefSnapshot,
+    frozen_descent: BeliefSnapshot,
+) -> tuple[bool, bool]:
+    """Check external `settlement_belief` numeric consistency against live `frozen_descent`.
+
+    Returns `(consistent, same_relin)`.
+    """
+    if len(settlement_belief.param_post_mean) != len(frozen_descent.param_post_mean):
+        return False, False
+    if (settlement_belief.stage2_mass_post_mean_kg is None) != (
+        frozen_descent.stage2_mass_post_mean_kg is None
+    ):
+        return False, False
+
+    if settlement_belief.unique_conversions == frozen_descent.unique_conversions:
+        if not (
+            math.isclose(
+                float(settlement_belief.background_mean_w),
+                float(frozen_descent.background_mean_w),
+                rel_tol=1e-12,
+                abs_tol=1e-12,
+            )
+            and math.isclose(
+                float(settlement_belief.background_sd_w),
+                float(frozen_descent.background_sd_w),
+                rel_tol=1e-12,
+                abs_tol=1e-12,
+            )
+        ):
+            return False, True
+        if settlement_belief.stage2_mass_post_mean_kg is not None and not math.isclose(
+            float(settlement_belief.stage2_mass_post_mean_kg),
+            float(frozen_descent.stage2_mass_post_mean_kg),  # type: ignore[arg-type]
+            rel_tol=1e-12,
+            abs_tol=1e-12,
+        ):
+            return False, True
+        for a, b in zip(settlement_belief.q2_mean_w, frozen_descent.q2_mean_w):
+            if not math.isclose(float(a), float(b), rel_tol=1e-12, abs_tol=1e-12):
+                return False, True
+        for a, b in zip(settlement_belief.q2_sd_w, frozen_descent.q2_sd_w):
+            if not math.isclose(float(a), float(b), rel_tol=1e-12, abs_tol=1e-12):
+                return False, True
+        for a, b in zip(settlement_belief.param_post_mean, frozen_descent.param_post_mean):
+            if not math.isclose(float(a), float(b), rel_tol=1e-12, abs_tol=1e-12):
+                return False, True
+        return True, True
+
+    # Genuine 1-tick seam (`unique_conversions < frozen_descent.unique_conversions`)
+    sb_relin = settlement_belief.relin_count
+    fd_relin = frozen_descent.relin_count
+    if type(sb_relin) is not int or sb_relin < 0 or type(fd_relin) is not int or sb_relin > fd_relin:
+        return False, False
+    same_relin = sb_relin == fd_relin
+    sigma_mult = 0.5 if same_relin else 2.0
+    abs_floor_q2 = 0.05 if same_relin else 0.25
+    abs_floor_bg = 0.02 if same_relin else 0.10
+    abs_floor_param = 0.05 if same_relin else 0.25
+
+    for a, b, sd in zip(
+        settlement_belief.q2_mean_w, frozen_descent.q2_mean_w, frozen_descent.q2_sd_w
+    ):
+        if abs(float(a) - float(b)) > max(sigma_mult * float(sd), abs_floor_q2):
+            return False, same_relin
+    for a, b in zip(settlement_belief.q2_sd_w, frozen_descent.q2_sd_w):
+        sd_f = float(b)
+        if sd_f > 0.0 and not (0.5 * sd_f - 1e-9 <= float(a) <= 2.0 * sd_f + 1e-9):
+            return False, same_relin
+    if abs(float(settlement_belief.background_mean_w) - float(frozen_descent.background_mean_w)) > max(
+        sigma_mult * float(frozen_descent.background_sd_w), abs_floor_bg
+    ):
+        return False, same_relin
+    fd_p_sds = (
+        frozen_descent.param_post_sd
+        if len(frozen_descent.param_post_sd) == len(frozen_descent.param_post_mean)
+        else (0.1,) * len(frozen_descent.param_post_mean)
+    )
+    for a, b, psd in zip(
+        settlement_belief.param_post_mean, frozen_descent.param_post_mean, fd_p_sds
+    ):
+        psd_f = float(psd) if _is_strict_finite_number(psd) and float(psd) >= 0.0 else 0.1
+        if abs(float(a) - float(b)) > max(sigma_mult * psd_f, abs_floor_param):
+            return False, same_relin
+    if settlement_belief.stage2_mass_post_mean_kg is not None:
+        m_sd = (
+            float(frozen_descent.stage2_mass_post_sd_kg)
+            if _is_strict_finite_number(frozen_descent.stage2_mass_post_sd_kg)
+            and float(frozen_descent.stage2_mass_post_sd_kg) >= 0.0  # type: ignore[arg-type]
+            else 0.15
+        )
+        if abs(
+            float(settlement_belief.stage2_mass_post_mean_kg)
+            - float(frozen_descent.stage2_mass_post_mean_kg)  # type: ignore[arg-type]
+        ) > max(sigma_mult * m_sd, 0.05):
+            return False, same_relin
+    return True, same_relin
+
+
 def _local_updated_capacity_for_settlement(
     temp_k: float,
     belief: BeliefSnapshot,
@@ -2269,11 +2462,11 @@ def validate_settlement_witness(
     ):
         return False, "settlement_clock_gap_to_completion", None
 
+    if belief is not None and not _validate_settlement_belief_structure(belief):
+        return False, "invalid_settlement_belief_structure", None
+
     if lc_tb is not None and belief is not None:
-        belief_now_raw = getattr(belief, "now_s", None)
-        if not isinstance(belief, BeliefSnapshot) or not _is_strict_finite_number(belief_now_raw):
-            return False, "settlement_belief_clock_mismatch", None
-        belief_now_s = float(belief_now_raw)
+        belief_now_s = float(belief.now_s)
         if not (
             abs(belief_now_s - lc_tb) <= clock_eps
             or abs(belief_now_s - (lc_tb + dt_ctrl)) <= clock_eps
@@ -2644,38 +2837,14 @@ def validate_settlement_witness(
                 if len(tf_recent) < 6 or (tf_recent[-1][0] - tf_recent[0][0]) < 10.0:
                     return False, "missing_or_stale_tf_top_for_settlement", None
 
-                eps_a = (
-                    math.exp(float(np.clip(belief.param_post_mean[IDX_LN_RAD], -14.0, 0.0)))
-                    if len(belief.param_post_mean) == N_ASSEMBLY_PARAMS
-                    else float(config.assembly_prior.rad_eps_a_m2_mean)
+                recomp_env_u = _recompute_env_displacement_upper_k(
+                    belief,
+                    config,
+                    scr_recent=scr_recent,
+                    t1_recent=t1_recent,
+                    tf_recent=tf_recent,
+                    recomp_t_min=recomp_t_min,
                 )
-                dt_scr_s = scr_recent[-1][0] - scr_recent[0][0]
-                scr_cool_rate = max(0.0, (scr_recent[0][1] - scr_recent[-1][1]) / dt_scr_s)
-                t_scr_mean = float(np.mean([v for _, v in scr_recent]))
-                dt_scr_rem = min(25.0, scr_cool_rate * 180.0)
-                dq_rad_rem = eps_a * SIGMA_SB * 4.0 * (max(t_scr_mean, 20.0) ** 3) * dt_scr_rem
-
-                dt_t1_s = t1_recent[-1][0] - t1_recent[0][0]
-                t1_cool_rate = max(0.0, (t1_recent[0][1] - t1_recent[-1][1]) / dt_t1_s)
-                dq_t1_rem = 0.002 * min(10.0, t1_cool_rate * 120.0)
-
-                tf_head = float(np.mean([v for _, v in tf_recent[: len(tf_recent) // 2]]))
-                tf_tail = float(np.mean([v for _, v in tf_recent[len(tf_recent) // 2 :]]))
-                dt_tf_s = max(0.5 * (tf_recent[-1][0] - tf_recent[0][0]), 5.0)
-                tf_cool_rate = max(0.0, (tf_head - tf_tail) / dt_tf_s)
-                c_fix_cold = _local_updated_capacity_for_settlement(
-                    max(recomp_t_min, 2.5), belief, config
-                )
-                dq_tail_rem = c_fix_cold * tf_cool_rate
-
-                phi_4p5 = np.asarray(q2_basis_weights(4.5, belief.t_grid_k), dtype=np.float64)
-                q2_4p5 = float(phi_4p5 @ np.asarray(belief.q2_mean_w, dtype=np.float64))
-                s_cold = max(
-                    0.5,
-                    max(q2_4p5 - max(float(belief.background_mean_w), 0.0), 0.5)
-                    / max(4.5 - recomp_t_min, 0.5),
-                )
-                recomp_env_u = (dq_rad_rem + dq_t1_rem + dq_tail_rem) / s_cold
                 if recomp_env_u > env_tol_k + 1e-12:
                     return False, "recomputed_env_displacement_exceeds_tol", None
                 if not math.isclose(env_u, recomp_env_u, rel_tol=1e-9, abs_tol=1e-12):
@@ -2866,30 +3035,36 @@ def run_terminal_stationary_shelves_post_freeze(
 
     # 3. UNCONDITIONAL STRICT INITIAL-WITNESS CERTIFICATION (require_tail_binding=True ALWAYS!)
     est_noise = getattr(estimator, "noise", None)
-    settlement_belief_valid = True
+    precheck_block_reason: str | None = None
+    same_relin_seam = True
     if settlement_belief is not None:
-        if not (
-            isinstance(settlement_belief, BeliefSnapshot)
-            and _is_strict_finite_number(settlement_belief.now_s)
-            and _is_strict_finite_number(frozen_descent.now_s)
+        if not _validate_settlement_belief_structure(settlement_belief):
+            precheck_block_reason = "invalid_settlement_belief_structure"
+        elif not (
+            _is_strict_finite_number(frozen_descent.now_s)
             and float(settlement_belief.now_s) <= float(frozen_descent.now_s) + 1e-9
-            and isinstance(settlement_belief.unique_conversions, int)
-            and not isinstance(settlement_belief.unique_conversions, bool)
-            and 0 <= settlement_belief.unique_conversions <= frozen_descent.unique_conversions
-            and tuple(settlement_belief.t_grid_k) == tuple(frozen_descent.t_grid_k)
+            and settlement_belief.unique_conversions <= frozen_descent.unique_conversions
+            and tuple(float(v) for v in settlement_belief.t_grid_k)
+            == tuple(float(v) for v in frozen_descent.t_grid_k)
         ):
-            settlement_belief_valid = False
+            precheck_block_reason = "settlement_belief_clock_mismatch"
         elif isinstance(lifecycle_events, dict) and lifecycle_events.get("base_settled_s") is not None:
             raw_lc_tb = lifecycle_events.get("base_settled_s")
             if (
                 _is_strict_finite_number(raw_lc_tb)
                 and abs(float(settlement_belief.now_s) - float(raw_lc_tb)) > 1e-6
             ):
-                settlement_belief_valid = False
+                precheck_block_reason = "settlement_belief_clock_mismatch"
+        if precheck_block_reason is None:
+            params_ok, same_relin_seam = _validate_settlement_belief_params_against_frozen(
+                settlement_belief, frozen_descent
+            )
+            if not params_ok:
+                precheck_block_reason = "settlement_belief_inconsistent_with_frozen_descent"
 
-    if not settlement_belief_valid:
+    if precheck_block_reason is not None:
         initial_witness_valid = False
-        initial_witness_block_reason: str | None = "settlement_belief_clock_mismatch"
+        initial_witness_block_reason: str | None = precheck_block_reason
         validated_initial_witness: SettlementWitness | None = None
     else:
         witness_belief = settlement_belief if settlement_belief is not None else frozen_descent
@@ -2910,6 +3085,57 @@ def run_terminal_stationary_shelves_post_freeze(
             total_time_s=float(entry_state.now_s) if entry_clock_ok else None,
             require_tail_binding=True,
         )
+        # Re-bind env_u against trusted live `frozen_descent` on a 1-tick seam so external
+        # `settlement_belief` can never shrink env_u past `env_tol_k` or diverge from live estimator.
+        if (
+            initial_witness_valid
+            and settlement_belief is not None
+            and validated_initial_witness is not None
+            and validated_initial_witness.t_min_initial_k is not None
+            and validated_initial_witness.env_displacement_upper_k is not None
+            and settlement_belief.unique_conversions < frozen_descent.unique_conversions
+            and isinstance(lifecycle_events, dict)
+            and _is_strict_finite_number(lifecycle_events.get("base_settled_s"))
+        ):
+            p_cfg_seam = planner_config if planner_config is not None else PlannerConfig()
+            env_tol_seam = float(getattr(p_cfg_seam, "settle_env_tol_k", 0.005))
+            t_end_seam = float(lifecycle_events["base_settled_s"])
+            scr_seam = _extract_causal_channel_samples(
+                ledger, "T_screen", t_start=t_end_seam - 60.0, t_end=t_end_seam, enforce_available_cutoff=True
+            )
+            t1_seam = _extract_causal_channel_samples(
+                ledger, "T1", t_start=t_end_seam - 60.0, t_end=t_end_seam, enforce_available_cutoff=True
+            )
+            tf_seam = _extract_causal_channel_samples(
+                ledger, "Tf_top", t_start=t_end_seam - 60.0, t_end=t_end_seam, enforce_available_cutoff=True
+            )
+            if (
+                not _validate_settlement_belief_structure(frozen_descent)
+                or len(scr_seam) < 4
+                or len(t1_seam) < 4
+                or len(tf_seam) < 6
+            ):
+                initial_witness_valid = False
+                initial_witness_block_reason = "settlement_belief_inconsistent_with_frozen_descent"
+                validated_initial_witness = None
+            else:
+                env_u_frozen = _recompute_env_displacement_upper_k(
+                    frozen_descent,
+                    config,
+                    scr_recent=scr_seam,
+                    t1_recent=t1_seam,
+                    tf_recent=tf_seam,
+                    recomp_t_min=float(validated_initial_witness.t_min_initial_k),
+                )
+                env_u_sb = float(validated_initial_witness.env_displacement_upper_k)
+                rel_env_tol = 0.05 if same_relin_seam else 0.20
+                abs_env_tol = 1e-5 if same_relin_seam else 5e-5
+                if env_u_frozen > env_tol_seam + 1e-12 or abs(env_u_sb - env_u_frozen) > max(
+                    rel_env_tol * env_u_frozen, abs_env_tol
+                ):
+                    initial_witness_valid = False
+                    initial_witness_block_reason = "settlement_belief_inconsistent_with_frozen_descent"
+                    validated_initial_witness = None
 
     def _fail_closed_entry(blocked_reason: str, *, witness_reason: str | None) -> dict[str, Any]:
         if aba_return_check:

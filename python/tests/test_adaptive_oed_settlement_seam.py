@@ -41,11 +41,14 @@ from formal.adaptive_oed.contracts import (
     SettlementWitness,
 )
 from formal.adaptive_oed.evaluator import (
+    _extract_causal_channel_samples,
+    _recompute_env_displacement_upper_k,
     run_terminal_stationary_shelves_post_freeze,
     validate_settlement_witness,
 )
+from formal.adaptive_oed.inference import IDX_CP_SCALE, IDX_LN_RAD
 from formal.adaptive_oed.physics import T_MAX_K, T_MIN_K
-from formal.adaptive_oed.planner import B3FrozenPlanner, Oed2Planner
+from formal.adaptive_oed.planner import B3FrozenPlanner, Oed2Planner, PlannerConfig
 from formal.adaptive_oed.plant import (
     _SDIRK2_GAMMA,
     CoupledCryoPlant,
@@ -349,24 +352,22 @@ def test_seed_41003_omitted_settlement_belief_fails_closed(seed_41003_seam_run: 
 
 
 def test_seed_41003_forged_settlement_belief_fails_closed(seed_41003_seam_run: dict[str, Any]) -> None:
-    """Forged/off-seam/malformed `settlement_belief` fails closed with `settlement_belief_clock_mismatch` (`0` commands)."""
+    """Off-seam / causal-prefix / grid-mismatched `settlement_belief` fails closed with `settlement_belief_clock_mismatch` (`0` commands)."""
     cfg = seed_41003_seam_run["cfg"]
     b_settled = seed_41003_seam_run["b_settled"]
     b_complete = seed_41003_seam_run["b_complete"]
     t_b = float(seed_41003_seam_run["lifecycle_events"]["base_settled_s"])
     t_e = float(seed_41003_seam_run["lifecycle_events"]["stop_time_s"])
 
-    bad_candidates: list[Any] = [
+    clock_bad_candidates: list[BeliefSnapshot] = [
         replace(b_settled, now_s=0.0),
         replace(b_settled, now_s=t_e),  # RUN_COMPLETE clock instead of BASE_SETTLED when passed explicitly
         replace(b_settled, now_s=t_e + cfg.dt_control_s),
-        replace(b_settled, now_s=math.nan),
         replace(b_settled, unique_conversions=b_complete.unique_conversions + 1),
         replace(b_settled, t_grid_k=b_settled.t_grid_k[:-1] + (281.0,)),
-        object(),
     ]
 
-    for forged in bad_candidates:
+    for forged in clock_bad_candidates:
         plant_proxy = _CountingPlantProxy(copy.deepcopy(seed_41003_seam_run["plant"]))
         ledger = copy.deepcopy(seed_41003_seam_run["ledger"])
         ctrl = copy.deepcopy(seed_41003_seam_run["ctrl"])
@@ -399,7 +400,7 @@ def test_seed_41003_forged_settlement_belief_fails_closed(seed_41003_seam_run: d
         assert float(plant_proxy.state().now_s) == pytest.approx(t_e, abs=1e-12)
 
     # Direct two-sided `validate_settlement_witness` clock-seam checks (`belief.now_s in {t_B, t_B + dt}`)
-    for bad_now_s in (0.0, t_b - cfg.dt_control_s, t_b + 2.0 * cfg.dt_control_s, math.nan):
+    for bad_now_s in (0.0, t_b - cfg.dt_control_s, t_b + 2.0 * cfg.dt_control_s):
         ok, reason, canon = validate_settlement_witness(
             seed_41003_seam_run["witness"],
             config=cfg,
@@ -416,6 +417,239 @@ def test_seed_41003_forged_settlement_belief_fails_closed(seed_41003_seam_run: d
         assert ok is False
         assert reason == "settlement_belief_clock_mismatch"
         assert canon is None
+
+
+def test_p1_1_invalid_settlement_belief_structure_fails_closed(seed_41003_seam_run: dict[str, Any]) -> None:
+    """Malformed / NaN / ±inf / bool `BeliefSnapshot` fields fail closed with `invalid_settlement_belief_structure`."""
+    cfg = seed_41003_seam_run["cfg"]
+    b_s = seed_41003_seam_run["b_settled"]
+    t_e = float(seed_41003_seam_run["lifecycle_events"]["stop_time_s"])
+
+    malformed: list[Any] = [
+        object(),
+        replace(b_s, now_s=math.nan),
+        replace(b_s, now_s=True),  # type: ignore[arg-type]
+        replace(b_s, unique_conversions=True),  # type: ignore[arg-type]
+        replace(b_s, unique_conversions=-1),
+        replace(b_s, t_grid_k=None),  # type: ignore[arg-type]
+        replace(b_s, t_grid_k=(10.0, 5.0) + tuple(b_s.t_grid_k[2:])),
+        replace(b_s, q2_mean_w=(1.0,)),
+        replace(b_s, q2_mean_w=tuple(b_s.q2_mean_w[:-1]) + (True,)),  # type: ignore[arg-type]
+        replace(b_s, q2_sd_w=(math.nan,) + tuple(b_s.q2_sd_w[1:])),
+        replace(b_s, q2_sd_w=(-5.0,) + tuple(b_s.q2_sd_w[1:])),
+        replace(b_s, q2_sd_w=(True,) + tuple(b_s.q2_sd_w[1:])),  # type: ignore[arg-type]
+        replace(b_s, background_mean_w=math.nan),
+        replace(b_s, background_sd_w=-0.1),
+        replace(b_s, stage2_mass_post_mean_kg=True),  # type: ignore[arg-type]
+        replace(b_s, stage2_mass_post_mean_kg=0.0),
+        replace(
+            b_s,
+            param_post_mean=tuple(
+                float("-inf") if i == IDX_LN_RAD else v for i, v in enumerate(b_s.param_post_mean)
+            ),
+        ),
+        replace(
+            b_s,
+            param_post_mean=tuple(
+                float("inf") if i == IDX_LN_RAD else v for i, v in enumerate(b_s.param_post_mean)
+            ),
+        ),
+        replace(
+            b_s,
+            param_post_mean=tuple(
+                math.nan if i not in (IDX_LN_RAD, IDX_CP_SCALE) else v
+                for i, v in enumerate(b_s.param_post_mean)
+            ),
+        ),
+    ]
+
+    for bad in malformed:
+        ok, reason, canon = validate_settlement_witness(
+            seed_41003_seam_run["witness"],
+            config=cfg,
+            planner_config=seed_41003_seam_run["ctrl"]._planner_cfg,
+            noise_config=seed_41003_seam_run["ctrl"].estimator.noise,
+            ledger=seed_41003_seam_run["ledger"],
+            applied_powers=seed_41003_seam_run["applied_powers"],
+            branch_powers=seed_41003_seam_run["branch_powers"],
+            lifecycle_events=seed_41003_seam_run["lifecycle_events"],
+            belief=bad,
+            total_time_s=t_e,
+            require_tail_binding=True,
+        )
+        assert ok is False and reason == "invalid_settlement_belief_structure" and canon is None
+
+        proxy = _CountingPlantProxy(copy.deepcopy(seed_41003_seam_run["plant"]))
+        ledger = copy.deepcopy(seed_41003_seam_run["ledger"])
+        ctrl = copy.deepcopy(seed_41003_seam_run["ctrl"])
+        res = run_terminal_stationary_shelves_post_freeze(
+            plant=proxy,  # type: ignore[arg-type]
+            ledger=ledger,
+            estimator=ctrl.estimator,
+            config=cfg,
+            shelf_powers_w=(1.2, 0.0),
+            aba_return_check=True,
+            shelf_dwell_s=20.0,
+            max_shelf_s=40.0,
+            settlement_witness=seed_41003_seam_run["witness"],
+            settlement_belief=bad,
+            require_initial_settlement=True,
+            planner_config=ctrl._planner_cfg,
+            applied_powers=seed_41003_seam_run["applied_powers"],
+            branch_powers=seed_41003_seam_run["branch_powers"],
+            lifecycle_events=seed_41003_seam_run["lifecycle_events"],
+        )
+        tc = res["terminal_stationary_controls"]
+        assert res["initial_settlement_certified"] is False
+        assert tc["control_heating_blocked_reason"] == "invalid_settlement_belief_structure"
+        assert tc["shelves"] == []
+        assert proxy.advance_calls == 0
+
+    # Even in diagnostic mode (`require_initial_settlement=False`), malformed belief leaks no T_min_initial
+    diag_res = run_terminal_stationary_shelves_post_freeze(
+        plant=copy.deepcopy(seed_41003_seam_run["plant"]),
+        ledger=copy.deepcopy(seed_41003_seam_run["ledger"]),
+        estimator=copy.deepcopy(seed_41003_seam_run["ctrl"]).estimator,
+        config=cfg,
+        shelf_powers_w=(1.2, 0.0),
+        aba_return_check=True,
+        shelf_dwell_s=10.0,
+        max_shelf_s=20.0,
+        settlement_witness=seed_41003_seam_run["witness"],
+        settlement_belief=replace(b_s, q2_sd_w=(math.nan,) + tuple(b_s.q2_sd_w[1:])),
+        require_initial_settlement=False,
+        planner_config=seed_41003_seam_run["ctrl"]._planner_cfg,
+        applied_powers=seed_41003_seam_run["applied_powers"],
+        branch_powers=seed_41003_seam_run["branch_powers"],
+        lifecycle_events=seed_41003_seam_run["lifecycle_events"],
+    )
+    assert diag_res["initial_settlement_certified"] is False
+    assert diag_res["t_min_initial_k"] is None
+    assert diag_res["delta_t_min_hysteresis_k"] is None
+    assert (
+        diag_res["terminal_stationary_controls"]["initial_settlement_failure_reason"]
+        == "invalid_settlement_belief_structure"
+    )
+
+
+def test_p1_2_forged_settlement_belief_values_rejected_against_frozen_descent(
+    seed_41003_seam_run: dict[str, Any],
+) -> None:
+    """Forged `q2_mean_w=(1e6,...)` or `IDX_LN_RAD=-14.0` with matching forged `sw` fail closed (`0` commands)."""
+    cfg = seed_41003_seam_run["cfg"]
+    b_s = seed_41003_seam_run["b_settled"]
+    b_c = seed_41003_seam_run["b_complete"]
+    sw = seed_41003_seam_run["witness"]
+    t_b = float(seed_41003_seam_run["lifecycle_events"]["base_settled_s"])
+    scr = _extract_causal_channel_samples(
+        seed_41003_seam_run["ledger"], "T_screen", t_start=t_b - 60.0, t_end=t_b, enforce_available_cutoff=True
+    )
+    t1 = _extract_causal_channel_samples(
+        seed_41003_seam_run["ledger"], "T1", t_start=t_b - 60.0, t_end=t_b, enforce_available_cutoff=True
+    )
+    tf = _extract_causal_channel_samples(
+        seed_41003_seam_run["ledger"], "Tf_top", t_start=t_b - 60.0, t_end=t_b, enforce_available_cutoff=True
+    )
+
+    forged_cases: list[BeliefSnapshot] = [
+        # < conversions (1-tick seam) with forged q2_mean_w = 1e6
+        replace(b_s, q2_mean_w=(1e6,) + tuple(b_s.q2_mean_w[1:])),
+        # < conversions (1-tick seam) with forged finite IDX_LN_RAD = -14.0
+        replace(
+            b_s,
+            param_post_mean=tuple(
+                -14.0 if i == IDX_LN_RAD else v for i, v in enumerate(b_s.param_post_mean)
+            ),
+        ),
+        # == conversions with forged q2_mean_w = 1e6
+        replace(b_s, unique_conversions=b_c.unique_conversions, q2_mean_w=(1e6,) + tuple(b_c.q2_mean_w[1:])),
+        # == conversions with subtle 1e-4 W perturbation
+        replace(
+            b_s,
+            unique_conversions=b_c.unique_conversions,
+            q2_mean_w=(float(b_c.q2_mean_w[0]) + 1e-4,) + tuple(b_c.q2_mean_w[1:]),
+        ),
+    ]
+
+    for forged_b in forged_cases:
+        env_u_forged = _recompute_env_displacement_upper_k(
+            forged_b,
+            cfg,
+            scr_recent=scr,
+            t1_recent=t1,
+            tf_recent=tf,
+            recomp_t_min=float(sw.t_min_initial_k),
+        )
+        sw_forged = replace(sw, env_displacement_upper_k=env_u_forged)
+        proxy = _CountingPlantProxy(copy.deepcopy(seed_41003_seam_run["plant"]))
+        ledger = copy.deepcopy(seed_41003_seam_run["ledger"])
+        ctrl = copy.deepcopy(seed_41003_seam_run["ctrl"])
+        res = run_terminal_stationary_shelves_post_freeze(
+            plant=proxy,  # type: ignore[arg-type]
+            ledger=ledger,
+            estimator=ctrl.estimator,
+            config=cfg,
+            shelf_powers_w=(1.2, 0.0),
+            aba_return_check=True,
+            shelf_dwell_s=20.0,
+            max_shelf_s=40.0,
+            settlement_witness=sw_forged,
+            settlement_belief=forged_b,
+            require_initial_settlement=True,
+            planner_config=ctrl._planner_cfg,
+            applied_powers=seed_41003_seam_run["applied_powers"],
+            branch_powers=seed_41003_seam_run["branch_powers"],
+            lifecycle_events=seed_41003_seam_run["lifecycle_events"],
+        )
+        tc = res["terminal_stationary_controls"]
+        assert res["initial_settlement_certified"] is False
+        assert tc["control_heating_allowed"] is False
+        assert tc["control_heating_blocked_reason"] == "settlement_belief_inconsistent_with_frozen_descent"
+        assert tc["shelves"] == []
+        assert proxy.advance_calls == 0
+
+
+def test_p2_1_hit_cap_unresolved_settlement_belief_is_none() -> None:
+    """When `Oed2Planner` hits `max_settle_s` (`unresolved_settlement`), `settlement_belief` stays `None`."""
+    base_sc = next(s for s in make_benchmark_scenarios() if s.scenario_id == "dev_01_nominal")
+    cfg = PlantConfig(t_init_k=12.0, dt_control_s=0.2, max_horizon_s=400.0)
+    plant = CoupledCryoPlant()
+    st = plant.reset(replace(base_sc, seed=41003), cfg)
+    ledger = ObservationLedger()
+    ctrl = Oed2Planner(planner_config=PlannerConfig(max_settle_s=20.0), clock_fn=lambda: 0.0)
+    ctrl.reset(cfg)
+    sw = None
+    while True:
+        raw_ev = plant.observe()
+        new_ev = ledger.ingest(raw_ev, st.now_s)
+        act = ctrl.step(st, new_ev, ledger)
+        if act.settlement_witness is not None:
+            sw = act.settlement_witness
+        if (act.stopping_decision is not None and act.stopping_decision.status != "continue") or st.done:
+            break
+        st = plant.advance(act.power_w, dt_s=cfg.dt_control_s, actuator_mode=act.actuator_mode)
+
+    assert sw is not None and sw.settled is False and sw.status == "unresolved_settlement"
+    assert ctrl.settlement_belief is None
+
+
+def test_p2_2_settlement_belief_dict_mutation_does_not_corrupt_internal_state(
+    seed_41003_seam_run: dict[str, Any],
+) -> None:
+    """Mutating dict fields on the returned `settlement_belief` never mutates `ctrl._frozen_descent_belief`."""
+    ctrl = copy.deepcopy(seed_41003_seam_run["ctrl"])
+    sb1 = ctrl.settlement_belief
+    assert sb1 is not None
+    sb1.q2_sensitivity_by_param["POISON"] = 999.0
+    sb1.q2_conditional_sd_gain_by_group_mw["POISON"] = 999.0
+
+    sb2 = ctrl.settlement_belief
+    assert sb2 is not None
+    assert "POISON" not in sb2.q2_sensitivity_by_param
+    assert "POISON" not in sb2.q2_conditional_sd_gain_by_group_mw
+    assert ctrl._frozen_descent_belief is not None
+    assert "POISON" not in ctrl._frozen_descent_belief.q2_sensitivity_by_param
+    assert "POISON" not in ctrl._frozen_descent_belief.q2_conditional_sd_gain_by_group_mw
 
 
 def test_b3_frozen_planner_inherits_settlement_belief_property() -> None:
