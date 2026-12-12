@@ -683,9 +683,16 @@ class C1FixtureMasses:
     cu_mid_kg: float = 0.620
     cu_tail_kg: float = 0.180
     ss304_fasteners_kg: float = 0.020
+    ss304_mid_kg: float = 0.0
 
     @classmethod
-    def scaled_to_cu_mass(cls, total_cu_kg: float, ss304_kg: float = 0.020) -> C1FixtureMasses:
+    def scaled_to_cu_mass(
+        cls,
+        total_cu_kg: float,
+        ss304_kg: float = 0.020,
+        *,
+        ss304_mid_kg: float = 0.0,
+    ) -> C1FixtureMasses:
         nom = cls()
         nom_cu = nom.cu_hot_kg + nom.cu_mid_kg + nom.cu_tail_kg
         scale = max(float(total_cu_kg), 1e-6) / nom_cu
@@ -694,6 +701,7 @@ class C1FixtureMasses:
             cu_mid_kg=nom.cu_mid_kg * scale,
             cu_tail_kg=nom.cu_tail_kg * scale,
             ss304_fasteners_kg=max(0.0, float(ss304_kg)),
+            ss304_mid_kg=max(0.0, float(ss304_mid_kg)),
         )
 
     def enthalpy_j(self, tf_hot_k: float | None, tf_mid_k: float, tf_tail_k: float | None) -> float:
@@ -704,12 +712,18 @@ class C1FixtureMasses:
             + self.cu_mid_kg * specific_enthalpy_j_kg("copper_ofhc", tf_mid_k)
             + self.cu_tail_kg * specific_enthalpy_j_kg("copper_ofhc", tt)
             + self.ss304_fasteners_kg * specific_enthalpy_j_kg("ss304", th)
+            + (
+                self.ss304_mid_kg * specific_enthalpy_j_kg("ss304", tf_mid_k)
+                if self.ss304_mid_kg > 0.0
+                else 0.0
+            )
         )
 
     def heat_capacity_j_per_k(self, tf_mid_k: float) -> float:
         cu_tot = self.cu_hot_kg + self.cu_mid_kg + self.cu_tail_kg
+        ss_tot = self.ss304_fasteners_kg + self.ss304_mid_kg
         return cu_tot * specific_heat_j_kg_k("copper_ofhc", tf_mid_k) + (
-            self.ss304_fasteners_kg * specific_heat_j_kg_k("ss304", tf_mid_k)
+            ss_tot * specific_heat_j_kg_k("ss304", tf_mid_k)
         )
 
 
