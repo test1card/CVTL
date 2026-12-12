@@ -498,6 +498,7 @@ ContinuityVerdict = Literal[
     "nominal_continuous",
     "premature_zero_violation",
     "abrupt_step_violation",
+    "flat_plateau_violation",
     "emergency_trip",
     "insufficient_evidence",
     "not_engaged",
@@ -513,6 +514,10 @@ def audit_continuous_heating(
     branch_powers: Sequence[tuple[float, float, float]] | None = None,
     stop_tail_s: float | None = None,
     require_branch_powers: bool = False,
+    enforce_no_flat_plateau: bool = False,
+    max_flat_ticks: int | None = None,
+    max_flat_duration_s: float | None = None,
+    flat_plateau_tol_w: float = 1e-6,
 ) -> dict[str, Any]:
     """Audit a closed-loop `(time_s, power_w)` trace for smooth strictly-positive heating.
 
@@ -576,6 +581,10 @@ def audit_continuous_heating(
             "active_branch_sample_count": 0,
             "nonfinite_power_count": nonfinite_power_count,
             "max_abs_slew_w_per_s": 0.0,
+            "max_flat_run_ticks": 0,
+            "max_flat_run_s": 0.0,
+            "engagement_flat_run_ticks": 0,
+            "flat_plateau_count": 0,
             "evidence_status": "insufficient_evidence",
             "verdict": "insufficient_evidence",
             "strictly_continuous_positive": False,
@@ -631,6 +640,10 @@ def audit_continuous_heating(
             "active_branch_sample_count": 0,
             "nonfinite_power_count": 0,
             "max_abs_slew_w_per_s": 0.0,
+            "max_flat_run_ticks": 0,
+            "max_flat_run_s": 0.0,
+            "engagement_flat_run_ticks": 0,
+            "flat_plateau_count": 0,
             "evidence_status": "insufficient_evidence",
             "verdict": "insufficient_evidence",
             "strictly_continuous_positive": False,
@@ -682,6 +695,10 @@ def audit_continuous_heating(
             "active_branch_sample_count": 0,
             "nonfinite_power_count": 0,
             "max_abs_slew_w_per_s": 0.0,
+            "max_flat_run_ticks": 0,
+            "max_flat_run_s": 0.0,
+            "engagement_flat_run_ticks": 0,
+            "flat_plateau_count": 0,
             "evidence_status": "insufficient_evidence" if verdict_ne == "insufficient_evidence" else "sufficient",
             "verdict": verdict_ne,
             "strictly_continuous_positive": False,
@@ -731,6 +748,10 @@ def audit_continuous_heating(
             "active_branch_sample_count": 0,
             "nonfinite_power_count": 0,
             "max_abs_slew_w_per_s": 0.0,
+            "max_flat_run_ticks": 0,
+            "max_flat_run_s": 0.0,
+            "engagement_flat_run_ticks": 0,
+            "flat_plateau_count": 0,
             "evidence_status": "insufficient_evidence",
             "verdict": verdict_empty,
             "strictly_continuous_positive": False,
@@ -753,6 +774,59 @@ def audit_continuous_heating(
         dt = t_cur - t_prev
         if dt > 1e-12:
             max_abs_slew = max(max_abs_slew, dp / dt)
+
+    # Active flat-plateau diagnostics (catches multi-tick constant-power shelves such as 21-tick 0.05 W)
+    flat_tol = max(0.0, float(flat_plateau_tol_w))
+    eff_flat_tick_limit: int | None = (
+        int(max_flat_ticks)
+        if max_flat_ticks is not None
+        else (10 if enforce_no_flat_plateau else None)
+    )
+    eff_flat_dur_limit: float | None = (
+        float(max_flat_duration_s)
+        if max_flat_duration_s is not None
+        else (2.0 if enforce_no_flat_plateau else None)
+    )
+    plateau_enforced = bool(
+        enforce_no_flat_plateau
+        or max_flat_ticks is not None
+        or max_flat_duration_s is not None
+    )
+    diag_tick_limit = eff_flat_tick_limit if eff_flat_tick_limit is not None else 10
+    diag_dur_limit = eff_flat_dur_limit if eff_flat_dur_limit is not None else 2.0
+    max_flat_run_ticks = 1 if active else 0
+    max_flat_run_s = 0.0
+    engagement_flat_run_ticks = 1 if active else 0
+    flat_plateau_count = 0
+    flat_violation_count = 0
+    run_start_idx = 0
+    while run_start_idx < len(active):
+        run_end_idx = run_start_idx + 1
+        p_anchor = active[run_start_idx][1]
+        while (
+            run_end_idx < len(active)
+            and abs(active[run_end_idx][1] - p_anchor) <= flat_tol + 1e-15
+            and abs(active[run_end_idx][1] - active[run_end_idx - 1][1]) <= flat_tol + 1e-15
+        ):
+            run_end_idx += 1
+        run_ticks = run_end_idx - run_start_idx
+        run_dur = max(0.0, active[run_end_idx - 1][0] - active[run_start_idx][0])
+        if run_start_idx == 0:
+            engagement_flat_run_ticks = run_ticks
+        max_flat_run_ticks = max(max_flat_run_ticks, run_ticks)
+        max_flat_run_s = max(max_flat_run_s, run_dur)
+        if run_ticks > diag_tick_limit or run_dur > diag_dur_limit + 1e-12:
+            flat_plateau_count += 1
+        if plateau_enforced:
+            exceeds_ticks = (
+                eff_flat_tick_limit is not None and run_ticks > eff_flat_tick_limit
+            )
+            exceeds_dur = (
+                eff_flat_dur_limit is not None and run_dur > eff_flat_dur_limit + 1e-12
+            )
+            if exceeds_ticks or exceeds_dur:
+                flat_violation_count += 1
+        run_start_idx = run_end_idx
 
     t_hi_active = active[-1][0]
     active_branches: list[tuple[float, float, float]] = []
@@ -815,6 +889,8 @@ def audit_continuous_heating(
         verdict = "insufficient_evidence"
     elif abrupt_step_count > 0:
         verdict = "abrupt_step_violation"
+    elif plateau_enforced and flat_violation_count > 0:
+        verdict = "flat_plateau_violation"
     else:
         verdict = "nominal_continuous"
 
@@ -832,6 +908,10 @@ def audit_continuous_heating(
         "active_branch_sample_count": len(active_branches),
         "nonfinite_power_count": 0,
         "max_abs_slew_w_per_s": max_abs_slew,
+        "max_flat_run_ticks": int(max_flat_run_ticks),
+        "max_flat_run_s": float(max_flat_run_s),
+        "engagement_flat_run_ticks": int(engagement_flat_run_ticks),
+        "flat_plateau_count": int(flat_plateau_count),
         "evidence_status": evidence_status,
         "verdict": verdict,
         "strictly_continuous_positive": (verdict == "nominal_continuous"),

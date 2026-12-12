@@ -1008,9 +1008,12 @@ def test_oed2_planner_thermal_trip_terminates_immediately_and_certifies_step_not
         prior_ledger_valid=True,
         prior_unique_count=0,
         min_required_samples=1,
+        nonthermal_audit=True,
     )
-    step_res = check_step_certificate(cert)
-    assert step_res.passed is True, f"Expected valid TRIP step cert, got {step_res.failures}"
+    assert check_step_certificate(cert).passed is False
+    step_res = check_step_certificate(cert, allow_nonthermal_audit=True)
+    assert step_res.passed is True, f"Expected valid structural TRIP step cert, got {step_res.failures}"
+    assert step_res.thermal_certified is False
 
     release_ok, release_failures = check_terminal_release([cert])
     assert release_ok is False
@@ -1906,6 +1909,7 @@ def test_collector_freezes_observed_min_t2_at_base_settled_on_lower_run_complete
         accepted_events=ev_settled,
         bad_events=(),
         dt_s=0.2,
+        nonthermal_audit=True,
     )
     assert cert_settled.settlement_verified is True
 
@@ -1951,10 +1955,13 @@ def test_collector_freezes_observed_min_t2_at_base_settled_on_lower_run_complete
         bad_events=(),
         dt_s=0.2,
         frozen_before_post_heat=True,
+        nonthermal_audit=True,
     )
     assert cert_done.settlement_verified is True
-    step_res = check_step_certificate(cert_done)
+    assert check_step_certificate(cert_done).passed is False
+    step_res = check_step_certificate(cert_done, allow_nonthermal_audit=True)
     assert step_res.passed is True, f"RUN_COMPLETE step cert failed: {step_res.failures}"
+    assert step_res.thermal_certified is False
 
 
 def test_out_of_order_t1_and_t_screen_arrival_matches_reducer_chronology(

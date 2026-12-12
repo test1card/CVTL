@@ -2326,6 +2326,7 @@ def _invoke_audit_continuous_heating(
     branch_powers: list[tuple[float, float, float]] | None = None,
     lifecycle_events: dict[str, Any] | Sequence[tuple[float, str]] | None = None,
     require_branch_powers: bool = False,
+    enforce_no_flat_plateau: bool = False,
 ) -> dict[str, Any]:
     """Call `audit_continuous_heating` cleanly across concurrent `baselines.py` signatures."""
     sig = inspect.signature(audit_continuous_heating)
@@ -2334,6 +2335,8 @@ def _invoke_audit_continuous_heating(
         kwargs["branch_powers"] = branch_powers
     if "require_branch_powers" in sig.parameters:
         kwargs["require_branch_powers"] = bool(require_branch_powers)
+    if "enforce_no_flat_plateau" in sig.parameters:
+        kwargs["enforce_no_flat_plateau"] = bool(enforce_no_flat_plateau)
     if "lifecycle_events" in sig.parameters and lifecycle_events is not None:
         lc_tuples = _lifecycle_events_to_tuples(lifecycle_events)
         if lc_tuples:
@@ -4880,6 +4883,7 @@ def evaluate_belief_against_truth(
     tol_w: float = 1e-4,
     sd_rel_tol: float = 1e-3,
     grid_tol_k: float = 1e-9,
+    enforce_no_flat_plateau: bool = False,
 ) -> BenchmarkOutcome:
     """Compute standardized `BenchmarkOutcome` with ONE identical external certification rule.
 
@@ -5191,6 +5195,7 @@ def evaluate_belief_against_truth(
             branch_powers=branch_powers,
             lifecycle_events=lifecycle_events,
             require_branch_powers=continuous_required,
+            enforce_no_flat_plateau=bool(enforce_no_flat_plateau and continuous_required),
         )
         if applied_powers is not None
         else None
@@ -6075,6 +6080,7 @@ def _execute_closed_loop_core(
         planner_config=ctrl_planner_cfg,
         noise_config=est_noise if isinstance(est_noise, NoiseModelConfig) else None,
         settlement_belief=settlement_belief,
+        enforce_no_flat_plateau=bool(effective_profile in CONTINUOUS_PROTOCOL_PROFILES),
     )
     return outcome, trace, ledger, truth, latencies_ms, wall_time_s
 

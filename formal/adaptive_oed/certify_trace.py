@@ -564,6 +564,10 @@ class StepCertificate:
     stopping_reason: str = ""
     fallback_reason: str = ""
     publication_binding_sha256: str = ""
+    thermal_evidence_present: bool = True
+    thermal_evidence_status: str = "verified"
+    thermal_evidence_reason: str = ""
+    nonthermal_audit: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -620,6 +624,10 @@ class StepCertificate:
             "stopping_reason": self.stopping_reason,
             "fallback_reason": self.fallback_reason,
             "publication_binding_sha256": self.publication_binding_sha256,
+            "thermal_evidence_present": bool(self.thermal_evidence_present),
+            "thermal_evidence_status": str(self.thermal_evidence_status),
+            "thermal_evidence_reason": str(self.thermal_evidence_reason),
+            "nonthermal_audit": bool(self.nonthermal_audit),
             "window_cert": self.window_cert.to_dict() if self.window_cert is not None else None,
             "menu_cert": self.menu_cert.to_dict() if self.menu_cert is not None else None,
         }
@@ -630,13 +638,36 @@ class StepCertificate:
         win_raw = data.get("window_cert")
         menu_raw = data.get("menu_cert")
         hist_raw = data.get("history_event_ids", ())
+        raw_etol = fraction_from_json(data["energy_tol"])
+        raw_nonthermal = bool(data.get("nonthermal_audit", False))
+        raw_th_present_val = data.get("thermal_evidence_present", raw_etol >= 0 and not raw_nonthermal)
+        raw_th_present = isinstance(raw_th_present_val, bool) and raw_th_present_val
+        raw_th_status = str(
+            data.get(
+                "thermal_evidence_status",
+                "nonthermal_audit"
+                if raw_nonthermal
+                else ("verified" if raw_th_present and raw_etol >= 0 else "missing"),
+            )
+        )
+        raw_th_reason = str(data.get("thermal_evidence_reason", ""))
+        if raw_nonthermal:
+            raw_th_present = False
+            raw_th_status = "nonthermal_audit"
+        if raw_etol < 0:
+            raw_th_present = False
+            if raw_th_status == "verified":
+                raw_th_status = "missing_or_negative_energy_tol"
+        if (not raw_th_present) or raw_th_status != "verified" or raw_nonthermal:
+            # Fail-closed invariant: unverified / nonthermal receipts MUST NEVER pass Lean energyTol >= 0!
+            raw_etol = min(raw_etol, Fraction(-1, 1))
         return cls(
             c_real=fraction_from_json(data["c_real"]),
             c_virt=fraction_from_json(data["c_virt"]),
             d_h_real=fraction_from_json(data["d_h_real"]),
             e_in=fraction_from_json(data["e_in"]),
             e_out=fraction_from_json(data["e_out"]),
-            energy_tol=fraction_from_json(data["energy_tol"]),
+            energy_tol=raw_etol,
             now=fraction_from_json(data["now"]),
             interval_start=fraction_from_json(data.get("interval_start", 0)),
             max_step_dt=fraction_from_json(data.get("max_step_dt", 0)),
@@ -686,6 +717,10 @@ class StepCertificate:
             stopping_reason=str(data.get("stopping_reason", "")),
             fallback_reason=str(data.get("fallback_reason", "")),
             publication_binding_sha256=str(data.get("publication_binding_sha256", "")),
+            thermal_evidence_present=raw_th_present,
+            thermal_evidence_status=raw_th_status,
+            thermal_evidence_reason=raw_th_reason,
+            nonthermal_audit=raw_nonthermal,
         )
 
     def to_lean(self) -> str:
@@ -704,6 +739,15 @@ class StepCertificate:
         lean_stop = _STOPPING_TO_LEAN[self.claimed_stop]
         lean_phase = _LIFECYCLE_TO_LEAN[self.lifecycle_phase]
         lean_dk = _DECISION_KIND_TO_LEAN[self.decision_kind]
+        eff_lean_energy_tol = (
+            self.energy_tol
+            if (
+                self.thermal_evidence_present
+                and self.thermal_evidence_status == "verified"
+                and not self.nonthermal_audit
+            )
+            else min(self.energy_tol, Fraction(-1, 1))
+        )
         return (
             "{\n"
             f"    cReal := {rat_to_lean(self.c_real)}\n"
@@ -711,7 +755,7 @@ class StepCertificate:
             f"    dHReal := {rat_to_lean(self.d_h_real)}\n"
             f"    eIn := {rat_to_lean(self.e_in)}\n"
             f"    eOut := {rat_to_lean(self.e_out)}\n"
-            f"    energyTol := {rat_to_lean(self.energy_tol)}\n"
+            f"    energyTol := {rat_to_lean(eff_lean_energy_tol)}\n"
             f"    now := {rat_to_lean(self.now)}\n"
             f"    intervalStart := {rat_to_lean(self.interval_start)}\n"
             f"    maxStepDt := {rat_to_lean(self.max_step_dt)}\n"
@@ -1427,6 +1471,9 @@ def build_step_certificate(
     observed_min_t2_k: float | None = None,
     frozen_before_post_heat: bool = False,
     thermal: ThermalStepLedger | None = None,
+    nonthermal_audit: bool = False,
+    thermal_evidence_status: str | None = None,
+    thermal_evidence_reason: str = "",
     c_virt_j_per_k: float = 120.0,
     stopping_decision: StoppingDecision | None = None,
     min_coverage: float = 0.85,
@@ -1454,26 +1501,77 @@ def build_step_certificate(
         else float(config.t_init_k)
     )
 
-    # 1. Thermal capacity & signed energy balance
-    if thermal is not None:
-        c_real_q = to_rational(thermal.c_real_j_per_k, scale=scale)
-        c_virt_q = to_rational(thermal.c_virt_j_per_k, scale=scale)
-        dh_q = to_rational(thermal.d_h_real_j, scale=scale)
-        e_in_q = to_rational(thermal.e_in_j, scale=scale)
-        e_out_q = to_rational(thermal.e_out_j, scale=scale)
-        e_tol_q = to_rational(thermal.energy_tol_j, scale=scale, rounding="ceil")
-    else:
-        c_real_val = (
-            window_decision.local_c_j_per_k
-            if (window_decision is not None and window_decision.local_c_j_per_k > 0.0)
-            else nominal_real_heat_capacity_j_per_k(t2_ref, config)
+    # 1. Thermal capacity & signed energy balance (FAIL-CLOSED on missing/invalid/nonthermal evidence)
+    if nonthermal_audit and thermal is not None:
+        raise ValueError(
+            "nonthermal_audit=True is strictly mutually exclusive with thermal evidence"
         )
-        c_real_q = to_rational(c_real_val, scale=scale)
+
+    c_real_fallback = (
+        window_decision.local_c_j_per_k
+        if (window_decision is not None and window_decision.local_c_j_per_k > 0.0)
+        else nominal_real_heat_capacity_j_per_k(t2_ref, config)
+    )
+    thermal_present = False
+    th_status = str(thermal_evidence_status) if thermal_evidence_status is not None else ""
+    th_reason = str(thermal_evidence_reason)
+
+    if nonthermal_audit:
+        c_real_q = to_rational(c_real_fallback, scale=scale)
         c_virt_q = to_rational(c_virt_j_per_k, scale=scale)
         dh_q = Fraction(0)
         e_in_q = Fraction(0)
         e_out_q = Fraction(0)
-        e_tol_q = to_rational(1e-6 * max(step_dt, 1e-3), scale=scale, rounding="ceil")
+        # Negative sentinel ensures Lean `ClosedLoop.checkStepCertificate` (`0 <= energyTol`)
+        # NEVER certifies a nonthermal structural audit as passing thermal energy balance!
+        e_tol_q = Fraction(-1, 1)
+        thermal_present = False
+        th_status = "nonthermal_audit"
+        th_reason = th_reason or "explicit_nonthermal_audit_mode"
+    elif thermal is not None:
+        c_real_f = _is_finite_nonbool_float(thermal.c_real_j_per_k)
+        c_virt_f = _is_finite_nonbool_float(thermal.c_virt_j_per_k)
+        dh_f = _is_finite_nonbool_float(thermal.d_h_real_j)
+        ein_f = _is_finite_nonbool_float(thermal.e_in_j)
+        eout_f = _is_finite_nonbool_float(thermal.e_out_j)
+        etol_f = _is_finite_nonbool_float(thermal.energy_tol_j)
+        if None in (c_real_f, c_virt_f, dh_f, ein_f, eout_f, etol_f):
+            c_real_q = to_rational(c_real_fallback, scale=scale)
+            c_virt_q = to_rational(c_virt_j_per_k, scale=scale)
+            dh_q = Fraction(0)
+            e_in_q = Fraction(0)
+            e_out_q = Fraction(0)
+            e_tol_q = Fraction(-1, 1)
+            thermal_present = False
+            th_status = "invalid_nonfinite"
+            th_reason = th_reason or "nonfinite_or_bool_thermal_ledger_field"
+        else:
+            assert c_real_f is not None and c_virt_f is not None
+            assert dh_f is not None and ein_f is not None
+            assert eout_f is not None and etol_f is not None
+            c_real_q = to_rational(c_real_f, scale=scale)
+            c_virt_q = to_rational(c_virt_f, scale=scale)
+            dh_q = to_rational(dh_f, scale=scale)
+            e_in_q = to_rational(ein_f, scale=scale)
+            e_out_q = to_rational(eout_f, scale=scale)
+            if th_status and th_status != "verified":
+                e_tol_q = Fraction(-1, 1)
+                thermal_present = False
+            else:
+                e_tol_q = to_rational(etol_f, scale=scale, rounding="ceil")
+                thermal_present = e_tol_q >= 0
+                th_status = "verified" if thermal_present else "invalid_negative_tol"
+    else:
+        c_real_q = to_rational(c_real_fallback, scale=scale)
+        c_virt_q = to_rational(c_virt_j_per_k, scale=scale)
+        dh_q = Fraction(0)
+        e_in_q = Fraction(0)
+        e_out_q = Fraction(0)
+        # Fail-closed: missing thermal snapshot MUST fail BOTH Python AND Lean (`0 <= energyTol`)!
+        e_tol_q = Fraction(-1, 1)
+        thermal_present = False
+        th_status = th_status or "missing"
+        th_reason = th_reason or "missing_thermal_snapshot"
 
     # 2. Events, bad/dropped events, & half-open application interval `[interval_start, now)`
     rat_events = tuple(RationalEvent.from_input_event(ev, scale=scale) for ev in events)
@@ -1709,6 +1807,31 @@ def build_step_certificate(
         )
     )
 
+    # 1b. Cross-check verified thermal energy against applied heating on positive-duration steps
+    eff_dt_thermal = max(0.0, float(eff_now_s) - float(eff_int_start_s))
+    if thermal_present and thermal is not None and eff_dt_thermal > 1e-9 and p_cmd_val > 1e-6:
+        if (
+            abs(float(thermal.d_h_real_j)) == 0.0
+            and abs(float(thermal.e_in_j)) == 0.0
+            and abs(float(thermal.e_out_j)) == 0.0
+        ):
+            thermal_present = False
+            th_status = "mismatched_zero_energy_on_heated_step"
+            th_reason = (
+                f"zero_energy_terms_with_applied_power={p_cmd_val:.6f}W_dt={eff_dt_thermal:.6f}s"
+            )
+            e_tol_q = Fraction(-1, 1)
+        elif p_cmd_val * eff_dt_thermal > 0.02 and float(thermal.e_in_j) < (
+            0.5 * p_cmd_val * eff_dt_thermal - 0.1 * eff_dt_thermal
+        ):
+            thermal_present = False
+            th_status = "mismatched_e_in_below_applied_heater_energy"
+            th_reason = (
+                f"e_in={float(thermal.e_in_j):.6f}J_below_applied="
+                f"{p_cmd_val * eff_dt_thermal:.6f}J"
+            )
+            e_tol_q = Fraction(-1, 1)
+
     return StepCertificate(
         c_real=c_real_q,
         c_virt=c_virt_q,
@@ -1758,6 +1881,10 @@ def build_step_certificate(
         history_event_ids=hist_ids,
         stopping_reason=stop_reason,
         fallback_reason=action.reason if dl_missed else "",
+        thermal_evidence_present=thermal_present,
+        thermal_evidence_status=th_status,
+        thermal_evidence_reason=th_reason,
+        nonthermal_audit=bool(nonthermal_audit),
     )
 
 
@@ -2105,11 +2232,13 @@ class PythonCheckResult:
     menu_ok: bool
     expected_stop: StoppingStatus
     failures: tuple[str, ...]
+    thermal_certified: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "passed": self.passed,
             "thermal_ok": self.thermal_ok,
+            "thermal_certified": self.thermal_certified,
             "range_ok": self.range_ok,
             "ledger_ok": self.ledger_ok,
             "control_ok": self.control_ok,
@@ -2121,12 +2250,27 @@ class PythonCheckResult:
         }
 
 
-def check_step_certificate(cert: StepCertificate) -> PythonCheckResult:
-    """Fast exact rational validator mirroring `ClosedLoop.lean::checkStepCertificate`."""
+def check_step_certificate(
+    cert: StepCertificate,
+    *,
+    allow_nonthermal_audit: bool = False,
+) -> PythonCheckResult:
+    """Fast exact rational validator mirroring `ClosedLoop.lean::checkStepCertificate`.
+
+    Missing, partial, stale, mismatched, or `nonthermal_audit` thermal evidence ALWAYS fails
+    `thermal_ok` and `thermal_certified`. Structural-only checking requires BOTH
+    `cert.nonthermal_audit == True` AND explicit `allow_nonthermal_audit=True` (and STILL
+    reports `thermal_ok=False` and `thermal_certified=False`).
+    """
     failures: list[str] = []
 
-    # 1. Thermal invariants
+    # 1. Thermal invariants & explicit thermal evidence provenance
     thermal_failures: list[str] = []
+    if cert.nonthermal_audit or cert.thermal_evidence_status == "nonthermal_audit":
+        thermal_failures.append("thermal.nonthermal_audit_no_thermal_evidence")
+    elif (not cert.thermal_evidence_present) or cert.thermal_evidence_status != "verified":
+        tag = cert.thermal_evidence_status or "missing"
+        thermal_failures.append(f"thermal.missing_or_invalid_evidence:{tag}")
     if not (cert.c_real > 0):
         thermal_failures.append("thermal.c_real_nonpositive")
     if not (cert.c_virt > 0):
@@ -2137,6 +2281,12 @@ def check_step_certificate(cert: StepCertificate) -> PythonCheckResult:
     if residual < -cert.energy_tol or residual > cert.energy_tol:
         thermal_failures.append("thermal.energy_balance_exceeds_tol")
     thermal_ok = len(thermal_failures) == 0
+    thermal_certified = bool(
+        thermal_ok
+        and cert.thermal_evidence_present
+        and cert.thermal_evidence_status == "verified"
+        and not cert.nonthermal_audit
+    )
     failures.extend(thermal_failures)
 
     # 2. Explicit physical/statistical range invariants
@@ -2263,8 +2413,9 @@ def check_step_certificate(cert: StepCertificate) -> PythonCheckResult:
         menu_ok, m_fails = check_menu_certificate(cert, cert.menu_cert)
         failures.extend(m_fails)
 
+    thermal_gate_ok = thermal_ok or (bool(allow_nonthermal_audit) and bool(cert.nonthermal_audit))
     passed = (
-        thermal_ok
+        thermal_gate_ok
         and range_ok
         and ledger_ok
         and control_ok
@@ -2275,6 +2426,7 @@ def check_step_certificate(cert: StepCertificate) -> PythonCheckResult:
     return PythonCheckResult(
         passed=passed,
         thermal_ok=thermal_ok,
+        thermal_certified=thermal_certified,
         range_ok=range_ok,
         ledger_ok=ledger_ok,
         control_ok=control_ok,
@@ -4583,6 +4735,7 @@ def check_trace_chain(
     prior_chain_witness: PriorChainWitness | TraceAuditReport | dict[str, Any] | None = None,
     prior_chain_digest: str | None = None,
     expected_initial_prior_count: int | None = None,
+    allow_nonthermal_audit: bool = False,
 ) -> tuple[bool, tuple[str, ...]]:
     """Verify full per-step + trace-chain integrity across an ordered sequence of `StepCertificate`s.
 
@@ -4677,7 +4830,10 @@ def check_trace_chain(
 
     seen_global: dict[tuple[str, int], int] = {}
     for idx, cert in enumerate(certs):
-        step_res = check_step_certificate(cert)
+        step_res = check_step_certificate(
+            cert,
+            allow_nonthermal_audit=allow_nonthermal_audit,
+        )
         if not step_res.passed:
             for fail in step_res.failures:
                 failures.append(f"chain.step_{idx}.step_invalid:{fail}")
@@ -5955,6 +6111,7 @@ class TraceCertificateCollector:
         self._history_ids: list[tuple[str, int]] = []
         self._min_observed_t2_k: float | None = None
         self._settled_min_t2_k: float | None = None
+        self._last_energy_after: tuple[float, float, float] | None = None
 
     @property
     def certificates(self) -> tuple[StepCertificate, ...]:
@@ -5975,6 +6132,7 @@ class TraceCertificateCollector:
         decision_kind: DecisionKind | None = None,
         energy_before: tuple[float, float, float] | None = None,
         energy_after: tuple[float, float, float] | None = None,
+        nonthermal_audit: bool = False,
         applied_power_w: float | None = None,
         power_a_w: float | None = None,
         power_b_w: float | None = None,
@@ -6004,17 +6162,63 @@ class TraceCertificateCollector:
         )
         c_virt = self._default_c_virt if c_virt_j_per_k is None else float(c_virt_j_per_k)
         thermal: ThermalStepLedger | None = None
-        if energy_before is not None and energy_after is not None:
-            h0, ein0, eout0 = energy_before
-            h1, ein1, eout1 = energy_after
-            thermal = ThermalStepLedger(
-                c_real_j_per_k=nominal_real_heat_capacity_j_per_k(t2_ref, self._config),
-                c_virt_j_per_k=c_virt,
-                d_h_real_j=h1 - h0,
-                e_in_j=ein1 - ein0,
-                e_out_j=eout1 - eout0,
-                energy_tol_j=self._energy_tol_w * max(step_dt, 1e-6),
-            )
+        th_status: str | None = None
+        th_reason = ""
+        if nonthermal_audit:
+            if energy_before is not None or energy_after is not None:
+                raise ValueError(
+                    "nonthermal_audit=True is mutually exclusive with energy_before/energy_after"
+                )
+            th_status = "nonthermal_audit"
+            th_reason = "explicit_nonthermal_audit_mode"
+        elif energy_before is None and energy_after is None:
+            th_status = "missing"
+            th_reason = "missing_energy_before_and_after"
+        elif energy_before is None or energy_after is None:
+            th_status = "partial"
+            th_reason = "partial_energy_snapshot_missing_endpoint"
+        else:
+            def _parse_energy_triple(raw_snap: Any) -> tuple[float, float, float] | None:
+                if not isinstance(raw_snap, (tuple, list)) or len(raw_snap) != 3:
+                    return None
+                vals = tuple(_is_finite_nonbool_float(x) for x in raw_snap)
+                if any(v is None for v in vals):
+                    return None
+                return (float(vals[0]), float(vals[1]), float(vals[2]))  # type: ignore[arg-type]
+
+            parsed_b = _parse_energy_triple(energy_before)
+            parsed_a = _parse_energy_triple(energy_after)
+            if parsed_b is None or parsed_a is None:
+                th_status = "invalid"
+                th_reason = "nonfinite_or_malformed_energy_snapshot"
+            else:
+                h0, ein0, eout0 = parsed_b
+                h1, ein1, eout1 = parsed_a
+                if self._last_energy_after is not None:
+                    lh, lein, leout = self._last_energy_after
+                    if max(abs(h0 - lh), abs(ein0 - lein), abs(eout0 - leout)) > 1e-6:
+                        th_status = "stale_or_mismatched_seam"
+                        th_reason = "energy_before_diverges_from_prior_energy_after"
+                if th_status is None and (
+                    (eout1 < eout0 - 1e-9) or (ein1 < ein0 - max(0.5 * step_dt, 1e-6))
+                ):
+                    th_status = "stale_or_reversed"
+                    th_reason = "cumulative_energy_went_backwards"
+                if th_status is None and step_dt > 1e-9 and h1 == h0 and ein1 == ein0 and eout1 == eout0:
+                    th_status = "stale"
+                    th_reason = "identical_energy_before_and_after_on_positive_dt"
+                if th_status is None:
+                    th_status = "verified"
+                thermal = ThermalStepLedger(
+                    c_real_j_per_k=nominal_real_heat_capacity_j_per_k(t2_ref, self._config),
+                    c_virt_j_per_k=c_virt,
+                    d_h_real_j=h1 - h0,
+                    e_in_j=ein1 - ein0,
+                    e_out_j=eout1 - eout0,
+                    energy_tol_j=self._energy_tol_w * max(step_dt, 1e-6),
+                )
+                if th_status == "verified":
+                    self._last_energy_after = (h1, ein1, eout1)
 
         prior_valid = self._prior_ledger_valid
         prior_count = self._prior_unique_count
@@ -6079,6 +6283,9 @@ class TraceCertificateCollector:
             observed_min_t2_k=witness_min_t2_k,
             frozen_before_post_heat=frozen_before_post_heat,
             thermal=thermal,
+            nonthermal_audit=bool(nonthermal_audit),
+            thermal_evidence_status=th_status,
+            thermal_evidence_reason=th_reason,
             c_virt_j_per_k=c_virt,
             min_coverage=self._min_coverage,
             gain_threshold=self._gain_threshold,
@@ -6172,14 +6379,23 @@ class TraceAuditReport:
     curve_validity_ok: bool | None = None
     curve_validity_failures: tuple[str, ...] = ()
     curve_validity_notes: tuple[str, ...] = ()
+    thermal_certified: bool = False
+    thermal_certification_failures: tuple[str, ...] = ()
+    nonthermal_audit_mode: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": "oed2_cert_audit_report_v2",
             "passed": self.passed,
+            "thermal_certified": self.thermal_certified,
+            "thermal_certification_failures": list(self.thermal_certification_failures),
+            "nonthermal_audit_mode": self.nonthermal_audit_mode,
             "verdicts": {
                 "experiment_execution_ok": self.experiment_execution_ok,
                 "experiment_execution_failures": list(self.experiment_execution_failures),
+                "thermal_certified": self.thermal_certified,
+                "thermal_certification_failures": list(self.thermal_certification_failures),
+                "nonthermal_audit_mode": self.nonthermal_audit_mode,
                 "descent_completion_ok": self.descent_completion_ok,
                 "descent_completion_failures": list(self.descent_completion_failures),
                 "target_sd_attained": self.target_sd_attained,
@@ -6256,14 +6472,23 @@ def audit_certificates(
     lean_bin: str | Path | None = None,
     use_cache: bool = True,
     keep_witness_path: str | Path | None = None,
+    allow_nonthermal_audit: bool = False,
 ) -> TraceAuditReport:
     """Audit a sequence of `StepCertificate`s with 3 separated verdicts and optional Lean 4 proof."""
     step_rows: list[dict[str, Any]] = []
     n_pass = 0
+    thermal_cert_failures: list[str] = []
     for idx, cert in enumerate(certs):
-        res = check_step_certificate(cert)
+        res = check_step_certificate(
+            cert,
+            allow_nonthermal_audit=allow_nonthermal_audit,
+        )
         if res.passed:
             n_pass += 1
+        if not res.thermal_certified:
+            thermal_cert_failures.append(
+                f"step_{idx}.thermal_uncertified:{cert.thermal_evidence_status or 'invalid'}"
+            )
         step_rows.append(
             {
                 "index": idx,
@@ -6279,6 +6504,9 @@ def audit_certificates(
                 "lifecycle_phase": cert.lifecycle_phase,
                 "claimed_stop": cert.claimed_stop,
                 "deadline_missed": cert.deadline_missed,
+                "thermal_evidence_present": bool(cert.thermal_evidence_present),
+                "thermal_evidence_status": str(cert.thermal_evidence_status),
+                "nonthermal_audit": bool(cert.nonthermal_audit),
                 "python_check": res.to_dict(),
             }
         )
@@ -6288,6 +6516,7 @@ def audit_certificates(
         prior_chain_witness=prior_chain_witness,
         prior_chain_digest=prior_chain_digest,
         expected_initial_prior_count=expected_initial_prior_count,
+        allow_nonthermal_audit=allow_nonthermal_audit,
     )
 
     nominal_ok: bool | None = None
@@ -6459,6 +6688,14 @@ def audit_certificates(
         lean_ver = lean_res.lean_version
         lean_stderr = lean_res.stderr
 
+    thermal_certified = (n_total > 0) and (len(thermal_cert_failures) == 0)
+    if run_lean and not thermal_certified:
+        # Lean `ClosedLoop.checkStepCertificate` requires `0 <= energyTol` and verified thermal
+        # balance; never issue a passing Lean thermal certificate on nonthermal/unverified steps!
+        if lean_passed is True:
+            lean_passed = False
+        thermal_cert_failures.append("lean.thermal_evidence_required_for_lean_certification")
+
     # 3 distinct verdicts
     exec_failures: list[str] = list(chain_failures)
     if run_lean and not require_terminal_release and lean_passed is False:
@@ -6478,13 +6715,14 @@ def audit_certificates(
 
     overall_passed = (
         experiment_execution_ok
+        and (thermal_certified or bool(allow_nonthermal_audit))
         and ((terminal_ok is not False) if require_target_sd_attained else True)
         and (descent_completion_ok is not False)
         and (curve_validity_ok is not False)
         and (lean_passed is not False)
     )
     sealed_witness: PriorChainWitness | None = None
-    if overall_passed and chain_ok and n_total > 0:
+    if overall_passed and chain_ok and n_total > 0 and thermal_certified:
         sealed_witness = build_prior_chain_witness(certs, prior_chain_witness=prior_chain_witness)
 
     return TraceAuditReport(
@@ -6520,6 +6758,9 @@ def audit_certificates(
         curve_validity_ok=curve_validity_ok,
         curve_validity_failures=curve_validity_failures,
         curve_validity_notes=tuple(pub_notes),
+        thermal_certified=thermal_certified,
+        thermal_certification_failures=tuple(thermal_cert_failures),
+        nonthermal_audit_mode=bool(allow_nonthermal_audit),
     )
 
 

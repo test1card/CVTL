@@ -3712,6 +3712,8 @@ def test_seam_s1_s3_s4_settlement_witness_negative_t2_and_midrun_trip_python_and
         stopping_decision=trip_stop,
     )
     n_good_1 = n_good_0 + sum(1 for e in cert1.events if e.is_good)
+    plant_trip.advance(0.0, dt_s=cfg.dt_control_s, actuator_mode="TRIP")
+    e3 = snapshot_plant_energy(plant_trip)
     trip_cert = build_step_certificate(
         state=st2,
         applied_state=None,
@@ -3733,6 +3735,14 @@ def test_seam_s1_s3_s4_settlement_witness_negative_t2_and_midrun_trip_python_and
             "power_b_w": st2.power_b_w,
             "applied_interval_s": [st2.now_s, st2.now_s + cfg.dt_control_s],
         },
+        thermal=ThermalStepLedger(
+            c_real_j_per_k=120.0,
+            c_virt_j_per_k=120.0,
+            d_h_real_j=e3[0] - e2[0],
+            e_in_j=e3[1] - e2[1],
+            e_out_j=e3[2] - e2[2],
+            energy_tol_j=1e-4,
+        ),
         horizon_exhausted=None,
     )
     assert trip_cert.actuator_mode == "TRIP"
