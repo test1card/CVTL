@@ -4837,7 +4837,10 @@ def verify_publication_bundle(
         if publication["decisions_digest"] != expected_decisions:
             failures.append("publication.decisions_digest_mismatch")
     if "thermal_digest" in publication:
-        expected_thermal = compute_thermal_digest(certs)
+        try:
+            expected_thermal = compute_thermal_digest(certs)
+        except (TypeError, ValueError, OverflowError) as exc:
+            return False, (*failures, f"publication.non_serializable_or_nonfinite:{exc}")
         if publication["thermal_digest"] != expected_thermal:
             failures.append("publication.thermal_digest_mismatch")
     if "generator_config_digest" in publication:
@@ -4866,7 +4869,7 @@ def verify_publication_bundle(
     else:
         try:
             expected_binding = compute_publication_binding_sha256(publication, certs=certs)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             failures.append(f"publication.non_serializable_or_nonfinite:{exc}")
         else:
             if terminal.publication_binding_sha256 != expected_binding:
@@ -5099,6 +5102,7 @@ def verify_thermal_provenance_against_root(
     """
     failures: list[str] = []
     code_digest_failure = "root_provenance.code_digest_mismatch"
+    power_gain_failure = "root_provenance.expected_power_gain_mismatch"
     if expected_code_digest is not None and (
         not _is_valid_sha256_digest(expected_code_digest)
         or expected_code_digest != compute_certifier_code_digest()
@@ -5153,8 +5157,20 @@ def verify_thermal_provenance_against_root(
     eff_gen_digest = expected_generator_config_digest
     eff_init_snap_digest = expected_initial_snapshot_digest
     eff_run_id = expected_plant_run_id
+    expected_gain = _is_finite_nonbool_float(manifest_power_gain)
 
     if manifest_obj is not None:
+        for cert in certs:
+            cert_gain = _is_finite_nonbool_float(cert.expected_power_gain)
+            if (
+                expected_gain is None
+                or expected_gain <= 0.0
+                or cert_gain is None
+                or cert_gain <= 0.0
+                or not math.isclose(expected_gain, cert_gain, rel_tol=0.0, abs_tol=1e-12)
+            ):
+                failures.append(power_gain_failure)
+                break
         if eff_gen_digest is not None and eff_gen_digest != manifest_obj.generator_config_digest:
             failures.append("root_provenance.conflicting_expected_generator_config_digest")
         else:
@@ -5236,7 +5252,6 @@ def verify_thermal_provenance_against_root(
         replay_fails: list[str] = []
         get_replay_gain = getattr(independent_replay_plant, "effective_power_gain", None)
         if expected_manifest is not None or get_replay_gain is not None:
-            expected_gain = _is_finite_nonbool_float(manifest_power_gain)
             try:
                 replay_gain = _is_finite_nonbool_float(get_replay_gain())
             except (TypeError, ValueError, AttributeError):
@@ -5253,7 +5268,7 @@ def verify_thermal_provenance_against_root(
                     )
                 )
             ):
-                replay_fails.append("root_provenance.expected_power_gain_mismatch")
+                replay_fails.append(power_gain_failure)
         try:
             replay_gen_digest = compute_plant_generator_config_digest(independent_replay_plant)
         except (TypeError, ValueError, AttributeError, OverflowError) as exc:
@@ -5356,7 +5371,7 @@ def verify_thermal_provenance_against_root(
                     if replay_fails:
                         break
         replay_ok = len(replay_fails) == 0
-        failures.extend(replay_fails)
+        failures.extend(failure for failure in replay_fails if failure not in failures)
 
     root_ok = (
         len(failures) == 0

@@ -35,6 +35,7 @@ from formal.adaptive_oed.certify_trace import (
     compute_plant_generator_config_digest,
     seal_publication_bundle,
     snapshot_plant_energy,
+    to_rational,
     verify_publication_bundle,
     verify_thermal_provenance_against_root,
     verify_trace_chain_in_lean,
@@ -772,14 +773,72 @@ def test_root_provenance_checks_manifest_power_gain_against_independent_replay()
     assert verdict["failures"] == ["root_provenance.expected_power_gain_mismatch"]
 
 
+@pytest.mark.parametrize(
+    ("first_changed_step", "delta_gain", "passes"),
+    [
+        pytest.param(0, 0.1, False, id="whole-trace"),
+        pytest.param(2, 0.1, False, id="last-step-only"),
+        pytest.param(2, 5e-13, True, id="within-tolerance"),
+        pytest.param(2, 2e-12, False, id="outside-tolerance"),
+    ],
+)
+def test_root_provenance_binds_certificate_power_gains_without_replay(
+    first_changed_step: int, delta_gain: float, passes: bool
+) -> None:
+    _, _, _, manifest, certs, _ = _run_short_certified_trace()
+    assert verify_thermal_provenance_against_root(certs, expected_manifest=manifest)["passed"] is True
+
+    before = certs[first_changed_step].thermal_before
+    assert before is not None
+    initial_e_ab = before.e_heater_ab_j
+    forged = certs[:first_changed_step]
+    for cert in certs[first_changed_step:]:
+        after = cert.thermal_after
+        assert after is not None
+        # Increase absorbed and cooling energy equally, preserving enthalpy and the snapshot seams.
+        extra_absorbed = delta_gain * (after.e_heater_ab_j - initial_e_ab)
+        after = replace(
+            after,
+            e_heater_absorbed_j=after.e_heater_absorbed_j + extra_absorbed,
+            e_cool_j=after.e_cool_j + extra_absorbed,
+        )
+        forged.append(
+            replace(
+                cert,
+                expected_power_gain=manifest.expected_power_gain + delta_gain,
+                thermal_before=before,
+                thermal_after=after,
+                e_in=to_rational(
+                    (after.e_heater_absorbed_j - before.e_heater_absorbed_j)
+                    + (after.e_bg_signed_j - before.e_bg_signed_j)
+                ),
+                e_out=to_rational(after.e_cool_j - before.e_cool_j),
+            )
+        )
+        before = after
+
+    assert forged[0].thermal_before == certs[0].thermal_before
+    assert all(cert.generator_config_digest == manifest.generator_config_digest for cert in forged)
+    verdict = verify_thermal_provenance_against_root(forged, expected_manifest=manifest)
+    assert verdict["python_thermal_binding_verified"] is True
+    assert verdict["independent_plant_replay_verified"] is None
+    assert verdict["passed"] is passes
+    assert verdict["root_provenance_verified"] is passes
+    assert verdict["thermal_certified"] is passes
+    assert verdict["failures"] == ([] if passes else ["root_provenance.expected_power_gain_mismatch"])
+
+
 _INVALID_POWER_GAINS = [
     math.nan,
     math.inf,
     None,
     True,
     False,
+    0.0,
+    -1.0,
     pytest.param(np.bool_(True), id="numpy-bool"),
     "1.0",
+    "invalid",
     pytest.param(10**400, id="float-overflow"),
     pytest.param(np.timedelta64(1, "ns"), id="timedelta-ns"),
     pytest.param(np.timedelta64(1, "s"), id="timedelta-s"),
@@ -793,6 +852,11 @@ def test_root_provenance_rejects_invalid_manifest_power_gain(gain: object) -> No
         replace(manifest, expected_power_gain=gain),
         {**manifest.to_dict(), "expected_power_gain": gain},
     ):
+        manifest_only = verify_thermal_provenance_against_root(certs, expected_manifest=payload)
+        assert manifest_only["passed"] is False
+        assert manifest_only["root_provenance_verified"] is False
+        assert manifest_only["thermal_certified"] is False
+
         verifier_plant = CoupledCryoPlant(sc, cfg)
         verifier_plant.reset(sc)
         verdict = verify_thermal_provenance_against_root(
@@ -800,6 +864,22 @@ def test_root_provenance_rejects_invalid_manifest_power_gain(gain: object) -> No
         )
         assert verdict["passed"] is False
         assert verdict["independent_plant_replay_verified"] is False
+        assert "root_provenance.expected_power_gain_mismatch" in verdict["failures"]
+
+
+@pytest.mark.parametrize("gain", _INVALID_POWER_GAINS)
+def test_root_provenance_rejects_invalid_certificate_power_gain(gain: object) -> None:
+    _, _, _, manifest, certs, pub = _run_short_certified_trace()
+    sealed, publication = seal_publication_bundle(certs, pub, require_snapshot_provenance=True)
+    for chain, publication_payload in ((certs, None), (sealed, publication)):
+        chain[-1] = replace(chain[-1], expected_power_gain=gain)
+        verdict = verify_thermal_provenance_against_root(
+            chain, expected_manifest=manifest, publication=publication_payload
+        )
+        assert verdict["passed"] is False
+        assert verdict["root_provenance_verified"] is False
+        assert verdict["thermal_certified"] is False
+        assert verdict["thermal_publication_binding_verified"] is (None if publication_payload is None else False)
         assert "root_provenance.expected_power_gain_mismatch" in verdict["failures"]
 
 
