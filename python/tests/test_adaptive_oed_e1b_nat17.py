@@ -57,6 +57,7 @@ from formal.adaptive_oed.contracts import (
 from formal.adaptive_oed.evaluator import (
     DEFAULT_BASIS_KIND,
     _align_belief_to_grid,
+    compute_prior_spec_digest,
     evaluate_belief_against_truth,
     evaluate_release_against_truth,
     project_belief_to_diagnostic_grid,
@@ -729,10 +730,22 @@ def test_e1b_800s_4000tick_replay_trace_file_roundtrip_and_tamper_fail_closed(
         with pytest.raises(ValueError):
             replay_trace_file(p_bad)
 
-    # 4. If attacker strips trace_metadata AND rewrites top-level t_grid_k to 13 knots,
-    #    replaying the 4,000-tick 17-knot trace catches the tick-1009 divergence!
+    # 4. If attacker strips trace_metadata AND rewrites top-level t_grid_k to 13 knots:
+    #    (a) with prior_digest intact, prior_digest binding rejects immediately (fail-closed)
+    stripped_13_pd = json.loads(bundle_path.read_text(encoding="utf-8"))
+    stripped_13_pd["t_grid_k"] = list(DEFAULT_T_GRID_K)
+    stripped_13_pd["ticks"][0].pop("trace_metadata", None)
+    p_strip13_pd = tmp_path / "stripped_forced_13knot_pd.json"
+    p_strip13_pd.write_text(json.dumps(stripped_13_pd), encoding="utf-8")
+    with pytest.raises(ValueError, match="prior_digest_mismatch"):
+        replay_trace_file(p_strip13_pd)
+
+    #    (b) even if attacker also strips prior_digest/uses_default_prior, replaying the
+    #        4,000-tick 17-knot trace catches the exact tick-1009 divergence!
     stripped_13 = json.loads(bundle_path.read_text(encoding="utf-8"))
     stripped_13["t_grid_k"] = list(DEFAULT_T_GRID_K)
+    stripped_13.pop("prior_digest", None)
+    stripped_13.pop("uses_default_prior", None)
     stripped_13["ticks"][0].pop("trace_metadata", None)
     p_strip13 = tmp_path / "stripped_forced_13knot.json"
     p_strip13.write_text(json.dumps(stripped_13), encoding="utf-8")
@@ -1071,3 +1084,184 @@ def test_e1b_shadow_replay_objects_accepts_17knot_grid_and_rejects_invalid_grid(
                     t_grid_k=bad_grid,  # type: ignore[arg-type]
                 )
         assert not out_bad.exists()
+
+
+def test_e1b_trace_bundle_strict_config_validation_and_custom_prior_digest(
+    tmp_path: Path,
+) -> None:
+    """Cross-audit P1 + P2: strict planner/noise config validation, cross-checks, and custom PriorSpec binding."""
+    sc = _get_dev_scenario("dev_01_nominal", seed=1001)
+    cfg = PlantConfig(dt_control_s=0.2, max_horizon_s=10.0)
+    planner = Oed2Planner(t_grid_k=B2A_NAT17_MID_T_GRID_K, clock_fn=lambda: 0.0)
+    _, trace = run_closed_loop(
+        sc,
+        cfg,
+        planner,
+        record_trace=True,
+        t_grid_k=B2A_NAT17_MID_T_GRID_K,
+    )
+    bundle_path = save_trace_bundle(
+        tmp_path / "base_17.json",
+        config=cfg,
+        trace=trace,
+        scenario_id=sc.scenario_id,
+        controller_name=planner.name,
+    )
+    base_raw = json.loads(bundle_path.read_text(encoding="utf-8"))
+    assert base_raw["uses_default_prior"] is True
+    assert isinstance(base_raw["prior_digest"], str) and len(base_raw["prior_digest"]) == 64
+
+    # 1. save_trace_bundle rejects conflicting explicit planner_config or noise_config vs trace_metadata
+    with pytest.raises(ValueError, match="conflicting_planner_config"):
+        save_trace_bundle(
+            tmp_path / "conflict_pcfg.json",
+            config=cfg,
+            trace=trace,
+            planner_config=PlannerConfig(deadline_ms=999.0),
+        )
+    with pytest.raises(ValueError, match="conflicting_noise_config"):
+        save_trace_bundle(
+            tmp_path / "conflict_ncfg.json",
+            config=cfg,
+            trace=trace,
+            noise_config=NoiseModelConfig(white_k=0.123),
+        )
+
+    # 2. load_trace_bundle rejects top-level vs trace_metadata conflicts for noise_config,
+    #    planner_config, prior_digest, and uses_default_prior
+    conflict_cases: list[tuple[str, dict[str, Any], str]] = [
+        (
+            "noise_conflict",
+            {"noise_config": {**base_raw["noise_config"], "white_k": 0.099}},
+            "conflicting_noise_config",
+        ),
+        (
+            "planner_conflict",
+            {"planner_config": {**base_raw["planner_config"], "deadline_ms": 999.0}},
+            "conflicting_planner_config",
+        ),
+        (
+            "prior_digest_conflict",
+            {"prior_digest": "0" * 64},
+            "conflicting_prior_digest",
+        ),
+        (
+            "uses_default_prior_conflict",
+            {"uses_default_prior": False},
+            "conflicting_uses_default_prior",
+        ),
+    ]
+    for name, patch, match_re in conflict_cases:
+        tampered = json.loads(bundle_path.read_text(encoding="utf-8"))
+        tampered.update(patch)
+        p_bad = tmp_path / f"{name}.json"
+        p_bad.write_text(json.dumps(tampered), encoding="utf-8")
+        with pytest.raises(ValueError, match=match_re):
+            load_trace_bundle(p_bad)
+
+    # 3. load_trace_bundle immediately rejects unknown keys, bool-in-float/tuple, and garbage types
+    malformed_cases: list[tuple[str, dict[str, Any]]] = [
+        ("planner_unknown_key", {"planner_config": {**base_raw["planner_config"], "unknown_key": 1}}),
+        ("noise_unknown_key", {"noise_config": {**base_raw["noise_config"], "unknown_key": 1}}),
+        (
+            "planner_alpha_bools",
+            {"planner_config": {**base_raw["planner_config"], "continuous_alpha_grid": [True, False]}},
+        ),
+        (
+            "planner_ramp_bools",
+            {"planner_config": {**base_raw["planner_config"], "terminal_ramp_durations_s": [True]}},
+        ),
+        ("planner_garbage_str", {"planner_config": "garbage"}),
+        ("planner_garbage_int", {"planner_config": 123}),
+        (
+            "planner_not_a_float",
+            {"planner_config": {**base_raw["planner_config"], "deadline_ms": "not_a_float"}},
+        ),
+        (
+            "planner_bool_for_float",
+            {"planner_config": {**base_raw["planner_config"], "deadline_ms": True}},
+        ),
+        (
+            "planner_int_for_bool",
+            {"planner_config": {**base_raw["planner_config"], "require_cold_end": 1}},
+        ),
+        (
+            "planner_bad_literal",
+            {"planner_config": {**base_raw["planner_config"], "engagement_mode": "bogus"}},
+        ),
+        ("noise_garbage_str", {"noise_config": "garbage"}),
+        ("noise_garbage_int", {"noise_config": 123}),
+        (
+            "noise_not_a_float",
+            {"noise_config": {**base_raw["noise_config"], "white_k": "not_a_float"}},
+        ),
+        (
+            "noise_bool_for_float",
+            {"noise_config": {**base_raw["noise_config"], "white_k": True}},
+        ),
+        (
+            "noise_float_for_int",
+            {"noise_config": {**base_raw["noise_config"], "min_window_samples": 3.5}},
+        ),
+        (
+            "noise_bad_literal",
+            {"noise_config": {**base_raw["noise_config"], "power_reconstruction": "bogus"}},
+        ),
+        ("bad_prior_digest", {"prior_digest": "not_a_sha256"}),
+        ("bad_uses_default_prior", {"uses_default_prior": "yes"}),
+    ]
+    for name, patch in malformed_cases:
+        tampered = json.loads(bundle_path.read_text(encoding="utf-8"))
+        tampered.update(patch)
+        p_bad = tmp_path / f"malformed_{name}.json"
+        p_bad.write_text(json.dumps(tampered), encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_trace_bundle(p_bad)
+
+    # 4. P2: Custom PriorSpec trace fails closed in replay_trace_file without explicit controller=,
+    #    fails closed with wrong controller prior, and passes bit-for-bit with matching controller=
+    default_prior17 = build_prior_from_assembly(cfg.assembly_prior, t_grid_k=B2A_NAT17_MID_T_GRID_K)
+    custom_mean = default_prior17.mean.copy()
+    custom_mean[:17] *= 1.07
+    custom_prior17 = replace(default_prior17, mean=custom_mean)
+    custom_digest = compute_prior_spec_digest(custom_prior17)
+    assert custom_digest != compute_prior_spec_digest(default_prior17)
+
+    p_custom = Oed2Planner(prior=custom_prior17, clock_fn=lambda: 0.0)
+    _, trace_custom = run_closed_loop(
+        sc,
+        cfg,
+        p_custom,
+        record_trace=True,
+        t_grid_k=B2A_NAT17_MID_T_GRID_K,
+    )
+    custom_path = save_trace_bundle(
+        tmp_path / "custom_prior_17.json",
+        config=cfg,
+        trace=trace_custom,
+        scenario_id=sc.scenario_id,
+        controller_name=p_custom.name,
+    )
+    loaded_custom = load_trace_bundle(custom_path)
+    assert loaded_custom["uses_default_prior"] is False
+    assert loaded_custom["prior_digest"] == custom_digest
+
+    # Replaying custom-prior trace without explicit controller MUST fail closed
+    with pytest.raises(ValueError, match="custom_prior_requires_explicit_controller"):
+        replay_trace_file(custom_path)
+
+    # Replaying with mismatched default controller MUST fail closed on prior_digest
+    with pytest.raises(ValueError, match="prior_digest_mismatch"):
+        replay_trace_file(
+            custom_path,
+            controller=Oed2Planner(t_grid_k=B2A_NAT17_MID_T_GRID_K, clock_fn=lambda: 0.0),
+        )
+
+    # Replaying with the matching custom-prior controller PASSES bit-for-bit
+    rep_custom = replay_trace_file(
+        custom_path,
+        controller=Oed2Planner(prior=custom_prior17, clock_fn=lambda: 0.0),
+    )
+    assert rep_custom.passed is True
+    assert rep_custom.mismatches == ()
+    assert rep_custom.total_ticks == len(trace_custom)

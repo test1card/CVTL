@@ -75,6 +75,7 @@ from .inference import (
     N_ASSEMBLY_PARAMS,
     NUISANCE_NAMES,
     NoiseModelConfig,
+    PriorSpec,
     QuadratureGridProfile,
     SequentialBayesianEstimator,
     _weighted_temp_noise_var,
@@ -821,6 +822,19 @@ def _sanitized_dataclass_dict(obj: Any) -> dict[str, Any]:
     """Convert dataclass fields to RFC-8259 JSON-safe primitives."""
     raw = asdict(obj)
     return {k: (_json_float(v) if isinstance(v, float) else v) for k, v in raw.items()}
+
+
+def compute_prior_spec_digest(prior: PriorSpec) -> str:
+    """Compute canonical SHA-256 digest binding a `PriorSpec`'s `(t_grid_k, mean, cov)`."""
+    payload = {
+        "t_grid_k": [float(x) for x in prior.t_grid_k],
+        "mean": [float(x) for x in np.asarray(prior.mean, dtype=np.float64).ravel()],
+        "cov": [
+            [float(v) for v in row]
+            for row in np.asarray(prior.cov, dtype=np.float64)
+        ],
+    }
+    return _sha256_json(payload)
 
 
 def compute_provenance_digests(
@@ -5943,9 +5957,23 @@ def _execute_closed_loop_core(
         _init_bel = controller.belief()
         _est0 = getattr(controller, "estimator", getattr(controller, "_estimator", None))
         _noise0 = getattr(_est0, "noise", None) if _est0 is not None else None
+        _prior0 = getattr(_est0, "_prior", None) if _est0 is not None else None
+        _prior_digest: str | None = None
+        _uses_default_prior: bool | None = None
+        if isinstance(_prior0, PriorSpec):
+            _prior_digest = compute_prior_spec_digest(_prior0)
+            _default_prior0 = build_prior_from_assembly(
+                config.assembly_prior,
+                t_grid_k=_prior0.t_grid_k,
+            )
+            _uses_default_prior = bool(
+                _prior_digest == compute_prior_spec_digest(_default_prior0)
+            )
         _trace_meta = {
             "t_grid_k": [float(t) for t in _init_bel.t_grid_k],
             "basis_kind": DEFAULT_BASIS_KIND,
+            "prior_digest": _prior_digest,
+            "uses_default_prior": _uses_default_prior,
             "planner_config": (
                 _sanitized_dataclass_dict(_exec_pcfg)
                 if isinstance(_exec_pcfg, PlannerConfig)
@@ -6516,6 +6544,7 @@ __all__ = [
     "compute_achievability_map",
     "compute_continuous_domain_coverage",
     "compute_knot_mask_continuous_coverage",
+    "compute_prior_spec_digest",
     "compute_provenance_digests",
     "compute_schur_conditional_sd_gain_mw",
     "evaluate_belief_against_truth",
