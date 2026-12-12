@@ -161,6 +161,7 @@ class PlannerConfig:
     settle_block_s: float = 60.0
     settle_drift_tol_k: float = 0.005
     settle_env_tol_k: float = 0.005
+    planning_settle_reserve_s: float = 1200.0
     max_settle_s: float = 1200.0
     # Backwards-compatible legacy aliases
     cold_shelf_max_t2_k: float = 14.0
@@ -168,6 +169,20 @@ class PlannerConfig:
     step_down_fraction: float = 0.25
     cold_shelf_fraction: float = 0.72
     max_slew_bypass_on_stop: bool = False
+
+    def __post_init__(self) -> None:
+        for fname in ("planning_settle_reserve_s", "max_settle_s"):
+            val = getattr(self, fname)
+            if (
+                isinstance(val, (bool, np.bool_))
+                or not isinstance(val, (int, float, np.number))
+                or not math.isfinite(float(val))
+                or float(val) < 0.0
+            ):
+                raise ValueError(
+                    f"{fname} must be a finite non-negative number, got {val!r}"
+                )
+            object.__setattr__(self, fname, float(val))
 
 
 @dataclass(frozen=True)
@@ -1486,7 +1501,7 @@ class Oed2Planner(ControllerProtocol):
         q2_guard, _ = _interp_q2_and_sd(t_guard, design_belief, posterior_cov=design_cov)
         n_guard = max(0.0, q2_guard - bg_pos)
         rem_h = max(0.0, float(self._config.max_horizon_s) - float(state.now_s))
-        reserve_needed = best_r + h_margin + float(self._planner_cfg.max_settle_s)
+        reserve_needed = best_r + h_margin + float(self._planner_cfg.planning_settle_reserve_s)
         rate_triggers_veto = (not math.isfinite(obs_cool_rate)) or (obs_cool_rate > v_guard)
         if t2_cur > t_guard and rate_triggers_veto and p_avail < p_frac * n_guard:
             if rem_h > reserve_needed:
@@ -1803,7 +1818,6 @@ class Oed2Planner(ControllerProtocol):
             else float(self._config.t_init_k)
         )
         design_belief, _, design_cov = self._design_belief_and_posterior(live_belief)
-        live_cov = self._estimator.posterior_cov
         q2_est, _ = _interp_q2_and_sd(t2_cur, design_belief, posterior_cov=design_cov)
         bg_pos = max(float(design_belief.background_mean_w), 0.0)
         n_est = max(0.0, q2_est - bg_pos)
@@ -1877,7 +1891,7 @@ class Oed2Planner(ControllerProtocol):
         guard = apply_physical_guards(
             raw_power_w=p_cmd,
             state=state,
-            belief=live_belief,
+            belief=design_belief,
             config=self._config,
             mode=mode,
             dt_s=dt_eff,
@@ -1885,7 +1899,7 @@ class Oed2Planner(ControllerProtocol):
             no_reversal_safety_factor=self._planner_cfg.no_reversal_safety_factor,
             no_reversal_sigma_mult=self._planner_cfg.no_reversal_sigma_mult,
             cold_no_reversal_max_factor=self._planner_cfg.cold_no_reversal_max_factor,
-            posterior_cov=live_cov,
+            posterior_cov=design_cov,
             ignore_slew=(mode == "stop" and self._planner_cfg.max_slew_bypass_on_stop),
             latched_trip=self._tripped,
         )
@@ -2390,10 +2404,11 @@ class Oed2Planner(ControllerProtocol):
             if zero_load_phase
             else max(0.0, last_applied - self._config.slew_down_w_per_s * dt_eff)
         )
+        design_belief, _, design_cov = self._design_belief_and_posterior(belief)
         guard = apply_physical_guards(
             raw_power_w=target_fallback,
             state=state,
-            belief=belief,
+            belief=design_belief,
             config=self._config,
             mode="stop" if self._tripped else self._active_mode,
             dt_s=dt_eff,
@@ -2401,7 +2416,7 @@ class Oed2Planner(ControllerProtocol):
             no_reversal_safety_factor=self._planner_cfg.no_reversal_safety_factor,
             no_reversal_sigma_mult=self._planner_cfg.no_reversal_sigma_mult,
             cold_no_reversal_max_factor=self._planner_cfg.cold_no_reversal_max_factor,
-            posterior_cov=self._estimator.posterior_cov,
+            posterior_cov=design_cov,
             ignore_slew=zero_load_phase and last_applied <= 1e-12,
             latched_trip=self._tripped,
         )
@@ -2584,15 +2599,16 @@ class Oed2Planner(ControllerProtocol):
                     belief=belief,
                     reason="heater_thermal_trip_latched",
                 )
+            design_belief, _, design_cov = self._design_belief_and_posterior(belief)
             stop_guard = apply_physical_guards(
                 raw_power_w=0.0,
                 state=state,
-                belief=belief,
+                belief=design_belief,
                 config=self._config,
                 mode="stop",
                 dt_s=dt_s,
                 observed_cooling_rate_k_per_s=obs_cool_rate,
-                posterior_cov=self._estimator.posterior_cov,
+                posterior_cov=design_cov,
                 ignore_slew=self._planner_cfg.max_slew_bypass_on_stop,
                 latched_trip=self._tripped,
             )
