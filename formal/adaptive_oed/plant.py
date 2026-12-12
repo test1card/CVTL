@@ -983,6 +983,16 @@ class CoupledCryoPlant:
                 out.append(self._latest_event[ch])
         return out
 
+    @property
+    def tripped(self) -> bool:
+        """Public latched hardware-trip status (never infer from private attributes)."""
+        return bool(self._tripped)
+
+    @property
+    def actuator_mode(self) -> ActuatorMode:
+        """Public latched actuator mode (`TRIP` once tripped, `TRACK` otherwise)."""
+        return "TRIP" if self._tripped else "TRACK"
+
     def state(self) -> PlantState:
         """Return publicly observable telemetry snapshot (strictly zero hidden truth)."""
         cfg = self._config
@@ -1007,6 +1017,8 @@ class CoupledCryoPlant:
             virtual_body_t_k=None,
             energy_delivered_j=self._energy_delivered_j,
             done=self._now_s >= cfg.max_horizon_s - 1e-9,
+            actuator_mode="TRIP" if self._tripped else "TRACK",
+            tripped=bool(self._tripped),
         )
 
     def truth_for_evaluator(self) -> TruthReference:

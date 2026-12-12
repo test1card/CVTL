@@ -41,6 +41,7 @@ ActionMode = Literal[
     "stop",
 ]
 ActuatorMode = Literal["TRACK", "TRIP"]
+PlantActuatorStatus = Literal["TRACK", "TRIP", "UNKNOWN"]
 LifecyclePhase = Literal[
     "PRE_ENGAGE",
     "ACTIVE_CONTINUOUS_HEATING",
@@ -320,6 +321,8 @@ class PlantState:
     virtual_body_t_k: float | None = None
     energy_delivered_j: float = 0.0
     done: bool = False
+    actuator_mode: PlantActuatorStatus = "UNKNOWN"
+    tripped: bool | None = None
 
 
 @dataclass(frozen=True)
