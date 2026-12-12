@@ -21,7 +21,7 @@ from __future__ import annotations
 import copy
 import math
 import sys
-from dataclasses import replace
+from dataclasses import fields, replace
 from pathlib import Path
 from typing import Any
 
@@ -184,7 +184,12 @@ def seed_41003_seam_run() -> dict[str, Any]:
     plant = _FixedScreenSeed41003Plant(fixed_screen_k=float(base_sc.screen_final_k), t1_init_k=48.0)
     st = plant.reset(sc, cfg)
     ledger = ObservationLedger()
-    ctrl = Oed2Planner(clock_fn=lambda: 0.0)
+    # Pin pre-V3 terminal ramp onset when P1's veto field is present so the historical
+    # seed 41003 55 -> 56 window-sealing seam is reproduced both before and after PR #28.
+    planner_cfg_kwargs: dict[str, Any] = {}
+    if "terminal_ramp_veto_v_guard_k_per_s" in {f.name for f in fields(PlannerConfig)}:
+        planner_cfg_kwargs["terminal_ramp_veto_v_guard_k_per_s"] = math.inf
+    ctrl = Oed2Planner(planner_config=PlannerConfig(**planner_cfg_kwargs), clock_fn=lambda: 0.0)
     ctrl.reset(cfg)
     assert ctrl.settlement_belief is None
 
