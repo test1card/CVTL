@@ -605,7 +605,9 @@ def test_matched_model_sbc_free_and_heated_calibration() -> None:
             if hold["cold_t0"] is not None:
                 dt_c = t_s - float(hold["cold_t0"])
                 if dt_c < 45.0:
-                    t_tgt = max(4.60, 5.60 - 0.03 * dt_c)
+                    # Target 4.45 K so the synthetic cold brake genuinely crosses 4.5 K under
+                    # strict zero-exterior-tolerance `_compute_visited_mask` (Astra #26 §2).
+                    t_tgt = max(4.45, 5.60 - 0.03 * dt_c)
                     return float(
                         np.clip(q2_prior_curve_w(4.65) + 1.8 * (t_tgt - t2_meas_k), 0.0, 4.0)
                     )
