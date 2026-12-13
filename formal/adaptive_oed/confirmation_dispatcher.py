@@ -23,6 +23,14 @@ from typing import Any, Literal
 
 import numpy as np
 
+from formal.adaptive_oed.contracts import (
+    REPLAY_CONFLICT_CHANNELS,
+    InputEvent,
+    ObservationLedger,
+    PlantConfig,
+    _observation_channel,
+    check_claim_eligibility,
+)
 from formal.adaptive_oed.physics import DEFAULT_T_GRID_K
 from formal.adaptive_oed.rmax_blackman import (
     DEFAULT_PROTOCOL,
@@ -31,10 +39,15 @@ from formal.adaptive_oed.rmax_blackman import (
 )
 from formal.adaptive_oed.settlement_v2 import (
     DEFAULT_TAIL_ENVELOPE_CLASS,
+    R4_STOPPING_RULE_ID,
     R4_TAIL_ENVELOPE_RULE_ID,
+    R4_TAIL_ORIGIN_RULE,
     TAIL_ENVELOPE_CLASSES,
-    TailEnvelopeClass,
+    SequentialSettlementConfig,
+    r4_bound_k,
     r4_drift_budget_k,
+    r4_protocol_manifest,
+    r4_proximity_verified,
     replay_r4_ols_tail_ratios,
 )
 
@@ -371,20 +384,28 @@ def descent_snapshot_bindings(
     seed: int,
     tick_index: int,
     t_s: float,
-    ledger: Any,
+    ledger: ObservationLedger,
     configuration: Any,
 ) -> dict[str, Any]:
     """Compute the freeze coordinates and hashes of the configuration and causal ledger slice."""
-    from formal.adaptive_oed.evaluator import _sha256_json, serialize_input_event
+    from formal.adaptive_oed.evaluator import _sha256_json
 
-    events = [serialize_input_event(event) for event in ledger.events if event.available_time_s <= t_s]
-    bad = [record for record in ledger.bad_event_records if record[2] <= t_s]
     return {
         "run_id": run_id, "arm": arm, "scenario_id": scenario_id, "seed": seed,
         "tick_index": tick_index, "t_s": t_s,
-        "journal_prefix_count": len(events),
-        "journal_prefix_sha256": _sha256_json({"events": events, "bad_event_records": bad}),
+        **_descent_journal_binding(ledger, t_s),
         "configuration_sha256": _sha256_json(_snapshot_json(configuration)),
+    }
+
+
+def _descent_journal_binding(ledger: ObservationLedger, t_s: float) -> dict[str, Any]:
+    digest, accepted, bad, conflicts = ledger.canonical_prefix_digest(t_s)
+    return {
+        "journal_prefix_schema_version": 2,
+        "journal_prefix_count": accepted,
+        "journal_prefix_bad_count": bad,
+        "journal_prefix_conflict_count": conflicts,
+        "journal_prefix_sha256": digest,
     }
 
 
@@ -397,7 +418,7 @@ def capture_descent_snapshot(
     seed: int,
     tick_index: int,
     t_s: float,
-    ledger: Any,
+    ledger: ObservationLedger,
     configuration: Any,
 ) -> dict[str, Any]:
     """Freeze the live estimator belief as a JSON receipt on the first BASE_SETTLED tick."""
@@ -410,7 +431,7 @@ def capture_descent_snapshot(
     if not is_dataclass(belief) and not isinstance(belief, dict):
         belief = vars(belief)
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         **descent_snapshot_bindings(
             run_id=run_id, arm=arm, scenario_id=scenario_id, seed=seed, tick_index=tick_index,
             t_s=t_s, ledger=ledger, configuration=configuration,
@@ -441,7 +462,9 @@ def validate_descent_snapshot(
     if not isinstance(snapshot, dict) or set(snapshot) != {"snapshot_sha256", "payload"}:
         raise ValueError("invalid descent snapshot envelope")
     payload = snapshot["payload"]
-    if not isinstance(payload, dict) or type(payload.get("schema_version")) is not int or payload["schema_version"] != 1:
+    if not isinstance(payload, dict) or any(
+        type(payload.get(key)) is not int or payload[key] != 2 for key in ("schema_version", "journal_prefix_schema_version")
+    ):
         raise ValueError("invalid descent snapshot schema")
     try:
         expected_digest = _sha256_json(payload)
@@ -452,7 +475,7 @@ def validate_descent_snapshot(
     for key in ("run_id", "arm", "scenario_id"):
         if not isinstance(payload.get(key), str) or not payload[key].strip():
             raise ValueError(f"invalid descent snapshot {key}")
-    for key in ("seed", "tick_index", "journal_prefix_count"):
+    for key in ("seed", "tick_index", "journal_prefix_count", "journal_prefix_bad_count", "journal_prefix_conflict_count"):
         if type(payload.get(key)) is not int or payload[key] < 0:
             raise ValueError(f"invalid descent snapshot {key}")
     time_s = payload.get("t_s")
@@ -527,6 +550,7 @@ def score_frozen_descent(
     tripped_or_inhibited: bool,
     completed: bool,
     expected_bindings: dict[str, Any] | None = None,
+    claim_eligibility: str | None = None,
     observed_temperature_k: Sequence[float] | np.ndarray | None = None,
     time_s: Sequence[float] | np.ndarray | None = None,
     observed_times_s: Sequence[float] | np.ndarray | None = None,
@@ -545,6 +569,9 @@ def score_frozen_descent(
     invalid_reason = None
     if tripped_or_inhibited:
         run_status = "TRIP_OR_INHIBITED"
+    elif claim_eligibility in ("CONFLICTING_CONVERSION", "POST_FREEZE_CONFLICT"):
+        run_status = "SNAPSHOT_INVALID"
+        invalid_reason = claim_eligibility
     elif not completed:
         run_status = "RUN_INCOMPLETE"
     elif snapshot is None:
@@ -556,7 +583,8 @@ def score_frozen_descent(
             run_status = "SNAPSHOT_INVALID"
             invalid_reason = str(exc)
         else:
-            run_status = None
+            run_status = None if claim_eligibility in (None, "ELIGIBLE") else "SNAPSHOT_INVALID"
+            invalid_reason = claim_eligibility if run_status is not None else None
 
     freeze_time = payload["t_s"] if payload is not None else (expected_bindings or {}).get("t_s")
     temps = np.asarray(temperature_k, dtype=float)
@@ -669,7 +697,7 @@ def _build_classic_feedback_controller(config: Any) -> Any:
     from collections import deque
 
     from formal.adaptive_oed.contracts import ActionMode
-    from formal.adaptive_oed.inference import PredictedGain, _normalize_channel
+    from formal.adaptive_oed.inference import PredictedGain
     from formal.adaptive_oed.planner import (
         GuardResult,
         Oed2Planner,
@@ -699,14 +727,17 @@ def _build_classic_feedback_controller(config: Any) -> Any:
             self._classic_prior_cov = self.estimator.prior.cov.copy()
 
         def _ingest_lifecycle_samples(self, state: Any, new_events: Any) -> bool:
-            fresh = {
-                event.conversion_id: (event.sample_time_s, event.value)
-                for event in new_events
-                if _normalize_channel(event.channel) == "t2"
-                and event.quality == "good" and math.isfinite(event.value)
-                and event.available_time_s <= state.now_s
-                and event.conversion_id not in self._seen_t2_conv_ids
-            }
+            fresh: dict[tuple[str, int], tuple[float, float]] = {}
+            for event in new_events:
+                key = (event.source_id, event.conversion_id)
+                if (
+                    _observation_channel(event.channel) == "T2"
+                    and event.quality == "good" and math.isfinite(event.value)
+                    and math.isfinite(event.sample_time_s) and math.isfinite(event.available_time_s)
+                    and event.available_time_s <= state.now_s
+                    and key not in self._seen_t2_conv_ids
+                ):
+                    fresh.setdefault(key, (event.sample_time_s, event.value))
             self._classic_t2.extend(fresh.values())
             self._classic_rate_k_per_s = self._raw_classic_rate(state)
             return super()._ingest_lifecycle_samples(state, new_events)
@@ -862,7 +893,7 @@ _LEGACY_METHODS = {
 
 def build_dispatcher_controller(
     arm: str, config: Any, *, rmax_mode: Literal["E1", "E2"] = DEFAULT_PROTOCOL,
-    tail_envelope_class: TailEnvelopeClass = DEFAULT_TAIL_ENVELOPE_CLASS, tail_origin_s: float | None = None,
+    settlement_cfg: SequentialSettlementConfig | None = None,
 ) -> Any:
     """Build an offline arm with the common R4 rule, or a labelled legacy diagnostic."""
     from formal.adaptive_oed.benchmark import build_controller
@@ -881,7 +912,7 @@ def build_dispatcher_controller(
         # Open comparisons use the same deterministic virtual compute clock.
         controller.set_clock_fn(lambda: 0.0)
     return wrap_r4_controller(
-        controller, config, rmax_mode=rmax_mode, tail_envelope_class=tail_envelope_class, tail_origin_s=tail_origin_s,
+        controller, config, rmax_mode=rmax_mode, settlement_cfg=settlement_cfg,
     )
 
 
@@ -910,6 +941,7 @@ class _RecordDescent:
         self.tick_index = -1
         self.freeze_tick_index: int | None = None
         self.snapshot: dict[str, Any] | None = None
+        self.frozen_t2: list[InputEvent] = []
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.controller, name)
@@ -918,12 +950,13 @@ class _RecordDescent:
         self._reset_record()
         self.controller.reset(config)
 
-    def step(self, state: Any, new_events: Any, ledger: Any) -> Any:
+    def step(self, state: Any, new_events: Any, ledger: ObservationLedger) -> Any:
         self.tick_index += 1
         self.energy_j = state.energy_delivered_j
         action = self.controller.step(state, new_events, ledger)
         if action.lifecycle_phase == "BASE_SETTLED" and self.freeze_tick_index is None:
             self.freeze_tick_index = self.tick_index
+            self.frozen_t2 = ledger.channel_series("T2")
             try:
                 self.snapshot = capture_descent_snapshot(
                     self.controller, **self.identity, tick_index=self.tick_index,
@@ -952,17 +985,48 @@ def _completed_lifecycle(lifecycle: dict[str, Any], elapsed_s: Any) -> bool:
     )
 
 
+def _descent_claim_status(
+    ledger: ObservationLedger, freeze_s: float, off_s: float, release_s: float,
+) -> str:
+    """Recheck the fitted prefix, then the confirmation tick's OFF support."""
+    review_s = ledger.latest_ingest_s
+    status = check_claim_eligibility(
+        True, {"channels": REPLAY_CONFLICT_CHANNELS, "intervals": ((0.0, freeze_s),)},
+        freeze_s, review_s, ledger, off_intervals=((off_s, freeze_s),),
+    )
+    if status != "ELIGIBLE":
+        return status
+    if review_s < release_s:
+        return "UNVERIFIED"
+    release_interval = ((freeze_s, release_s),)
+    return check_claim_eligibility(
+        True, {"channels": ("P_a", "P_b"), "intervals": release_interval},
+        freeze_s, review_s, ledger, off_intervals=release_interval,
+    )
+
+
+def _blackman_claim_status(ledger: ObservationLedger, report: dict[str, Any], freeze_s: float) -> str:
+    support = report.get("observation_support_s")
+    if not (
+        isinstance(support, (list, tuple)) and len(support) == 2
+        and all(map(_is_finite_snapshot_number, support)) and support[0] <= support[1]
+    ):
+        return "UNVERIFIED"
+    return check_claim_eligibility(
+        True, {"channels": ("T2",), "intervals": (tuple(support),)}, freeze_s, ledger.latest_ingest_s, ledger,
+    )
+
+
 def _run_descent(
     scenario: Any, arm: str, horizon_s: float, *,
     t_init_k: float = DEFAULT_T_INIT_K, rmax_mode: Literal["E1", "E2"] = DEFAULT_PROTOCOL,
-    tail_envelope_class: TailEnvelopeClass = DEFAULT_TAIL_ENVELOPE_CLASS, tail_origin_s: float | None = None,
+    settlement_cfg: SequentialSettlementConfig | None = None,
 ) -> dict[str, Any]:
     from formal.adaptive_oed.certify_trace import (
         RationalEvent,
         has_cooling_direction,
         to_rational,
     )
-    from formal.adaptive_oed.contracts import PlantConfig
     from formal.adaptive_oed.evaluator import _execute_closed_loop_core
     from formal.adaptive_oed.planner import PlannerConfig
     from formal.adaptive_oed.rmax_blackman import evaluate_rmax_blackman_v2
@@ -972,7 +1036,7 @@ def _run_descent(
         t_init_k=t_init_k, max_horizon_s=horizon_s, ls218_poll_interval_s=R4_SAMPLE_INTERVAL_S,
     )
     controller = build_dispatcher_controller(
-        arm, config, rmax_mode=rmax_mode, tail_envelope_class=tail_envelope_class, tail_origin_s=tail_origin_s,
+        arm, config, rmax_mode=rmax_mode, settlement_cfg=settlement_cfg,
     )
     common = arm in COMPARISON_ARMS
     group = _comparison_group(arm, horizon_s)
@@ -1023,12 +1087,12 @@ def _run_descent(
         )
     observations = ledger.channel_series("T2")
     times = np.asarray([event.sample_time_s for event in observations])
-    available = np.asarray([event.available_time_s for event in observations])
     temperatures = np.asarray([event.value for event in observations])
     good = np.asarray([event.quality == "good" for event in observations], dtype=bool) & np.isfinite(temperatures)
     t_truth = np.asarray(truth.history_t_s)
     t2_truth = np.asarray(truth.history_t2_k)
     rmax = {"verdict_full": "UNRESOLVED", "reason": "missing_engagement_or_zero_load", "protocol": rmax_mode}
+    rmax_claim = "UNVERIFIED"
     direction_ok = False
     if start_s is not None and end_s is not None:
         rmax = evaluate_rmax_blackman_v2(
@@ -1036,6 +1100,14 @@ def _run_descent(
             t_eval_start_s=start_s, t_eval_end_s=end_s, truth_times_s=t_truth, truth_vals_k=t2_truth,
             protocol=rmax_mode,
         )
+        rmax_claim = _blackman_claim_status(ledger, rmax, outcome.total_time_s)
+        if rmax_claim != "ELIGIBLE" and rmax.get("observation_support_s") is not None:
+            rmax.update(
+                verdict="UNRESOLVED", verdict_full="UNRESOLVED", verdict_interior="UNRESOLVED",
+                rmax_full_status="UNRESOLVED", rmax_interior_status="UNRESOLVED",
+                full_qualified=False, interior_qualified=False,
+                reason=rmax_claim, full_unqualified_reason=rmax_claim,
+            )
         direction_ok, _ = has_cooling_direction([
             SimpleNamespace(events=[
                 RationalEvent(
@@ -1047,16 +1119,23 @@ def _run_descent(
             ]),
         ])
     expected_bindings = None
+    descent_claim = "UNVERIFIED"
     if settled_s is not None and recorder.freeze_tick_index is not None:
         expected_bindings = descent_snapshot_bindings(
             **recorder.identity, tick_index=recorder.freeze_tick_index, t_s=settled_s,
             ledger=ledger, configuration=configuration,
         )
+        if end_s is not None:
+            descent_claim = _descent_claim_status(ledger, settled_s, end_s, outcome.total_time_s)
+    run_complete = run_complete and descent_claim == "ELIGIBLE"
+    frozen_t2 = recorder.frozen_t2 if recorder.freeze_tick_index is not None else observations
     bands = score_frozen_descent(
         recorder.snapshot, t2_truth, np.asarray(truth.history_q2_w),
         tripped_or_inhibited=tripped_or_inhibited, completed=run_complete, expected_bindings=expected_bindings,
-        observed_temperature_k=temperatures[good], time_s=t_truth, observed_times_s=times[good],
-        observed_available_s=available[good],
+        claim_eligibility=descent_claim, time_s=t_truth,
+        observed_temperature_k=[event.value for event in frozen_t2],
+        observed_times_s=[event.sample_time_s for event in frozen_t2],
+        observed_available_s=[event.available_time_s for event in frozen_t2],
     )
     localized_response = None
     if run_complete and recorder.snapshot is not None:
@@ -1078,7 +1157,7 @@ def _run_descent(
         "run_complete": run_complete, "legacy_settlement_status": legacy_settlement_status,
         "legacy_settlement_failure_reason": adherence["settlement_failure_reason"],
         "legacy_evaluator_settlement_check": {
-            "witness_source": "R4_seq1500" if common else "native",
+            "witness_source": R4_STOPPING_RULE_ID if common else "native",
             "status": legacy_settlement_status,
             "verified": adherence["settlement_verified"],
             "failure_reason": adherence["settlement_failure_reason"],
@@ -1098,6 +1177,8 @@ def _run_descent(
         "snapshot": snapshot,
         "snapshot_sha256": snapshot_sha256,
         "lifecycle": lifecycle,
+        "descent_claim_eligibility": descent_claim,
+        "rmax_claim_eligibility": rmax_claim,
         "descent_quality_ok": direction_ok and rmax["verdict_full"].lower() == "pass",
         "rmax": rmax, "settlement_looks": [asdict(look) for look in looks],
         "temperature_bands": bands,
@@ -1303,8 +1384,15 @@ def _rmax_audits_match_rule(report: dict[str, Any], rule: dict[str, Any]) -> boo
             return False
         if section == "eval_endpoint_audit" and rule["mode"] == "E1" and report.get("verdict_full") == "PASS":
             window = report.get("eval_window_s")
+            support = report.get("observation_support_s")
+            buffer_s, gap_s = rule["required_buffer_s"], rule["max_qualified_gap_s"]
             if (
                 not isinstance(window, list) or len(window) != 2
+                or not all(map(_is_finite_snapshot_number, window))
+                or not isinstance(support, list) or len(support) != 2
+                or not all(map(_is_finite_snapshot_number, support))
+                or not -1e-9 <= window[0] - buffer_s - support[0] <= gap_s + 1e-9
+                or not -1e-9 <= support[1] - window[1] - buffer_s <= gap_s + 1e-9
                 or any(
                     not _is_finite_snapshot_number(audit.get(f"requested_{edge}_s"))
                     or audit[f"requested_{edge}_s"] != endpoint
@@ -1328,16 +1416,41 @@ def _rmax_audits_match_rule(report: dict[str, Any], rule: dict[str, Any]) -> boo
     return True
 
 
+def _verified_r4_passport(protocol: dict[str, Any]) -> SequentialSettlementConfig | None:
+    """Rebuild the physical passport from its declared qualification inputs."""
+    from formal.adaptive_oed.evaluator import _sha256_json
+
+    raw = protocol.get("settlement")
+    if not isinstance(raw, dict):
+        return None
+    bounds = raw.get("tail_remainder_bounds_k")
+    if not (
+        raw.get("tail_origin_rule") == R4_TAIL_ORIGIN_RULE
+        and isinstance(bounds, (list, tuple)) and len(bounds) == 3
+        and all(_is_finite_snapshot_number(value) and value >= 0 for value in bounds)
+    ):
+        return None
+    passport = SequentialSettlementConfig(
+        tail_envelope_class=raw.get("tail_envelope_class"), tail_remainder_bounds_k=tuple(bounds),
+        eq_tol_primary_k=raw.get("eq_tol_primary_k"),
+    )
+    try:
+        expected = r4_protocol_manifest(
+            PlantConfig(**protocol["simulator"]), rmax_mode=protocol["rmax"]["mode"], settlement_cfg=passport,
+        )
+        return passport if _sha256_json(protocol) == _sha256_json(expected) else None
+    except (TypeError, ValueError, OverflowError, KeyError):
+        return None
+
+
 def _qualified_descent(run: dict[str, Any]) -> bool:
     from formal.adaptive_oed.rmax_blackman import PASSPORT_TOL_K
-    from formal.adaptive_oed.settlement_v2 import (
-        R4_SAMPLE_INTERVAL_S,
-        SequentialSettlementConfig,
-    )
+    from formal.adaptive_oed.settlement_v2 import R4_SAMPLE_INTERVAL_S
 
     if (
         run.get("run_complete") is not True or run.get("tripped_or_inhibited") is not False
         or run.get("off_ab_confirmed") is not True or run.get("descent_quality_ok") is not True
+        or run.get("descent_claim_eligibility") != "ELIGIBLE" or run.get("rmax_claim_eligibility") != "ELIGIBLE"
         or run.get("cadence_hz") != 1 / R4_SAMPLE_INTERVAL_S
     ):
         return False
@@ -1358,17 +1471,29 @@ def _qualified_descent(run: dict[str, Any]) -> bool:
 
     engage, off, settled = (lifecycle[key] for key in ("engage_time_s", "zero_confirmed_s", "base_settled_s"))
     look = looks[-1]
-    passport = SequentialSettlementConfig()
+    passport = _verified_r4_passport(protocol)
+    if passport is None:
+        return False
     schedule = passport.look_times_s
     index, scheduled, actual = (look.get(key) for key in ("look_index", "scheduled_s_k", "actual_elapsed_s"))
+    eval_tick, off_tick = look.get("eval_tick_idx"), look.get("off_tick_idx")
+    dt = protocol["simulator"].get("dt_control_s")
+    horizon_s = protocol["simulator"].get("max_horizon_s")
     if not (
         look.get("settled_accepted") is True and look.get("status") == "passed" and look.get("schedule_ok") is True
-        and look.get("eval_time_s") == settled
-        and protocol["settlement"].get("look_times_s") in (schedule, list(schedule))
+        and _is_finite_snapshot_number(look.get("off_time_s")) and look["off_time_s"] == off
+        and _is_finite_snapshot_number(look.get("eval_time_s")) and look["eval_time_s"] == settled
         and type(index) is int and 0 <= index < len(schedule)
         and _is_finite_snapshot_number(scheduled) and scheduled == schedule[index] == r4.get("accepted_look_after_off_s")
+        and type(eval_tick) is int and type(off_tick) is int and 0 <= off_tick < eval_tick
+        and _is_finite_snapshot_number(eval_tick)
+        and _is_finite_snapshot_number(dt) and dt > 0
+        and abs((eval_tick - off_tick) * dt - scheduled) <= 1e-5
+        and _is_finite_snapshot_number(horizon_s) and 0 < horizon_s and run["elapsed_s"] <= horizon_s
+        and abs(run["elapsed_s"] - settled - dt) <= 1e-5
         and _is_finite_snapshot_number(actual)
         and abs(actual - scheduled) <= 1e-5 and abs(actual - (settled - off)) <= 1e-5
+        and not any(isinstance(prior, dict) and prior.get("settled_accepted") is True for prior in looks[:-1])
     ):
         return False
 
@@ -1389,54 +1514,82 @@ def _qualified_descent(run: dict[str, Any]) -> bool:
         return False
     rho = eq_bounds.get("rho_disc_t2_1200")
     checks = eq_bounds.get("eq_verified_by_tol")
-    primary = checks.get("10mK") if isinstance(checks, dict) else None
+    primary = checks.get(f"{1000 * passport.eq_tol_primary_k:g}mK") if isinstance(checks, dict) else None
     bound_a, decision, rmax_upper = r4.get("bound_a_1200_k"), protocol["decision"], rmax.get("u_full_k")
-    tail_class, tail_origin = (protocol["settlement"].get(key) for key in ("tail_envelope_class", "tail_origin_s"))
+    budgets = eq_bounds.get("tail_remainder_bounds_k")
     times = look.get("t2_post_off_sample_times_s")
     n_samples_ols = look.get("n_samples_ols")
     if not (
-        tail_class in TAIL_ENVELOPE_CLASSES
-        and _is_finite_snapshot_number(tail_origin) and 0 <= tail_origin < settled - passport.ols_window_s
+        isinstance(budgets, (list, tuple)) and all(map(_is_finite_snapshot_number, budgets))
+        and tuple(budgets) == passport.tail_remainder_bounds_k
         and isinstance(times, (list, tuple)) and type(n_samples_ols) is int
         and all(map(_is_finite_snapshot_number, times))
     ):
         return False
-    tail_cfg = replace(passport, tail_envelope_class=tail_class, tail_origin_s=tail_origin)
+    tail_cfg = replace(passport, tail_origin_s=off)
     expected_rho, expected_mean = replay_r4_ols_tail_ratios(
         np.asarray(times, dtype=float), off_s=off, look_s=settled, scheduled_s=scheduled, cfg=tail_cfg,
         n_samples_ols=n_samples_ols,
     )
     rho_mean = eq_bounds.get("rho_mean600_t2_1200")
+    b_d, b_end, b_mean = budgets
     return (
         eq_bounds.get("channels_complete") is True
         and isinstance(primary, dict) and primary.get("t2_1200") is True
         and all(look.get(key) is True for key in (
             "channels_complete", "cold_domain_ok", "shape_sign_ok", "two_block_ok",
-            "drift_verified_5mK", "equilibrium_proximity_verified_10mK",
+            "drift_verified_5mK", "proximity_verified",
         ))
-        and eq_bounds.get("tail_envelope_class") == tail_class
-        and _is_finite_snapshot_number(eq_bounds.get("tail_origin_s")) and eq_bounds["tail_origin_s"] == tail_origin
+        and eq_bounds.get("tail_envelope_class") == passport.tail_envelope_class
+        and _is_finite_snapshot_number(eq_bounds.get("tail_origin_s")) and eq_bounds["tail_origin_s"] == off
+        and type(eq_bounds.get("off_tick_idx")) is int and eq_bounds["off_tick_idx"] == off_tick
         and decision.get("tail_envelope_rule_id") == R4_TAIL_ENVELOPE_RULE_ID
-        and decision.get("equilibrium_bound") == "A" and decision.get("equilibrium_max_k") == passport.eq_tol_primary_k
-        and _is_finite_snapshot_number(bound_a) and 0 <= bound_a <= passport.eq_tol_primary_k
+        and _is_finite_snapshot_number(bound_a) and r4_proximity_verified(bound_a, passport.eq_tol_primary_k)
         and _is_finite_snapshot_number(rho) and rho > 0 and math.isclose(rho, expected_rho, rel_tol=1e-11)
         and _is_finite_snapshot_number(rho_mean) and rho_mean > 0
         and math.isclose(rho_mean, expected_mean, rel_tol=1e-11)
-        and bound_a == eq_bounds.get("r_eq_upper_t2_1200_k") == rho * drift
-        and eq_bounds.get("r_eq_upper_t2_mean600_1200_k") == rho_mean * drift
+        and bound_a == eq_bounds.get("r_eq_upper_t2_1200_k") == r4_bound_k(rho, drift, b_d, b_end)
+        and eq_bounds.get("r_eq_upper_t2_mean600_1200_k") == r4_bound_k(rho_mean, drift, b_d, b_mean)
         and rmax.get("eval_window_s") == [engage, off]
         and rmax.get("tol_k") == PASSPORT_TOL_K
         and _is_finite_snapshot_number(rmax_upper) and 0 <= rmax_upper <= PASSPORT_TOL_K
     )
 
 
+def _review_dispatcher_claims(run: dict[str, Any], ledger: ObservationLedger | None) -> None:
+    """Re-review a published row against an independently supplied current journal."""
+    snapshot, lifecycle = run.get("snapshot"), run.get("lifecycle")
+    descent = blackman = "UNVERIFIED"
+    retryable = ("ELIGIBLE", "UNVERIFIED")
+    if ledger is not None and isinstance(lifecycle, dict) and _completed_lifecycle(lifecycle, run.get("elapsed_s")):
+        off, freeze, release = lifecycle["zero_confirmed_s"], lifecycle["base_settled_s"], run["elapsed_s"]
+        if run.get("descent_claim_eligibility") in retryable:
+            descent = _descent_claim_status(ledger, freeze, off, release)
+            if descent == "ELIGIBLE":
+                try:
+                    validate_descent_snapshot(
+                        snapshot, expected_bindings={"t_s": freeze, **_descent_journal_binding(ledger, freeze)},
+                    )
+                except ValueError:
+                    descent = "UNVERIFIED"
+        rmax = run.get("rmax")
+        if isinstance(rmax, dict) and run.get("rmax_claim_eligibility") in retryable:
+            blackman = _blackman_claim_status(ledger, rmax, release)
+    if run.get("descent_claim_eligibility") in retryable:
+        run["descent_claim_eligibility"] = descent
+    if run.get("rmax_claim_eligibility") in retryable:
+        run["rmax_claim_eligibility"] = blackman
+
+
 def compare_dispatcher_runs(
     runs: list[dict[str, Any]], *, reference_arm: str,
     planned_jobs: Mapping[tuple[str, str, int], str] | None = None,
+    review_ledgers: Mapping[tuple[str, str, int], ObservationLedger] | None = None,
 ) -> dict[str, Any]:
     """Count by the predeclared (arm, scenario, seed) jobs and their comparison groups.
 
     Without a plan, rows define the denominator for ad hoc open analyses.
+    Without review journals, the claim statuses apply at publication time.
     """
     denominators = {
         group: {
@@ -1463,6 +1616,8 @@ def compare_dispatcher_runs(
     protocol_digests = {}
     qualified = {}
     for job, run in by_job.items():
+        if review_ledgers is not None:
+            _review_dispatcher_claims(run, review_ledgers.get(job))
         protocol_digests[job] = _verified_protocol_digest(run)
         qualified[job] = protocol_digests[job] is not None and _qualified_descent(run)
         try:
@@ -1525,7 +1680,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reference-arm", default=DEFAULT_REFERENCE_ARM)
     parser.add_argument("--horizon-s", type=float, default=R4_HORIZON_S)
     parser.add_argument("--tail-envelope-class", choices=TAIL_ENVELOPE_CLASSES, default=DEFAULT_TAIL_ENVELOPE_CLASS)
-    parser.add_argument("--tail-origin-s", type=float, help="Independently justified latest start of the free tail")
+    parser.add_argument(
+        "--tail-remainder-bounds-k", type=float, nargs=3, metavar=("B_D", "B_END", "B_600"),
+        help="Independently justified deterministic tail remainder bounds in kelvin",
+    )
+    parser.add_argument("--eq-tol-primary-k", type=float, choices=(0.005, 0.010), default=0.005)
     parser.add_argument("--sbc-mode", choices=("matched", "production"), default="matched")
     parser.add_argument("--output-dir", type=Path, help="Fresh artifact directory for Panel D")
     parser.add_argument("--unlock-confirmation-panels", action="store_true")
@@ -1539,12 +1698,21 @@ def main(argv: list[str] | None = None) -> int:
         "scenario": args.scenario, "arms": arms, "reference_arm": args.reference_arm,
         "horizon_s": args.horizon_s, "sbc_mode": args.sbc_mode,
     }
-    tail = {"tail_envelope_class": args.tail_envelope_class, "tail_origin_s": args.tail_origin_s}
+    tail = {
+        "tail_envelope_class": args.tail_envelope_class, "tail_remainder_bounds_k": args.tail_remainder_bounds_k,
+        "eq_tol_primary_k": args.eq_tol_primary_k,
+    }
     if panel != "panel-d":
         request.update(tail)
     try:
-        if args.tail_origin_s is not None and (not math.isfinite(args.tail_origin_s) or args.tail_origin_s < 0):
-            raise ValueError("tail origin must be finite and nonnegative")
+        if args.tail_remainder_bounds_k is not None and any(
+            not math.isfinite(value) or value < 0 for value in args.tail_remainder_bounds_k
+        ):
+            raise ValueError("tail remainder bounds must be finite and nonnegative")
+        settlement_cfg = SequentialSettlementConfig(
+            tail_envelope_class=args.tail_envelope_class, eq_tol_primary_k=args.eq_tol_primary_k,
+            tail_remainder_bounds_k=tuple(args.tail_remainder_bounds_k) if args.tail_remainder_bounds_k is not None else None,
+        )
         seeds = enforce_confirmation_lock(
             panel=panel, planned_seeds=args.seed or ([1001] if panel == "open" else []), scenario_id=args.scenario,
             unlock_confirmation_panels=args.unlock_confirmation_panels,
@@ -1588,7 +1756,7 @@ def main(argv: list[str] | None = None) -> int:
                 for seed in seeds for arm in arms
             }
             runs = [
-                _run_descent(replace(scenario, seed=seed), arm, args.horizon_s, **tail)
+                _run_descent(replace(scenario, seed=seed), arm, args.horizon_s, settlement_cfg=settlement_cfg)
                 for arm, _, seed in planned_jobs
             ]
             denominators = compare_dispatcher_runs(

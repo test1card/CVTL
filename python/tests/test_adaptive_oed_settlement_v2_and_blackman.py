@@ -24,10 +24,20 @@ if str(_REPO_ROOT) not in sys.path:
 
 from formal.adaptive_oed import confirmation_dispatcher as dispatcher
 from formal.adaptive_oed import rmax_blackman, settlement_v2
-from formal.adaptive_oed.contracts import InputEvent, ObservationLedger, PlantConfig
+from formal.adaptive_oed.contracts import (
+    ControlAction,
+    InputEvent,
+    ObservationLedger,
+    PlantConfig,
+)
 from formal.adaptive_oed.physics import B2A_NAT17_MID_T_GRID_K
 from formal.adaptive_oed.planner import Oed2Planner
 from formal.adaptive_oed.plant import CoupledCryoPlant, make_benchmark_scenarios
+
+_FIRST_LOOK_S = 3200.0
+_EXACT_SINGLE_TAIL = settlement_v2.SequentialSettlementConfig(
+    tail_envelope_class="single_exp", tail_remainder_bounds_k=(0.0, 0.0, 0.0),
+)
 
 
 @pytest.mark.parametrize("case", ["CE1", "CE2"])
@@ -87,44 +97,59 @@ def test_settlement_cascade_equal_reversed_and_thinned_timestamps() -> None:
 
 @pytest.fixture(scope="module")
 def settlement_samples() -> dict[str, list[settlement_v2.CausalSample]]:
-    times = np.arange(0.0, 2000.125, 0.125)
+    times = np.arange(0.0, _FIRST_LOOK_S + 0.125, 0.125)
     return {
         channel: [(float(t), float(t), value, i, 0.0) for i, t in enumerate(times)]
         for channel, value in (("t2", 3.2), ("t_scr", 82.0), ("t1", 48.0), ("tf_top", 3.3))
     }
 
 
-def _settlement_look(
-    samples: dict[str, list[settlement_v2.CausalSample]], *, now: float = 2000.0, **qualification,
+def _v26_settlement_look(
+    samples: dict[str, list[settlement_v2.CausalSample]], *, now: float = _FIRST_LOOK_S, **qualification,
 ) -> settlement_v2.SequentialLookResult:
     # This synthetic fixture declares a positive single-exponential tail.
     options = {
         "branch_a_off_confirmed": True, "branch_b_off_confirmed": True,
-        "cfg": settlement_v2.SequentialSettlementConfig(tail_envelope_class="single_exp", tail_origin_s=0.0),
+        "cfg": _EXACT_SINGLE_TAIL,
     } | qualification
     return settlement_v2.evaluate_r4_seq1500_look(
-        look_index=0, scheduled_s_k=2000.0, t_off_s=0.0, t_now_s=now,
+        look_index=0, scheduled_s_k=options["cfg"].look_times_s[0], t_off_s=0.0, t_now_s=now,
         t2_samples=samples["t2"], t_scr_samples=samples["t_scr"], t1_samples=samples["t1"],
         tf_top_samples=samples["tf_top"], **options,
     )
 
 
+def _settlement_look(samples: dict[str, list[settlement_v2.CausalSample]]) -> settlement_v2.SequentialLookResult:
+    # The unchanged C1 projection test supplies a recorded v2.2 diagnostic grid.
+    cfg = replace(
+        _EXACT_SINGLE_TAIL, look_times_s=(2000.0, 2200.0, 2400.0),
+        ols_window_s=1500.0, shape_sub_window_s=750.0, eq_tol_primary_k=0.010,
+    )
+    return _v26_settlement_look(samples, now=2000.0, cfg=cfg)
+
+
 def test_settlement_default_and_causal_reaudit(settlement_samples) -> None:
     config = settlement_v2.SequentialSettlementConfig()
-    assert config.look_times_s == (2000.0, 2200.0, 2400.0)
+    assert config.look_times_s == (3200.0, 3400.0, 3600.0)
+    assert config.ols_window_s == 2400.0 and config.shape_sub_window_s == 1200.0
+    assert config.eq_tol_primary_k == 0.005
     assert config.z_seq == pytest.approx(2.1361564, abs=4e-9)
     assert config.gm_harmonics == (1, 2, 3)
     assert settlement_v2.R4_SAMPLE_INTERVAL_S == 0.125
     assert settlement_v2.R4_HORIZON_S == 7200.0
     planner = settlement_v2.build_sequential_r4_planner_class()
     assert inspect.signature(planner).parameters["require_eq_proximity_for_settle"].default is True
-    live = _settlement_look(settlement_samples)
-    right_after = math.nextafter(2000.0, math.inf)
+    live = _v26_settlement_look(settlement_samples)
+    right_after = math.nextafter(_FIRST_LOOK_S, math.inf)
     full_log = {
-        key: [(2000.0, right_after, 90.0, samples[-1][3], 0.0), *samples, (2001.0, 2001.0, 99.0, 50_000, 0.0)]
+        key: [
+            (_FIRST_LOOK_S, right_after, 90.0, samples[-1][3], 0.0),
+            *samples,
+            (_FIRST_LOOK_S + 1.0, _FIRST_LOOK_S + 1.0, 99.0, 50_000, 0.0),
+        ]
         for key, samples in settlement_samples.items()
     }
-    replay = _settlement_look(full_log)
+    replay = _v26_settlement_look(full_log)
     assert live.settled_accepted
     assert live.drift_verified_5mK
     assert live.equilibrium_proximity_verified_10mK and live.equilibrium_proximity_verified_15mK
@@ -136,12 +161,12 @@ def test_settlement_default_and_causal_reaudit(settlement_samples) -> None:
 def test_settlement_mean_uses_same_irregular_weights_as_its_uncertainty(settlement_samples) -> None:
     samples = settlement_samples.copy()
     samples["t2"] = [
-        (t, at, 3.204 if t < 1700.0 else 3.200, cid, aperture)
+        (t, at, 3.204 if t < 2900.0 else 3.200, cid, aperture)
         for t, at, _, cid, aperture in samples["t2"]
-        if not (1400.0 <= t < 1700.0 and cid % 8 == 0)
+        if not (2600.0 <= t < 2900.0 and cid % 8 == 0)
     ]
-    result = _settlement_look(samples)
-    tail = [row[2] for row in samples["t2"] if row[0] >= 1400.0]
+    result = _v26_settlement_look(samples)
+    tail = [row[2] for row in samples["t2"] if row[0] >= 2600.0]
     assert result.two_block_ok
     assert result.two_block_abs_k == pytest.approx(0.004)
     assert result.t_min_est_k == pytest.approx(float(np.mean(tail)), abs=1e-12)
@@ -151,7 +176,7 @@ def test_settlement_mean_uses_same_irregular_weights_as_its_uncertainty(settleme
 def test_settlement_cooling_rate_requires_full_elapsed_span() -> None:
     controller = settlement_v2.build_sequential_r4_planner_class()()
     assert controller._planner_cfg.planning_settle_reserve_s == 1200.0
-    assert controller._planner_cfg.max_settle_s == 2400.0
+    assert controller._planner_cfg.max_settle_s == 3600.0
     builder = controller.estimator._builder
     builder._t2_times = [i * 0.125 for i in range(8)]
     builder._t2_vals = [5.0 - 0.01 * t for t in builder._t2_times]
@@ -186,11 +211,11 @@ def test_settlement_fails_closed(settlement_samples, case: str, status: str, rea
         samples[channel] = [(t, at, math.nan, cid, aperture) for t, at, _, cid, aperture in samples[channel]]
     elif case == "unavailable":
         samples["t2"] = [
-            (t, at + 5.0 if at > 1995.0 else at, value, cid, aperture)
+            (t, at + 5.0 if at > 3195.0 else at, value, cid, aperture)
             for t, at, value, cid, aperture in samples["t2"]
         ]
-    now = {"early": 1900.0, "late": 2000.2}.get(case, 2000.0)
-    result = _settlement_look(samples, now=now)
+    now = {"early": 3100.0, "late": 3200.2}.get(case, _FIRST_LOOK_S)
+    result = _v26_settlement_look(samples, now=now)
     assert result.status == status
     assert reason in result.reason
     assert not result.settled_accepted
@@ -206,7 +231,7 @@ def test_settlement_fails_closed(settlement_samples, case: str, status: str, rea
     ({"cfg": settlement_v2.SequentialSettlementConfig(z_seq=0.0)}, "settlement_parameters_outside_r4_passport"),
 ])
 def test_settlement_requires_explicit_lifecycle_and_the_frozen_passport(settlement_samples, qualification, reason):
-    result = _settlement_look(settlement_samples, **qualification)
+    result = _v26_settlement_look(settlement_samples, **qualification)
     assert result.status == "failed"
     assert result.reason == reason
     assert not result.settled_accepted
@@ -217,9 +242,9 @@ def test_settlement_rejects_an_unqualified_8hz_tract(settlement_samples, change)
     samples = settlement_samples
     qualification = {}
     if change == "mixed_timestamp_grid":
-        times = np.round(np.r_[np.arange(0.0, 900.0, 0.125), np.arange(900.0, 2000.01, 0.2)], 9)
+        times = np.round(np.r_[np.arange(0.0, 900.0, 0.125), np.arange(900.0, 3200.01, 0.2)], 9)
     elif change == "almost_all_4hz":
-        times = np.r_[0.0, 0.125, np.arange(0.25, 2000.01, 0.25)]
+        times = np.r_[0.0, 0.125, np.arange(0.25, 3200.01, 0.25)]
     else:
         qualification["ls218_poll_interval_s"] = 0.2
         times = None
@@ -228,7 +253,7 @@ def test_settlement_rejects_an_unqualified_8hz_tract(settlement_samples, change)
             channel: [(float(t), float(t), rows[0][2], i, 0.0) for i, t in enumerate(times)]
             for channel, rows in settlement_samples.items()
         }
-    result = _settlement_look(samples, **qualification)
+    result = _v26_settlement_look(samples, **qualification)
     assert result.status == "failed"
     assert result.reason == "unqualified_t2_cadence_for_r4"
     assert not result.settled_accepted
@@ -242,7 +267,7 @@ def test_settlement_rejects_an_unqualified_8hz_tract(settlement_samples, change)
 ])
 def test_settlement_rejects_2hz_on_each_required_auxiliary_channel(settlement_samples, channels, reported):
     samples = settlement_samples | {name: settlement_samples[name][::4] for name in channels}
-    look = _settlement_look(samples)
+    look = _v26_settlement_look(samples)
     assert look.status == "failed"
     assert look.reason == f"unqualified_r4_cadence:{reported}"
     assert not look.settled_accepted
@@ -250,16 +275,16 @@ def test_settlement_rejects_2hz_on_each_required_auxiliary_channel(settlement_sa
 
 @pytest.mark.parametrize(("channel", "label", "keep"), [
     ("t1", "T1", lambda t, cid: t < 900.0 or cid % 4 == 0),
-    ("t_scr", "T_screen", lambda t, cid: not 510.0 <= t < 1990.0),
+    ("t_scr", "T_screen", lambda t, cid: not 810.0 <= t < 3190.0),
     ("tf_top", "Tf_top", lambda t, cid: t >= 10.0),
-    ("t_scr", "T_screen", lambda t, cid: t < 1940.0 or cid % 4 == 0),
+    ("t_scr", "T_screen", lambda t, cid: t < 3140.0 or cid % 4 == 0),
     ("t1", "T1", lambda t, cid: t >= 500.0 or cid % 4 == 0),
 ])
 def test_settlement_rejects_partial_interval_coverage(settlement_samples, channel, label, keep):
     samples = settlement_samples | {
         channel: [row for row in settlement_samples[channel] if keep(row[0], row[3])],
     }
-    look = _settlement_look(samples)
+    look = _v26_settlement_look(samples)
     assert not look.settled_accepted
     assert label in look.reason
 
@@ -309,6 +334,65 @@ def test_common_r4_trips_if_applied_power_resumes_after_confirmed_off():
     assert action.power_w == 0.0
     assert action.reason == "applied_power_resumed_after_confirmed_off"
     assert not controller.r4_completed
+
+
+def test_terminal_timeout_cannot_complete_r4_scientifically(monkeypatch) -> None:
+    config = PlantConfig(ls218_poll_interval_s=0.125, max_horizon_s=7200.0)
+    controller = dispatcher.build_dispatcher_controller("B3_oed2", config, settlement_cfg=_EXACT_SINGLE_TAIL)
+    scenario = next(item for item in make_benchmark_scenarios() if item.scenario_id == "dev_01_nominal")
+    state = replace(CoupledCryoPlant(scenario, config).state(), now_s=3600.0)
+    witness = controller._settlement_result(state, "settlement_timeout")
+    native = ControlAction(
+        power_w=0.0, mode="stop", reason="settlement_timeout", lifecycle_phase="RUN_COMPLETE",
+        settlement_witness=witness,
+    )
+    monkeypatch.setattr(controller._controller, "step", lambda *_: native)
+    action = controller.step(state, [], ObservationLedger())
+    assert not controller.r4_completed
+    assert action.stopping_decision.status == "incomplete"
+    assert action.settlement_witness.status == "unresolved_settlement"
+    assert action.settlement_witness.reason == "settlement_timeout"
+    snapshot = _snapshot_probe(SimpleNamespace(belief=_snap_belief), ObservationLedger())
+    bands = dispatcher.score_frozen_descent(
+        snapshot, _OBSERVED_DESCENT, np.ones(len(_OBSERVED_DESCENT)), tripped_or_inhibited=False,
+        completed=controller.r4_completed,
+    )
+    assert {band["status"] for band in bands.values()} == {"RUN_INCOMPLETE"}
+
+
+def test_v26_rejects_a_look_without_time_for_the_completion_tick() -> None:
+    config = PlantConfig(ls218_poll_interval_s=0.125, max_horizon_s=7200.0)
+    controller = dispatcher.build_dispatcher_controller("B3_oed2", config, settlement_cfg=_EXACT_SINGLE_TAIL)
+    scenario = next(item for item in make_benchmark_scenarios() if item.scenario_id == "dev_01_nominal")
+    state = replace(CoupledCryoPlant(scenario, config).state(), now_s=7200.0)
+    controller.off_time_s = state.now_s - _FIRST_LOOK_S
+    controller.off_tick_idx = round(controller.off_time_s / config.dt_control_s)
+    controller.tick_index = round(state.now_s / config.dt_control_s)
+    ledger = ObservationLedger()
+    ledger.ingest([], state.now_s)
+    witness = controller._evaluate_look(state, controller.belief(), ledger)
+    assert not witness.settled and witness.reason == "no_completion_tick_after_r4_look"
+    assert not controller.r4_completed
+
+
+def test_classic_feedback_distinguishes_sources_with_the_same_conversion_id() -> None:
+    config = PlantConfig(t_init_k=24.0)
+    scenario = next(item for item in make_benchmark_scenarios() if item.scenario_id == "dev_01_nominal")
+    state = replace(CoupledCryoPlant(scenario, config).state(), now_s=1.0, t2_latest_k=23.90)
+    controller = dispatcher._build_classic_feedback_controller(config)
+    samples = [
+        InputEvent("T2_primary", 5, 0.0, 0.0, 0.0, 24.0, "K", source_id="source-a"),
+        InputEvent("T2", 6, 0.5, 0.5, 0.0, 23.95, "K", source_id="source-a"),
+        InputEvent("T2", 5, 1.0, 1.0, 0.0, 23.90, "K", source_id="source-b"),
+    ]
+    controller._ingest_lifecycle_samples(state, samples[:2])
+    controller._ingest_lifecycle_samples(state, samples[2:])
+    expected = [(event.sample_time_s, event.value) for event in samples]
+    assert list(controller._classic_t2) == expected
+    assert controller._classic_rate_k_per_s == pytest.approx(0.100)
+    controller._ingest_lifecycle_samples(state, samples)
+    assert list(controller._classic_t2) == expected
+    assert controller._classic_rate_k_per_s == pytest.approx(0.100)
 
 
 def _blackman(
@@ -484,7 +568,8 @@ def test_dispatcher_classifies_resources(energy: float, elapsed: float, referenc
 
 
 _SAME_PROTOCOL = {
-    "stopping_rule_id": "R4_seq1500", "reference_stopping_rule_id": "R4_seq1500",
+    "stopping_rule_id": settlement_v2.R4_STOPPING_RULE_ID,
+    "reference_stopping_rule_id": settlement_v2.R4_STOPPING_RULE_ID,
     "cadence_hz": 8.0, "reference_cadence_hz": 8.0,
     "protocol_digest": "a" * 64, "reference_protocol_digest": "a" * 64,
     "completed": True, "reference_completed": True,
@@ -507,37 +592,36 @@ def test_dispatcher_resource_protocol_precedes_energy_and_time(override, status,
 
 def _comparison_run(
     arm, *, completed=True, evaluated=True, group="common_r4", rmax_mode="E1",
-    warm=False, tail_envelope_class="single_exp", tail_origin_s=0.0, thinned=False,
+    warm=False, settlement_cfg=None, time_offset=1700.0, thinned=False, ledger=None,
 ):
     config = PlantConfig(
         t_init_k=300.0, ls218_poll_interval_s=settlement_v2.R4_SAMPLE_INTERVAL_S,
         max_horizon_s=settlement_v2.R4_HORIZON_S,
     )
-    controller = dispatcher.build_dispatcher_controller(
-        arm, config, rmax_mode=rmax_mode, tail_envelope_class=tail_envelope_class, tail_origin_s=tail_origin_s,
-    )
+    passport = settlement_cfg if settlement_cfg is not None else _EXACT_SINGLE_TAIL
+    controller = dispatcher.build_dispatcher_controller(arm, config, rmax_mode=rmax_mode, settlement_cfg=passport)
     common = group == "common_r4"
     scenario, seed, run_id = "dev_01_nominal", 1001, f"open-{arm}"
-    # A late enough look permits a positive control for each declared envelope.
-    time_offset = 1700.0
     engage, off = time_offset + 3.375, time_offset + 26.720
-    passport = settlement_v2.SequentialSettlementConfig()
     scheduled = passport.look_times_s[0]
     settled = off + scheduled
-    drift_terms = {"d_hat_full_k": 0.001, "se_full_k": 0.0007, "b_gm_k": 0.0001, "b_init_k": 1e-8, "b_shape_k": 0.0}
+    off_tick = round(off / config.dt_control_s)
+    eval_tick = off_tick + round(scheduled / config.dt_control_s)
+    drift_terms = {"d_hat_full_k": 0.0003, "se_full_k": 0.0002, "b_gm_k": 0.0001, "b_init_k": 1e-8, "b_shape_k": 0.0}
     drift_base, drift = settlement_v2.r4_drift_budget_k(passport, **drift_terms)
     times = off + np.arange(round(scheduled / 0.125) + 1) * 0.125
     if thinned:
         times = times[np.arange(times.size) % 11 != 1]
     rho, rho_mean = settlement_v2.replay_r4_ols_tail_ratios(
         times, off_s=off, look_s=settled, scheduled_s=scheduled,
-        cfg=replace(passport, tail_envelope_class=tail_envelope_class, tail_origin_s=tail_origin_s),
+        cfg=replace(passport, tail_origin_s=off),
     )
     n_samples_ols = int(np.count_nonzero(times >= settled - passport.ols_window_s - 1e-9))
-    bound_a = rho * drift
+    b_d, b_end, b_mean = passport.tail_remainder_bounds_k
+    bound_a = settlement_v2.r4_bound_k(rho, drift, b_d, b_end)
     snapshot = dispatcher.capture_descent_snapshot(
         SimpleNamespace(belief=_snap_belief), run_id=run_id, arm=arm, scenario_id=scenario, seed=seed,
-        tick_index=4, t_s=settled, ledger=ObservationLedger(), configuration={},
+        tick_index=eval_tick, t_s=settled, ledger=ObservationLedger() if ledger is None else ledger, configuration={},
     )
     temperatures = np.geomspace(300.0, 4.5, 128) if warm else (
         np.linspace(7.0, 4.5, 25) if evaluated else [7.0, 6.5]
@@ -556,6 +640,8 @@ def _comparison_run(
         "rmax": _blackman(31.0, 3.375, 26.720, protocol=rmax_mode, time_offset_s=time_offset),
         "temperature_bands": bands, "band_results_sha256": dispatcher._band_results_sha256(snapshot_sha256, bands),
         "snapshot": snapshot, "snapshot_sha256": snapshot_sha256,
+        "descent_claim_eligibility": "ELIGIBLE",
+        "rmax_claim_eligibility": "ELIGIBLE",
         "lifecycle": {
             "engage_time_s": engage, "zero_confirmed_s": off, "base_settled_s": settled,
             "phases_seen": ["ACTIVE_CONTINUOUS_HEATING", "ZERO_LOAD_COOLDOWN_SETTLE", "BASE_SETTLED", "RUN_COMPLETE"],
@@ -568,19 +654,22 @@ def _comparison_run(
         },
         "settlement_looks": [{
             "settled_accepted": completed, "status": "passed", "scheduled_s_k": scheduled,
-            "eval_time_s": settled, "eval_tick_idx": 4, "look_index": 0,
+            "eval_time_s": settled, "eval_tick_idx": eval_tick, "look_index": 0,
+            "off_time_s": off, "off_tick_idx": off_tick,
             "actual_elapsed_s": scheduled, "schedule_ok": True,
             "n_samples_ols": n_samples_ols, "t2_post_off_sample_times_s": times.tolist(),
             "channels_complete": True, "cold_domain_ok": True, "shape_sign_ok": True,
             "two_block_ok": True, "drift_verified_5mK": True,
             **drift_terms, "u_seq_base_k": drift_base, "u_seq_guarded_k": drift,
             "two_block_diff_k": 0.001, "two_block_abs_k": 0.001,
-            "equilibrium_proximity_verified_10mK": True,
+            "proximity_verified": True,
             "eq_bounds": {
                 "channels_complete": True, "r_eq_upper_t2_1200_k": bound_a, "rho_disc_t2_1200": rho,
-                "rho_mean600_t2_1200": rho_mean, "r_eq_upper_t2_mean600_1200_k": rho_mean * drift,
-                "eq_verified_by_tol": {"10mK": {"t2_1200": True}},
-                "tail_envelope_class": tail_envelope_class, "tail_origin_s": tail_origin_s,
+                "rho_mean600_t2_1200": rho_mean,
+                "r_eq_upper_t2_mean600_1200_k": settlement_v2.r4_bound_k(rho_mean, drift, b_d, b_mean),
+                "eq_verified_by_tol": {"5mK": {"t2_1200": True}, "10mK": {"t2_1200": True}},
+                "tail_envelope_class": passport.tail_envelope_class, "tail_origin_s": off,
+                "off_tick_idx": off_tick, "tail_remainder_bounds_k": passport.tail_remainder_bounds_k,
             },
         }],
     }
@@ -751,6 +840,150 @@ def _snapshot_probe(controller, ledger):
     )
 
 
+@pytest.mark.parametrize(("channel", "value", "prefix"), [
+    ("P_a", 0.7, "f3a80aca747b5ad880b68e66e7681d191ce79e0b9d068bd1f6f54c982b18015f"),
+    ("T2", 14.2, "dd1971e4bffc54b38e0f40a6110405ecf0d5d0d9a2941ff7ab488c3b5192fb56"),
+])
+@pytest.mark.parametrize("delivery", ["freeze", "late_conflict", "late_new_invalid"])
+def test_dispatcher_conflicts_change_or_revoke_the_appropriate_snapshot(channel, value, prefix, delivery) -> None:
+    freeze, review = 11.0, 12.0
+    freeze_inputs = {
+        "run_id": "seam-audit-open", "arm": "B3_frozen", "scenario_id": "dev_01_nominal",
+        "seed": 1001, "tick_index": 11, "t_s": freeze, "configuration": {},
+    }
+    baseline = [
+        InputEvent(branch, i, float(i), float(i), 0.0, 0.0, "W")
+        for i in range(12)
+        for branch in ("P_a", "P_b")
+    ]
+    baseline.append(InputEvent("T2", 6, 6.0, 6.0, 0.0, 4.2, "K"))
+    original = next(event for event in baseline if event.channel == channel and event.conversion_id == 6)
+    ledger = ObservationLedger()
+    ledger.ingest(baseline, freeze)
+    controller = SimpleNamespace(belief=_snap_belief)
+    snapshot = dispatcher.capture_descent_snapshot(controller, ledger=ledger, **freeze_inputs)
+    baseline_hash = "e8ed7e69635a2308af8dd3cf47796460294c3ff3b47e5190aac55d9379277e3e"
+    assert snapshot["payload"]["journal_prefix_sha256"] == baseline_hash
+    assert dispatcher._descent_claim_status(ledger, freeze, 1.0, freeze) == "ELIGIBLE"
+    change = replace(original, available_time_s=7.0, value=value)
+    if delivery == "late_new_invalid":
+        # A first-seen bad/contradictory observation can also invalidate old support.
+        change = replace(change, conversion_id=90, quality="bad" if channel == "T2" else "good")
+    ledger.ingest([change], freeze if delivery == "freeze" else review)
+    bindings = dispatcher.descent_snapshot_bindings(ledger=ledger, **freeze_inputs)
+    at_freeze = delivery == "freeze"
+    assert bindings["journal_prefix_schema_version"] == 2
+    assert (
+        bindings["journal_prefix_sha256"], bindings["journal_prefix_count"],
+        bindings["journal_prefix_bad_count"], bindings["journal_prefix_conflict_count"],
+    ) == (prefix if at_freeze else baseline_hash, 25, 0, int(at_freeze))
+    expected = "CONFLICTING_CONVERSION" if at_freeze else "POST_FREEZE_CONFLICT"
+    status = dispatcher._descent_claim_status(ledger, freeze, 1.0, review)
+    assert status == expected
+    assert snapshot["payload"]["journal_prefix_sha256"] == baseline_hash
+    bands = dispatcher.score_frozen_descent(
+        snapshot, _OBSERVED_DESCENT, np.ones(len(_OBSERVED_DESCENT)),
+        tripped_or_inhibited=False, completed=True, expected_bindings=bindings, claim_eligibility=status,
+    )
+    assert {(band["status"], band["reason"]) for band in bands.values()} == {("SNAPSHOT_INVALID", expected)}
+    for changed_side in (0, 1):
+        pair = [_comparison_run("B3_oed2"), _comparison_run("ClassicFeedback")]
+        pair[changed_side]["descent_claim_eligibility"] = status
+        counts = dispatcher.compare_dispatcher_runs(json.loads(json.dumps(pair)), reference_arm="B3_oed2")["common_r4"]
+        assert counts["launched"] == 1
+        assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
+
+
+def test_dispatcher_rechecks_exported_pair_against_the_current_journal() -> None:
+    reference_ledger, competitor_ledger = ObservationLedger(), ObservationLedger()
+    event = InputEvent("T2_primary", 6, 1800.0, 1800.0, 0.0, 4.2, "K")
+    competitor_ledger.ingest([event], 1800.0)
+    pair = json.loads(json.dumps([
+        _comparison_run("B3_oed2", ledger=reference_ledger),
+        _comparison_run("ClassicFeedback", ledger=competitor_ledger),
+    ]))
+    ledgers = {("B3_oed2", "dev_01_nominal", 1001): reference_ledger, ("ClassicFeedback", "dev_01_nominal", 1001): competitor_ledger}
+    for row, ledger in zip(pair, (reference_ledger, competitor_ledger), strict=True):
+        ledger.ingest([], row["lifecycle"]["base_settled_s"])
+    counts = dispatcher.compare_dispatcher_runs(pair, reference_arm="B3_oed2", review_ledgers=ledgers)["common_r4"]
+    assert counts["launched"] == 1
+    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
+    assert all(
+        row["descent_claim_eligibility"] == row["rmax_claim_eligibility"] == "UNVERIFIED" for row in pair
+    )
+    for row, ledger in zip(pair, (reference_ledger, competitor_ledger), strict=True):
+        ledger.ingest([], row["elapsed_s"])
+    counts = dispatcher.compare_dispatcher_runs(pair, reference_arm="B3_oed2", review_ledgers=ledgers)["common_r4"]
+    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 1
+    frozen = deepcopy(pair[1]["snapshot"])
+    competitor_ledger.ingest([replace(event, value=14.2)], pair[1]["elapsed_s"] + 1.0)
+    counts = dispatcher.compare_dispatcher_runs(pair, reference_arm="B3_oed2", review_ledgers=ledgers)["common_r4"]
+    assert counts["launched"] == 1
+    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
+    assert pair[1]["descent_claim_eligibility"] == "POST_FREEZE_CONFLICT"
+    assert pair[1]["snapshot"] == frozen
+
+
+def test_v26_uses_ledger_roles_for_snapshot_settlement_and_blackman() -> None:
+    config = PlantConfig(ls218_poll_interval_s=0.125, max_horizon_s=7200.0)
+    controller = dispatcher.build_dispatcher_controller("B3_oed2", config, settlement_cfg=_EXACT_SINGLE_TAIL)
+    scenario = next(item for item in make_benchmark_scenarios() if item.scenario_id == "dev_01_nominal")
+    off, freeze = 28.0, 28.0 + _FIRST_LOOK_S
+    state = replace(CoupledCryoPlant(scenario, config).state(), now_s=freeze)
+    controller.off_time_s, controller.off_tick_idx = off, round(off / config.dt_control_s)
+    controller.tick_index = round(freeze / config.dt_control_s)
+    controller._active_seen = controller._terminal_started = True
+    ledger = ObservationLedger()
+    temperatures = [
+        InputEvent(channel, i, i / 8, i / 8, 0.0, value, "K")
+        for i in range(round(freeze * 8) + 1)
+        for channel, value in (("T2_primary", 3.2), ("T1", 48.0), ("T_screen_1", 82.0), ("Tf_hot", 3.3))
+    ]
+    power = [
+        InputEvent(channel, i, float(i), float(i), 0.0, 0.0, "W")
+        for i in range(int(off), int(freeze) + 1)
+        for channel in ("P_a", "P_b")
+    ]
+    late = ObservationLedger()
+    late.ingest(power, freeze)
+    prefix = late.canonical_prefix_digest(freeze)
+    assert not controller._evaluate_look(state, controller.belief(), late).settled
+    late.ingest(temperatures, math.nextafter(freeze, math.inf))
+    assert late.canonical_prefix_digest(freeze) == prefix
+    historical = controller._evaluate_look(state, controller.belief(), late)
+    assert not historical.settled and historical.reason == "UNVERIFIED"
+
+    ledger.ingest(temperatures + power, freeze)
+
+    def measure():
+        bindings = dispatcher.descent_snapshot_bindings(
+            run_id="routing", arm="B3_oed2", scenario_id="dev_01_nominal", seed=1001,
+            tick_index=controller.tick_index, t_s=freeze, ledger=ledger, configuration={},
+        )
+        witness = controller._evaluate_look(state, controller.belief(), ledger)
+        obs = [event for event in ledger.channel_series("T2") if event.sample_time_s <= 31.0]
+        blackman = rmax_blackman.evaluate_rmax_blackman_v2(
+            np.asarray([event.sample_time_s for event in obs]), np.asarray([event.value for event in obs]),
+            t_eval_start_s=3.375, t_eval_end_s=26.720, protocol="E1",
+        )
+        return bindings, witness, controller.sequential_looks[-1], blackman
+
+    baseline = measure()
+    assert baseline[1].settled
+    assert baseline[3]["verdict_full"] == "PASS"
+    archive_only = ("T_screen_flange", "T_tank_plate", "T2_60", "T2_opp", "T_heater", "Tf_check")
+    for channel in archive_only:
+        event = InputEvent(channel, 232, 29.0, 29.0, 0.0, 110.0, "K")
+        ledger.ingest([event, event, replace(event, value=140.0), replace(event, conversion_id=233, quality="bad")], freeze)
+    assert measure() == baseline
+    assert dispatcher._blackman_claim_status(ledger, baseline[3], freeze) == "ELIGIBLE"
+    original = next(event for event in temperatures if event.channel == "T2_primary" and event.conversion_id == 232)
+    ledger.ingest([replace(original, value=14.2)], freeze)
+    assert dispatcher._blackman_claim_status(ledger, baseline[3], freeze) == "CONFLICTING_CONVERSION"
+    witness = controller._evaluate_look(state, controller.belief(), ledger)
+    assert not witness.settled and witness.reason == "CONFLICTING_CONVERSION"
+
+
 def test_dispatcher_freezes_first_base_settled_across_mutation_shelves_and_json() -> None:
     class Controller:
         def __init__(self):
@@ -880,12 +1113,14 @@ from formal.adaptive_oed.confirmation_dispatcher import (
     COMPARISON_ARMS, _json_safe, _run_descent, compare_dispatcher_runs,
 )
 from formal.adaptive_oed.plant import make_benchmark_scenarios
+from formal.adaptive_oed.settlement_v2 import SequentialSettlementConfig
 
 scenario = next(item for item in make_benchmark_scenarios() if item.scenario_id == "dev_01_nominal")
+passport = SequentialSettlementConfig(tail_envelope_class="single_exp", tail_remainder_bounds_k=(0.0, 0.0, 0.0))
 runs = [
     _run_descent(
         replace(scenario, seed=1001), arm, 7200.0,
-        t_init_k=24.0, tail_envelope_class="single_exp", tail_origin_s=0.0,
+        t_init_k=24.0, settlement_cfg=passport,
     )
     for arm in COMPARISON_ARMS
 ]
@@ -907,11 +1142,11 @@ print(json.dumps(_json_safe({"runs": runs, "counts": counts}), allow_nan=False))
         assert run["run_complete"] is True, (arm, run["lifecycle"], run["settlement_looks"])
         assert run["tripped_or_inhibited"] is False
         assert run["cadence_hz"] == 8.0
-        assert run["stopping_rule_id"] == "R4_seq1500"
+        assert run["stopping_rule_id"] == settlement_v2.R4_STOPPING_RULE_ID
         assert run["r4_decision"]["equilibrium_bound"] == "A"
-        assert run["r4_decision"]["equilibrium_max_k"] == 0.010
+        assert run["r4_decision"]["equilibrium_max_k"] == 0.005
         assert run["r4_settlement"]["accepted"] is True
-        assert run["legacy_evaluator_settlement_check"]["witness_source"] == "R4_seq1500"
+        assert run["legacy_evaluator_settlement_check"]["witness_source"] == settlement_v2.R4_STOPPING_RULE_ID
         assert run["legacy_evaluator_settlement_check"]["env_displacement_upper_k"] is None
         assert run["descent_quality_ok"] is False
         assert run["band_results_integrity"] == {
@@ -919,12 +1154,12 @@ print(json.dumps(_json_safe({"runs": runs, "counts": counts}), allow_nan=False))
         }
         accepted = run["settlement_looks"][-1]
         assert accepted["settled_accepted"] is True
-        assert accepted["scheduled_s_k"] in (2000.0, 2200.0, 2400.0)
+        assert accepted["scheduled_s_k"] in (3200.0, 3400.0, 3600.0)
         replayed = settlement_v2.replay_r4_ols_tail_ratios(
             np.asarray(accepted["t2_post_off_sample_times_s"]),
             off_s=run["lifecycle"]["zero_confirmed_s"], look_s=accepted["eval_time_s"],
             scheduled_s=accepted["scheduled_s_k"], n_samples_ols=accepted["n_samples_ols"],
-            cfg=settlement_v2.SequentialSettlementConfig(tail_envelope_class="single_exp", tail_origin_s=0.0),
+            cfg=_EXACT_SINGLE_TAIL,
         )
         assert replayed == (accepted["eq_bounds"]["rho_disc_t2_1200"], accepted["eq_bounds"]["rho_mean600_t2_1200"])
         snapshot = run["snapshot"]
@@ -1151,49 +1386,65 @@ def test_phase2_discrete_tail_coefficients(scope, point, mean) -> None:
     assert settlement_v2.rho_mean600_discrete_ols(times, weights, 1200.0, **kwargs) == pytest.approx(mean, abs=5e-6)
 
 
-@pytest.mark.parametrize(("d", "excess", "seed", "expected"), [
-    (0.75, 0.011, 16, 0.014321),
-    (1.0, 0.0101, None, 0.015690),
-])
-def test_phase2_cone_rejects_phase1_cascade_counterexamples(d, excess, seed, expected) -> None:
-    times = np.arange(1700.0, 3700.1, 0.125)
-    y = np.exp(-times / 1200.0) - d * np.exp(-times / 900.0)
-    x = (4 * d / 3) * np.exp(-times / 900.0) / y[-1]
-    y = y / y[-1]
-    temperature = 3.2 + excess * y
-    if seed is not None:
-        temperature += rmax_blackman._simulate_irregular_ou_white(
-            times, sigma_white_k=0.003, sigma_ou_k=0.007, tau_ou_s=20, rng=np.random.default_rng(seed),
+@pytest.mark.parametrize("scheduled_s", [3200.0, 3400.0, 3600.0])
+@pytest.mark.parametrize("delta_k", [0.005, 0.010])
+@pytest.mark.parametrize("perturbation_k", [-1e-5, 1e-5])
+def test_v26_cone_off_coefficients_recover_analytic_point_and_mean(scheduled_s, delta_k, perturbation_k) -> None:
+    off_s = 1726.720
+    times = off_s + np.arange(round(scheduled_s * 8) + 1) * 0.125
+    ols_times = times[times >= off_s + scheduled_s - 2400.0 - 1e-9]
+    elapsed = ols_times - off_s
+    profile = np.exp(-elapsed / 1200.0) - np.exp(-elapsed / 900.0)
+    weights = settlement_v2.compute_ols_drift_weights(elapsed)
+    cfg = replace(_EXACT_SINGLE_TAIL, tail_envelope_class="cascade_cone", eq_tol_primary_k=delta_k)
+    coefficients = settlement_v2.replay_r4_ols_tail_ratios(
+        times, off_s=off_s, look_s=off_s + scheduled_s, scheduled_s=scheduled_s, cfg=cfg,
+    )
+    mean_response = np.mean(profile[ols_times >= off_s + scheduled_s - 600.0 - 1e-9])
+    for ratio, response in zip(coefficients, (profile[-1], mean_response), strict=True):
+        amplitude = (delta_k + perturbation_k) / response
+        drift = float(weights @ (amplitude * profile))
+        bound = settlement_v2.r4_bound_k(ratio, drift, 0.0, 0.0)
+        assert bound == pytest.approx(delta_k + perturbation_k, abs=1e-13)
+        assert settlement_v2.r4_proximity_verified(bound, delta_k) == (perturbation_k < 0.0)
+        assert settlement_v2.r4_bound_k(ratio, drift, 0.0002, 0.0003) == pytest.approx(
+            bound + ratio * 0.0002 + 0.0003,
         )
-    common = {
-        "look_index": 0, "scheduled_s_k": 2000.0, "t_off_s": 1700.0, "t_now_s": 3700.0,
-        "t2_samples": list(zip(times, temperature, strict=True)),
-        "t_scr_samples": list(zip(times, 82 + y, strict=True)),
-        "t1_samples": list(zip(times, 48 + x, strict=True)),
-        "tf_top_samples": list(zip(times, 3.21 + excess * y, strict=True)),
-        "branch_a_off_confirmed": True, "branch_b_off_confirmed": True,
-    }
-    old = settlement_v2.evaluate_r4_seq1500_look(
-        **common, cfg=settlement_v2.SequentialSettlementConfig(tail_envelope_class="single_exp", tail_origin_s=0.0),
-    )
-    fixed = settlement_v2.evaluate_r4_seq1500_look(
-        **common, cfg=settlement_v2.SequentialSettlementConfig(tail_origin_s=0.0),
-    )
-    assert old.settled_accepted
-    assert fixed.drift_verified_5mK and not fixed.settled_accepted
-    assert fixed.u_seq_guarded_k == old.u_seq_guarded_k
-    assert fixed.eq_bounds.tail_envelope_class == "cascade_cone"
-    assert fixed.eq_bounds.tail_origin_s == 0.0
-    assert fixed.eq_bounds.r_eq_upper_t2_1200_k == pytest.approx(expected, abs=2e-6)
 
 
-@pytest.mark.parametrize("origin", [None, float("nan"), -1.0, 500.0, 501.0, 10**400])
+@pytest.mark.parametrize("origin", [float("nan"), -1.0, 1.0, 800.0, 10**400])
 def test_settlement_without_a_valid_prior_origin_preserves_drift_only(settlement_samples, origin) -> None:
-    result = _settlement_look(settlement_samples, cfg=settlement_v2.SequentialSettlementConfig(tail_origin_s=origin))
+    result = _v26_settlement_look(settlement_samples, cfg=replace(_EXACT_SINGLE_TAIL, tail_origin_s=origin))
     assert result.drift_verified_5mK
     assert result.status == "unresolved_tail_envelope" and "UNRESOLVED_TAIL_ENVELOPE" in result.reason
     assert not result.settled_accepted
     assert not result.equilibrium_proximity_verified_10mK
+
+
+def test_v26_unsubstantiated_slow_screen_cannot_certify_proximity(settlement_samples) -> None:
+    # A slow hidden mode can pass the measured drift gate despite exceeding the proximity tolerance.
+    samples = settlement_samples | {
+        "t2": [(t, at, 3.2 + 0.020 * math.exp(-t / 6000.0), cid, a) for t, at, _, cid, a in settlement_samples["t2"]],
+        "t_scr": [(t, at, 82.0 + math.exp(-t / 6000.0), cid, a) for t, at, _, cid, a in settlement_samples["t_scr"]],
+    }
+    assert samples["t2"][-1][2] - 3.2 > 0.010
+    result = _v26_settlement_look(samples, cfg=settlement_v2.SequentialSettlementConfig())
+    assert result.drift_verified_5mK
+    assert result.status == "unresolved_tail_envelope"
+    assert not result.settled_accepted and not result.proximity_verified
+
+
+def test_v26_remainder_budget_can_preclude_proximity_without_changing_drift(settlement_samples) -> None:
+    exact = _v26_settlement_look(settlement_samples)
+    with_remainder = _v26_settlement_look(
+        settlement_samples, cfg=replace(_EXACT_SINGLE_TAIL, tail_remainder_bounds_k=(0.0001, 0.010, 0.0003)),
+    )
+    assert exact.settled_accepted
+    assert with_remainder.drift_verified_5mK and not with_remainder.settled_accepted
+    assert with_remainder.u_seq_guarded_k == exact.u_seq_guarded_k
+    assert with_remainder.eq_bounds.r_eq_upper_t2_1200_k == pytest.approx(
+        exact.eq_bounds.r_eq_upper_t2_1200_k + with_remainder.eq_bounds.rho_disc_t2_1200 * 0.0001 + 0.010,
+    )
 
 
 def test_tail_coefficients_fail_closed_on_invalid_denominator_or_trailing_mean() -> None:
@@ -1214,10 +1465,14 @@ def test_tail_coefficients_fail_closed_on_invalid_denominator_or_trailing_mean()
 @pytest.mark.parametrize(("section", "key", "value"), [
     ("look", "channels_complete", False), ("look", "drift_verified_5mK", False),
     ("look", "two_block_ok", False), ("look", "u_seq_guarded_k", 0.080),
-    ("look", "equilibrium_proximity_verified_10mK", False),
+    ("look", "proximity_verified", False),
     ("look", "u_seq_guarded_k", 0.005), ("look", "u_seq_base_k", 0.080),
     ("look", "d_hat_full_k", 0.080), ("look", "two_block_abs_k", 0.080),
-    ("eq", "rho_disc_t2_1200", 30.0), ("eq", "eq_verified_by_tol", {"10mK": {"t2_1200": False}}),
+    ("eq", "rho_disc_t2_1200", 30.0), ("eq", "eq_verified_by_tol", {"5mK": {"t2_1200": False}}),
+    ("eq", "tail_origin_s", 0.0), ("eq", "tail_envelope_class", "cascade_cone"),
+    ("eq", "tail_remainder_bounds_k", [0.001, 0.0, 0.0]),
+    ("eq", "tail_remainder_bounds_k", [0.0, 0.001, 0.0]),
+    ("eq", "tail_remainder_bounds_k", [0.0, 0.0, 0.001]),
     ("endpoint", "requested_end_s", 1724.720), ("endpoint", "right_buffer_ok", False),
     ("endpoint", "explicit_right_endpoint_evaluated", False),
     ("endpoint", "requested_start_s", 1.0), ("endpoint", "left_buffer_ok", False),
@@ -1260,10 +1515,13 @@ def test_dispatcher_rejects_rehashed_impossible_warm_bands_and_t0(reference_side
         assert competitor["resources_vs_reference"]["status"] == "PROTOCOL_INCOMPARABLE"
 
 
-@pytest.mark.parametrize("tail", [{"tail_envelope_class": "cascade_cone"}, {"tail_origin_s": 1.0}])
-def test_dispatcher_tail_envelope_is_bound_to_protocol_and_accepted_look(tail) -> None:
+@pytest.mark.parametrize("changes", [
+    {"tail_envelope_class": "cascade_cone"}, {"eq_tol_primary_k": 0.010},
+    {"tail_remainder_bounds_k": (0.0001, 0.0001, 0.0001)},
+])
+def test_dispatcher_tail_envelope_is_bound_to_protocol_and_accepted_look(changes) -> None:
     reference = _comparison_run("B3_oed2")
-    competitor = _comparison_run("ClassicFeedback", **tail)
+    competitor = _comparison_run("ClassicFeedback", settlement_cfg=replace(_EXACT_SINGLE_TAIL, **changes))
     counts = dispatcher.compare_dispatcher_runs([reference, competitor], reference_arm="B3_oed2")["common_r4"]
     assert counts["completed_qualified"] == 1
     assert counts["matched_resources"] == counts["evaluated_valid"] == 0
@@ -1271,6 +1529,52 @@ def test_dispatcher_tail_envelope_is_bound_to_protocol_and_accepted_look(tail) -
     competitor["settlement_looks"][-1]["eq_bounds"]["tail_origin_s"] = 2.0
     counts = dispatcher.compare_dispatcher_runs([reference, competitor], reference_arm="B3_oed2")["common_r4"]
     assert counts["completed_qualified"] == 0
+
+
+def test_dispatcher_common_passport_excludes_the_actual_off_time() -> None:
+    reference = _comparison_run("B3_oed2", time_offset=1700.0)
+    competitor = _comparison_run("ClassicFeedback", time_offset=1701.0)
+    assert reference["lifecycle"]["zero_confirmed_s"] != competitor["lifecycle"]["zero_confirmed_s"]
+    assert reference["protocol_digest"] == competitor["protocol_digest"]
+    passport = competitor["common_protocol"]["settlement"]
+    assert passport["tail_origin_rule"] == "first_confirmed_dual_off"
+    assert "tail_origin_s" not in passport
+    counts = dispatcher.compare_dispatcher_runs([reference, competitor], reference_arm="B3_oed2")["common_r4"]
+    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 1
+
+
+@pytest.mark.parametrize(("section", "key", "value"), [
+    ("settlement", "tail_origin_s", 0.0), ("settlement", "ols_window_s", 1800.0),
+    ("decision", "equilibrium_max_k", 0.010), ("settlement", "tail_remainder_bounds_k", [0.001, 0.0, 0.0]),
+])
+def test_dispatcher_rejects_rehashed_tampered_v26_manifest(section, key, value) -> None:
+    reference, competitor = _comparison_run("B3_oed2"), _comparison_run("ClassicFeedback")
+    manifest = competitor["common_protocol"]
+    manifest[section][key] = value
+    encoded = json.dumps(manifest, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    competitor["protocol_digest"] = hashlib.sha256(encoded.encode()).hexdigest()
+    counts = dispatcher.compare_dispatcher_runs([reference, competitor], reference_arm="B3_oed2")["common_r4"]
+    assert counts["launched"] == 1
+    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
+    assert competitor["resources_vs_reference"]["status"] == "PROTOCOL_INCOMPARABLE"
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("ls218_poll_interval_s", 0.2), ("max_horizon_s", 10000.0), ("dt_control_s", 0.21),
+])
+def test_dispatcher_requires_the_same_clock_and_horizon_as_the_r4_controller(field, value) -> None:
+    runs = [_comparison_run("B3_oed2"), _comparison_run("ClassicFeedback")]
+    for run in runs:
+        manifest = run["common_protocol"]
+        manifest["simulator"][field] = value
+        encoded = json.dumps(manifest, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        run["protocol_digest"] = hashlib.sha256(encoded.encode()).hexdigest()
+    config = PlantConfig(**runs[0]["common_protocol"]["simulator"])
+    with pytest.raises(ValueError, match="8 Hz tract"):
+        settlement_v2.r4_protocol_manifest(config, settlement_cfg=_EXACT_SINGLE_TAIL)
+    counts = dispatcher.compare_dispatcher_runs(runs, reference_arm="B3_oed2")["common_r4"]
+    assert counts["launched"] == 1
+    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
 
 
 @pytest.mark.parametrize("reference_side", [False, True])
@@ -1299,10 +1603,12 @@ def _set_reported_r4_grid(run, times: np.ndarray) -> tuple[float, float]:
     rho = settlement_v2.rho_discrete_ols(ols_times, weights, 1200.0, **options)
     rho_mean = settlement_v2.rho_mean600_discrete_ols(ols_times, weights, 1200.0, **options)
     assert math.isfinite(rho) and math.isfinite(rho_mean)
-    bound_a = rho * look["u_seq_guarded_k"]
+    b_d, b_end, b_mean = bounds["tail_remainder_bounds_k"]
+    bound_a = settlement_v2.r4_bound_k(rho, look["u_seq_guarded_k"], b_d, b_end)
     bounds.update(
         rho_disc_t2_1200=rho, r_eq_upper_t2_1200_k=bound_a,
-        rho_mean600_t2_1200=rho_mean, r_eq_upper_t2_mean600_1200_k=rho_mean * look["u_seq_guarded_k"],
+        rho_mean600_t2_1200=rho_mean,
+        r_eq_upper_t2_mean600_1200_k=settlement_v2.r4_bound_k(rho_mean, look["u_seq_guarded_k"], b_d, b_mean),
     )
     run["r4_settlement"]["bound_a_1200_k"] = bound_a
     return rho, rho_mean
@@ -1367,21 +1673,21 @@ def test_r4_partial_post_off_coverage_uses_full_block(reference_side, removed, e
     changed = records[0 if reference_side else 1]
     off_s = changed["lifecycle"]["zero_confirmed_s"]
     look_s = changed["lifecycle"]["base_settled_s"]
-    scheduled_s = 2000.0
-    cfg = settlement_v2.SequentialSettlementConfig(tail_envelope_class="single_exp", tail_origin_s=0.0)
-    times = off_s + np.arange(16001) * 0.125
-    # Thin the visible end of post-OFF block 2, keeping both endpoints.
-    drop = np.linspace(4001, 4799, removed, dtype=int)
+    scheduled_s = _FIRST_LOOK_S
+    cfg = _EXACT_SINGLE_TAIL
+    times = off_s + np.arange(round(scheduled_s * 8) + 1) * 0.125
+    # Thin the last 100 s of post-OFF block 3, keeping both endpoints.
+    drop = np.linspace(6401, 7199, removed, dtype=int)
     t2_times = np.delete(times, drop)
     if edge_tick == "absent":
-        t2_times = np.delete(t2_times, 4000)
+        t2_times = np.delete(t2_times, 6400)
     elif edge_tick == "hidden":
-        t2_times[4000] = look_s - cfg.ols_window_s - 2e-9
+        t2_times[6400] = look_s - cfg.ols_window_s - 2e-9
     if edge_tick != "present":
         # Both red probes have exactly the same OLS suffix.
         np.testing.assert_array_equal(
             t2_times[t2_times >= look_s - cfg.ols_window_s - 1e-9],
-            np.delete(times, drop)[4001:],
+            np.delete(times, drop)[6401:],
         )
     live = settlement_v2.evaluate_r4_seq1500_look(
         look_index=0, scheduled_s_k=scheduled_s, t_off_s=off_s, t_now_s=look_s,
@@ -1402,7 +1708,7 @@ def test_r4_partial_post_off_coverage_uses_full_block(reference_side, removed, e
         assert replayed == reported == (live.eq_bounds.rho_disc_t2_1200, live.eq_bounds.rho_mean600_t2_1200)
     else:
         count = 2401 - removed - (edge_tick == "absent")
-        assert live.reason == f"r4_temperature_coverage:T2:post_off_block_2:n={count}<1920"
+        assert live.reason == f"r4_temperature_coverage:T2:post_off_block_3:n={count}<1920"
         assert replayed == (math.inf, math.inf)
     records = json.loads(json.dumps(records))
     counts = dispatcher.compare_dispatcher_runs(records, reference_arm="B3_oed2")["common_r4"]
@@ -1420,15 +1726,15 @@ def test_r4_partial_post_off_coverage_uses_full_block(reference_side, removed, e
 def test_r4_replay_matches_live_with_staggered_grid(
     phase_s, look_shift_s, edge_tick_shift_s, first_tick_shift_s, accepted,
 ) -> None:
-    off_s, scheduled_s = 1726.720, 2000.0
+    off_s, scheduled_s = 1726.720, _FIRST_LOOK_S
     look_s = off_s + scheduled_s + look_shift_s
-    cfg = settlement_v2.SequentialSettlementConfig(tail_envelope_class="single_exp", tail_origin_s=0.0)
-    times = off_s + phase_s + np.arange(16001) * 0.125
+    cfg = _EXACT_SINGLE_TAIL
+    times = off_s + phase_s + np.arange(round(scheduled_s * 8) + 1) * 0.125
     times = times[times <= look_s]
     start_s = look_s - cfg.ols_window_s
     t2_times = times.copy()
-    t2_times[4000] += edge_tick_shift_s
-    visible = np.flatnonzero((t2_times >= start_s - 1e-9) & (t2_times <= off_s + 600 + 1e-9))
+    t2_times[6400] += edge_tick_shift_s
+    visible = np.flatnonzero((t2_times >= start_s - 1e-9) & (t2_times <= off_s + 900 + 1e-9))
     # 319 visible ticks need 1601 unseen ticks, possible when the boundary tick is hidden.
     drop = np.linspace(visible[1], visible[-2], visible.size - 319, dtype=int)
     t2_times = np.delete(t2_times, drop)
@@ -1452,15 +1758,15 @@ def test_r4_replay_matches_live_with_staggered_grid(
 
 
 def test_r4_replay_matches_live_after_clock_accumulation() -> None:
-    clock = np.cumsum(np.full(20500, 0.2))
+    clock = np.cumsum(np.full(26500, 0.2))
     off_s, look_s = float(clock[8499]), float(clock[-1])
-    scheduled_s = 2400.0
-    times = np.arange(1700.08, 4100.0, 0.125)
+    scheduled_s = 3600.0
+    times = np.arange(1700.08, 5300.0, 0.125)
     samples = {
         channel: [(float(t), value) for t in times]
         for channel, value in (("t2", 3.2), ("t1", 48.0), ("t_scr", 82.0), ("tf_top", 3.3))
     }
-    cfg = settlement_v2.SequentialSettlementConfig(tail_envelope_class="single_exp", tail_origin_s=0.0)
+    cfg = _EXACT_SINGLE_TAIL
     live = settlement_v2.evaluate_r4_seq1500_look(
         look_index=2, scheduled_s_k=scheduled_s, t_off_s=off_s, t_now_s=look_s,
         branch_a_off_confirmed=True, branch_b_off_confirmed=True, cfg=cfg,
@@ -1494,7 +1800,7 @@ def test_direct_r4_conflict_is_invariant_to_order(settlement_samples, channel, k
         alternative = (invalid_time, ta, value, cid, aperture)
     for pair in ((first, alternative), (alternative, first)):
         samples[channel] = [*rows[:index], *pair, *rows[index + 1:]]
-        result = _settlement_look(samples)
+        result = _v26_settlement_look(samples)
         assert not result.settled_accepted
         assert result.reason == "CONFLICTING_CONVERSION"
 
@@ -1516,7 +1822,7 @@ def test_direct_r4_conflict_compares_conversion_payload(settlement_samples, chan
     }[changed]
     for pair in ((first, alternative), (alternative, first)):
         samples["t2"] = [*rows[:index], *pair, *rows[index + 1:]]
-        result = _settlement_look(samples)
+        result = _v26_settlement_look(samples)
         assert not result.settled_accepted
         assert result.reason == "CONFLICTING_CONVERSION"
 
@@ -1528,7 +1834,7 @@ def test_direct_r4_exact_repeat_and_future_conflict_preserve_causal_look(settlem
     available_after = math.nextafter(ta, math.inf)
     future_payload = (ts, available_after, 10**400, cid, aperture)
     future_time = (10**400, available_after, value, cid, aperture)
-    original = _settlement_look(settlement_samples)
+    original = _v26_settlement_look(settlement_samples)
     assert original.settled_accepted
     samples["t2"] = [future_time, future_payload, *samples["t2"], row, future_payload, future_time]
-    assert _settlement_look(samples) == original
+    assert _v26_settlement_look(samples) == original

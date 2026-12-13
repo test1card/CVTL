@@ -1155,6 +1155,7 @@ def evaluate_rmax_blackman_v2(
     # edges. Measuring from an edge to the next sample can hide a real gap.
     brackets_lo = np.searchsorted(good_times, interior[0] - half, side="right") - 1
     brackets_hi = np.searchsorted(good_times, interior[-1] + half, side="left")
+    report["observation_support_s"] = [float(good_times[brackets_lo]), float(good_times[brackets_hi])]
     support_gap_s = float(np.max(np.diff(good_times[brackets_lo : brackets_hi + 1])))
     report["max_qualified_support_gap_s"] = support_gap_s
 
