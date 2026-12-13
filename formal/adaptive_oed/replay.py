@@ -1919,22 +1919,26 @@ def _build_channel_map(
     tf_primary_entries: list[tuple[str, str]] = []
 
     for raw_ch, canon_role, src_tag in entries:
-        literal_role = _observation_channel(raw_ch)
-        if c1_profile and (
-            (literal_role in DIAGNOSTIC_TEMPERATURE_CHANNELS and canon_role != literal_role)
-            or (
-                raw_ch.strip().lower() not in explicit_channels
-                and canon_role in ACTIVE_TEMPERATURE_CHANNELS
-                and canon_role != literal_role
-            )
-        ):
-            raise ValueError(f"c1_temperature_role_mismatch:{raw_ch!r}:{literal_role}->{canon_role}({src_tag})")
+        raw_low = raw_ch.strip().lower()
+        if c1_profile:
+            known_role = _normalize_role_token(raw_ch)
+            # A map can resolve an opaque input ID, but cannot override a
+            # semantic temperature name or promote an unregistered screen label.
+            if (
+                (known_role in TEMPERATURE_ROLES and canon_role not in (known_role, "_TF_PRIMARY"))
+                or (known_role is None and canon_role != "_NON_THERMAL" and re.match(r"t_screen_", raw_low))
+                or (
+                    raw_low not in explicit_channels
+                    and canon_role in ACTIVE_TEMPERATURE_CHANNELS
+                    and _observation_channel(raw_ch) != canon_role
+                )
+            ):
+                raise ValueError(f"c1_temperature_role_mismatch:{raw_ch!r}:{known_role}->{canon_role}({src_tag})")
         if canon_role in ("Tf_check", "_NON_THERMAL"):
             continue
         if canon_role == "_TF_PRIMARY":
             tf_primary_entries.append((raw_ch, src_tag))
             continue
-        raw_low = raw_ch.strip().lower()
         if raw_low in quarantined:
             raise ValueError(
                 f"Tf_check_forbidden_in_passport: reserved diagnostic channel {raw_ch!r} "
@@ -2082,7 +2086,12 @@ def _build_channel_map(
 
     if c1_profile:
         for raw_ch, src_tag in tf_primary_entries:
-            if raw_ch.strip().lower() not in explicit_channels and _observation_channel(raw_ch) not in _FIXTURE_ZONE_ROLES:
+            raw_low = raw_ch.strip().lower()
+            known_role = _normalize_role_token(raw_ch)
+            if (
+                (known_role in TEMPERATURE_ROLES and cmap_by_low.get(raw_low) != known_role)
+                or (known_role not in TEMPERATURE_ROLES and raw_low not in explicit_channels)
+            ):
                 raise ValueError(f"c1_temperature_role_mismatch:{raw_ch!r}:unmapped fixture reference ({src_tag})")
         present = {role for name, role in cmap.items() if name.strip().lower() in jch_by_low}
         missing = ACTIVE_TEMPERATURE_CHANNELS - present

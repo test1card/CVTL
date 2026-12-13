@@ -264,15 +264,20 @@ def test_r4_and_blackman_receive_only_projected_thermometry():
     assert measure() == (look, blackman)
 
 
-def test_c1_journal_explicit_raw_ids_and_literal_roles_have_equal_fit(tmp_path):
+@pytest.mark.parametrize("scheme", ["new_50_25_ln2", "synthetic"])
+def test_journal_explicit_raw_ids_and_literal_roles_have_equal_fit(tmp_path, scheme):
     journal, passport = _build_zone_shift_journal_and_passport(cu_hot_kg=0.120, cu_mid_kg=0.620, cu_tail_kg=0.180)
-    journal["snapshot"]["scheme"] = "new_50_25_ln2"
+    journal["snapshot"]["scheme"] = scheme
     screen_records = [row for row in journal["records"] if row["channel"] == "T_screen"]
     for role in set(ARCHIVE_ONLY) - {"T_heater"}:
         journal["channels"][role] = dict(journal["channels"]["T_screen"])
         journal["records"].extend(dict(row, channel=role, value=row["value"] + 30.0) for row in screen_records)
     literal = replay.run_journal_shadow_replay_objects(journal, passport, tmp_path / "literal", target_window_s=10.0)
-    names = {name: f"input_{i}" for i, (name, spec) in enumerate(journal["channels"].items()) if spec["unit"] == "K"}
+    names = {
+        name: "T_sensor_A" if i == 0 else f"CH{i + 1}"
+        for i, (name, spec) in enumerate(journal["channels"].items())
+        if spec["unit"] == "K"
+    }
 
     def remap(value):
         if isinstance(value, dict):
@@ -307,19 +312,19 @@ def test_c1_representative_fixture_accepts_explicit_legacy_zone_aliases():
     assert [roles[alias] for alias in aliases.values()] == ["Tf_top", "Tf_mid", "Tf_bot"]
 
 
-@pytest.mark.parametrize("source", ["screen_flange", "tank_plate", "t2_60", "tf_check"])
-def test_c1_passport_rejects_reassigned_diagnostics(source):
+@pytest.mark.parametrize("role", ARCHIVE_ONLY)
+@pytest.mark.parametrize("target", ["T2", "T_screen"])
+def test_c1_passport_rejects_reassigned_diagnostics(role, target):
     journal, passport = _build_zone_shift_journal_and_passport(cu_hot_kg=0.120, cu_mid_kg=0.620, cu_tail_kg=0.180)
     journal["snapshot"]["scheme"] = "new_50_25_ln2"
-    role = {"screen_flange": "T_screen_flange", "tank_plate": "T_tank_plate", "t2_60": "T2_60", "tf_check": "Tf_check"}[source]
-    journal["channels"][role] = dict(journal["channels"]["T_screen"])
-    if source == "t2_60":
+    journal["channels"].setdefault(role, dict(journal["channels"]["T_screen"]))
+    if target == "T2":
         passport["temperatures"]["T2"] = role
     else:
         passport["temperatures"]["screens"] = [role]
-    reason = "Tf_check_forbidden_in_passport" if source == "tf_check" else "c1_temperature_role_mismatch"
+    reason = "Tf_check_forbidden_in_passport" if role == "Tf_check" else "c1_temperature_role_mismatch"
     with pytest.raises(ValueError, match=reason):
-        replay._build_channel_map(passport, journal)
+        replay._build_channel_map(passport, journal, channel_role_map={role: target})
 
 
 @pytest.mark.parametrize(
@@ -342,6 +347,36 @@ def test_c1_passport_requires_unambiguous_physical_channels(case, reason):
         passport["background"]["radiation"] = [{"screen": "T2", "coefficient_W_K4": 1e-10}]
     with pytest.raises(ValueError, match=reason):
         replay._build_channel_map(passport, journal)
+
+
+@pytest.mark.parametrize("case", ["swap", "screen_2"])
+def test_c1_explicit_map_cannot_override_physical_roles(tmp_path, case):
+    journal, passport = _build_zone_shift_journal_and_passport(cu_hot_kg=0.120, cu_mid_kg=0.620, cu_tail_kg=0.180)
+    journal["snapshot"]["scheme"] = "new_50_25_ln2"
+    if case == "swap":
+        role_map = {"T2": "T_screen", "T_screen": "T2"}
+        passport["temperatures"]["screens"] = ["T2"]
+        passport["temperatures"]["T2"] = "T_screen"
+        journal["channels"]["T2"]["location"] = "ln2_screen"
+        journal["channels"]["T_screen"]["location"] = "stage2"
+        for term in passport["background"].get("radiation", ()):
+            term["screen"] = "T2"
+        for part in passport["parts"]:
+            part["temperature_channel"] = role_map.get(part["temperature_channel"], part["temperature_channel"])
+    else:
+        role_map = {"T_screen_2": "T_screen"}
+        passport["temperatures"]["screens"] = ["T_screen_2"]
+        journal["channels"]["T_screen_2"] = dict(journal["channels"].pop("T_screen"), location="T_screen_2")
+        for row in journal["records"]:
+            if row["channel"] == "T_screen":
+                row["channel"] = "T_screen_2"
+        for term in passport["background"].get("radiation", ()):
+            term["screen"] = "T_screen_2"
+
+    output = tmp_path / "replay"
+    with pytest.raises(ValueError, match="c1_temperature_role_mismatch"):
+        replay.run_journal_shadow_replay_objects(journal, passport, output, channel_role_map=role_map)
+    assert not output.exists()
 
 
 def test_heater_measurement_affects_node0_but_preserves_actuator_guard(tmp_path):
