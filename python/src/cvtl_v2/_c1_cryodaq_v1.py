@@ -675,6 +675,8 @@ def adapt_cryodaq2_to_journal(source_path: str | Path, mapping_path: str | Path,
                     ("records", list), ("commands", list),
                 ))):
             raise ContractError("invalid CryoDAQ2 Journal v1 header or assembly")
+        # Check the declaration without changing the source snapshot in the receipt.
+        normalize_aperture_assumption(native)
         receipt["source_origin"] = native["origin"]
         receipt["source_snapshot"] = native["snapshot"]
         receipt["source_run_id"] = native.get("run_id")
@@ -723,15 +725,15 @@ def adapt_cryodaq2_to_journal(source_path: str | Path, mapping_path: str | Path,
         mapped = native_specs.get((instrument, source_channel) if wal_key is not None else source_channel)
         if mapped is None:
             reason = "unmapped"
-            if unit == "Ohm":
-                reason = "resistance_diagnostic"
-            elif unit == "1" and source_channel.endswith("_output"):
-                reason = "output_readback"
+            if source_channel.endswith("_output"):
+                reason = "output_readback" if unit == "1" else "invalid_output_readback_unit"
                 if wal_key is not None:
                     outputs.append({
                         **times, "instrument_id": instrument, "source_channel": source_channel, "unit": unit,
                         "value": value, "quality": quality, "wal_key": list(wal_key),
                     })
+            elif unit == "Ohm":
+                reason = "resistance_diagnostic"
             excluded[instrument, source_channel, unit, reason] += 1
             continue
         name, spec = mapped

@@ -696,6 +696,21 @@ def test_native_cryodaq2_nested_aperture_uses_wal_bounds(native_report, native_s
     assert not invalid.exists()
 
 
+def test_native_cryodaq2_journal_rejects_conflicting_source_aperture(native_stationary, tmp_path):
+    fs = native_stationary
+    native = json.loads(fs["cryodaq2-journal"].read_bytes())
+    calibration = native["snapshot"]["calibration"]
+    calibration["aperture"] = {
+        "model": "effective_midpoint",
+        "aperture_assumption": "contradictory_declaration",
+    }
+    source = _write_json(tmp_path / "conflicting-journal.json", native)
+    dest = tmp_path / "invalid-report"
+    with pytest.raises(ValueError, match="conflicting_aperture_assumption"):
+        run_c1_pipeline(source, fs["passport"], dest, input_format="cryodaq2-journal", mapping_path=fs["mapping"])
+    assert not dest.exists()
+
+
 def test_native_cryodaq2_duplicate_or_conflicting_readouts(native_stationary, tmp_path):
     fs = native_stationary
     # A short prefix has all mapped roles. Insert an alternative before or
@@ -859,6 +874,53 @@ def test_native_cryodaq2_archive_can_revoke_but_not_establish_off(native_report,
         rejected(assess([*off_rows[:-1], {**off_rows[-1], "available_at_s": availability}]))
     if input_format == "cryodaq2-wal":
         rejected(assess(off_rows[:-1], independent=[off_rows[-1]]))
+
+
+def test_native_cryodaq2_wal_invalid_output_unit_revokes_off(native_stationary, tmp_path):
+    fs = native_stationary
+    off_channels = {"smua_V", "smua_I", "smua_output"}
+    rows = []
+    with fs["wal_file"].open(encoding="utf-8") as file:
+        for line in file:
+            row = json.loads(line)
+            msg = row["message"]
+            if msg["monotonic_ns"] > 972_000_000_000:
+                break
+            if msg["channel"] in off_channels:
+                msg["value"] = 0.0
+                row["payload_sha256"] = hashlib.sha256(json.dumps(msg, separators=(",", ":")).encode()).hexdigest()
+            rows.append(row)
+
+    wal_path = tmp_path / "events-2026-12-14.ndjson"
+    evidence = {"off_max_age_s": 1.5, "off_residual_bound_W": 0.002}
+
+    def assess(records):
+        journal = adapt_cryodaq2_to_journal(_write_wal(wal_path, records), fs["mapping"], input_format="cryodaq2-wal")
+        return _assess_first_native_shelf(journal, fs, branch_a=evidence), journal["snapshot"]
+
+    control, _ = assess(rows)
+    assert control["stationary_evidence_status"] == "qualified"
+    assert control["off_residual_bound_W"] == pytest.approx(0.002)
+    original = next(row["message"] for row in reversed(rows) if row["message"]["channel"] == "smua_output")
+    utc_origin_us = original["utc_us"] - original["monotonic_ns"] // 1000
+    for available_us in (969_980_000, 970_010_000):
+        for quality in ("good", "bad"):
+            msg = {**original, "sequence": original["sequence"] + 100, "unit": "W", "quality": quality,
+                   "value": 1.0 if quality == "good" else 0.0, "monotonic_ns": available_us * 1000,
+                   "utc_us": utc_origin_us + available_us,
+                   "aperture_start_ns": 969_940_000_000, "aperture_end_ns": 969_960_000_000}
+            extra = {"ordinal": rows[-1]["ordinal"] + 1, "message": msg, "durable_utc_us": msg["utc_us"],
+                     "payload_sha256": hashlib.sha256(json.dumps(msg, separators=(",", ":")).encode()).hexdigest()}
+            rejected, snapshot = assess([*rows, extra])
+            assert rejected["status"] == "rejected", (available_us, quality)
+            assert rejected["stationary_evidence_status"] == "diagnostic_only"
+            assert rejected.get("off_residual_bound_W") is None
+            assert "off_readback_or_residual_unverified:A" in rejected["rejection_reasons"]
+            readback = snapshot["output_readbacks"][-1]
+            assert (readback["unit"], readback["quality"]) == ("W", quality)
+            assert (readback["t_s"], readback["available_at_s"]) == pytest.approx((969.95, available_us / 1e6))
+            assert any(row["source_channel"] == "smua_output" and row["reason"] == "invalid_output_readback_unit"
+                       for row in snapshot["cryodaq2_import"]["excluded_channels"])
 
 
 def test_stationary_graph_does_not_assert_unwitnessed_q1(native_report, monkeypatch):
