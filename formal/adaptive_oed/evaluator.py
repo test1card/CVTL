@@ -6885,14 +6885,35 @@ def verify_confirmation_trace(
             measured_ab_residual_j=residual, measured_ab_bound_j=bound,
         )
         stop = trace[-1]["action"]
-        if stop["stopping_status"] not in ("target_reached", "diminishing_returns"):
-            result["status"] = "RUN_INCOMPLETE"
-            return result
-        if (
+        completed = stop["stopping_status"] in ("target_reached", "diminishing_returns")
+        if completed and (
             phases != list(_CONFIRMATION_PHASES) or ramp is None or stop["mode"] != "stop"
             or result["stop_s"] > config.max_horizon_s or result["applied_energy_j"] <= 0.0
         ):
             raise ValueError("incomplete_or_out_of_order_lifecycle")
+        zero_tick = starts.get("ZERO_LOAD_COOLDOWN_SETTLE")
+        waiting_off = "terminal_ramp_waiting_off"
+        waiting_ticks = [i for i, row in enumerate(trace) if row["action"]["menu_id"] == waiting_off]
+        R = None
+        if completed or waiting_ticks:
+            if ramp is None:
+                raise ValueError("invalid_terminal_ramp_waiting_off")
+            ramp_end = zero_tick if zero_tick is not None else starts.get("RUN_COMPLETE", len(trace))
+            menu, = {trace[i]["action"]["menu_id"] for i in range(ramp, ramp_end)} - {waiting_off}
+            if menu not in ("b2_preopt_terminal_ramp", "snodgrass_m2_terminal_ramp"):
+                R = {f"terminal_ramp_R{int(r)}": r for r in PlannerConfig().terminal_ramp_durations_s}[menu]
+            if any(
+                not ramp <= tick < ramp_end
+                or trace[tick]["action"]["lifecycle_phase"] != "TERMINAL_RAMP_DOWN"
+                or trace[tick]["action"]["power_w"] != 0.0
+                or sum(branches[tick]) != 0.0
+                or (R is not None and _hermite_ramp_power_w(sum(branches[ramp]), times[tick] - times[ramp], R) != 0.0)
+                for tick in waiting_ticks
+            ):
+                raise ValueError("invalid_terminal_ramp_waiting_off")
+        if not completed:
+            result["status"] = "RUN_INCOMPLETE"
+            return result
         initial = trace[0]["state"]["t2_latest_k"]
         initial_bound = trace[0]["trace_metadata"].get("initial_t2_error_bound_k")
         if not (
@@ -6914,7 +6935,6 @@ def verify_confirmation_trace(
             or not all(a > 0.0 and b > 0.0 for a, b in branches[active + 1:ramp + 1])
         ):
             raise ValueError("active_applied_heating_unverified")
-        zero_tick = starts["ZERO_LOAD_COOLDOWN_SETTLE"]
         freeze_tick = starts["BASE_SETTLED"]
         if any(
             sum(current) > sum(prior) + 1e-12
@@ -6923,8 +6943,6 @@ def verify_confirmation_trace(
             raise ValueError("nonmonotone_applied_terminal_ramp")
         gap = max(2.0, 4.0 * config.keithley_poll_interval_s)
         candidate = None
-        menu, = {trace[i]["action"]["menu_id"] for i in range(ramp, zero_tick)} - {"terminal_ramp_waiting_off"}
-        R = None if menu in ("b2_preopt_terminal_ramp", "snodgrass_m2_terminal_ramp") else {f"terminal_ramp_R{int(r)}": r for r in PlannerConfig().terminal_ramp_durations_s}[menu]
         for tick in range(ramp + 1, zero_tick + 1):
             if sum(branches[tick]) > DEFAULT_SIM_ZERO_POWER_TOL_W:
                 candidate = None

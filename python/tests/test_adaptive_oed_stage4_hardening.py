@@ -56,10 +56,13 @@ from test_adaptive_oed_aba_regressions import (
 from test_adaptive_oed_witness_cert_audit import _run_short_certified_trace
 
 
-def _pr54_primary_power_trace(scale, *, terminal_menu=None, off_tick=1110, resumed_power=False):
+def _pr54_primary_power_trace(scale, *, terminal_menu=None, off_tick=1110, resumed_power=False, wait_for_b=False):
     scenario = next(s for s in make_benchmark_scenarios() if s.scenario_id == "dev_01_nominal")
     complete = terminal_menu is not None
     cfg = PlantConfig(t_init_k=300.0, ls218_poll_interval_s=0.125, dt_control_s=1.0 if complete else 0.2)
+    if wait_for_b:
+        # A is delivered at 219.987 s, B at 220.007 s, straddling the wait tick.
+        cfg = replace(cfg, keithley_poll_interval_s=1.9997)
     plant = CoupledCryoPlant()
     state = plant.reset(replace(scenario, seed=1001), cfg)
     ledger = ObservationLedger()
@@ -67,6 +70,7 @@ def _pr54_primary_power_trace(scale, *, terminal_menu=None, off_tick=1110, resum
     pulse_start, ramp_tick, pulse_end = (10, 100, 110) if complete else (100, 1000, 1100)
     stop_tick = off_tick + 10 if complete else 1200
     linear_ramp = terminal_menu in ("b2_preopt_terminal_ramp", "snodgrass_m2_terminal_ramp")
+    drive_end = off_tick - 2 if wait_for_b else pulse_end
     for tick in range(stop_tick + 1):
         events = plant.observe()
         accepted = ledger.ingest(events, state.now_s)
@@ -75,10 +79,10 @@ def _pr54_primary_power_trace(scale, *, terminal_menu=None, off_tick=1110, resum
             command = scale * math.sin(math.pi * (tick - pulse_start) / (pulse_end - pulse_start))**2
             if complete:
                 command += 0.002
-        if linear_ramp and ramp_tick <= tick < pulse_end:
+        if (linear_ramp or wait_for_b) and ramp_tick <= tick < drive_end:
             if tick == ramp_tick:
                 ramp_start_w = state.last_applied_power_w
-            command = ramp_start_w * (pulse_end - tick) / (pulse_end - ramp_tick)
+            command = ramp_start_w * (drive_end - tick) / (drive_end - ramp_tick)
         if resumed_power and tick == off_tick - 3:
             command = 0.1
         if tick == stop_tick:
@@ -94,7 +98,7 @@ def _pr54_primary_power_trace(scale, *, terminal_menu=None, off_tick=1110, resum
         else:
             phase = "PRE_ENGAGE"
         menu = terminal_menu if complete and phase == "TERMINAL_RAMP_DOWN" else "test_only"
-        if complete and menu.startswith("terminal_ramp_R") and tick > pulse_end:
+        if wait_for_b and tick == off_tick - 1:
             menu = "terminal_ramp_waiting_off"
         trace.append({
             "tick_index": tick, "run_id": "primary-power-control", "now_s": state.now_s,
@@ -152,6 +156,24 @@ def test_pr54_primary_off_requires_nominal_hermite_end(menu, off_tick):
     assert proof["off_candidate_since_s"] == trace[110]["now_s"]
 
 
+@pytest.mark.parametrize("command_w", [0.0, 1e-7])
+def test_pr54_primary_off_waits_for_causal_branch_b(command_w):
+    trace, ledger, cfg = _pr54_primary_power_trace(1.5, terminal_menu="terminal_ramp_R120", off_tick=221, wait_for_b=True)
+    wait = trace[220]
+    assert wait["action"]["menu_id"] == "terminal_ramp_waiting_off"
+    assert wait["state"]["power_a_w"] == wait["state"]["power_b_w"] == wait["action"]["power_w"] == 0.0
+    witness = verify_dual_branch_off(ledger, t_off_s=219.0, t_end_s=220.0, max_gap_s=2.0, require_continuous=False)
+    assert witness.branch_a_confirmed and witness.reason_b == "missing_branch_off_measurements:P_b"
+    wait["action"]["power_w"] = command_w
+    proof = evaluator.verify_confirmation_trace(trace, ledger, run_id="primary-power-control", config=cfg)
+    if command_w == 0.0:
+        assert proof["status"] == "VERIFIED", proof.get("reasons")
+        assert proof["off_tick"] == 221
+    else:
+        assert proof["status"] == "UNVERIFIED"
+        assert proof["reasons"] == ["invalid_terminal_ramp_waiting_off"]
+
+
 @pytest.mark.parametrize(("mutation", "reason"), [
     ("one_tick_early", "first_confirmed_off_missing"),
     ("one_tick_late", "first_confirmed_off_tick_disagrees"),
@@ -164,6 +186,10 @@ def test_pr54_primary_off_requires_nominal_hermite_end(menu, off_tick):
     ("longer_r", "first_confirmed_off_missing"),
     ("shorter_r", "first_confirmed_off_tick_disagrees"),
     ("hermite_as_linear", "first_confirmed_off_tick_disagrees"),
+    ("waiting_with_power", "invalid_terminal_ramp_waiting_off"),
+    ("waiting_before_hermite_end", "invalid_terminal_ramp_waiting_off"),
+    ("waiting_after_off", "invalid_terminal_ramp_waiting_off"),
+    ("waiting_with_power_incomplete", "invalid_terminal_ramp_waiting_off"),
 ])
 def test_pr54_primary_off_rejects_unqualified_terminal_trace(mutation, reason):
     duration = 240 if mutation == "shorter_r" else 120
@@ -178,6 +204,12 @@ def test_pr54_primary_off_rejects_unqualified_terminal_trace(mutation, reason):
         trace[off_tick]["action"].update(lifecycle_phase="TERMINAL_RAMP_DOWN", menu_id="terminal_ramp_waiting_off")
     elif mutation == "mixed_menu":
         trace[101]["action"]["menu_id"] = "b2_preopt_terminal_ramp"
+    elif mutation.startswith("waiting_"):
+        tick = {"waiting_with_power": 101, "waiting_before_hermite_end": 111,
+                "waiting_after_off": off_tick, "waiting_with_power_incomplete": 101}[mutation]
+        trace[tick]["action"]["menu_id"] = "terminal_ramp_waiting_off"
+        if mutation == "waiting_with_power_incomplete":
+            trace[-1]["action"]["stopping_status"] = "incomplete"
     elif mutation in ("empty_menu", "unknown_menu", "longer_r", "shorter_r", "hermite_as_linear"):
         replacement = {
             "empty_menu": "terminal_ramp_waiting_off", "unknown_menu": "unknown_ramp",
