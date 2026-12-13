@@ -713,21 +713,31 @@ def _check_window_gaps(
 
 
 def _r4_temperature_coverage_failure(
-    times: np.ndarray, *, start_s: float, end_s: float,
+    times: np.ndarray, *, start_s: float, end_s: float, observed_from_s: float | None = None,
 ) -> str | None:
     """Audit the occupied slots and continuity across a causal temperature window."""
-    first = np.searchsorted(times, start_s - 1e-9)
+    observed_start_s = start_s if observed_from_s is None else max(start_s, observed_from_s)
+    first = np.searchsorted(times, observed_start_s - 1e-9)
     last = np.searchsorted(times, end_s + 1e-9, side="right")
     window = times[first:last]
     gap_ok, max_gap_s = _check_window_gaps(
-        window, start_s=start_s, end_s=end_s, max_gap_s=_R4_TEMPERATURE_MAX_GAP_S, min_samples=1,
+        window, start_s=observed_start_s, end_s=end_s, max_gap_s=_R4_TEMPERATURE_MAX_GAP_S, min_samples=1,
     )
     nominal_slots = math.floor((end_s - start_s + _R4_SAMPLE_GRID_TOL_S) / R4_SAMPLE_INTERVAL_S)
     min_samples = math.ceil(_R4_TEMPERATURE_MIN_COVERAGE * nominal_slots)
     if not gap_ok:
         return f"max_gap={max_gap_s:.3f}s>{_R4_TEMPERATURE_MAX_GAP_S:g}s"
-    if window.size < min_samples:
-        return f"n={window.size}<{min_samples}"
+    max_unseen = 0
+    if observed_start_s > start_s:
+        # Count only ticks earlier than the first visible tick. Either edge can
+        # move by two grid tolerances relative to that observed anchor.
+        anchor = float(window[0])
+        phase_tol_s = 2 * _R4_SAMPLE_GRID_TOL_S
+        first_tick = math.floor((anchor - (start_s - 1e-9) + phase_tol_s) / R4_SAMPLE_INTERVAL_S)
+        excluded_ticks = math.floor((anchor - (observed_start_s - 1e-9) - phase_tol_s) / R4_SAMPLE_INTERVAL_S)
+        max_unseen = first_tick - max(0, excluded_ticks)
+    if window.size + max_unseen < min_samples:
+        return f"n={window.size + max_unseen}<{min_samples}"
     return None
 
 
@@ -767,9 +777,8 @@ def replay_r4_ols_tail_ratios(
     # Clock accumulation cannot turn a nominally touching block into a required window.
     nominal_start = off_s + (scheduled_s - cfg.ols_window_s)
     windows = (*_r4_ols_windows(look_s, cfg), *(
-        (label, max(lo, start), hi)
-        for label, lo, hi in _r4_post_off_windows(off_s, look_s, scheduled_s, cfg)
-        if hi > max(nominal_start, start) + 1e-9
+        window for window in _r4_post_off_windows(off_s, look_s, scheduled_s, cfg)
+        if window[2] > max(nominal_start, start) + 1e-9
     ))
     max_samples = round(cfg.ols_window_s / R4_SAMPLE_INTERVAL_S) + 1
     if (
@@ -777,7 +786,7 @@ def replay_r4_ols_tail_ratios(
         or times[0] < start - 1e-9 or times[-1] > look_s or np.any(np.diff(times) <= 0)
         or _r4_measured_cadence_hz(times) is None
         or any(
-            _r4_temperature_coverage_failure(times, start_s=lo, end_s=hi) is not None
+            _r4_temperature_coverage_failure(times, start_s=lo, end_s=hi, observed_from_s=start) is not None
             for _, lo, hi in windows
         )
         or _r4_environment_tail_failure(times) is not None

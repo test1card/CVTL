@@ -1277,14 +1277,33 @@ def test_dispatcher_rejects_e1_contradictory_support(reference_side, field, valu
     assert competitor["resources_vs_reference"]["status"] == "PROTOCOL_INCOMPARABLE"
 
 
+def _set_reported_r4_grid(run, times: np.ndarray) -> tuple[float, float]:
+    look = run["settlement_looks"][-1]
+    bounds = look["eq_bounds"]
+    look.update(ols_sample_times_s=times.tolist(), n_samples_ols=times.size)
+    weights = settlement_v2.compute_ols_drift_weights(times)
+    options = {
+        "t_end_s": look["eval_time_s"], "tail_envelope_class": bounds["tail_envelope_class"],
+        "tail_origin_s": bounds["tail_origin_s"],
+    }
+    rho = settlement_v2.rho_discrete_ols(times, weights, 1200.0, **options)
+    rho_mean = settlement_v2.rho_mean600_discrete_ols(times, weights, 1200.0, **options)
+    assert math.isfinite(rho) and math.isfinite(rho_mean)
+    bound_a = rho * look["u_seq_guarded_k"]
+    bounds.update(
+        rho_disc_t2_1200=rho, r_eq_upper_t2_1200_k=bound_a,
+        rho_mean600_t2_1200=rho_mean, r_eq_upper_t2_mean600_1200_k=rho_mean * look["u_seq_guarded_k"],
+    )
+    run["r4_settlement"]["bound_a_1200_k"] = bound_a
+    return rho, rho_mean
+
+
 @pytest.mark.parametrize("reference_side", [False, True])
 @pytest.mark.parametrize("target", [
     "point", "mean", "missing_grid", "broken_grid", "sparse_mean_tail", "sparse_environment_tail", "sparse_post_off",
-    "sparse_partial_post_off",
 ])
 def test_dispatcher_replays_both_r4_ratios_on_reported_grid(reference_side, target) -> None:
-    reference = _comparison_run("B3_oed2")
-    competitor = _comparison_run("ClassicFeedback", thinned=target != "sparse_partial_post_off")
+    reference, competitor = _comparison_run("B3_oed2"), _comparison_run("ClassicFeedback", thinned=True)
     records = json.loads(json.dumps([reference, competitor]))
     reference, competitor = records
     counts = dispatcher.compare_dispatcher_runs(records, reference_arm="B3_oed2")["common_r4"]
@@ -1308,42 +1327,97 @@ def test_dispatcher_replays_both_r4_ratios_on_reported_grid(reference_side, targ
         look_s = look["eval_time_s"]
         off = changed["lifecycle"]["zero_confirmed_s"]
         times = np.asarray(look["ols_sample_times_s"])
-        if target == "sparse_partial_post_off":
-            # The second post-OFF block starts outside the OLS window.
-            visible = np.flatnonzero(times <= off + 600 + 1e-9)
-            drop = visible[1:-1][visible[1:-1] % 3 != 0]
-            assert drop.size == 533
-            times = np.delete(times, drop)
-            cfg = settlement_v2.SequentialSettlementConfig(tail_envelope_class="single_exp", tail_origin_s=0.0)
-            assert settlement_v2.replay_r4_ols_tail_ratios(
-                times, off_s=off, look_s=look_s, scheduled_s=look["scheduled_s_k"], cfg=cfg,
-            ) == (math.inf, math.inf)
-        elif target == "sparse_post_off":
+        if target == "sparse_post_off":
             start, end = off + 600, off + 900
-            times = times[(times < start) | (times > end) | (np.arange(times.size) % 2 == 0)]
         else:
             duration = 300 if target == "sparse_mean_tail" else 60
             start, end = look_s - duration, look_s
-            times = times[(times < start) | (times > end) | (np.arange(times.size) % 2 == 0)]
-        look.update(ols_sample_times_s=times.tolist(), n_samples_ols=times.size)
-        weights = settlement_v2.compute_ols_drift_weights(times)
-        options = {
-            "t_end_s": look_s, "tail_envelope_class": bounds["tail_envelope_class"],
-            "tail_origin_s": bounds["tail_origin_s"],
-        }
-        rho = settlement_v2.rho_discrete_ols(times, weights, 1200.0, **options)
-        rho_mean = settlement_v2.rho_mean600_discrete_ols(times, weights, 1200.0, **options)
-        assert math.isfinite(rho) and math.isfinite(rho_mean)
-        bound_a = rho * look["u_seq_guarded_k"]
-        bounds.update(
-            rho_disc_t2_1200=rho, r_eq_upper_t2_1200_k=bound_a,
-            rho_mean600_t2_1200=rho_mean, r_eq_upper_t2_mean600_1200_k=rho_mean * look["u_seq_guarded_k"],
-        )
-        changed["r4_settlement"]["bound_a_1200_k"] = bound_a
+        times = times[(times < start) | (times > end) | (np.arange(times.size) % 2 == 0)]
+        _set_reported_r4_grid(changed, times)
     counts = dispatcher.compare_dispatcher_runs(records, reference_arm="B3_oed2")["common_r4"]
     assert counts["launched"] == 1
     assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
     assert changed["band_results_integrity"]["status"] == "INVALID"
+
+
+@pytest.mark.parametrize("reference_side", [False, True])
+@pytest.mark.parametrize(("removed", "accepted"), [(533, False), (400, True), (482, False), (481, True)])
+def test_r4_partial_post_off_coverage_uses_full_block(reference_side, removed, accepted) -> None:
+    records = [_comparison_run("B3_oed2"), _comparison_run("ClassicFeedback")]
+    changed = records[0 if reference_side else 1]
+    off_s = changed["lifecycle"]["zero_confirmed_s"]
+    look_s = changed["lifecycle"]["base_settled_s"]
+    scheduled_s = 2000.0
+    cfg = settlement_v2.SequentialSettlementConfig(tail_envelope_class="single_exp", tail_origin_s=0.0)
+    times = off_s + np.arange(16001) * 0.125
+    # Thin the visible end of post-OFF block 2, keeping both endpoints.
+    drop = np.linspace(4001, 4799, removed, dtype=int)
+    t2_times = np.delete(times, drop)
+    live = settlement_v2.evaluate_r4_seq1500_look(
+        look_index=0, scheduled_s_k=scheduled_s, t_off_s=off_s, t_now_s=look_s,
+        branch_a_off_confirmed=True, branch_b_off_confirmed=True, cfg=cfg,
+        t2_samples=[(float(t), 3.2) for t in t2_times],
+        t1_samples=[(float(t), 48.0) for t in times],
+        t_scr_samples=[(float(t), 82.0) for t in times],
+        tf_top_samples=[(float(t), 3.3) for t in times],
+    )
+    assert live.settled_accepted is accepted
+    ols_times = t2_times[t2_times >= look_s - cfg.ols_window_s - 1e-9]
+    reported = _set_reported_r4_grid(changed, ols_times)
+    replayed = settlement_v2.replay_r4_ols_tail_ratios(
+        ols_times, off_s=off_s, look_s=look_s, scheduled_s=scheduled_s, cfg=cfg,
+    )
+    if accepted:
+        assert live.eq_bounds is not None
+        assert replayed == reported == (live.eq_bounds.rho_disc_t2_1200, live.eq_bounds.rho_mean600_t2_1200)
+    else:
+        assert live.reason == f"r4_temperature_coverage:T2:post_off_block_2:n={2401 - removed}<1920"
+        assert replayed == (math.inf, math.inf)
+    records = json.loads(json.dumps(records))
+    counts = dispatcher.compare_dispatcher_runs(records, reference_arm="B3_oed2")["common_r4"]
+    assert counts["launched"] == 1
+    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == int(accepted)
+    assert records[0 if reference_side else 1]["band_results_integrity"]["status"] == ("VALID" if accepted else "INVALID")
+
+
+@pytest.mark.parametrize(("phase_s", "look_shift_s", "edge_tick_shift_s", "first_tick_shift_s", "accepted"), [
+    (0.0, 2e-9, 0.0, 0.0, True),
+    (0.08, 2e-9, 0.0, 0.0, False),
+    (0.0, 2e-9, 0.0, -2e-9, True),
+    (0.0, 0.0, -2e-9, 0.0, True),
+])
+def test_r4_partial_post_off_coverage_counts_unseen_ticks_on_grid(
+    phase_s, look_shift_s, edge_tick_shift_s, first_tick_shift_s, accepted,
+) -> None:
+    off_s, scheduled_s = 1726.720, 2000.0
+    look_s = off_s + scheduled_s + look_shift_s
+    cfg = settlement_v2.SequentialSettlementConfig(tail_envelope_class="single_exp", tail_origin_s=0.0)
+    times = off_s + phase_s + np.arange(16001) * 0.125
+    times = times[times <= look_s]
+    start_s = look_s - cfg.ols_window_s
+    t2_times = times.copy()
+    t2_times[4000] += edge_tick_shift_s
+    visible = np.flatnonzero((t2_times >= start_s - 1e-9) & (t2_times <= off_s + 600 + 1e-9))
+    # 319 visible ticks need 1601 unseen ticks, possible when the boundary tick is hidden.
+    drop = np.linspace(visible[1], visible[-2], visible.size - 319, dtype=int)
+    t2_times = np.delete(t2_times, drop)
+    t2_times[visible[0]] += first_tick_shift_s
+    live = settlement_v2.evaluate_r4_seq1500_look(
+        look_index=0, scheduled_s_k=scheduled_s, t_off_s=off_s, t_now_s=look_s,
+        branch_a_off_confirmed=True, branch_b_off_confirmed=True, cfg=cfg,
+        t2_samples=[(float(t), 3.2) for t in t2_times],
+        t1_samples=[(float(t), 48.0) for t in times],
+        t_scr_samples=[(float(t), 82.0) for t in times],
+        tf_top_samples=[(float(t), 3.3) for t in times],
+    )
+    assert live.settled_accepted is accepted
+    ratios = settlement_v2.replay_r4_ols_tail_ratios(
+        t2_times[t2_times >= start_s - 1e-9], off_s=off_s, look_s=look_s, scheduled_s=scheduled_s, cfg=cfg,
+    )
+    expected = (math.inf, math.inf) if live.eq_bounds is None else (
+        live.eq_bounds.rho_disc_t2_1200, live.eq_bounds.rho_mean600_t2_1200,
+    )
+    assert ratios == expected
 
 
 def test_r4_replay_ignores_zero_nominal_post_off_overlap() -> None:
