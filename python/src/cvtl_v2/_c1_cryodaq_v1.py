@@ -1,4 +1,4 @@
-"""Direct offline normalization of CryoDAQ v1 long CSV or SQLite exports into canonical journal v1."""
+"""Offline projection of CryoDAQ captures into the canonical C1 journal."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import csv
 import json
 import math
 import sqlite3
+from collections import Counter
 from datetime import UTC, datetime
 from decimal import Decimal
 from fractions import Fraction
@@ -28,6 +29,8 @@ _UNIT_SCALES = {
     ("A", "A"): 1.0,
     ("Pa", "Pa"): 1.0,
     ("mbar", "Pa"): 100.0,
+    ("hPa", "Pa"): 100.0,
+    ("kPa", "Pa"): 1000.0,
     ("bar", "Pa"): 1e5,
     ("Torr", "Pa"): 133.32236842105263,
 }
@@ -35,6 +38,16 @@ _MISSING = {"", "nan", "na", "n/a", "null", "none", "missing"}
 _LONG_REQUIRED = {"timestamp", "instrument_id", "channel", "value", "unit", "status"}
 _SQLITE_MAGIC = b"SQLite format 3\x00"
 _SQLITE_SUFFIXES = (".db", ".sqlite", ".sqlite3")
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_TIMING = ("t_s", "aperture_start_s", "aperture_end_s", "available_at_s")
+_NATIVE_UNITS = {
+    **dict.fromkeys(("T1", "T2", "T2_primary", "T2_opp", "T2_60", "T_heater",
+                     "Tf_hot", "Tf_mid", "Tf_tail", "Tf_check", "T_screen",
+                     "T_screen_1", "T_screen_flange", "T_tank_plate"), "K"),
+    **dict.fromkeys(("U_A", "U_B", "U_sense_A", "U_sense_B"), "V"),
+    **dict.fromkeys(("I_A", "I_B"), "A"),
+    "P_vac": "Pa",
+}
 
 
 def _text(value, where: str) -> str:
@@ -167,6 +180,8 @@ def _parse_specs(mapping: dict):
             "aperture_model": model,
             "max_gap_s": spec["max_gap_s"],
             "availability_basis": "aperture_end_not_observed",
+            "instrument_id": inst,
+            "source_channel": src_ch,
         }
         key = (inst, src_ch)
         if key in lookup:
@@ -182,6 +197,43 @@ def _parse_specs(mapping: dict):
                 )
         lookup[key] = [(name, spec, half_width, scale)]
     return channels, lookup
+
+
+def normalize_aperture_assumption(journal):
+    """Canonicalize the declaration used by both C1 and contact_flow."""
+    snapshot = journal["snapshot"]
+    calibration = snapshot.get("calibration", {})
+    aperture = calibration.get("aperture")
+    if not isinstance(aperture, dict) or "aperture_assumption" not in aperture:
+        return journal
+    assumption = aperture["aperture_assumption"]
+    if "aperture_assumption" in calibration and calibration["aperture_assumption"] != assumption:
+        raise ValueError("conflicting_aperture_assumption")
+    calibration = {
+        **calibration,
+        "aperture": {key: value for key, value in aperture.items() if key != "aperture_assumption"},
+        "aperture_assumption": assumption,
+    }
+    return {**journal, "snapshot": {**snapshot, "calibration": calibration}}
+
+
+def _read_mapping(path):
+    mapping = _decode(path.read_bytes(), path, allow_yaml=True)
+    if (not isinstance(mapping, dict)
+            or not _MAPPING_REQUIRED <= mapping.keys() <= (_MAPPING_REQUIRED | _MAPPING_OPTIONAL)
+            or not isinstance(mapping["snapshot"], dict)):
+        raise ContractError("invalid CryoDAQ mapping top-level fields")
+    _check_json(mapping, public=True)
+    return mapping
+
+
+def _repeat(seen, key, observation):
+    if key not in seen:
+        seen[key] = observation
+        return False
+    if observation != seen[key]:
+        raise ContractError(f"conflicting measurement for {key!r}")
+    return True
 
 
 def _iter_csv_rows(csv_path: Path, delimiter: str, lookup: dict):
@@ -269,18 +321,15 @@ def adapt_cryodaq_v1_to_journal(
 ):
     """Normalize CryoDAQ v1 long CSV or SQLite database(s) into canonical journal v1.
 
-    Small UTC clock rollbacks or duplicate host timestamps (<= ``max_clock_rollback_s``)
-    are dropped per channel and recorded under ``snapshot.clock_anomalies`` rather than
-    aborting a multi-day cryorun; larger regressions still fail with ``ContractError``.
+    Small UTC clock rollbacks (<= ``max_clock_rollback_s``) are dropped per channel.
+    Exact copies have a separate count. Conflicting duplicate times and larger
+    regressions fail with ``ContractError``.
     Suspicious forward UTC jumps are also diagnosed and recorded in ``snapshot.clock_anomalies``.
     """
     source_path, mapping_path = Path(source_path), Path(mapping_path)
     if not math.isfinite(max_clock_rollback_s) or max_clock_rollback_s < 0:
         raise ContractError("max_clock_rollback_s must be finite and nonnegative")
-    mapping = _decode(mapping_path.read_bytes(), mapping_path, allow_yaml=True)
-    if not isinstance(mapping, dict) or not _MAPPING_REQUIRED <= mapping.keys() <= (_MAPPING_REQUIRED | _MAPPING_OPTIONAL):
-        raise ContractError("invalid cryodaq-v1 mapping top-level fields")
-    _check_json(mapping, public=True)
+    mapping = _read_mapping(mapping_path)
     delimiter = mapping.get("delimiter", ",")
     if not isinstance(delimiter, str) or len(delimiter) != 1:
         raise ContractError("mapping.delimiter must be a single character")
@@ -313,9 +362,14 @@ def adapt_cryodaq_v1_to_journal(
     max_observed_rollback_s = 0.0
     rollback_channels: set[str] = set()
     rollback_power_records = 0
+    exact_duplicates = 0
+    seen = {}
     per_channel_records: list[tuple[float, str, dict]] = []
 
     for ts_s, name, spec, half_width, scale, raw_val, raw_unit, raw_status in raw_rows:
+        if _repeat(seen, (name, ts_s), (raw_val, raw_unit, raw_status, half_width)):
+            exact_duplicates += 1
+            continue
         rel_s = ts_s - t0_s
         if rel_s < -1e-9:
             if t0_override_s is None and -rel_s <= max_clock_rollback_s:
@@ -343,8 +397,7 @@ def adapt_cryodaq_v1_to_journal(
             )
         prev_t[name] = rel_s
         hw = float(half_width)
-        # Causal ADC integration window ending at host read completion rel_s:
-        # [rel_s - 2*hw, rel_s] with effective midpoint t_s = rel_s - hw <= available_at_s = rel_s.
+        # Declared effective window ending at host read completion, not an ADC conversion timestamp.
         t_mid = rel_s - hw
         channel_times.setdefault(name, []).append(t_mid)
 
@@ -410,7 +463,7 @@ def adapt_cryodaq_v1_to_journal(
                 })
 
     snapshot = dict(mapping["snapshot"])
-    if dropped_nonmonotonic > 0 or forward_jumps:
+    if dropped_nonmonotonic or exact_duplicates or forward_jumps:
         anomalies: dict[str, object] = {
             "dropped_nonmonotonic_records": dropped_nonmonotonic,
             "max_rollback_s": round(max_observed_rollback_s, 6),
@@ -418,6 +471,8 @@ def adapt_cryodaq_v1_to_journal(
             "rollback_channels": sorted(rollback_channels),
             "rollback_power_records": rollback_power_records,
         }
+        if exact_duplicates:
+            anomalies["exact_duplicate_records"] = exact_duplicates
         if forward_jumps:
             anomalies["forward_jump_count"] = len(forward_jumps)
             anomalies["max_forward_jump_s"] = max(j["dt_s"] for j in forward_jumps)
@@ -435,6 +490,7 @@ def adapt_cryodaq_v1_to_journal(
         "records": records,
         "commands": [],
     }
+    journal = normalize_aperture_assumption(journal)
     _validate_journal(journal)
     if output_path is not None:
         # Compact deterministic JSON keeps multi-day (~1M record) normalized journals fast and ~2.5x smaller.
@@ -442,4 +498,295 @@ def adapt_cryodaq_v1_to_journal(
             json.dumps(journal, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n",
             encoding="utf-8",
         )
+    return journal
+
+
+def resolve_cryodaq2_inputs(source_path: str | Path, input_format: str) -> list[Path]:
+    path = Path(source_path)
+    if input_format not in {"cryodaq2-wal", "cryodaq2-journal"}:
+        raise ContractError(f"unsupported CryoDAQ2 input format: {input_format}")
+    if path.is_file():
+        return [path]
+    if input_format == "cryodaq2-wal" and path.is_dir():
+        files = sorted(p for p in path.iterdir()
+                       if p.is_file() and (p.match("events-*.ndjson") or p.name == "events.ndjson"))
+        if files:
+            return files
+    raise ContractError(f"no {input_format} input files at {path}")
+
+
+def _origin_ns(mapping):
+    if "t0_iso" not in mapping:
+        return None
+    dt = _parse_iso(_text(mapping["t0_iso"], "mapping.t0_iso"), "mapping.t0_iso")
+    delta = (dt if dt.tzinfo else dt.replace(tzinfo=UTC)) - _EPOCH
+    return ((delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1000
+
+
+def _wal_rows(paths, origin_ns, receipt):
+    anchors = {}
+    seen = {}
+    seen_times = {}
+    clock_mode = None
+    receipt["wal_epoch_offsets"] = []
+    for path in paths:
+        with path.open("rb") as handle:
+            for line in handle:
+                record = _decode(line, path)
+                if not isinstance(record, dict) or not isinstance(record.get("message"), dict):
+                    raise ContractError("invalid CryoDAQ2 WAL record")
+                message = record["message"]
+                if message.get("kind") != "measurement":
+                    continue
+                receipt["source_records"] += 1
+                producer = _text(message.get("producer_id"), "WAL producer_id")
+                epoch = _text(message.get("epoch"), "WAL epoch")
+                sequence = message.get("sequence")
+                if type(sequence) is not int or sequence < 1:
+                    raise ContractError("invalid CryoDAQ2 WAL sequence")
+                key = (producer, epoch, sequence)
+                durable = record.get("durable_utc_us")
+                start, end, mono, utc = (message.get(k) for k in (
+                    "aperture_start_ns", "aperture_end_ns", "monotonic_ns", "utc_us"
+                ))
+                if (any(type(x) is not int for x in (start, end, mono, utc, durable))
+                        or not 0 <= start <= end <= mono < 1 << 64
+                        or not all(-(1 << 63) <= x < (1 << 63) for x in (utc, durable))):
+                    raise ContractError(f"invalid CryoDAQ2 WAL aperture/clock for {key!r}")
+                instrument = _text(message.get("instrument_id"), "CryoDAQ2 instrument_id")
+                channel = _text(message.get("channel"), "CryoDAQ2 source channel")
+                value = message.get("value")
+                if message.get("quality") == "good" or value is not None:
+                    _native_number(value, "measurement value")
+                mode = message.get("clock_mode", "real_utc")
+                if mode not in ("real_utc", "virtual_utc") or (clock_mode is not None and clock_mode != mode):
+                    raise ContractError("invalid or mixed CryoDAQ2 WAL clock modes")
+                if clock_mode is None:
+                    clock_mode = receipt["clock_mode"] = mode
+                if _repeat(seen, key, (message, durable)):
+                    receipt["duplicates"] += 1
+                    continue
+                observation = (message.get("unit"), value, message.get("quality"), start, end, mono, durable)
+                if _repeat(seen_times, (instrument, channel, utc), observation):
+                    receipt["duplicates"] += 1
+                    continue
+                # Translate producer aperture bounds as a unit. UTC anchors each monotonic
+                # epoch, while persistence may occur later than acquisition.
+                epoch_key = producer, epoch
+                if epoch_key not in anchors:
+                    anchors[epoch_key] = utc * 1000 - mono
+                    receipt["wal_epoch_offsets"].append({
+                        "producer_id": producer, "epoch": epoch, "utc_minus_monotonic_ns": str(anchors[epoch_key]),
+                    })
+                offset_ns = anchors[epoch_key]
+                if origin_ns is None:
+                    origin_ns = offset_ns + start
+                receipt["time_origin_utc_ns"] = str(origin_ns)
+                clock_offset_ns = offset_ns - origin_ns
+                yield {
+                    "instrument_id": instrument,
+                    "channel": channel,
+                    "unit": message.get("unit"),
+                    "value": message.get("value"),
+                    "quality": message.get("quality"),
+                    "t_s": (start + end + 2 * clock_offset_ns) / 2e9,
+                    "aperture_start_s": (start + clock_offset_ns) / 1e9,
+                    "aperture_end_s": (end + clock_offset_ns) / 1e9,
+                    "available_at_s": max(mono + clock_offset_ns, max(utc, durable) * 1000 - origin_ns) / 1e9,
+                }, key
+
+
+def _journal_clock_shift(native, origin_ns, receipt):
+    source_clock = native["snapshot"].get("clock")
+    epoch = source_clock.get("epoch") if isinstance(source_clock, dict) else None
+    if isinstance(epoch, str) and epoch.startswith("core_origin_utc_ns:"):
+        try:
+            native_origin_ns = int(epoch.split(":", 1)[1])
+        except ValueError:
+            raise ContractError("invalid CryoDAQ2 Journal clock epoch") from None
+        if not -(1 << 74) < native_origin_ns < (1 << 74):
+            raise ContractError("out-of-range CryoDAQ2 Journal clock epoch")
+    else:
+        raise ContractError("missing CryoDAQ2 Journal clock epoch")
+    if origin_ns is None:
+        origin_ns = native_origin_ns
+    receipt["time_origin_utc_ns"] = str(origin_ns)
+    return (native_origin_ns - origin_ns) / 1e9
+
+
+def _journal_rows(native, clock_shift_s, receipt):
+    for row in native["records"]:
+        receipt["source_records"] += 1
+        if not isinstance(row, dict) or not isinstance(row.get("channel"), str):
+            raise ContractError("invalid CryoDAQ2 Journal record")
+        metadata = native["channels"].get(row["channel"])
+        if not isinstance(metadata, dict):
+            raise ContractError(f"unknown CryoDAQ2 Journal source channel: {row['channel']!r}")
+        yield {
+            **row,
+            "instrument_id": metadata.get("instrument_id"),
+            "unit": metadata.get("unit"),
+            **{name: _native_number(row.get(name), name) + clock_shift_s for name in _TIMING},
+        }, None
+
+
+def _native_number(value, name):
+    try:
+        if type(value) in (int, float) and math.isfinite(value):
+            return value
+    except OverflowError:
+        pass
+    raise ContractError(f"invalid CryoDAQ2 {name}")
+
+
+def adapt_cryodaq2_to_journal(source_path: str | Path, mapping_path: str | Path, *, input_format: str):
+    """Project native CryoDAQ2 WAL or Journal v1 directly, retaining acquisition timing."""
+    paths = resolve_cryodaq2_inputs(source_path, input_format)
+    mapping = _read_mapping(Path(mapping_path))
+    channels, lookup = _parse_specs(mapping)
+    native_specs = {}
+    instruments = set()
+    for (instrument, source_channel), [(name, spec, _, scale)] in lookup.items():
+        if name not in _NATIVE_UNITS or spec["unit"] != _NATIVE_UNITS[name]:
+            raise ContractError(f"unknown CryoDAQ2 role or incompatible target unit: {name!r}")
+        if instrument is None or scale is not None:
+            raise ContractError(f"CryoDAQ2 role {name!r} requires instrument_id and native units")
+        instruments.add(instrument)
+        if input_format == "cryodaq2-journal":
+            if source_channel in native_specs:
+                raise ContractError(f"ambiguous CryoDAQ2 Journal source channel: {source_channel!r}")
+            native_specs[source_channel] = (name, spec)
+        else:
+            native_specs[instrument, source_channel] = (name, spec)
+
+    receipt = {"format": input_format, "source_records": 0, "duplicates": 0}
+    origin_ns = _origin_ns(mapping)
+    source_commands = []
+    source_metadata = {}
+    if input_format == "cryodaq2-wal":
+        rows = _wal_rows(paths, origin_ns, receipt)
+    else:
+        native = _decode(paths[0].read_bytes(), paths[0])
+        if (not isinstance(native, dict) or type(native.get("schema_version")) is not int
+                or native["schema_version"] != 1
+                or native.get("assembly_id") != mapping["assembly_id"]
+                or any(not isinstance(native.get(k), cls) for k, cls in (
+                    ("origin", dict), ("snapshot", dict), ("channels", dict),
+                    ("records", list), ("commands", list),
+                ))):
+            raise ContractError("invalid CryoDAQ2 Journal v1 header or assembly")
+        receipt["source_origin"] = native["origin"]
+        receipt["source_snapshot"] = native["snapshot"]
+        receipt["source_run_id"] = native.get("run_id")
+        clock_shift_s = _journal_clock_shift(native, origin_ns, receipt)
+        for command in native["commands"]:
+            if not isinstance(command, dict):
+                raise ContractError("invalid CryoDAQ2 Journal command")
+            source_commands.append({
+                **command,
+                **{key: _native_number(command.get(key), key) + clock_shift_s
+                   for key in ("t_s", "available_at_s") if key in command},
+            })
+        source_metadata = native["channels"]
+        rows = _journal_rows(native, clock_shift_s, receipt)
+
+    seen = {}
+    excluded = Counter()
+    outputs = []
+    records = []
+    observed_units = {}
+    observed_instruments = {}
+    missing_wal_keys = []
+    for row, wal_key in rows:
+        source_channel = _text(row["channel"], "CryoDAQ2 source channel")
+        instrument = row["instrument_id"]
+        if wal_key is None:
+            location = source_metadata[source_channel].get("location")
+            if instrument is None and isinstance(location, str) and location in instruments:
+                instrument = location
+        if wal_key is not None or instrument is not None:
+            _text(instrument, "CryoDAQ2 instrument_id")
+        unit = _text(row["unit"], "CryoDAQ2 unit")
+        quality = row.get("quality")
+        if quality not in ("good", "bad", "missing"):
+            raise ContractError("invalid CryoDAQ2 quality")
+        value = row.get("value")
+        if quality == "good" or value is not None:
+            _native_number(value, "measurement value")
+        times = {key: row[key] for key in _TIMING}
+        t, start, end, available = times.values()
+        if not start <= t <= end <= available:
+            raise ContractError(f"invalid CryoDAQ2 measurement timing for {source_channel!r}")
+        if _repeat(seen, (instrument, source_channel, t), (unit, value, quality, start, end, available)):
+            receipt["duplicates"] += 1
+            continue
+        mapped = native_specs.get((instrument, source_channel) if wal_key is not None else source_channel)
+        if mapped is None:
+            reason = "unmapped"
+            if unit == "Ohm":
+                reason = "resistance_diagnostic"
+            elif unit == "1" and source_channel.endswith("_output"):
+                reason = "output_readback"
+                if wal_key is not None:
+                    outputs.append({
+                        **times, "instrument_id": instrument, "source_channel": source_channel, "unit": unit,
+                        "value": value, "quality": quality, "wal_key": list(wal_key),
+                    })
+            excluded[instrument, source_channel, unit, reason] += 1
+            continue
+        name, spec = mapped
+        if instrument is not None and instrument != spec["instrument_id"]:
+            raise ContractError(f"CryoDAQ2 instrument_id conflicts with mapping for {name!r}")
+        factor = _UNIT_SCALES.get((unit, spec["unit"]))
+        if factor is None or unit != spec.get("source_unit", unit):
+            raise ContractError(f"unexpected unit {unit!r} for CryoDAQ2 role {name!r}")
+        if observed_units.setdefault(name, unit) != unit:
+            raise ContractError(f"changing CryoDAQ2 source unit for {name!r}")
+        observed_instruments[name] = instrument
+        if spec["aperture_model"] == "point" and start != end:
+            raise ContractError(f"CryoDAQ2 aperture disagrees with point model for {name!r}")
+        if quality == "missing" and wal_key is not None:
+            missing_wal_keys.append(list(wal_key))
+        records.append(({
+            **times, "channel": name, "value": value * factor if quality == "good" else None,
+            "quality": "good" if quality == "good" else "bad",
+        }, wal_key))
+
+    missing = channels.keys() - observed_units.keys()
+    if missing:
+        raise ContractError(f"missing mapped CryoDAQ2 roles: {', '.join(sorted(missing))}")
+    records.sort(key=lambda item: (item[0]["t_s"], item[0]["channel"]))
+    for name, metadata in channels.items():
+        metadata["source_unit"] = observed_units[name]
+        metadata["instrument_id"] = observed_instruments[name]
+        metadata["availability_basis"] = "native_journal" if source_metadata else "wal_durable_or_producer"
+        if source_metadata:
+            metadata["source_location"] = source_metadata[metadata["source_channel"]].get("location")
+    receipt["projected_records"] = len(records)
+    receipt["excluded_channels"] = [
+        {"instrument_id": instrument, "source_channel": source_channel, "unit": unit,
+         "reason": reason, "count": count}
+        for (instrument, source_channel, unit, reason), count in excluded.items()
+    ]
+    clock = {"epoch": f"utc_ns:{receipt['time_origin_utc_ns']}", "unit": "s", "monotonic": True}
+    snapshot = {**mapping["snapshot"], "clock": clock, "cryodaq2_import": receipt, "output_readbacks": outputs}
+    if input_format == "cryodaq2-wal":
+        snapshot["record_wal_keys"] = {name: [] for name in channels}
+        for record, key in records:
+            snapshot["record_wal_keys"][record["channel"]].append(list(key))
+        if missing_wal_keys:
+            snapshot["missing_wal_keys"] = missing_wal_keys
+
+    journal = {
+        "schema_version": 1,
+        "run_id": mapping["run_id"],
+        "assembly_id": mapping["assembly_id"],
+        "origin": mapping["origin"],
+        "snapshot": snapshot,
+        "channels": channels,
+        "records": [row for row, _ in records],
+        "commands": source_commands,
+    }
+    journal = normalize_aperture_assumption(journal)
+    _validate_journal(journal)
     return journal
