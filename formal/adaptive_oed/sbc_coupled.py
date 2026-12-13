@@ -49,17 +49,19 @@ from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
+from numbers import Real
 from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
-from scipy.linalg import cho_factor, cho_solve
+from scipy.linalg import cho_factor, cho_solve, solve_triangular
 from scipy.special import erfcx, log_ndtr, logsumexp, ndtr, ndtri, ndtri_exp
 from scipy.stats import beta as beta_dist
 from scipy.stats import chi2 as chi2_dist
 from scipy.stats import chisquare, kstest
 from scipy.stats import norm as norm_dist
 
+from . import confirmation_dispatcher
 from .baselines import B1FreeCooldownController
 from .contracts import (
     ActionMode,
@@ -107,6 +109,8 @@ from .plant import CoupledCryoPlant
 Z_90: float = float(norm_dist.ppf(0.95))
 VALID_POLICIES: tuple[str, ...] = ("free", "continuous_vb", "snodgrass_deriv", "b3_oed2")
 _SCREEN_REF_K: float = 82.0
+_OPEN_SEED_BASE = 1001
+_COMPLETED_STOP_STATUSES = frozenset({"target_reached", "diminishing_returns"})
 
 
 def _init_worker() -> None:
@@ -1211,15 +1215,39 @@ def clopper_pearson_ci95(k: int, n: int) -> tuple[float, float]:
     return (lo, hi)
 
 
+def _checked_covariance(cov: np.ndarray, dim: int) -> np.ndarray:
+    """Check covariance matrices to a relative 1e-12 rounding tolerance."""
+    cov = np.asarray(cov)
+    if (
+        cov.ndim < 2 or cov.shape[-2:] != (dim, dim)
+        or not np.issubdtype(cov.dtype, np.number) or np.iscomplexobj(cov)
+        or not np.isfinite(cov).all()
+    ):
+        raise ValueError(f"SBC covariance must be finite and have shape (..., {dim}, {dim})")
+    if dim == 0:
+        return cov
+    cov = np.asarray(cov, dtype=np.float64)
+    if not np.isfinite(cov).all():
+        raise ValueError("SBC covariance exceeds float64 range")
+    transposed = np.swapaxes(cov, -1, -2)
+    tolerance = 1e-12 * np.max(np.abs(cov), axis=(-2, -1), keepdims=True)
+    if np.any(np.abs(cov - transposed) > tolerance):
+        raise ValueError("SBC covariance must be symmetric")
+    sym = 0.5 * cov + 0.5 * transposed
+    if np.any(np.linalg.eigvalsh(sym)[..., 0] < -tolerance[..., 0, 0]):
+        raise ValueError("SBC covariance must be positive semidefinite")
+    return sym
+
+
 def _mahalanobis_chi2_rank(
     diff: np.ndarray,
     cov: np.ndarray,
 ) -> tuple[float, float, int]:
     """Compute Mahalanobis d^2 = diff^T cov^{-1} diff and exact chi^2_df CDF rank."""
     df = int(diff.size)
+    sym = _checked_covariance(cov, df)
     if df == 0:
         return (float("nan"), float("nan"), 0)
-    sym = 0.5 * (cov + cov.T)
     jitter = 0.0
     for _ in range(6):
         try:
@@ -1397,29 +1425,30 @@ def _conditional_gaussian_moments(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Exact Schur-complement conditional Gaussian moments `(mu_{a|b}, cov_{a|b})`."""
     d_b = int(mu_b.size)
+    sym_aa = _checked_covariance(cov_aa, mu_a.size)
     if d_b == 0:
-        return (mu_a.copy(), 0.5 * (cov_aa + cov_aa.T))
-    sym_bb = 0.5 * (cov_bb + cov_bb.T)
+        return mu_a.copy(), sym_aa
+    sym_bb = _checked_covariance(cov_bb, d_b)
+    rhs = np.column_stack((cov_ab.T, x_b - mu_b))
+    identity = np.eye(d_b)
     jitter = 0.0
-    solved = False
-    gain = np.zeros((mu_a.size, d_b), dtype=np.float64)
     for _ in range(6):
         try:
-            cf = cho_factor(sym_bb + jitter * np.eye(d_b, dtype=np.float64), lower=True)
-            gain = cho_solve(cf, cov_ab.T).T
-            solved = True
+            factor, _ = cho_factor(sym_bb + jitter * identity, lower=True)
+            whitened = solve_triangular(factor, rhs, lower=True)
             break
         except np.linalg.LinAlgError:
             jitter = 1e-12 if jitter == 0.0 else jitter * 10.0
-    if not solved:
+    else:
         eigvals, eigvecs = np.linalg.eigh(sym_bb)
         floor = max(1e-12 * float(np.max(eigvals)), 1e-15)
-        inv_bb = (eigvecs * (1.0 / np.maximum(eigvals, floor))[None, :]) @ eigvecs.T
-        gain = cov_ab @ inv_bb
-    mu_cond = mu_a + gain @ (x_b - mu_b)
-    cov_cond = cov_aa - gain @ cov_ab.T
-    cov_cond = 0.5 * (cov_cond + cov_cond.T)
-    return (mu_cond, cov_cond)
+        whitened = (eigvecs.T @ rhs) / np.sqrt(np.maximum(eigvals, floor))[:, None]
+    # Form the Schur term as a Gram matrix. A second triangular solve followed
+    # by gain @ cov_ab.T can lose symmetry when the conditioning block is ill-conditioned.
+    cross = whitened[:, :-1]
+    mu_cond = mu_a + cross.T @ whitened[:, -1]
+    cov_cond = _checked_covariance(sym_aa - cross.T @ cross, mu_a.size)
+    return mu_cond, cov_cond
 
 
 def _cov_requires_eig_projection(cov: np.ndarray) -> bool:
@@ -1588,7 +1617,7 @@ def _mixture_hpd_rank_with_se(
     w_k = w[keep]
     w_k = w_k / max(float(np.sum(w_k)), 1e-30)
     mu_k = mu_sub[:, keep]
-    cov_k = cov_sub_batch[keep]
+    cov_k = _checked_covariance(cov_sub_batch[keep], d_sub)
     k_cnt = int(w_k.size)
     if k_cnt == 0 or d_sub == 0:
         return (float("nan"), float("nan"))
@@ -1598,7 +1627,7 @@ def _mixture_hpd_rank_with_se(
         return (rank_exact, 0.0)
 
     eye = np.eye(d_sub, dtype=np.float64)
-    L_k = np.linalg.cholesky(0.5 * (cov_k + np.swapaxes(cov_k, 1, 2)) + 1e-12 * eye[None, :, :])
+    L_k = np.linalg.cholesky(cov_k + 1e-12 * eye[None, :, :])
     logdet_k = 2.0 * np.sum(
         np.log(np.maximum(np.diagonal(L_k, axis1=1, axis2=2), 1e-30)), axis=1
     )
@@ -1680,7 +1709,7 @@ def _conditional_mixture_hpd_rank_with_se(
         if d_b == 0:
             log_lik_b = 0.0
         else:
-            sym_bb = 0.5 * (cov_bb_k + cov_bb_k.T)
+            sym_bb = _checked_covariance(cov_bb_k, d_b)
             diff_b = x_b - mu_b_k
             jitter = 0.0
             logdet_b = 0.0
@@ -1767,7 +1796,7 @@ def evaluate_mixture_sbc_diagnostics(
     eta_pos = {int(full_i): loc_i for loc_i, full_i in enumerate(eta_idx.tolist())}
     w_n = np.asarray(components.w_norm, dtype=np.float64)
     mu_m = np.asarray(components.mu_mat, dtype=np.float64)
-    cov_b = np.asarray(components.cov_eta_batch, dtype=np.float64)
+    cov_b = _checked_covariance(components.cov_eta_batch, eta_idx.size)
 
     # 1. Exact marginal mixture PITs for all coordinates
     pit_mix = np.empty(dim, dtype=np.float64)
@@ -2141,6 +2170,7 @@ class TrialSpec:
 
 
 def _run_single_trial(spec: TrialSpec) -> dict[str, Any]:
+    confirmation_dispatcher.enforce_confirmation_lock(panel="open", planned_seeds=(spec.seed,))
     t0 = time.perf_counter()
     t_grid_k = tuple(float(t) for t in spec.t_grid_k)
     if spec.mode == "matched":
@@ -2340,12 +2370,29 @@ def _run_single_trial(spec: TrialSpec) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _checked_rank(value: object, key: str) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+        raise TypeError(f"SBC rank {key!r} must be a real number")
+    rank = float(value)
+    if not math.isfinite(rank):
+        raise ValueError(f"Non-finite SBC rank in {key!r}: {rank!r}")
+    if not 0.0 <= rank <= 1.0:
+        raise ValueError(f"SBC rank {key!r} must lie in [0, 1]: {rank!r}")
+    return rank
+
+
+def _checked_hit(value: object, key: str) -> bool:
+    if type(value) is not bool:
+        raise TypeError(f"SBC hit {key!r} must be a bool")
+    return value
+
+
 def _descriptive_rank_hist(ranks: Sequence[float], n_bins: int = 10) -> dict[str, Any]:
     """Descriptive 10-bin rank histogram ONLY for correlated pooled cross-knot arrays.
 
     Never computes i.i.d. KS or chi-squared p-values across knots drawn from the same trial.
     """
-    arr = np.asarray([r for r in ranks if math.isfinite(r)], dtype=np.float64)
+    arr = np.asarray([_checked_rank(r, "histogram") for r in ranks], dtype=np.float64)
     n = int(arr.size)
     if n == 0:
         hist_list = [0] * n_bins
@@ -2379,7 +2426,7 @@ def _holm_bonferroni_min_p(pvalues: Sequence[float | None]) -> float | None:
 
 
 def _rank_uniformity_stats(ranks: Sequence[float], n_bins: int = 10) -> dict[str, Any]:
-    arr = np.asarray([r for r in ranks if math.isfinite(r)], dtype=np.float64)
+    arr = np.asarray([_checked_rank(r, "histogram") for r in ranks], dtype=np.float64)
     n = int(arr.size)
     if n == 0:
         return {
@@ -2438,8 +2485,8 @@ def _build_q2_marginal_summary(
     for i, tk in enumerate(t_grid):
         errs = [float(tr[stage_key]["q2_err"][i]) for tr in valid_trials]
         sds = [float(tr[stage_key]["q2_sd"][i]) for tr in valid_trials]
-        ranks = [float(tr[stage_key][rank_key][i]) for tr in valid_trials]
-        hits = [bool(tr[stage_key][hit_key][i]) for tr in valid_trials]
+        ranks = [_checked_rank(tr[stage_key][rank_key][i], rank_key) for tr in valid_trials]
+        hits = [_checked_hit(tr[stage_key][hit_key][i], hit_key) for tr in valid_trials]
         vis = [bool(tr[stage_key]["visited_mask"][i]) for tr in valid_trials]
 
         k_all = sum(hits)
@@ -2516,8 +2563,8 @@ def _build_asm_marginal_summary(
     for j, nm in enumerate(names):
         errs = [float(tr[stage_key]["asm_err"][j]) for tr in valid_trials]
         sds = [float(tr[stage_key]["asm_sd"][j]) for tr in valid_trials]
-        ranks = [float(tr[stage_key][rank_key][j]) for tr in valid_trials]
-        hits = [bool(tr[stage_key][hit_key][j]) for tr in valid_trials]
+        ranks = [_checked_rank(tr[stage_key][rank_key][j], rank_key) for tr in valid_trials]
+        hits = [_checked_hit(tr[stage_key][hit_key][j], hit_key) for tr in valid_trials]
         k_j = sum(hits)
         ci_j = clopper_pearson_ci95(k_j, n_trials)
         mean_sd = _safe_mean(sds)
@@ -2588,15 +2635,8 @@ def _aggregate_block_strict(
                 f"Missing required SBC block '{block_name}' ({rank_key}/{hit_key}) "
                 f"in stage '{stage_key}' trial index {idx_t}"
             )
-        r_val = float(st[rank_key])
-        if not math.isfinite(r_val):
-            raise ValueError(
-                f"Non-finite SBC rank in block '{block_name}' ({rank_key}={r_val!r}) "
-                f"in stage '{stage_key}' trial index {idx_t}"
-            )
-        ranks.append(r_val)
-        if bool(st[hit_key]):
-            hits += 1
+        ranks.append(_checked_rank(st[rank_key], rank_key))
+        hits += _checked_hit(st[hit_key], hit_key)
         if hpd_mc_se_key is not None:
             if hpd_mc_se_key in st and math.isfinite(float(st[hpd_mc_se_key])):
                 mc_ses.append(float(st[hpd_mc_se_key]))
@@ -2631,8 +2671,10 @@ def _aggregate_stage(
     prior: PriorSpec,
     *,
     require_mixture: bool = False,
+    completed_only: bool = False,
 ) -> dict[str, Any]:
     n_total = len(trials)
+    n_completed = sum(tr.get("stop_status") in _COMPLETED_STOP_STATUSES for tr in trials)
     if stage_key == "checkpoint":
         valid_trials = [
             tr
@@ -2640,7 +2682,11 @@ def _aggregate_stage(
             if bool(tr.get("reached_checkpoint", False)) and tr.get(stage_key) is not None
         ]
     else:
-        valid_trials = [tr for tr in trials if tr.get(stage_key) is not None]
+        valid_trials = [
+            tr for tr in trials
+            if tr.get(stage_key) is not None
+            and (not completed_only or tr.get("stop_status") in _COMPLETED_STOP_STATUSES)
+        ]
     n_trials = len(valid_trials)
     n_missing = n_total - n_trials
 
@@ -2648,7 +2694,8 @@ def _aggregate_stage(
     n_knots = len(t_grid)
     names = tuple(prior.param_names)
     n_asm = len(names)
-    prior_asm_sd = np.sqrt(np.maximum(np.diag(prior.cov[n_knots:, n_knots:]), 1e-16))
+    prior_cov = _checked_covariance(prior.cov, prior.dim)
+    prior_asm_sd = np.sqrt(np.maximum(np.diag(prior_cov[n_knots:, n_knots:]), 1e-16))
     common13_idx, extra4_idx = _split_common13_and_extra_indices(t_grid)
     has_extra4 = bool(extra4_idx and common13_idx)
 
@@ -2674,6 +2721,10 @@ def _aggregate_stage(
         )
     )
     denominators = {
+        "launched": n_total,
+        "reached_checkpoint": sum(tr.get("reached_checkpoint") is True for tr in trials),
+        "completed": n_completed,
+        "aborted": n_total - n_completed,
         "assigned": n_total,
         "reached": n_trials,
         "missing": n_missing,
@@ -2703,7 +2754,7 @@ def _aggregate_stage(
             f"({n_mix_present}/{n_trials} reached trials)"
         )
     use_mixture = bool(n_trials > 0 and n_mix_present == n_trials)
-    scoring_source = "exact_mixture" if use_mixture else "gaussian_moment_matched"
+    scoring_source = "exact_mixture" if require_mixture or use_mixture else "gaussian_moment_matched"
 
     if use_mixture:
         for idx_t, tr in enumerate(valid_trials):
@@ -2719,12 +2770,6 @@ def _aggregate_stage(
                         f"Missing or malformed mixture marginal array '{arr_k}' "
                         f"in stage '{stage_key}' trial index {idx_t}"
                     )
-            if any(not math.isfinite(float(x)) for x in st["q2_rank_mix"]) or any(
-                not math.isfinite(float(x)) for x in st["asm_rank_mix"]
-            ):
-                raise ValueError(
-                    f"Non-finite mixture marginal PIT in stage '{stage_key}' trial index {idx_t}"
-                )
 
     # 1. Per-knot Q2(T_k) & assembly marginals:
     #    - Gaussian moment-matched ALWAYS computed explicitly as separate diagnostic
@@ -2772,8 +2817,8 @@ def _aggregate_stage(
     for i, tk in enumerate(t_grid):
         errs = [float(tr[stage_key]["net_err"][i]) for tr in valid_trials]
         sds = [float(tr[stage_key]["net_sd"][i]) for tr in valid_trials]
-        ranks = [float(tr[stage_key]["net_rank"][i]) for tr in valid_trials]
-        hits = [bool(tr[stage_key]["net_hit90"][i]) for tr in valid_trials]
+        ranks = [_checked_rank(tr[stage_key]["net_rank"][i], "net_rank") for tr in valid_trials]
+        hits = [_checked_hit(tr[stage_key]["net_hit90"][i], "net_hit90") for tr in valid_trials]
         vis = [bool(tr[stage_key]["visited_mask"][i]) for tr in valid_trials]
         k_net = sum(hits)
         ci_net = clopper_pearson_ci95(k_net, n_trials)
@@ -2813,8 +2858,12 @@ def _aggregate_stage(
         df_val=n_knots,
     )
     maha_vis_valid = [tr for tr in valid_trials if tr[stage_key]["maha_q2_vis_df"] > 0]
-    maha_vis_ranks = [float(tr[stage_key]["maha_q2_vis_rank"]) for tr in maha_vis_valid]
-    maha_vis_hits = sum(1 for tr in maha_vis_valid if tr[stage_key]["maha_q2_vis_hit90"])
+    maha_vis_ranks = [
+        _checked_rank(tr[stage_key]["maha_q2_vis_rank"], "maha_q2_vis_rank") for tr in maha_vis_valid
+    ]
+    maha_vis_hits = sum(
+        _checked_hit(tr[stage_key]["maha_q2_vis_hit90"], "maha_q2_vis_hit90") for tr in maha_vis_valid
+    )
     maha_vis_ci = clopper_pearson_ci95(maha_vis_hits, len(maha_vis_valid))
 
     maha_full_block = _aggregate_block_strict(
@@ -2985,8 +3034,12 @@ def _aggregate_stage(
         [row["rank"]["ks_pvalue"] for row in per_knot_net]
     )
 
+    scope = "checkpoint" if stage_key == "checkpoint" else "final_snapshot_diagnostic"
+    if completed_only:
+        scope = "completed_stop"
     return {
         "scoring_source": scoring_source,
+        "scoring_scope": scope,
         "complete": bool(n_missing == 0 and n_total > 0),
         "incomplete_reason": "missing_trials_for_stage" if n_missing > 0 else None,
         "denominators": denominators,
@@ -3114,6 +3167,7 @@ def _fmt_num(val: float | None, fmt: str = ".4f") -> str:
 def _render_markdown(summary: dict[str, Any]) -> str:
     n_reached_ckpt = int(summary.get("n_reached_checkpoint", summary["stages"]["checkpoint"]["n_trials"]))
     n_total_all = int(summary.get("n_total", summary["n_trials"]))
+    den = summary["denominators"]
     lines: list[str] = [
         f"# Coupled 5-Node SBC Report (`policy={summary['policy']}`)",
         "",
@@ -3121,6 +3175,7 @@ def _render_markdown(summary: dict[str, Any]) -> str:
         f"- **Git SHA:** `{summary['git_sha']}`",
         f"- **Policy:** `{summary['policy']}` | **Trials (independent replicates):** `{summary['n_trials']}` | **Workers:** `{summary['workers']}`",
         f"- **Seed base:** `{summary['seed_base']}` | **Checkpoint:** `{summary['checkpoint_s']:.0f} s` (`reached {n_reached_ckpt}/{n_total_all}`, unreached omitted — never backfilled) | **GM ripple:** `{summary['with_ripple']}`",
+        f"- **Outcomes:** launched `{den['launched']}`, reached checkpoint `{den['reached_checkpoint']}`, completed `{den['completed']}`, aborted `{den['aborted']}`.",
         f"- **Wall time:** `{summary['wall_time_s']:.2f} s` (`{summary['wall_time_s'] / max(summary['n_trials'], 1):.2f} s/trial` effective)",
         f"- **Signed `background_b0_w` truncation rate:** `{_fmt_pct(summary['b0_truncation_rate'])}` (`{summary['b0_truncated_count']}/{summary['n_trials']}`)",
         f"- **Tail physical-positivity clip rate (all other params):** `{_fmt_pct(summary['physical_clip_rate'])}` (`{summary['physical_clipped_count']}/{summary['n_trials']}`)",
@@ -3129,7 +3184,10 @@ def _render_markdown(summary: dict[str, Any]) -> str:
         "",
     ]
 
-    for stage_label, stage_key in (("Stopping Time (`final_at_stop`)", "stop"), (f"Fixed Checkpoint ({summary['checkpoint_s']:.0f} s)", "checkpoint")):
+    for stage_label, stage_key in (
+        ("Completed Stopping Time", "completed_stop"),
+        (f"Fixed Checkpoint ({summary['checkpoint_s']:.0f} s)", "checkpoint"),
+    ):
         st = summary["stages"][stage_key]
         n_st = int(st["n_trials"])
         n_st_tot = int(st.get("n_total", summary["n_trials"]))
@@ -3138,13 +3196,13 @@ def _render_markdown(summary: dict[str, Any]) -> str:
             [
                 f"## {stage_label}",
                 "",
-                f"- **Denominator:** `{n_st}/{n_st_tot}` trials (`{n_st_miss}` unreached/omitted; never backfilled from early-stop finals)",
+                f"- **Denominator:** `{n_st}/{n_st_tot}` trials (`{n_st_miss}` omitted)",
             ]
         )
         if n_st == 0:
             lines.extend(
                 [
-                    f"- **Status:** No trials reached this checkpoint; all checkpoint statistics are explicitly `None` (`0/{n_st_tot}`).",
+                    f"- **Status:** No trials qualified for this stage. Statistics are `None` (`0/{n_st_tot}`).",
                     "",
                 ]
             )
@@ -3360,7 +3418,7 @@ def run_sbc_campaign(
     workers: int,
     policy: str,
     output_dir: str | Path,
-    seed_base: int = 20261212,
+    seed_base: int = _OPEN_SEED_BASE,
     checkpoint_s: float = 2400.0,
     max_horizon_s: float = 28_800.0,
     dt_control_s: float = 0.2,
@@ -3371,13 +3429,18 @@ def run_sbc_campaign(
     relinearize_snapshots: bool = False,
     cli_command: str = "",
 ) -> dict[str, Any]:
-    """Run parallel 5-node coupled SBC campaign and write JSON/CSV/Markdown artifacts."""
+    """Run a parallel, open-seed SBC campaign and write JSON/CSV/Markdown artifacts."""
     if policy not in VALID_POLICIES:
         raise ValueError(f"Unsupported policy {policy!r}; expected one of {VALID_POLICIES}")
     if mode not in ("production", "matched"):
         raise ValueError(f"Unsupported mode {mode!r}; expected 'production' or 'matched'")
-    if n_trials < 1:
-        raise ValueError("n_trials must be >= 1")
+    if type(n_trials) is not int or n_trials < 1:
+        raise ValueError("n_trials must be a positive integer")
+    if type(seed_base) is not int:
+        raise confirmation_dispatcher.ConfirmationLockError("SBC seed_base must be an integer")
+    seeds = confirmation_dispatcher.enforce_confirmation_lock(
+        panel="open", planned_seeds=range(seed_base, seed_base + n_trials)
+    )
     workers_eff = max(1, min(int(workers), int(n_trials)))
     grid_tuple = tuple(float(t) for t in t_grid_k)
 
@@ -3401,7 +3464,7 @@ def run_sbc_campaign(
     specs = [
         TrialSpec(
             trial_idx=r,
-            seed=int(seed_base) + r,
+            seed=seed,
             policy=policy,
             checkpoint_s=float(checkpoint_s),
             max_horizon_s=float(max_horizon_s),
@@ -3412,7 +3475,7 @@ def run_sbc_campaign(
             t_grid_k=grid_tuple,
             relinearize_snapshots=bool(relinearize_snapshots or mode == "matched"),
         )
-        for r in range(n_trials)
+        for r, seed in enumerate(seeds)
     ]
 
     if workers_eff == 1:
@@ -3433,8 +3496,14 @@ def run_sbc_campaign(
         if bool(tr.get("reached_checkpoint", False)) and tr.get("checkpoint") is not None
     )
     n_reached_2400s = sum(1 for tr in trials if bool(tr.get("reached_2400s", False)))
-    ckpt_stage = _aggregate_stage(trials, "checkpoint", prior)
-    stop_stage = _aggregate_stage(trials, "stop", prior)
+    require_mixture = mode == "matched" or relinearize_snapshots
+    ckpt_stage = _aggregate_stage(trials, "checkpoint", prior, require_mixture=require_mixture)
+    completed_stage = _aggregate_stage(
+        trials, "stop", prior, require_mixture=require_mixture, completed_only=True
+    )
+    # Preserve the production diagnostic for existing report readers. Primary
+    # reporting and all exact-mixture campaigns score completed stops only.
+    stop_stage = completed_stage if require_mixture else _aggregate_stage(trials, "stop", prior)
     summary: dict[str, Any] = {
         "schema_version": "oed2_sbc_coupled_v1",
         "timestamp_utc": datetime.now(UTC).isoformat(),
@@ -3442,6 +3511,7 @@ def run_sbc_campaign(
         "cli_command": cli_command,
         "policy": policy,
         "mode": mode,
+        "require_mixture": require_mixture,
         "t_grid_k": list(grid_tuple),
         "n_trials": n_trials,
         "n_total": n_trials,
@@ -3460,13 +3530,14 @@ def run_sbc_campaign(
         "physical_clipped_count": phys_clip,
         "physical_clip_rate": float(phys_clip / n_trials),
         "total_rejected_draws": total_rejected,
-        "denominators": stop_stage["denominators"],
+        "denominators": completed_stage["denominators"],
         "checkpoint_denominators": ckpt_stage["denominators"],
         "max_energy_ledger_uW": float(max(tr["energy_ledger_max_uW"] for tr in trials)),
         "mean_total_time_s": float(np.mean([tr["total_time_s"] for tr in trials])),
         "mean_heater_energy_j": float(np.mean([tr["heater_energy_j"] for tr in trials])),
         "stages": {
             "checkpoint": ckpt_stage,
+            "completed_stop": completed_stage,
             "stop": stop_stage,
             "final_at_stop": stop_stage,
         },
@@ -3483,20 +3554,21 @@ def run_sbc_campaign(
 
 
 def _compact_policy_summary(summary: dict[str, Any], out_dir: Path) -> dict[str, Any]:
-    st = summary["stages"]["stop"]
+    st = summary["stages"]["completed_stop"]
     q2_block = st["multivariate_chi2"]["q2_all_knots"]
     full_block = st["blocks"]["full"]
     return {
         "policy": summary["policy"],
         "n_trials": summary["n_trials"],
+        "denominators": summary["denominators"],
         "wall_time_s": round(summary["wall_time_s"], 2),
         "b0_truncation_rate": summary["b0_truncation_rate"],
         "physical_clip_rate": summary["physical_clip_rate"],
         "max_energy_ledger_uW": round(summary["max_energy_ledger_uW"], 4),
         "stop_visit_4p5_rate": st["visit_4p5_rate"],
-        "stop_mean_q2_rmse_w": round(st["mean_q2_rmse_w"], 4),
-        "stop_mean_q2_bias_w": round(st["mean_q2_bias_w"], 4),
-        "stop_mean_nis_chi2": round(st["mean_nis_chi2"], 3),
+        "stop_mean_q2_rmse_w": round(st["mean_q2_rmse_w"], 4) if st["mean_q2_rmse_w"] is not None else None,
+        "stop_mean_q2_bias_w": round(st["mean_q2_bias_w"], 4) if st["mean_q2_bias_w"] is not None else None,
+        "stop_mean_nis_chi2": round(st["mean_nis_chi2"], 3) if st["mean_nis_chi2"] is not None else None,
         "stop_min_knot_ks_p_holm": st["min_knot_ks_p_holm"],
         "stop_maha_q2_cov90": q2_block["cov90"],
         "stop_maha_full_cov90": full_block["cov90"],
@@ -3508,23 +3580,23 @@ def _render_comparison_markdown(summaries: list[dict[str, Any]]) -> str:
     lines: list[str] = [
         "# Coupled 5-Node SBC Multi-Policy Comparison",
         "",
-        "| Policy | Trials | Wall [s] | B0 Trunc | Max Ledger [uW] | 4.5 K Visit | Q2 RMSE [W] | Q2 Bias [W] | Pooled Cov90 (All / Vis, desc.) | Min Knot KS p (Holm) | Maha Q2 90% [CI] | Maha Full 90% [CI] | NIS |",
+        "| Policy | Completed / launched | Wall [s] | B0 Trunc | Max Ledger [uW] | 4.5 K Visit | Q2 RMSE [W] | Q2 Bias [W] | Pooled Cov90 (All / Vis, desc.) | Min Knot KS p (Holm) | Maha Q2 90% [CI] | Maha Full 90% [CI] | NIS |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---|---|---:|",
     ]
     for s in summaries:
-        st = s["stages"]["stop"]
+        st = s["stages"]["completed_stop"]
         mq2 = st["multivariate_chi2"]["q2_all_knots"]
         mfull = st["blocks"]["full"]
         lines.append(
-            f"| `{s['policy']}` | {s['n_trials']} | {s['wall_time_s']:.1f} | "
+            f"| `{s['policy']}` | {st['n_trials']} / {s['n_trials']} | {s['wall_time_s']:.1f} | "
             f"{_fmt_pct(s['b0_truncation_rate'])} | {s['max_energy_ledger_uW']:.4f} | "
-            f"{_fmt_pct(st['visit_4p5_rate'])} | {st['mean_q2_rmse_w']:.4f} | "
-            f"{st['mean_q2_bias_w']:+.4f} | {_fmt_pct(st['q2_pooled_all_knots_cov90'])} / "
+            f"{_fmt_pct(st['visit_4p5_rate'])} | {_fmt_num(st['mean_q2_rmse_w'])} | "
+            f"{_fmt_num(st['mean_q2_bias_w'], '+.4f')} | {_fmt_pct(st['q2_pooled_all_knots_cov90'])} / "
             f"{_fmt_pct(st['q2_pooled_visited_knots_cov90'])} | "
             f"{_fmt_p(st['min_knot_ks_p_holm'])} | "
             f"{_fmt_pct(mq2['cov90'])} {_fmt_ci(mq2['cov90_ci95'])} | "
             f"{_fmt_pct(mfull['cov90'])} {_fmt_ci(mfull['cov90_ci95'])} | "
-            f"{st['mean_nis_chi2']:.3f} |"
+            f"{_fmt_num(st['mean_nis_chi2'], '.3f')} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -3553,8 +3625,8 @@ def main(argv: list[str] | None = None) -> int:
         "--seed",
         dest="seed_base",
         type=int,
-        default=20261212,
-        help="Deterministic base seed",
+        default=_OPEN_SEED_BASE,
+        help="Deterministic base seed for an open SBC campaign",
     )
     parser.add_argument("--checkpoint-s", type=float, default=2400.0, help="Fixed checkpoint time [s]")
     parser.add_argument("--max-horizon-s", type=float, default=28_800.0, help="Max sim horizon [s]")
@@ -3620,7 +3692,6 @@ def main(argv: list[str] | None = None) -> int:
 
     summaries: list[dict[str, Any]] = []
     compact_rows: list[dict[str, Any]] = []
-    args.output.mkdir(parents=True, exist_ok=True)
     for pol in policy_list:
         pol_dir = args.output / pol
         summary = run_sbc_campaign(

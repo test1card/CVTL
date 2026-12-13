@@ -4077,6 +4077,25 @@ def run_terminal_stationary_shelves_post_freeze(
            `power_return_ok`, and `env_comparable` all hold (otherwise `unresolved`).
       4. `post_shelf_refined_posterior`: post-shelf `BeliefSnapshot` after assimilating shelf data.
     """
+    budgets = {
+        "shelf_dwell_s": shelf_dwell_s,
+        "max_shelf_s": max_shelf_s,
+        "slope_limit_k_per_min": slope_limit_k_per_min,
+        "tol_w": tol_w,
+        "temp_equivalence_margin_k": temp_equivalence_margin_k,
+        "environment_budget_k": environment_budget_k,
+        "env_k1_max_w_per_k": env_k1_max_w_per_k,
+        "env_s_cold_min_w_per_k": env_s_cold_min_w_per_k,
+        "temp_drift_budget_k": temp_drift_budget_k,
+    }
+    if env_eps_a_max_m2 is not None:
+        budgets["env_eps_a_max_m2"] = env_eps_a_max_m2
+    for name, value in budgets.items():
+        if not _is_strict_finite_number(value) or value < 0:
+            raise ValueError(f"{name} must be finite and nonnegative")
+    if env_s_cold_min_w_per_k == 0:
+        raise ValueError("env_s_cold_min_w_per_k must be positive")
+
     # 1. STRICT FREEZE BEFORE ANY SHELF MOTION (snapshot, posterior_mean, posterior_cov, initial witness)
     frozen_descent = estimator.snapshot()
     raw_est_mean = getattr(estimator, "posterior_mean", None)
@@ -4327,6 +4346,7 @@ def run_terminal_stationary_shelves_post_freeze(
     dwell_req = max(float(shelf_dwell_s), 5.0)
     max_s = max(float(max_shelf_s), dwell_req)
     max_t2_gap_s = max(2.0, 4.0 * float(config.ls218_poll_interval_s))
+    max_power_gap_s = max(2.0, 4.0 * float(config.keithley_poll_interval_s))
     env_fresh_limit_s = max(10.0, 4.0 * float(config.ls218_poll_interval_s))
     min_dwell_samples = max(4, min(6, int(dwell_req / max(float(config.ls218_poll_interval_s), 0.2) * 0.5)))
 
@@ -4590,6 +4610,15 @@ def run_terminal_stationary_shelves_post_freeze(
             and abs(float(st.power_b_w)) <= 1e-6
             and abs(p_mean) <= 1e-4
         )
+        off_evidence = None
+        if aba_return_check and label in ("0_pre", "0_post"):
+            off_evidence = verify_dual_branch_off(
+                ledger,
+                t_off_s=max(t_enter, now_end_s - dwell_req),
+                t_end_s=now_end_s,
+                max_gap_s=max_power_gap_s,
+            )
+            both_branches_off = both_branches_off and off_evidence.confirmed
         t2_sample_age_s: float | None = (
             float(now_end_s - last_good_t2_s) if last_good_t2_s is not None else None
         )
@@ -4724,6 +4753,7 @@ def run_terminal_stationary_shelves_post_freeze(
                 "commanded_power_w": float(p_cmd),
                 "end_s": now_end_s,
                 "both_branches_off": bool(both_branches_off),
+                "off_reason": off_evidence.reason if off_evidence is not None and not off_evidence.confirmed else None,
                 "t2_window_pts": [(r[0], r[1]) for r in tail],
                 "t1_window_pts": t1_win if t1_fresh else [],
                 "tscr_window_pts": tscr_win if tscr_fresh else [],
@@ -4796,6 +4826,8 @@ def run_terminal_stationary_shelves_post_freeze(
             "both_settled": both_settled,
             "pre_off_confirmed": pre_off,
             "post_off_confirmed": post_off,
+            "pre_off_reason": pre_m["off_reason"],
+            "post_off_reason": post_m["off_reason"],
             "intervening_heating_occurred": bool(intervening_heating_occurred),
             "delta_n_stationary_w": delta_n,
             "power_return_ok": power_ok,
@@ -4958,8 +4990,11 @@ def run_terminal_stationary_shelves_post_freeze(
                 if b_env_k is None
                 else "environment_not_comparable"
             )
-        elif u_total_k is not None and (abs(delta_t2_k) + u_total_k) <= float(
-            temp_equivalence_margin_k
+        elif not (pre_off and post_off):
+            temp_status = "unresolved"
+            temp_reason = "missing_continuous_branch_off_evidence"
+        elif not raw_shift_detected and u_total_k is not None and (
+            abs(delta_t2_k) + u_total_k <= float(temp_equivalence_margin_k)
         ):
             temp_status = "equivalent"
             temp_reason = "within_temperature_equivalence_margin"

@@ -1,7 +1,6 @@
 """Regression suite for Panel D exact matching fixes (`inference.py` + `sbc_coupled.py`).
 
-Uses strictly open Panel A seeds (`20260801..20260899`) and synthetic unit checks.
-Never touches sealed confirmation seeds (`810000+`, `820000+`, `20261001+`, or physical `C2`).
+Uses fixed open regression seeds below 810000 and synthetic unit checks.
 """
 
 from __future__ import annotations
@@ -273,10 +272,10 @@ def test_cu_rrr_clip_boundary_derivative_zeroed(with_zone_dh: bool) -> None:
     [DEFAULT_T_GRID_K, B2A_NAT17_MID_T_GRID_K],
     ids=["24d_13knot", "28d_17knot"],
 )
-def test_seed_20260806_no_cu_rrr_laplace_explosion(grid: tuple[float, ...]) -> None:
-    """Open seed 20260806 (raw draw #0 has cu_rrr=5.225<10) is rejected cleanly with O(1) D^2/df."""
+def test_seed_60244_no_cu_rrr_laplace_explosion(grid: tuple[float, ...]) -> None:
+    """Open seed 60244 (raw draw #0 has cu_rrr=4.399<10) is rejected cleanly with O(1) D^2/df."""
     _cfg, draw, est, _plant, t_end = _run_short_matched_trajectory(
-        grid=grid, seed=20260806, horizon_s=1200.0
+        grid=grid, seed=60244, horizon_s=1200.0
     )
     assert draw.n_rejected_draws == 1
     assert 10.0 <= draw.cu_rrr <= 500.0
@@ -297,7 +296,7 @@ def test_seed_20260806_no_cu_rrr_laplace_explosion(grid: tuple[float, ...]) -> N
         post_cov=est.posterior_cov,
         t_grid_k=est.prior.t_grid_k,
         mixture_components=comp,
-        hpd_seed=20260806,
+        hpd_seed=60244,
     )
     # Historically D^2 exploded to > 1e6; must now be well-behaved O(dim)
     assert snap["maha_full_d2"] < 120.0
@@ -312,8 +311,8 @@ def test_seed_20260806_no_cu_rrr_laplace_explosion(grid: tuple[float, ...]) -> N
     [DEFAULT_T_GRID_K, B2A_NAT17_MID_T_GRID_K],
     ids=["24d_13knot", "28d_17knot"],
 )
-def test_seed_20260814_negative_b0_energy_ledger_under_1uW(grid: tuple[float, ...]) -> None:
-    """Open seed 20260814 (B0=-0.490 W) must keep Nodes 0-3 above 2.02 K and ledger <= 1.0 uW."""
+def test_seed_64401_negative_b0_energy_ledger_under_1uW(grid: tuple[float, ...]) -> None:
+    """Open seed 64401 (B0=-0.489 W) must keep Nodes 0-3 above 2.02 K and ledger <= 1.0 uW."""
     assert _neg_b0_fixture_taper(3.5) == 1.0
     assert _neg_b0_fixture_taper(4.5) == 1.0
     assert _neg_b0_fixture_taper(280.0) == 1.0
@@ -321,7 +320,7 @@ def test_seed_20260814_negative_b0_energy_ledger_under_1uW(grid: tuple[float, ..
     assert 0.0 < _neg_b0_fixture_taper(2.9) < 1.0
 
     cfg, prior, noise = build_matched_sbc_configs(t_grid_k=grid, max_horizon_s=3600.0)
-    draw, obs_seed = draw_prior_theta_matched(prior, 20260814)
+    draw, obs_seed = draw_prior_theta_matched(prior, 64401)
     assert draw.background_b0_w < -0.45
     assert draw.n_rejected_draws == 0
 
@@ -374,11 +373,11 @@ def test_seed_20260814_negative_b0_energy_ledger_under_1uW(grid: tuple[float, ..
         draw=draw,
         components=comp,
         t_grid_k=prior.t_grid_k,
-        hpd_seed=20260814,
+        hpd_seed=64401,
     )
-    assert snap.nis_chi2 < 2.5, f"Expected NIS < 2.5 on 20260814, got {snap.nis_chi2:.3f}"
+    assert snap.nis_chi2 < 2.5, f"Expected NIS < 2.5 on 64401, got {snap.nis_chi2:.3f}"
     assert diag["maha_full_mix_d2"] < 100.0, (
-        f"Expected maha_full_mix_d2 < 100 on 20260814, got {diag['maha_full_mix_d2']:.2f}"
+        f"Expected maha_full_mix_d2 < 100 on 64401, got {diag['maha_full_mix_d2']:.2f}"
     )
 
 
@@ -392,7 +391,7 @@ def test_return_mixture_components_exact_parity_and_backward_compat(
 ) -> None:
     """return_mixture_components=True reconstructs mean/cov to <1e-12; default False stays None."""
     _cfg, draw, est, _plant, t_end = _run_short_matched_trajectory(
-        grid=grid, seed=20260801, horizon_s=900.0
+        grid=grid, seed=60801, horizon_s=900.0
     )
 
     # Default False: 100% backward compatible (no components attached)
@@ -466,7 +465,7 @@ def test_return_mixture_components_exact_parity_and_backward_compat(
         draw=draw,
         components=comp,
         t_grid_k=est.prior.t_grid_k,
-        hpd_seed=20260801,
+        hpd_seed=60801,
     )
     assert len(diag["q2_rank_mix"]) == len(grid)
     assert len(diag["asm_rank_mix"]) == len(draw.param_names)
@@ -485,9 +484,9 @@ def test_unconstrained_bg_fix_frac_not_flagged_and_matched_rejection() -> None:
     prior17 = build_prior_from_assembly(AssemblyPriorSpec(), t_grid_k=B2A_NAT17_MID_T_GRID_K)
     f_idx13 = prior13.n_knots + IDX_BG_FIX_FRAC
 
-    # Confirm split-RNG assembly parity across 13 vs 17 on open seed 20260801
-    d13, obs13 = draw_prior_theta_matched(prior13, 20260801)
-    d17, obs17 = draw_prior_theta_matched(prior17, 20260801)
+    # Confirm split-RNG assembly parity across 13 vs 17 on open seed 60801
+    d13, obs13 = draw_prior_theta_matched(prior13, 60801)
+    d17, obs17 = draw_prior_theta_matched(prior17, 60801)
     assert obs13 == obs17
     assert np.array_equal(d13.theta_true[13:], d17.theta_true[17:])
 
@@ -495,7 +494,7 @@ def test_unconstrained_bg_fix_frac_not_flagged_and_matched_rejection() -> None:
     wide_ap = AssemblyPriorSpec(bg_fix_frac_sd=0.40)
     wide_prior = build_prior_from_assembly(wide_ap, t_grid_k=DEFAULT_T_GRID_K)
     found_out_of_box = False
-    for s in range(20260801, 20260840):
+    for s in range(60801, 60840):
         rec, _ = draw_prior_theta_matched(wide_prior, s)
         raw_f = float(rec.theta_true[f_idx13])
         if raw_f < 0.05 or raw_f > 0.95:
@@ -532,7 +531,7 @@ def test_unconstrained_bg_fix_frac_not_flagged_and_matched_rejection() -> None:
     )
     cfg = PlantConfig()
     sc = BenchmarkScenario(
-        scenario_id="lin_q2", split="dev", seed=20260801, origin="test_only"
+        scenario_id="lin_q2", split="dev", seed=60801, origin="test_only"
     )
     p_matched = MatchedPriorPredictivePlant(draw=neg_draw, scenario=sc, config=cfg)
     p_stock = PriorPredictivePlant(draw=neg_draw, scenario=sc, config=cfg)
@@ -734,7 +733,7 @@ def _make_analytic_trial_record(
     )
     return {
         "trial_idx": trial_idx,
-        "seed": 20260801 + trial_idx,
+        "seed": 60801 + trial_idx,
         "policy": "free",
         "mode": "matched",
         "param_names": list(names),
@@ -790,7 +789,7 @@ def test_phase2_p1_right_tail_precision_and_hpd_mc_se() -> None:
         b0_idx=n + IDX_B0,
         bimodal=True,
     )
-    rng = np.random.default_rng(20260855)
+    rng = np.random.default_rng(60855)
     theta_draw = rng.multivariate_normal(prior17.mean, prior17.cov)
     draw = PriorDrawRecord(
         theta_true=theta_draw,
@@ -815,7 +814,7 @@ def test_phase2_p1_right_tail_precision_and_hpd_mc_se() -> None:
         draw=draw,
         components=comp,
         t_grid_k=prior17.t_grid_k,
-        hpd_seed=20260855,
+        hpd_seed=60855,
         hpd_draws=1500,
     )
     expected_se90 = math.sqrt(0.9 * 0.1 / 1500.0)
@@ -837,7 +836,7 @@ def test_phase2_p0_mixture_aggregation_replaces_gaussian_and_zeroing_collapses_h
         prior17.cov, prior17.mean, n_knots=n, f_idx=f_idx, b0_idx=n + IDX_B0, bimodal=True
     )
 
-    rng = np.random.default_rng(20260871)
+    rng = np.random.default_rng(60871)
     trials: list[dict[str, Any]] = []
     for r in range(16):
         q_idx = int(rng.choice(comp.f_nodes.size, p=comp.w_norm))
@@ -924,7 +923,7 @@ def test_phase2_five_blocks_analytic_multivariate_and_fail_closed_missing() -> N
     comp_g, _mean_g, _cov_g = _build_analytic_28d_mixture_components(
         prior17.cov, prior17.mean, n_knots=n, f_idx=f_idx, b0_idx=n + IDX_B0, bimodal=False
     )
-    rng_g = np.random.default_rng(20260881)
+    rng_g = np.random.default_rng(60881)
     theta_g = rng_g.multivariate_normal(prior17.mean, prior17.cov)
     tr_g = _make_analytic_trial_record(
         trial_idx=0,
@@ -959,7 +958,7 @@ def test_phase2_five_blocks_analytic_multivariate_and_fail_closed_missing() -> N
     comp_m, mean_m, cov_m = _build_analytic_28d_mixture_components(
         prior17.cov, prior17.mean, n_knots=n, f_idx=f_idx, b0_idx=n + IDX_B0, bimodal=True
     )
-    rng_m = np.random.default_rng(20260891)
+    rng_m = np.random.default_rng(60891)
     trials_m: list[dict[str, Any]] = []
     for r in range(64):
         q_idx = int(rng_m.choice(comp_m.f_nodes.size, p=comp_m.w_norm))
@@ -1072,7 +1071,7 @@ def test_conditional_mixture_pruning_occurs_after_bayesian_reweighting() -> None
         cov_aa,
         cov_bb,
         cov_ab,
-        seed=20260899,
+        seed=60899,
         n_draws=4000,
     )
     assert rank_mode < 0.02
@@ -1088,7 +1087,7 @@ def test_conditional_mixture_pruning_occurs_after_bayesian_reweighting() -> None
         cov_aa,
         cov_bb,
         cov_ab,
-        seed=20260899,
+        seed=60899,
         n_draws=4000,
     )
     assert abs(rank_1sig - 0.6827) < 0.04
@@ -1107,7 +1106,7 @@ def test_conditional_mixture_pruning_occurs_after_bayesian_reweighting() -> None
         cov_aa,
         cov_bb,
         cov_ab,
-        seed=20260899,
+        seed=60899,
         n_draws=1500,
     )
     assert se_ext == 0.0

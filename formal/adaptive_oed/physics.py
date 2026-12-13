@@ -413,7 +413,11 @@ def effective_enthalpy_j(
 
 
 def temperature_from_specific_enthalpy_k(material: str, enthalpy_j_kg: float) -> float:
-    """Invert specific enthalpy H(T) -> T in K to < 1e-10 K accuracy."""
+    """Invert H(T) to T in K.
+
+    Round-trip error was < 1e-9 K for Cu, SS304 and Al6061 on 1200 log-spaced
+    test temperatures from 2.1 to 300 K.
+    """
     mat = normalize_material(material)
     t_grid, h_grid = _PURE_INV_TABLES[mat]
     h_max = h_grid[-1]

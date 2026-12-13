@@ -36,7 +36,12 @@ from typing import Any
 
 import numpy as np
 
-from .clock_witness import validate_clock_witnesses
+from .clock_witness import (
+    DEFAULT_DEFER_BUDGET_FRAC,
+    compute_clock_config_digest,
+    compute_tick_publication_digest,
+    validate_clock_witnesses,
+)
 from .contracts import (
     AssemblyPriorSpec,
     ControllerProtocol,
@@ -678,7 +683,11 @@ def replay_trace(
 
     Asserts exact equality of `power_w`, `menu_id`, `stopping_status`, and
     `window_duration_s` on every tick (wall-clock `tick_ms` is excluded).
+    Any recorded clock witnesses must match the replay configuration and publications.
+    `max_mismatches` caps the returned diagnostics.
     """
+    if type(max_mismatches) is not int or max_mismatches < 0:
+        raise ValueError("max_mismatches must be a non-negative integer")
     validated_grid = None if t_grid_k is None else validate_t_grid_k(t_grid_k)
     if basis_kind is not None:
         _validate_basis_kind(basis_kind)
@@ -768,7 +777,7 @@ def replay_trace(
                     "now_s": None,
                     "diffs": {"ticks": {"reason": "empty_trace"}},
                 },
-            ),
+            )[:max_mismatches],
             unique_conversions=0,
             duplicate_polls_ignored=0,
             controller_name=str(getattr(controller, "name", controller.__class__.__name__)),
@@ -776,6 +785,8 @@ def replay_trace(
 
     previous_now = None
     now_sequence: list[float] = []
+    has_clock_witness = any("clock_witness" in row for row in trace)
+    publication_digests: list[str] = []
     for idx, row in enumerate(trace):
         diffs: dict[str, dict[str, Any]] = {}
         try:
@@ -785,6 +796,15 @@ def replay_trace(
             state = _deserialize_plant_state(row["state"])
             raw_events = [_deserialize_input_event(ev) for ev in row.get("raw_events", [])]
             new_events = ledger.ingest(raw_events, now_s)
+            if has_clock_witness:
+                publication_digests.append(
+                    compute_tick_publication_digest(
+                        tick_index=idx,
+                        state=state,
+                        new_events=new_events,
+                        ledger_unique_count=ledger.unique_count,
+                    )
+                )
         except (ValueError, KeyError, TypeError, OverflowError) as exc:
             mismatches.append(
                 {"tick_index": idx, "now_s": previous_now, "diffs": {"input": {"reason": str(exc)}}}
@@ -938,15 +958,19 @@ def replay_trace(
             if len(mismatches) >= max_mismatches:
                 break
 
-    if not mismatches and any("clock_witness" in row for row in trace):
-        planner_cfg = getattr(controller, "_planner_cfg", PlannerConfig())
+    if not mismatches and has_clock_witness:
+        planner_cfg = getattr(controller, "_planner_cfg", getattr(controller, "planner_cfg", None))
+        deadline_ms = getattr(planner_cfg, "deadline_ms", PlannerConfig().deadline_ms)
         audit = validate_clock_witnesses(
             [row.get("clock_witness") for row in trace],
-            expected_deadline_budget_ms=planner_cfg.deadline_ms,
+            expected_deadline_budget_ms=deadline_ms,
+            expected_defer_budget_frac=DEFAULT_DEFER_BUDGET_FRAC,
             expected_tick_count=len(trace),
             expected_now_s_seq=now_sequence,
+            expected_config_digest=compute_clock_config_digest(config, planner_cfg),
+            expected_publication_digests=publication_digests,
         )
-        for failure in audit["structural_failures"][:max_mismatches]:
+        for failure in audit["structural_failures"][:max(1, max_mismatches)]:
             mismatches.append(
                 {"tick_index": failure.get("tick_index"), "now_s": None, "diffs": {"clock_witness": failure}}
             )
@@ -954,7 +978,7 @@ def replay_trace(
     return ReplayResult(
         passed=len(mismatches) == 0,
         total_ticks=len(trace),
-        mismatches=tuple(mismatches),
+        mismatches=tuple(mismatches[:max_mismatches]),
         unique_conversions=ledger.unique_count,
         duplicate_polls_ignored=ledger.duplicate_count,
         controller_name=str(getattr(controller, "name", controller.__class__.__name__)),

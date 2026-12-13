@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import math
 import numbers
+from bisect import bisect_left
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import Any, Literal, Protocol
@@ -105,13 +107,26 @@ class InputEvent:
             raise ValueError("available_time_s cannot precede sample_time_s")
 
 
+
+def _conversion_payload(event: InputEvent) -> tuple:
+    # Float hex preserves signed zero and the journal's canonical NaN spelling.
+    return (
+        event.channel, event.conversion_id, event.unit, event.quality,
+        event.calibration_id, event.source_id,
+        float(event.sample_time_s).hex(), float(event.available_time_s).hex(),
+        float(event.aperture_s).hex(), float(event.value).hex(),
+    )
+
+
 class ObservationLedger:
-    """Append-only causal observation ledger rejecting duplicates and future samples atomically."""
+    """Append-only causal ledger retaining conflicting copies of a conversion."""
 
     def __init__(self) -> None:
         self._events: list[InputEvent] = []
-        self._seen: set[tuple[str, int]] = set()
+        self._seen: dict[tuple[str, int], InputEvent] = {}
+        self._conflicts: dict[tuple[str, int], list[InputEvent]] = {}
         self._last_available_s: float = -math.inf
+        self._availability_sorted = True
         self._duplicate_count: int = 0
         self._rejected_bad_count: int = 0
         self._late_arrival_count: int = 0
@@ -143,16 +158,27 @@ class ObservationLedger:
         # Phase 2: commit validated batch
         accepted: list[InputEvent] = []
         for ev in ordered:
-            key = (ev.channel, ev.conversion_id)
-            if key in self._seen:
-                self._duplicate_count += 1
+            # Conversion IDs are per channel. Power aliases denote the same branch.
+            key = (normalize_branch_power_channel(ev.channel) or ev.channel, ev.conversion_id)
+            first = self._seen.get(key)
+            if first is not None:
+                alternatives = self._conflicts.get(key, ())
+                if ev is first:
+                    self._duplicate_count += 1
+                    continue
+                payload = _conversion_payload(ev)
+                if payload == _conversion_payload(first) or any(
+                    payload == _conversion_payload(other) for other in alternatives
+                ):
+                    self._duplicate_count += 1
+                else:
+                    self._conflicts.setdefault(key, []).append(ev)
                 continue
+            self._seen[key] = ev
             if ev.channel.strip().lower() == "tf_check":
-                self._seen.add(key)
                 self._quarantined_holdout_count += 1
                 continue
             if ev.quality != "good" or not math.isfinite(ev.value):
-                self._seen.add(key)
                 self._rejected_bad_count += 1
                 self._bad_event_records.append(
                     (ev.channel, float(ev.sample_time_s), float(ev.available_time_s))
@@ -162,7 +188,8 @@ class ObservationLedger:
                 self._late_arrival_count += 1
             else:
                 self._last_available_s = ev.available_time_s
-            self._seen.add(key)
+            if self._events and ev.available_time_s < self._events[-1].available_time_s:
+                self._availability_sorted = False
             self._events.append(ev)
             accepted.append(ev)
         return accepted
@@ -171,6 +198,13 @@ class ObservationLedger:
     def events(self) -> tuple[InputEvent, ...]:
         return tuple(self._events)
 
+    def _events_available_from(self, cutoff_s: float) -> Iterator[InputEvent]:
+        """Skip the earlier journal prefix when accepted records arrived in time order."""
+        if not self._availability_sorted:
+            return (ev for ev in self._events if ev.available_time_s >= cutoff_s)
+        start = bisect_left(self._events, cutoff_s, key=lambda ev: ev.available_time_s)
+        return iter(self._events[start:])
+
     @property
     def unique_count(self) -> int:
         return len(self._events)
@@ -178,6 +212,23 @@ class ObservationLedger:
     @property
     def duplicate_count(self) -> int:
         return self._duplicate_count
+
+    @property
+    def conflict_count(self) -> int:
+        return sum(len(alternatives) for alternatives in self._conflicts.values())
+
+    @property
+    def conflicting_ids(self) -> tuple[tuple[str, int], ...]:
+        return tuple(self._conflicts)
+
+    @property
+    def conflicting_events(self) -> tuple[tuple[InputEvent, InputEvent], ...]:
+        """Pairs of original and contradictory records in the same conversion stream."""
+        return tuple(
+            (self._seen[key], alternative)
+            for key, alternatives in self._conflicts.items()
+            for alternative in alternatives
+        )
 
     @property
     def rejected_bad_count(self) -> int:
@@ -711,7 +762,18 @@ def verify_dual_branch_off(
         for channel, ts, ta in ledger.bad_event_records
         if t_off_s - eps <= ts <= t_end_s + eps and ta <= t_end_s + eps
     }
-    for event in ledger.events:
+    conflicted_channels = {
+        normalize_branch_power_channel(event.channel)
+        for first, alternative in ledger.conflicting_events
+        if max(first.available_time_s, alternative.available_time_s) <= t_end_s + eps
+        for event in (first, alternative)
+        if (
+            event.sample_time_s + 0.5 * event.aperture_s >= t_off_s - eps
+            and event.sample_time_s - 0.5 * event.aperture_s <= t_end_s + eps
+        )
+    }
+    # InputEvent allows up to 1 ps of roundoff between sample and availability.
+    for event in ledger._events_available_from(t_off_s - eps - 1e-12):
         ts, ta, aperture = event.sample_time_s, event.available_time_s, event.aperture_s
         if ts - 0.5 * aperture < t_off_s - eps or ta > t_end_s + eps:
             continue
@@ -729,6 +791,8 @@ def verify_dual_branch_off(
             branches[channel].append(event)
 
     def branch_reason(channel: str, events: tuple[InputEvent, ...]) -> str | None:
+        if channel in conflicted_channels:
+            return f"conflicting_branch_power_event_in_zero_load:{channel}"
         if channel in bad_channels:
             return f"bad_branch_power_event_in_zero_load:{channel}"
         if not events:

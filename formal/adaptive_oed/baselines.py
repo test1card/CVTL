@@ -497,6 +497,7 @@ def _with_actuator_mode(
 ContinuityVerdict = Literal[
     "nominal_continuous",
     "premature_zero_violation",
+    "branch_power_sum_mismatch",
     "abrupt_step_violation",
     "flat_plateau_violation",
     "oscillatory_alternation_violation",
@@ -516,6 +517,7 @@ def audit_continuous_heating(
     branch_powers: Sequence[tuple[float, float, float]] | None = None,
     stop_tail_s: float | None = None,
     require_branch_powers: bool = False,
+    branch_sum_tol_w: float = 1e-6,
     enforce_no_flat_plateau: bool = True,
     max_flat_ticks: int | None = None,
     max_flat_duration_s: float | None = None,
@@ -537,11 +539,18 @@ def audit_continuous_heating(
       `TERMINAL_RAMP_DOWN` / `STOP` / `TRIP` (and caller does not explicitly opt in via
       `stop_tail_s > 0`), the active interval extends all the way to the VERY LAST sample.
     - When `branch_powers` (`(t, p_a, p_b)`) is supplied, BOTH `p_a > 0` and `p_b > 0`
-      must hold throughout `ACTIVE_CONTINUOUS_HEATING`.
+      must hold throughout `ACTIVE_CONTINUOUS_HEATING`. Matched totals must agree
+      with A+B within `branch_sum_tol_w` (absolute tolerance in W).
     - When `require_branch_powers=True`, complete active-interval A/B branch evidence
       (`branch_evidence_complete == True`) is mandatory; missing, empty, single-sample,
       or truncated branch telemetry fails closed with `verdict = "insufficient_evidence"`.
+    - The waveform checks include repeated short shelves and sustained, near-equal
+      alternation above trace resolution even when each jump is below `osc_deadband_w`.
     """
+    branch_sum_tol = float(branch_sum_tol_w)
+    if isinstance(branch_sum_tol_w, (bool, np.bool_)) or not math.isfinite(branch_sum_tol) or branch_sum_tol < 0:
+        raise ValueError("branch_sum_tol_w must be finite and nonnegative")
+
     nonfinite_power_count = 0
     pts: list[tuple[float, float]] = []
     for t_raw, p_raw in applied_powers:
@@ -584,6 +593,7 @@ def audit_continuous_heating(
             "zero_drop_count": 0,
             "abrupt_step_count": 0,
             "branch_zero_count": 0,
+            "branch_sum_mismatch_count": 0,
             "branch_evidence_complete": False,
             "active_branch_sample_count": 0,
             "nonfinite_power_count": nonfinite_power_count,
@@ -593,6 +603,7 @@ def audit_continuous_heating(
             "sign_flip_count": 0,
             "max_consecutive_sign_flips": 0,
             "sign_flip_density": 0.0,
+            "max_subdeadband_sign_flips": 0,
             "alternation_violation": False,
             "curvature_violation": False,
             "max_flat_run_ticks": 0,
@@ -656,6 +667,7 @@ def audit_continuous_heating(
             "zero_drop_count": 0,
             "abrupt_step_count": 0,
             "branch_zero_count": 0,
+            "branch_sum_mismatch_count": 0,
             "branch_evidence_complete": False,
             "active_branch_sample_count": 0,
             "nonfinite_power_count": 0,
@@ -665,6 +677,7 @@ def audit_continuous_heating(
             "sign_flip_count": 0,
             "max_consecutive_sign_flips": 0,
             "sign_flip_density": 0.0,
+            "max_subdeadband_sign_flips": 0,
             "alternation_violation": False,
             "curvature_violation": False,
             "max_flat_run_ticks": 0,
@@ -722,6 +735,7 @@ def audit_continuous_heating(
             "zero_drop_count": 0,
             "abrupt_step_count": 0,
             "branch_zero_count": 0,
+            "branch_sum_mismatch_count": 0,
             "branch_evidence_complete": False,
             "active_branch_sample_count": 0,
             "nonfinite_power_count": 0,
@@ -731,6 +745,7 @@ def audit_continuous_heating(
             "sign_flip_count": 0,
             "max_consecutive_sign_flips": 0,
             "sign_flip_density": 0.0,
+            "max_subdeadband_sign_flips": 0,
             "alternation_violation": False,
             "curvature_violation": False,
             "max_flat_run_ticks": 0,
@@ -788,6 +803,7 @@ def audit_continuous_heating(
             "zero_drop_count": 0,
             "abrupt_step_count": 0,
             "branch_zero_count": 0,
+            "branch_sum_mismatch_count": 0,
             "branch_evidence_complete": False,
             "active_branch_sample_count": 0,
             "nonfinite_power_count": 0,
@@ -797,6 +813,7 @@ def audit_continuous_heating(
             "sign_flip_count": 0,
             "max_consecutive_sign_flips": 0,
             "sign_flip_density": 0.0,
+            "max_subdeadband_sign_flips": 0,
             "alternation_violation": False,
             "curvature_violation": False,
             "max_flat_run_ticks": 0,
@@ -822,6 +839,10 @@ def audit_continuous_heating(
     total_variation_w = 0.0
     step_limit = max(0.0, float(max_step_w))
     deadband = max(0.0, float(osc_deadband_w))
+    flat_tol = max(0.0, float(flat_plateau_tol_w))
+    previous_small_step = 0.0
+    small_flip_run = 0
+    max_small_flips = 0
 
     nontrivial_signs: list[int] = []
     slopes: list[tuple[float, float]] = []  # (dt_s, dp/dt)
@@ -848,6 +869,19 @@ def audit_continuous_heating(
         if dp > deadband + 1e-15:
             nontrivial_signs.append(1 if dp_signed > 0.0 else -1)
 
+        # The coarse deadband still rejects isolated small fluctuations. A sustained
+        # two-level oscillation requires consecutive, opposite, near-equal steps.
+        small_step = dp_signed if dt > 1e-12 and flat_tol < dp <= deadband else 0.0
+        if (
+            small_step * previous_small_step < 0.0
+            and abs(small_step + previous_small_step) <= max(flat_tol, 0.05 * dp)
+        ):
+            small_flip_run += 1
+            max_small_flips = max(max_small_flips, small_flip_run)
+        else:
+            small_flip_run = 0
+        previous_small_step = small_step
+
     sign_flip_count = 0
     cur_consec_flips = 0
     max_consec_flips = 0
@@ -868,6 +902,7 @@ def audit_continuous_heating(
         enforce_no_alternation
         and (
             max_consec_flips > consec_flip_limit
+            or max_small_flips > consec_flip_limit
             or (n_sign_pairs >= 8 and sign_flip_count >= 6 and sign_flip_density > density_limit + 1e-12)
         )
     )
@@ -877,7 +912,6 @@ def audit_continuous_heating(
     )
 
     # Active flat-plateau diagnostics (catches multi-tick constant-power shelves such as 21-tick 0.05 W)
-    flat_tol = max(0.0, float(flat_plateau_tol_w))
     eff_flat_tick_limit: int | None = (
         int(max_flat_ticks)
         if max_flat_ticks is not None
@@ -900,6 +934,9 @@ def audit_continuous_heating(
     engagement_flat_run_ticks = 1 if active else 0
     flat_plateau_count = 0
     flat_violation_count = 0
+    previous_short_level: float | None = None
+    previous_short_jump = 0.0
+    repeated_short_jumps = 0
     run_start_idx = 0
     while run_start_idx < len(active):
         run_end_idx = run_start_idx + 1
@@ -927,11 +964,32 @@ def audit_continuous_heating(
             )
             if exceeds_ticks or exceeds_dur:
                 flat_violation_count += 1
+        short_shelf = 3 <= run_ticks <= diag_tick_limit and run_dur <= diag_dur_limit + 1e-12
+        if short_shelf and previous_short_level is not None:
+            jump = p_anchor - previous_short_level
+            if abs(jump) > flat_tol:
+                if abs(jump - previous_short_jump) <= max(flat_tol, 0.05 * abs(jump)):
+                    repeated_short_jumps += 1
+                else:
+                    repeated_short_jumps = 1
+                # Four adjacent short shelves with repeatably equal signed jumps.
+                if repeated_short_jumps == 3:
+                    flat_plateau_count += 1
+                    if plateau_enforced:
+                        flat_violation_count += 1
+            else:
+                repeated_short_jumps = 0
+            previous_short_jump = jump
+        else:
+            previous_short_jump = 0.0
+            repeated_short_jumps = 0
+        previous_short_level = p_anchor if short_shelf else None
         run_start_idx = run_end_idx
 
     t_hi_active = active[-1][0]
     active_branches: list[tuple[float, float, float]] = []
     branch_zero_count = 0
+    branch_sum_mismatches: set[float] = set()
     branch_evidence_complete = False
     if branch_pts is not None:
         active_branches = sorted(
@@ -942,16 +1000,14 @@ def audit_continuous_heating(
             ),
             key=lambda x: x[0],
         )
-        for _t_b, pa_b, pb_b in active_branches:
+        branches_at_time: dict[float, tuple[float, float]] = {}
+        for t_b, pa_b, pb_b in active_branches:
             if pa_b <= 1e-9 or pb_b <= 1e-9:
                 branch_zero_count += 1
+            if branches_at_time.setdefault(t_b, (pa_b, pb_b)) != (pa_b, pb_b):
+                branch_sum_mismatches.add(t_b)
 
-        if (
-            len(active_branches) >= len(active)
-            and len(active_branches) > 0
-            and abs(active_branches[0][0] - t_engage) <= 1e-6
-            and abs(active_branches[-1][0] - t_hi_active) <= 1e-6
-        ):
+        if active_branches:
             active_dts = sorted(
                 active[k][0] - active[k - 1][0]
                 for k in range(1, len(active))
@@ -968,17 +1024,25 @@ def audit_continuous_heating(
             else:
                 match_tol = 1e-6
 
-            branch_ts = [pt[0] for pt in active_branches]
+            branch_ts = list(branches_at_time)
             n_b = len(branch_ts)
             j_b = 0
             all_matched = True
-            for t_a, _p_a in active:
-                while j_b + 1 < n_b and abs(branch_ts[j_b + 1] - t_a) <= abs(branch_ts[j_b] - t_a):
+            for t_total, p_total in active:
+                while j_b + 1 < n_b and abs(branch_ts[j_b + 1] - t_total) <= abs(branch_ts[j_b] - t_total):
                     j_b += 1
-                if abs(branch_ts[j_b] - t_a) > match_tol:
+                t_branches = branch_ts[j_b]
+                p_a, p_b = branches_at_time[t_branches]
+                if abs(t_branches - t_total) > match_tol:
                     all_matched = False
-                    break
-            branch_evidence_complete = all_matched
+                    continue
+                if abs(p_total - (p_a + p_b)) > branch_sum_tol:
+                    branch_sum_mismatches.add(t_branches)
+            branch_evidence_complete = (
+                all_matched and n_b >= len(active)
+                and abs(branch_ts[0] - t_engage) <= 1e-6
+                and abs(branch_ts[-1] - t_hi_active) <= 1e-6
+            )
 
     evidence_status = "sufficient"
     if had_trip:
@@ -988,6 +1052,9 @@ def audit_continuous_heating(
     elif require_branch_powers and not branch_evidence_complete:
         evidence_status = "insufficient_evidence"
         verdict = "insufficient_evidence"
+    elif branch_sum_mismatches:
+        evidence_status = "insufficient_evidence"
+        verdict = "branch_power_sum_mismatch"
     elif abrupt_step_count > 0:
         verdict = "abrupt_step_violation"
     elif plateau_enforced and flat_violation_count > 0:
@@ -1009,6 +1076,7 @@ def audit_continuous_heating(
         "zero_drop_count": zero_drop_count,
         "abrupt_step_count": abrupt_step_count,
         "branch_zero_count": branch_zero_count,
+        "branch_sum_mismatch_count": len(branch_sum_mismatches),
         "branch_evidence_complete": bool(branch_evidence_complete),
         "active_branch_sample_count": len(active_branches),
         "nonfinite_power_count": 0,
@@ -1018,6 +1086,7 @@ def audit_continuous_heating(
         "sign_flip_count": int(sign_flip_count),
         "max_consecutive_sign_flips": int(max_consec_flips),
         "sign_flip_density": float(sign_flip_density),
+        "max_subdeadband_sign_flips": int(max_small_flips),
         "alternation_violation": bool(alternation_violation),
         "curvature_violation": bool(curvature_violation),
         "max_flat_run_ticks": int(max_flat_run_ticks),
