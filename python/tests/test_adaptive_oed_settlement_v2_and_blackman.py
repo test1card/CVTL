@@ -1280,9 +1280,11 @@ def test_dispatcher_rejects_e1_contradictory_support(reference_side, field, valu
 @pytest.mark.parametrize("reference_side", [False, True])
 @pytest.mark.parametrize("target", [
     "point", "mean", "missing_grid", "broken_grid", "sparse_mean_tail", "sparse_environment_tail", "sparse_post_off",
+    "sparse_partial_post_off",
 ])
 def test_dispatcher_replays_both_r4_ratios_on_reported_grid(reference_side, target) -> None:
-    reference, competitor = _comparison_run("B3_oed2"), _comparison_run("ClassicFeedback", thinned=True)
+    reference = _comparison_run("B3_oed2")
+    competitor = _comparison_run("ClassicFeedback", thinned=target != "sparse_partial_post_off")
     records = json.loads(json.dumps([reference, competitor]))
     reference, competitor = records
     counts = dispatcher.compare_dispatcher_runs(records, reference_arm="B3_oed2")["common_r4"]
@@ -1302,17 +1304,27 @@ def test_dispatcher_replays_both_r4_ratios_on_reported_grid(reference_side, targ
     elif target == "broken_grid":
         look["ols_sample_times_s"][100] += 0.010
     else:
-        # Keep a typically 8 Hz OLS record with high total coverage, but
-        # alternate samples in one of the late windows required by R4.
+        # Keep an 8 Hz OLS grid with high total coverage and thin one required window.
         look_s = look["eval_time_s"]
-        if target == "sparse_post_off":
-            off = changed["lifecycle"]["zero_confirmed_s"]
+        off = changed["lifecycle"]["zero_confirmed_s"]
+        times = np.asarray(look["ols_sample_times_s"])
+        if target == "sparse_partial_post_off":
+            # The second post-OFF block starts outside the OLS window.
+            visible = np.flatnonzero(times <= off + 600 + 1e-9)
+            drop = visible[1:-1][visible[1:-1] % 3 != 0]
+            assert drop.size == 533
+            times = np.delete(times, drop)
+            cfg = settlement_v2.SequentialSettlementConfig(tail_envelope_class="single_exp", tail_origin_s=0.0)
+            assert settlement_v2.replay_r4_ols_tail_ratios(
+                times, off_s=off, look_s=look_s, scheduled_s=look["scheduled_s_k"], cfg=cfg,
+            ) == (math.inf, math.inf)
+        elif target == "sparse_post_off":
             start, end = off + 600, off + 900
+            times = times[(times < start) | (times > end) | (np.arange(times.size) % 2 == 0)]
         else:
             duration = 300 if target == "sparse_mean_tail" else 60
             start, end = look_s - duration, look_s
-        times = np.asarray(look["ols_sample_times_s"])
-        times = times[(times < start) | (times > end) | (np.arange(times.size) % 2 == 0)]
+            times = times[(times < start) | (times > end) | (np.arange(times.size) % 2 == 0)]
         look.update(ols_sample_times_s=times.tolist(), n_samples_ols=times.size)
         weights = settlement_v2.compute_ols_drift_weights(times)
         options = {
@@ -1334,8 +1346,32 @@ def test_dispatcher_replays_both_r4_ratios_on_reported_grid(reference_side, targ
     assert changed["band_results_integrity"]["status"] == "INVALID"
 
 
+def test_r4_replay_ignores_zero_nominal_post_off_overlap() -> None:
+    clock = np.cumsum(np.full(20500, 0.2))
+    off_s, look_s = float(clock[8499]), float(clock[-1])
+    scheduled_s = 2400.0
+    times = np.arange(1700.08, 4100.0, 0.125)
+    samples = {
+        channel: [(float(t), value) for t in times]
+        for channel, value in (("t2", 3.2), ("t1", 48.0), ("t_scr", 82.0), ("tf_top", 3.3))
+    }
+    cfg = settlement_v2.SequentialSettlementConfig(tail_envelope_class="single_exp", tail_origin_s=0.0)
+    live = settlement_v2.evaluate_r4_seq1500_look(
+        look_index=2, scheduled_s_k=scheduled_s, t_off_s=off_s, t_now_s=look_s,
+        branch_a_off_confirmed=True, branch_b_off_confirmed=True, cfg=cfg,
+        t2_samples=samples["t2"], t1_samples=samples["t1"], t_scr_samples=samples["t_scr"],
+        tf_top_samples=samples["tf_top"],
+    )
+    assert live.settled_accepted and live.eq_bounds is not None
+    assert settlement_v2.replay_r4_ols_tail_ratios(
+        np.asarray(live.ols_sample_times_s), off_s=off_s, look_s=look_s, scheduled_s=scheduled_s, cfg=cfg,
+    ) == (live.eq_bounds.rho_disc_t2_1200, live.eq_bounds.rho_mean600_t2_1200)
+
+
 @pytest.mark.parametrize("channel", ["t2", "t1", "t_scr", "tf_top"])
-@pytest.mark.parametrize("kind", ["legacy", "conversion", "same_time"])
+@pytest.mark.parametrize("kind", [
+    "legacy", "conversion", "same_time", "overflow_time", "nan_time", "infinite_time",
+])
 def test_direct_r4_conflict_is_invariant_to_order(settlement_samples, channel, kind) -> None:
     samples = settlement_samples.copy()
     rows = samples[channel]
@@ -1343,10 +1379,14 @@ def test_direct_r4_conflict_is_invariant_to_order(settlement_samples, channel, k
     ts, ta, value, cid, aperture = rows[index]
     if kind == "legacy":
         first, alternative = (ts, value), (ts, value + 1)
-    else:
+    elif kind in ("conversion", "same_time"):
         first = rows[index]
         alt_id = cid if kind == "conversion" else len(rows) + cid
         alternative = (ts, ta, value + 1, alt_id, aperture)
+    else:
+        first = rows[index]
+        invalid_time = {"overflow_time": 10**400, "nan_time": math.nan, "infinite_time": math.inf}[kind]
+        alternative = (invalid_time, ta, value, cid, aperture)
     for pair in ((first, alternative), (alternative, first)):
         samples[channel] = [*rows[:index], *pair, *rows[index + 1:]]
         result = _settlement_look(samples)
@@ -1379,9 +1419,11 @@ def test_direct_r4_conflict_compares_conversion_payload(settlement_samples, chan
 def test_direct_r4_exact_repeat_and_future_conflict_preserve_causal_look(settlement_samples) -> None:
     samples = settlement_samples.copy()
     row = samples["t2"][-1]
-    ts, ta, _, cid, aperture = row
-    future = (ts, math.nextafter(ta, math.inf), 10**400, cid, aperture)
-    samples["t2"] = [future, *samples["t2"], row, future]
+    ts, ta, value, cid, aperture = row
+    available_after = math.nextafter(ta, math.inf)
+    future_payload = (ts, available_after, 10**400, cid, aperture)
+    future_time = (10**400, available_after, value, cid, aperture)
     original = _settlement_look(settlement_samples)
     assert original.settled_accepted
+    samples["t2"] = [future_time, future_payload, *samples["t2"], row, future_payload, future_time]
     assert _settlement_look(samples) == original

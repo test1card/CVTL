@@ -255,14 +255,17 @@ def _extract_causal_dedup_sorted(
         if n_el < 2:
             continue
         try:
-            ts = float(rec[0])
-            ta = ts if n_el == 2 else float(rec[1])
+            ta = float(rec[0 if n_el == 2 else 1])
             cid = int(rec[3]) if n_el >= 4 and rec[3] is not None else None
         except (TypeError, ValueError, OverflowError):
             continue
         # A future version cannot invalidate the historical look.
         if not math.isfinite(ta) or ta > t_lim:
             continue
+        try:
+            ts = ta if n_el == 2 else float(rec[0])
+        except (TypeError, ValueError, OverflowError):
+            ts = math.nan  # A visible record still participates in the ID check.
         in_window = t_lo <= ts <= t_lim and math.isfinite(ts)
         try:
             v = float(rec[1 if n_el == 2 else 2])
@@ -761,9 +764,12 @@ def replay_r4_ols_tail_ratios(
     if not all(map(math.isfinite, (off_s, look_s, scheduled_s))) or scheduled_s not in cfg.look_times_s:
         return math.inf, math.inf
     start = look_s - cfg.ols_window_s
+    # Clock accumulation cannot turn a nominally touching block into a required window.
+    nominal_start = off_s + (scheduled_s - cfg.ols_window_s)
     windows = (*_r4_ols_windows(look_s, cfg), *(
-        window for window in _r4_post_off_windows(off_s, look_s, scheduled_s, cfg)
-        if window[1] >= start - 1e-9
+        (label, max(lo, start), hi)
+        for label, lo, hi in _r4_post_off_windows(off_s, look_s, scheduled_s, cfg)
+        if hi > max(nominal_start, start) + 1e-9
     ))
     max_samples = round(cfg.ols_window_s / R4_SAMPLE_INTERVAL_S) + 1
     if (
