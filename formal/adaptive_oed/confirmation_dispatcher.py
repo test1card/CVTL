@@ -19,11 +19,16 @@ from dataclasses import asdict, replace
 from numbers import Real
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
 from formal.adaptive_oed.physics import DEFAULT_T_GRID_K
+from formal.adaptive_oed.rmax_blackman import (
+    DEFAULT_PROTOCOL,
+    RMAX_RULE_ID,
+    rmax_protocol_manifest,
+)
 
 LOG_T_POINTS = 2049
 TEMPERATURE_BANDS = {
@@ -43,6 +48,7 @@ _REVIEW_SIGNER = "stage-review@oed2"
 _REVIEW_SIGNATURE_NAMESPACE = "cvtl-oed2-stage-review"
 _REVIEW_SCHEMA = "oed2_stage_review_unlock_v1"
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+_UNSET = object()
 
 
 class ConfirmationLockError(RuntimeError):
@@ -99,7 +105,7 @@ def enforce_confirmation_lock(
     scenario_id: str = "dev_01_nominal",
     unlock_confirmation_panels: bool = False,
     stage_review_receipt: Path | None = None,
-    stage_review_receipt_sha256: str | None = None,
+    stage_review_receipt_sha256: str | object = _UNSET,
     stage_review_signature: Path | None = None,
     qualification_request: dict[str, Any] | None = None,
 ) -> tuple[int, ...]:
@@ -110,14 +116,20 @@ def enforce_confirmation_lock(
     approved receipt, its SHA-256, and the detached signature. The signed
     receipt binds the panel, literal seed set, job configuration and clean HEAD.
     The scenario is a nonempty string, defaulting to the nominal open scenario.
-    Only open requests may omit the SHA-256.
+    Only open requests may omit the SHA-256. An explicit value must be a string.
     """
     if not isinstance(panel, str):
         raise ConfirmationLockError("panel must be a string")
     if not isinstance(scenario_id, str) or not scenario_id.strip():
         raise ConfirmationLockError("scenario_id must be a nonempty string")
-    if stage_review_receipt_sha256 is not None and not isinstance(stage_review_receipt_sha256, str):
+    if stage_review_receipt_sha256 is _UNSET:
+        supplied_sha = ""
+    elif not isinstance(stage_review_receipt_sha256, str):
         raise ConfirmationLockError("stage_review_receipt_sha256 must be a string when supplied")
+    elif not re.fullmatch(r"[a-fA-F0-9]{64}", stage_review_receipt_sha256):
+        raise ConfirmationLockError("stage_review_receipt_sha256 must contain exactly 64 hexadecimal digits")
+    else:
+        supplied_sha = stage_review_receipt_sha256
 
     selected = _canonical_panel(panel)
     if any(re.search(r"(?<![a-z0-9])c2(?![a-z0-9])", name) for name in (selected, scenario_id.lower())):
@@ -130,14 +142,11 @@ def enforce_confirmation_lock(
         raise ConfirmationLockError("a nonempty set of distinct nonnegative integer seeds is required")
     if any(_sealed_panel(seed) != (None if selected == "open" else selected) for seed in seeds):
         raise ConfirmationLockError("requested seeds do not belong to the selected panel")
-    if stage_review_receipt_sha256 is not None and not re.fullmatch(r"[a-fA-F0-9]{64}", stage_review_receipt_sha256):
-        raise ConfirmationLockError("stage_review_receipt_sha256 must contain exactly 64 hexadecimal digits")
     if selected == "open":
         return seeds
     if unlock_confirmation_panels is not True:
         raise ConfirmationLockError("sealed panels require --unlock-confirmation-panels")
 
-    supplied_sha = stage_review_receipt_sha256 or ""
     if (
         stage_review_receipt is None or qualification_request is None or stage_review_signature is None
         or not re.fullmatch(r"[a-fA-F0-9]{64}", supplied_sha)
@@ -810,7 +819,7 @@ _LEGACY_METHODS = {
 }
 
 
-def build_dispatcher_controller(arm: str, config: Any) -> Any:
+def build_dispatcher_controller(arm: str, config: Any, *, rmax_mode: Literal["E1", "E2"] = DEFAULT_PROTOCOL) -> Any:
     """Build an offline arm with the common R4 rule, or a labelled legacy diagnostic."""
     from formal.adaptive_oed.benchmark import build_controller
     from formal.adaptive_oed.settlement_v2 import wrap_r4_controller
@@ -827,7 +836,7 @@ def build_dispatcher_controller(arm: str, config: Any) -> Any:
     if hasattr(controller, "set_clock_fn"):
         # Open comparisons use the same deterministic virtual compute clock.
         controller.set_clock_fn(lambda: 0.0)
-    return wrap_r4_controller(controller, config)
+    return wrap_r4_controller(controller, config, rmax_mode=rmax_mode)
 
 
 class _RecordDescent:
@@ -872,7 +881,8 @@ class _RecordDescent:
 
 
 def _run_descent(
-    scenario: Any, arm: str, horizon_s: float, *, t_init_k: float | None = None,
+    scenario: Any, arm: str, horizon_s: float, *,
+    t_init_k: float | None = None, rmax_mode: Literal["E1", "E2"] = DEFAULT_PROTOCOL,
 ) -> dict[str, Any]:
     from formal.adaptive_oed.certify_trace import (
         RationalEvent,
@@ -881,6 +891,7 @@ def _run_descent(
     )
     from formal.adaptive_oed.contracts import PlantConfig
     from formal.adaptive_oed.evaluator import _execute_closed_loop_core
+    from formal.adaptive_oed.planner import PlannerConfig
     from formal.adaptive_oed.rmax_blackman import evaluate_rmax_blackman_v2
     from formal.adaptive_oed.settlement_v2 import (
         R4_HORIZON_S,
@@ -890,7 +901,7 @@ def _run_descent(
     config = PlantConfig(max_horizon_s=horizon_s, ls218_poll_interval_s=R4_SAMPLE_INTERVAL_S)
     if t_init_k is not None:
         config = replace(config, t_init_k=t_init_k)
-    controller = build_dispatcher_controller(arm, config)
+    controller = build_dispatcher_controller(arm, config, rmax_mode=rmax_mode)
     common = arm in COMPARISON_ARMS
     group = "common_r4" if common and horizon_s == R4_HORIZON_S else (
         "open_diagnostic_r4" if common else "legacy_diagnostic"
@@ -898,10 +909,11 @@ def _run_descent(
     protocol = controller.protocol if common else {
         "stopping_rule_id": f"legacy:{arm}", "simulator": asdict(config),
     }
+    planner_config = getattr(controller, "_planner_cfg", getattr(controller, "planner_cfg", None))
     configuration = {
         "protocol": protocol,
         "scenario": asdict(scenario),
-        "planner": asdict(controller._planner_cfg) if hasattr(controller, "_planner_cfg") else None,
+        "planner": asdict(planner_config) if planner_config is not None else None,
     }
     if arm == "ClassicFeedback":
         configuration["classic_feedback"] = {
@@ -930,12 +942,13 @@ def _run_descent(
         and start_s < end_s < settled_s < outcome.total_time_s
     )
     run_complete = nominal_completion and legacy_settlement_status == "settled"
+    witness = getattr(controller, "settlement_witness", None)
+    r4_accepted = common and bool(looks) and looks[-1].settled_accepted
     if common:
         # The base evaluator retains its legacy window witness. Its distinct
         # certification result cannot substitute for or veto the R4 verdict.
-        witness = controller.settlement_witness
         run_complete = (
-            nominal_completion and controller.r4_completed and bool(looks) and looks[-1].settled_accepted
+            nominal_completion and controller.r4_completed and r4_accepted
             and witness is not None and witness.settled
             and witness.branch_a_off_confirmed and witness.branch_b_off_confirmed
         )
@@ -946,12 +959,13 @@ def _run_descent(
     good = np.asarray([event.quality == "good" for event in observations], dtype=bool) & np.isfinite(temperatures)
     t_truth = np.asarray(truth.history_t_s)
     t2_truth = np.asarray(truth.history_t2_k)
-    rmax = {"verdict_full": "UNRESOLVED", "reason": "missing_engagement_or_zero_load"}
+    rmax = {"verdict_full": "UNRESOLVED", "reason": "missing_engagement_or_zero_load", "protocol": rmax_mode}
     direction_ok = False
     if start_s is not None and end_s is not None:
         rmax = evaluate_rmax_blackman_v2(
             times, temperatures, good_mask=good,
             t_eval_start_s=start_s, t_eval_end_s=end_s, truth_times_s=t_truth, truth_vals_k=t2_truth,
+            protocol=rmax_mode,
         )
         direction_ok, _ = has_cooling_direction([
             SimpleNamespace(events=[
@@ -986,21 +1000,37 @@ def _run_descent(
     stopping_rule_id = protocol["stopping_rule_id"]
     cadence_hz = getattr(controller, "cadence_hz", None)
     protocol_digest = getattr(controller, "protocol_digest", None)
+    snapshot_sha256 = recorder.snapshot.get("snapshot_sha256") if recorder.snapshot else None
     return {
         "run_id": run_id, "scenario": scenario.scenario_id, "seed": scenario.seed, "arm": arm, "origin": "test_only",
         "elapsed_s": outcome.total_time_s, "energy_j": recorder.energy_j,
         "run_complete": run_complete, "legacy_settlement_status": legacy_settlement_status,
         "legacy_settlement_failure_reason": adherence["settlement_failure_reason"],
+        "legacy_evaluator_settlement_check": {
+            "witness_source": "R4_seq1500" if common else "native",
+            "status": legacy_settlement_status,
+            "verified": adherence["settlement_verified"],
+            "failure_reason": adherence["settlement_failure_reason"],
+            "env_displacement_upper_k": witness.env_displacement_upper_k if witness else None,
+            "env_displacement_limit_k": (planner_config or PlannerConfig()).settle_env_tol_k,
+        },
+        "r4_settlement": {
+            "accepted": r4_accepted,
+            "run_complete": run_complete,
+            "accepted_look_after_off_s": looks[-1].scheduled_s_k if r4_accepted else None,
+            "bound_a_1200_k": looks[-1].eq_bounds.r_eq_upper_t2_1200_k if r4_accepted else None,
+        } if common else None,
         "comparison_group": group, "tripped_or_inhibited": tripped_or_inhibited,
         "stopping_rule_id": stopping_rule_id, "cadence_hz": cadence_hz, "protocol_digest": protocol_digest,
         "r4_decision": protocol.get("decision"),
         "common_protocol": protocol if common else None,
         "snapshot": recorder.snapshot,
-        "snapshot_sha256": recorder.snapshot.get("snapshot_sha256") if recorder.snapshot else None,
+        "snapshot_sha256": snapshot_sha256,
         "lifecycle": lifecycle,
         "descent_quality_ok": direction_ok and rmax["verdict_full"].lower() == "pass",
         "rmax": rmax, "settlement_looks": [asdict(look) for look in looks],
         "temperature_bands": bands,
+        "band_results_sha256": _band_results_sha256(snapshot_sha256, bands),
         "temperature_band_scope": "first_downward_crossings_from_launch_through_initial_base_settlement",
         "localized_feature_response": localized_response,
     }
@@ -1017,6 +1047,102 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
+def _band_results_sha256(snapshot_sha256: Any, bands: Any) -> str:
+    from formal.adaptive_oed.evaluator import _sha256_json
+
+    return _sha256_json({"snapshot_sha256": snapshot_sha256, "temperature_bands": bands})
+
+
+def _verified_evaluated_bands(run: dict[str, Any]) -> set[str]:
+    bands = run.get("temperature_bands")
+    snapshot_sha256 = run.get("snapshot_sha256")
+    if not isinstance(bands, dict) or bands.keys() != TEMPERATURE_BANDS.keys():
+        raise ValueError("invalid_band_record")
+    try:
+        expected_digest = _band_results_sha256(snapshot_sha256, bands)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("invalid_band_record") from exc
+    if run.get("band_results_sha256") != expected_digest:
+        raise ValueError("band_results_digest_mismatch")
+
+    evaluated = set()
+    for band, result in bands.items():
+        if not isinstance(result, dict):
+            raise TypeError(f"invalid_band_metrics:{band}")
+        status, n_scored = result.get("status"), result.get("n_scored")
+        metrics = (result.get("rmse_w"), result.get("e_inf_w"), result.get("e_2_w"))
+        targets_met = result.get("targets_met")
+        if status == "EVALUATED":
+            lo, hi = TEMPERATURE_BANDS[band]
+            valid = (
+                type(n_scored) is int and n_scored > 0 and type(targets_met) is bool
+                and all(_is_finite_snapshot_number(value) and value >= 0.0 for value in metrics)
+                and metrics[0] == metrics[2]
+                and result.get("observed_temperature_band_fully_covered") is True
+                and result.get("observed_temperature_coverage_k") == [lo, hi]
+            )
+            evaluated.add(band)
+        else:
+            valid = (
+                status in (
+                    "TRIP_OR_INHIBITED", "RUN_INCOMPLETE", "SNAPSHOT_MISSING", "SNAPSHOT_INVALID",
+                    "NO_TEMPERATURE_SUPPORT", "NO_ESTIMATE_SUPPORT",
+                )
+                and type(n_scored) is int and n_scored == 0
+                and all(value is None for value in (*metrics, targets_met))
+            )
+        if not valid:
+            raise ValueError(f"invalid_band_metrics:{band}")
+
+    if evaluated:
+        if run.get("run_complete") is not True or run.get("tripped_or_inhibited"):
+            raise ValueError("evaluated_bands_without_completed_descent")
+        snapshot = run.get("snapshot")
+        lifecycle = run.get("lifecycle")
+        if (
+            not isinstance(snapshot, dict) or snapshot.get("snapshot_sha256") != snapshot_sha256
+            or not isinstance(lifecycle, dict)
+        ):
+            raise ValueError("band_snapshot_binding_mismatch")
+        payload = validate_descent_snapshot(snapshot, expected_bindings={
+            "run_id": run.get("run_id"), "arm": run.get("arm"), "scenario_id": run.get("scenario"),
+            "seed": run.get("seed"), "t_s": lifecycle.get("base_settled_s"),
+        })
+        belief = payload["belief"]
+        if not all(map(_is_finite_snapshot_number, belief["q2_mean_w"])):
+            raise ValueError("band_snapshot_estimate_nonfinite")
+        supported_knots = [k for k, seen in zip(belief["t_grid_k"], belief["visited_mask"], strict=True) if seen]
+        for band in sorted(evaluated):
+            lo, hi = TEMPERATURE_BANDS[band]
+            knots = [k for k in supported_knots if lo <= k <= hi]
+            if not knots or bands[band].get("window_supported_knots_k") != knots:
+                raise ValueError(f"invalid_band_metrics:{band}")
+    return evaluated
+
+
+def _verified_protocol_digest(run: dict[str, Any]) -> str | None:
+    from formal.adaptive_oed.evaluator import _sha256_json
+
+    protocol = run.get("common_protocol")
+    rmax = run.get("rmax")
+    if not isinstance(protocol, dict) or not isinstance(rmax, dict):
+        return None
+    rule = protocol.get("rmax")
+    if (
+        not isinstance(rule, dict) or rule.get("mode") not in ("E1", "E2")
+        or rmax.get("protocol") != rule["mode"]
+        or protocol.get("rmax_rule_id") != RMAX_RULE_ID
+        or protocol.get("stopping_rule_id") != run.get("stopping_rule_id")
+        or _json_safe(rule) != _json_safe(rmax_protocol_manifest(rule["mode"]))
+    ):
+        return None
+    try:
+        expected = _sha256_json(protocol)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return expected if run.get("protocol_digest") == expected else None
+
+
 def compare_dispatcher_runs(runs: list[dict[str, Any]], *, reference_arm: str) -> dict[str, Any]:
     """Compare within a scenario and seed against the declared reference arm."""
     references = {
@@ -1026,6 +1152,17 @@ def compare_dispatcher_runs(runs: list[dict[str, Any]], *, reference_arm: str) -
         group: {"launched": 0, "completed": 0, "evaluated": 0, "evaluated_by_band": dict.fromkeys(TEMPERATURE_BANDS, 0)}
         for group in ("common_r4", "open_diagnostic_r4", "legacy_diagnostic")
     }
+    evaluated_bands = {}
+    protocol_digests = {}
+    for run in runs:
+        try:
+            evaluated_bands[id(run)] = _verified_evaluated_bands(run)
+        except (TypeError, ValueError) as exc:
+            evaluated_bands[id(run)] = set()
+            run["band_results_integrity"] = {"status": "INVALID", "reason": str(exc)}
+        else:
+            run["band_results_integrity"] = {"status": "VALID", "reason": None}
+        protocol_digests[id(run)] = _verified_protocol_digest(run)
     for run in runs:
         ref = references.get((run["scenario"], run["seed"]))
         run["resources_vs_reference"] = {
@@ -1037,7 +1174,7 @@ def compare_dispatcher_runs(runs: list[dict[str, Any]], *, reference_arm: str) -
             run["energy_j"], run["elapsed_s"], ref["energy_j"], ref["elapsed_s"],
             stopping_rule_id=run["stopping_rule_id"], reference_stopping_rule_id=ref["stopping_rule_id"],
             cadence_hz=run["cadence_hz"], reference_cadence_hz=ref["cadence_hz"],
-            protocol_digest=run["protocol_digest"], reference_protocol_digest=ref["protocol_digest"],
+            protocol_digest=protocol_digests[id(run)], reference_protocol_digest=protocol_digests[id(ref)],
             completed=run["run_complete"], reference_completed=ref["run_complete"],
         )
         run["resources_vs_reference"] = comparison
@@ -1051,10 +1188,7 @@ def compare_dispatcher_runs(runs: list[dict[str, Any]], *, reference_arm: str) -
         counts["completed"] += 1
         if comparison["status"] in ("PROTOCOL_INCOMPARABLE", "UNDEFINED") or group != ref["comparison_group"]:
             continue
-        evaluated = [
-            band for band in TEMPERATURE_BANDS
-            if run["temperature_bands"][band]["status"] == ref["temperature_bands"][band]["status"] == "EVALUATED"
-        ]
+        evaluated = evaluated_bands[id(run)] & evaluated_bands[id(ref)]
         counts["evaluated"] += bool(evaluated)
         for band in evaluated:
             counts["evaluated_by_band"][band] += 1
@@ -1076,7 +1210,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, help="Fresh artifact directory for Panel D")
     parser.add_argument("--unlock-confirmation-panels", action="store_true")
     parser.add_argument("--stage-review-receipt", type=Path)
-    parser.add_argument("--stage-review-receipt-sha256")
+    parser.add_argument("--stage-review-receipt-sha256", default=_UNSET)
     parser.add_argument("--stage-review-signature", type=Path)
     args = parser.parse_args(argv)
     panel = _canonical_panel(args.panel)

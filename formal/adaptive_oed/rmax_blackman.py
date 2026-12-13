@@ -22,6 +22,9 @@ from scipy import signal, sparse, stats
 # =============================================================================
 
 DEFAULT_FS_HZ: float = 8.0
+RMAX_RULE_ID = "astra38_blackman_6p75s_8hz_convex_contrasts_astra45"
+DEFAULT_PROTOCOL: Literal["E1", "E2"] = "E1"
+DEFAULT_IRREGULAR_CORRECTION: Literal["auto"] = "auto"
 DEFAULT_WINDOW_DUR_S: float = 6.75
 DEFAULT_HALF_WIN_S: float = 0.5 * DEFAULT_WINDOW_DUR_S  # 3.375 s
 DEFAULT_RIDGE_EPS: float = 0.01  # 1 / lambda with lambda = 100
@@ -48,6 +51,34 @@ CONTRAST_FACTORS: tuple[float, float, float] = (0.44, 0.60, 0.65)  # (a_8, a_16,
 # Pre-calibrated full-range quantile q = 52.7 mK (N=16384, exact binomial rank 15675, mult=3)
 CALIBRATED_Q_FULL_RANGE_K: float = 0.0527
 MAX_QUALIFIED_GAP_S: float = 0.254
+
+
+def rmax_protocol_manifest(mode: Literal["E1", "E2"] = DEFAULT_PROTOCOL) -> dict[str, Any]:
+    """Canonical identity of the dispatcher's calibrated Blackman rule."""
+    if mode not in ("E1", "E2"):
+        raise ValueError(f"unsupported Blackman protocol: {mode}")
+    return {
+        "rmax_rule_id": RMAX_RULE_ID,
+        "mode": mode,
+        "fs_hz": DEFAULT_FS_HZ,
+        "window_dur_s": DEFAULT_WINDOW_DUR_S,
+        "f_band_hz": DEFAULT_F_BAND_HZ,
+        "f_grid_step_hz": DEFAULT_F_GRID_STEP_HZ,
+        "harmonics": DEFAULT_HARMONICS,
+        "a_gm_sum_k": PASSPORT_A_GM_SUM_K,
+        "alpha": PASSPORT_ALPHA,
+        "q_k": CALIBRATED_Q_FULL_RANGE_K,
+        "tol_k": PASSPORT_TOL_K,
+        "horizon_s": PASSPORT_HORIZON_S,
+        "max_qualified_gap_s": MAX_QUALIFIED_GAP_S,
+        "correct_irregular": DEFAULT_IRREGULAR_CORRECTION,
+        "ridge_eps": DEFAULT_RIDGE_EPS,
+        "contrast_base_lo_s": CONTRAST_BASE_LO_S,
+        "contrast_base_hi_s": CONTRAST_BASE_HI_S,
+        "contrast_lag_short_s": CONTRAST_LAG_SHORT_S,
+        "contrast_lag_med_s": CONTRAST_LAG_MED_S,
+        "contrast_factors": CONTRAST_FACTORS,
+    }
 
 
 def nominal_blackman_second_moment_s2(
@@ -986,14 +1017,14 @@ def evaluate_rmax_blackman_v2(
     t_eval_end_s: float | None = None,
     truth_times_s: np.ndarray | None = None,
     truth_vals_k: np.ndarray | None = None,
-    protocol: Literal["E1", "E2"] = "E1",
+    protocol: Literal["E1", "E2"] = DEFAULT_PROTOCOL,
     fs_hz: float = DEFAULT_FS_HZ,
     window_dur_s: float = DEFAULT_WINDOW_DUR_S,
     q_k: float = CALIBRATED_Q_FULL_RANGE_K,
     tol_k: float = PASSPORT_TOL_K,
     a_gm_sum_k: float = PASSPORT_A_GM_SUM_K,
     f_band_hz: tuple[float, float] = DEFAULT_F_BAND_HZ,
-    correct_irregular: Literal["auto", "always", "never"] = "auto",
+    correct_irregular: Literal["auto", "always", "never"] = DEFAULT_IRREGULAR_CORRECTION,
     max_qualified_gap_s: float = MAX_QUALIFIED_GAP_S,
 ) -> dict[str, Any]:
     """Evaluate the predeclared interval using Astra #45 protocol E1 or E2.
@@ -1008,7 +1039,7 @@ def evaluate_rmax_blackman_v2(
         raise ValueError(f"unsupported Blackman protocol: {protocol}")
 
     report: dict[str, Any] = {
-        "standard": "astra38_blackman_6p75s_8hz_convex_contrasts_astra45",
+        "standard": RMAX_RULE_ID,
         "protocol": protocol,
         "uses_oracle_noise": False,
         "tol_k": float(tol_k),
@@ -1037,7 +1068,7 @@ def evaluate_rmax_blackman_v2(
         or a_gm_sum_k != PASSPORT_A_GM_SUM_K
         or not 0.0 < max_qualified_gap_s <= MAX_QUALIFIED_GAP_S
         or f_band_hz != DEFAULT_F_BAND_HZ
-        or correct_irregular != "auto"
+        or correct_irregular != DEFAULT_IRREGULAR_CORRECTION
     ):
         return _unresolved("operator_parameters_outside_calibrated_passport")
 

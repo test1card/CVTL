@@ -33,6 +33,7 @@ from formal.adaptive_oed.contracts import (
     validate_external_actuator_permission,
     verify_dual_branch_off,
 )
+from formal.adaptive_oed.rmax_blackman import DEFAULT_PROTOCOL, rmax_protocol_manifest
 
 SIGMA_SB = 5.670374419e-8
 R4_SAMPLE_INTERVAL_S = 0.125
@@ -258,7 +259,7 @@ def _extract_causal_dedup_sorted(
 
 
 def _r4_measured_cadence_hz(times: Sequence[float] | np.ndarray) -> float | None:
-    """Qualify observed T2 samples against the 8 Hz clock, permitting missing ticks."""
+    """Qualify a temperature channel's observed 8 Hz clock, permitting missing ticks."""
     ordered = np.unique(times)
     if ordered.size < 3 or not np.all(np.isfinite(ordered)):
         return None
@@ -940,6 +941,22 @@ def evaluate_r4_seq1500_look(
     if _r4_measured_cadence_hz(t_post_off) is None or _r4_measured_cadence_hz(t_ols) is None:
         return _fail("failed", "unqualified_t2_cadence_for_r4")
 
+    degraded_channels = []
+    for channel, samples in (("T1", t1_samples), ("T_screen", t_scr_samples), ("Tf_top", tf_top_samples)):
+        times, _ = _extract_causal_dedup_sorted(
+            samples, t_now_s=float(t_now_s), t_min_sample_s=float(t_off_s),
+        )
+        ols_times = times[times >= w_start - 1e-9]
+        # With too few causal conversions, the existing channel-availability
+        # gate reports the missing evidence. A measured slower grid cannot qualify.
+        if (
+            ols_times.size >= 3
+            and (_r4_measured_cadence_hz(times) is None or _r4_measured_cadence_hz(ols_times) is None)
+        ):
+            degraded_channels.append(channel)
+    if degraded_channels:
+        return _fail("failed", f"unqualified_r4_cadence:{','.join(degraded_channels)}")
+
     # 1. Full 1500 s OLS drift + exact O(n) OU+white SE + b_init + certified frequency-robust b_GM
     w_full = compute_ols_drift_weights(t_ols, drift_unit_s=c.drift_unit_s)
     d_hat_full = float(np.dot(w_full, y_ols))
@@ -1199,11 +1216,16 @@ R4_STOPPING_RULE_ID = "R4_seq1500"
 _R4_CHANNELS = ("T2", "T_screen", "T1", "Tf_top")
 
 
-def r4_protocol_manifest(config: PlantConfig) -> dict[str, Any]:
+def r4_protocol_manifest(
+    config: PlantConfig, *, rmax_mode: Literal["E1", "E2"] = DEFAULT_PROTOCOL,
+) -> dict[str, Any]:
     """Record the arm-independent protocol used for the resource comparison."""
     passport = SequentialSettlementConfig()
+    rmax = rmax_protocol_manifest(rmax_mode)
     return {
         "stopping_rule_id": R4_STOPPING_RULE_ID,
+        "rmax_rule_id": rmax["rmax_rule_id"],
+        "rmax": rmax,
         "decision": {
             "drift_max_k": passport.drift_tol_k,
             "equilibrium_bound": "A",
@@ -1214,6 +1236,7 @@ def r4_protocol_manifest(config: PlantConfig) -> dict[str, Any]:
         "settlement": asdict(passport),
         "simulator": asdict(config),
         "temperature_clock": {
+            "channels": _R4_CHANNELS,
             "interval_s": R4_SAMPLE_INTERVAL_S, "grid_tolerance_s": _R4_SAMPLE_GRID_TOL_S,
             "median_interval_ticks": 1,
         },
@@ -1230,8 +1253,12 @@ class R4SettlementController:
 
     stopping_rule_id = R4_STOPPING_RULE_ID
 
-    def __init__(self, controller: ControllerProtocol, config: PlantConfig) -> None:
+    def __init__(
+        self, controller: ControllerProtocol, config: PlantConfig, *,
+        rmax_mode: Literal["E1", "E2"] = DEFAULT_PROTOCOL,
+    ) -> None:
         self._controller = controller
+        self._rmax_mode = rmax_mode
         self._prepare_run(config)
 
     def __getattr__(self, field: str) -> Any:
@@ -1257,7 +1284,7 @@ class R4SettlementController:
             raise ValueError("R4 requires an 8 Hz tract, exact look ticks, and a horizon no greater than 7200 s")
         self.config = config
         self._look_ticks = tuple(round(look / config.dt_control_s) for look in self._look_times)
-        self.protocol = r4_protocol_manifest(config)
+        self.protocol = r4_protocol_manifest(config, rmax_mode=self._rmax_mode)
         self._off_max_gap_s = self.protocol["dual_branch_off"]["max_gap_s"]
         encoded = json.dumps(self.protocol, sort_keys=True, separators=(",", ":"), allow_nan=False)
         self.protocol_digest = hashlib.sha256(encoded.encode()).hexdigest()
@@ -1267,7 +1294,7 @@ class R4SettlementController:
         self.r4_completed = False
         self._looks: list[SequentialLookResult] = []
         self._abort_action: ControlAction | None = None
-        self._t2_times: list[float] = []
+        self._temperature_times: dict[str, list[float]] = {channel: [] for channel in _R4_CHANNELS}
         self._t_raw_min_k: float | None = None
         self._zero_candidate_since_s: float | None = None
         self._terminal_started = False
@@ -1305,21 +1332,27 @@ class R4SettlementController:
 
     @property
     def cadence_hz(self) -> float | None:
-        """8 Hz if supported by the observed T2 clock throughout the run."""
-        return _r4_measured_cadence_hz(self._t2_times)
+        """Report 8 Hz only when all required acquisition channels support it."""
+        if all(_r4_measured_cadence_hz(times) is not None for times in self._temperature_times.values()):
+            return 1.0 / R4_SAMPLE_INTERVAL_S
+        return None
 
     def _observe(self, state: PlantState, new_events: list[InputEvent]) -> None:
         for event in new_events:
             if (
-                event.channel == "T2" and event.unit == "K" and event.quality == "good"
+                event.channel in self._temperature_times and event.unit == "K" and event.quality == "good"
                 and math.isfinite(event.sample_time_s) and math.isfinite(event.value)
                 and event.sample_time_s <= event.available_time_s <= state.now_s
             ):
-                self._t2_times.append(event.sample_time_s)
-                self._t_raw_min_k = (
-                    float(event.value)
-                    if self._t_raw_min_k is None else min(self._t_raw_min_k, event.value)
-                )
+                # The simulator publishes a simultaneous, off-grid startup point
+                # before the channel-staggered conversion clocks begin.
+                if event.sample_time_s > 0.0:
+                    self._temperature_times[event.channel].append(event.sample_time_s)
+                if event.channel == "T2":
+                    self._t_raw_min_k = (
+                        float(event.value)
+                        if self._t_raw_min_k is None else min(self._t_raw_min_k, event.value)
+                    )
 
     @staticmethod
     def _applied_off(state: PlantState) -> bool:
@@ -1369,10 +1402,9 @@ class R4SettlementController:
             t_raw_min_k=self._t_raw_min_k,
             block_drift_k=look.two_block_abs_k if look else None,
             block_drift_upper_95_k=look.u_seq_guarded_k if look else None,
-            env_displacement_upper_k=(
-                look.eq_bounds.r_eq_upper_t2_1200_k
-                if look and look.eq_bounds is not None and look.channels_complete else None
-            ),
+            # The legacy field describes its independent environmental transient
+            # model. R4 reports Bound A in look.eq_bounds.
+            env_displacement_upper_k=None,
             zero_load_duration_s=(
                 round(float(state.now_s) - self.off_time_s, 6) if self.off_time_s is not None else 0.0
             ),
@@ -1536,9 +1568,11 @@ class R4SettlementController:
         return action
 
 
-def wrap_r4_controller(controller: ControllerProtocol, config: PlantConfig) -> R4SettlementController:
+def wrap_r4_controller(
+    controller: ControllerProtocol, config: PlantConfig, *, rmax_mode: Literal["E1", "E2"] = DEFAULT_PROTOCOL,
+) -> R4SettlementController:
     """Use one R4 confirmation protocol with the controller's existing active policy."""
-    return R4SettlementController(controller, config)
+    return R4SettlementController(controller, config, rmax_mode=rmax_mode)
 
 
 def build_sequential_r4_planner_class() -> type[Any]:
