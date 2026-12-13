@@ -38,6 +38,7 @@ from formal.adaptive_oed.rmax_blackman import DEFAULT_PROTOCOL, rmax_protocol_ma
 SIGMA_SB = 5.670374419e-8
 R4_SAMPLE_INTERVAL_S = 0.125
 R4_HORIZON_S = 7200.0
+_R4_LOOK_TIME_TOL_S = 1e-5
 _R4_SAMPLE_GRID_TOL_S = 1e-8
 _R4_TEMPERATURE_MAX_GAP_S = 2.0
 _R4_TEMPERATURE_MIN_COVERAGE = 0.80
@@ -227,7 +228,7 @@ class SequentialLookResult:
     settled_accepted: bool
     eq_bounds: EquilibriumBoundResult | None
     reason: str
-    ols_sample_times_s: tuple[float, ...] = ()
+    t2_post_off_sample_times_s: tuple[float, ...] = ()
 
 
 class _ConflictingConversion(ValueError):
@@ -713,50 +714,38 @@ def _check_window_gaps(
 
 
 def _r4_temperature_coverage_failure(
-    times: np.ndarray, *, start_s: float, end_s: float, observed_from_s: float | None = None,
+    times: np.ndarray, *, start_s: float, end_s: float,
 ) -> str | None:
     """Audit the occupied slots and continuity across a causal temperature window."""
-    observed_start_s = start_s if observed_from_s is None else max(start_s, observed_from_s)
-    first = np.searchsorted(times, observed_start_s - 1e-9)
+    first = np.searchsorted(times, start_s - 1e-9)
     last = np.searchsorted(times, end_s + 1e-9, side="right")
     window = times[first:last]
     gap_ok, max_gap_s = _check_window_gaps(
-        window, start_s=observed_start_s, end_s=end_s, max_gap_s=_R4_TEMPERATURE_MAX_GAP_S, min_samples=1,
+        window, start_s=start_s, end_s=end_s, max_gap_s=_R4_TEMPERATURE_MAX_GAP_S, min_samples=1,
     )
     nominal_slots = math.floor((end_s - start_s + _R4_SAMPLE_GRID_TOL_S) / R4_SAMPLE_INTERVAL_S)
     min_samples = math.ceil(_R4_TEMPERATURE_MIN_COVERAGE * nominal_slots)
     if not gap_ok:
         return f"max_gap={max_gap_s:.3f}s>{_R4_TEMPERATURE_MAX_GAP_S:g}s"
-    max_unseen = 0
-    if observed_start_s > start_s:
-        # Count only ticks earlier than the first visible tick. Either edge can
-        # move by two grid tolerances relative to that observed anchor.
-        anchor = float(window[0])
-        phase_tol_s = 2 * _R4_SAMPLE_GRID_TOL_S
-        first_tick = math.floor((anchor - (start_s - 1e-9) + phase_tol_s) / R4_SAMPLE_INTERVAL_S)
-        excluded_ticks = math.floor((anchor - (observed_start_s - 1e-9) - phase_tol_s) / R4_SAMPLE_INTERVAL_S)
-        max_unseen = first_tick - max(0, excluded_ticks)
-    if window.size + max_unseen < min_samples:
-        return f"n={window.size + max_unseen}<{min_samples}"
+    if window.size < min_samples:
+        return f"n={window.size}<{min_samples}"
     return None
 
 
-def _r4_ols_windows(look_s: float, cfg: SequentialSettlementConfig) -> tuple[tuple[str, float, float], ...]:
+def _r4_temperature_windows(
+    off_s: float, look_s: float, scheduled_s: float, cfg: SequentialSettlementConfig,
+) -> tuple[tuple[str, float, float], ...]:
     late_block_start_s = look_s - cfg.two_block_s
     return (
         ("ols_window_gap_or_short", look_s - cfg.ols_window_s, look_s),
+        ("post_off", off_s, look_s),
         ("shape", look_s - cfg.shape_sub_window_s, look_s),
         ("base_mean_first", look_s - 2.0 * cfg.two_block_s, late_block_start_s),
         ("base_mean_last", late_block_start_s, look_s),
-    )
-
-
-def _r4_post_off_windows(
-    off_s: float, look_s: float, scheduled_s: float, cfg: SequentialSettlementConfig,
-) -> tuple[tuple[str, float, float], ...]:
-    return tuple(
-        (f"post_off_block_{i + 1}", off_s + i * cfg.two_block_s, min(look_s, off_s + (i + 1) * cfg.two_block_s))
-        for i in range(math.ceil(scheduled_s / cfg.two_block_s))
+        *(
+            (f"post_off_block_{i + 1}", off_s + i * cfg.two_block_s, min(look_s, off_s + (i + 1) * cfg.two_block_s))
+            for i in range(math.ceil(scheduled_s / cfg.two_block_s))
+        ),
     )
 
 
@@ -769,31 +758,30 @@ def _r4_environment_tail_failure(times: np.ndarray) -> str | None:
 
 def replay_r4_ols_tail_ratios(
     times: np.ndarray, *, off_s: float, look_s: float, scheduled_s: float, cfg: SequentialSettlementConfig,
+    n_samples_ols: int | None = None,
 ) -> tuple[float, float]:
-    """Recompute both ratios after checking the windows recoverable from the OLS grid."""
-    if not all(map(math.isfinite, (off_s, look_s, scheduled_s))) or scheduled_s not in cfg.look_times_s:
-        return math.inf, math.inf
-    start = look_s - cfg.ols_window_s
-    # Clock accumulation cannot turn a nominally touching block into a required window.
-    nominal_start = off_s + (scheduled_s - cfg.ols_window_s)
-    windows = (*_r4_ols_windows(look_s, cfg), *(
-        window for window in _r4_post_off_windows(off_s, look_s, scheduled_s, cfg)
-        if window[2] > max(nominal_start, start) + 1e-9
-    ))
-    max_samples = round(cfg.ols_window_s / R4_SAMPLE_INTERVAL_S) + 1
+    """Validate the full post-OFF T2 grid and recompute both ratios over its OLS suffix."""
     if (
-        times.ndim != 1 or not 3 <= times.size <= max_samples or not np.all(np.isfinite(times))
-        or times[0] < start - 1e-9 or times[-1] > look_s or np.any(np.diff(times) <= 0)
+        not all(map(math.isfinite, (off_s, look_s, scheduled_s))) or scheduled_s not in cfg.look_times_s
+        or abs(look_s - off_s - scheduled_s) > _R4_LOOK_TIME_TOL_S
+        or times.ndim != 1 or not 3 <= times.size <= round(scheduled_s / R4_SAMPLE_INTERVAL_S) + 1
+        or not np.all(np.isfinite(times))
+        or times[0] < off_s - 1e-9 or times[-1] > look_s or np.any(np.diff(times) <= 0)
         or _r4_measured_cadence_hz(times) is None
         or any(
-            _r4_temperature_coverage_failure(times, start_s=lo, end_s=hi, observed_from_s=start) is not None
-            for _, lo, hi in windows
+            _r4_temperature_coverage_failure(times, start_s=lo, end_s=hi) is not None
+            for _, lo, hi in _r4_temperature_windows(off_s, look_s, scheduled_s, cfg)
         )
         or _r4_environment_tail_failure(times) is not None
     ):
         return math.inf, math.inf
+    ols_times = times[times >= look_s - cfg.ols_window_s - 1e-9]
+    if _r4_measured_cadence_hz(ols_times) is None or (
+        n_samples_ols is not None and ols_times.size != n_samples_ols
+    ):
+        return math.inf, math.inf
     return _tail_ratios(
-        times, compute_ols_drift_weights(times, drift_unit_s=cfg.drift_unit_s), cfg.tau_max_t2_s,
+        ols_times, compute_ols_drift_weights(ols_times, drift_unit_s=cfg.drift_unit_s), cfg.tau_max_t2_s,
         t_end_s=look_s, tail_envelope_class=cfg.tail_envelope_class, tail_origin_s=cfg.tail_origin_s,
         mean_window_s=2.0 * cfg.two_block_s,
     )
@@ -1095,7 +1083,7 @@ def evaluate_r4_seq1500_look(
         0 <= look_index < len(c.look_times_s)
         and abs(float(scheduled_s_k) - c.look_times_s[look_index]) <= 1e-6
     )
-    schedule_ok = bool(in_schedule and abs(elapsed - float(scheduled_s_k)) <= 1e-5)
+    schedule_ok = bool(in_schedule and abs(elapsed - float(scheduled_s_k)) <= _R4_LOOK_TIME_TOL_S)
     if not schedule_ok:
         return _fail(
             "failed",
@@ -1151,11 +1139,7 @@ def evaluate_r4_seq1500_look(
     # A typical 8 Hz step over the full record can hide a sparse tail.
     look_s = float(t_now_s)
     off_s = float(t_off_s)
-    ols_window, *subwindows = _r4_ols_windows(look_s, c)
-    post_off_blocks = _r4_post_off_windows(off_s, look_s, c.look_times_s[look_index], c)
-    windows = (
-        ols_window, ("post_off", off_s, look_s), *subwindows, *post_off_blocks,
-    )
+    windows = _r4_temperature_windows(off_s, look_s, c.look_times_s[look_index], c)
     for channel, times in channel_times.items():
         for label, start_s, end_s in windows:
             failure = _r4_temperature_coverage_failure(times, start_s=start_s, end_s=end_s)
@@ -1428,7 +1412,7 @@ def evaluate_r4_seq1500_look(
         settled_accepted=settled_accepted,
         eq_bounds=eq_bounds,
         reason="ok" if not reasons else ";".join(reasons),
-        ols_sample_times_s=tuple(t_ols.tolist()) if settled_accepted else (),
+        t2_post_off_sample_times_s=tuple(t_post_off.tolist()) if settled_accepted else (),
     )
 
 

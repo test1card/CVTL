@@ -1392,17 +1392,19 @@ def _qualified_descent(run: dict[str, Any]) -> bool:
     primary = checks.get("10mK") if isinstance(checks, dict) else None
     bound_a, decision, rmax_upper = r4.get("bound_a_1200_k"), protocol["decision"], rmax.get("u_full_k")
     tail_class, tail_origin = (protocol["settlement"].get(key) for key in ("tail_envelope_class", "tail_origin_s"))
-    times = look.get("ols_sample_times_s")
+    times = look.get("t2_post_off_sample_times_s")
+    n_samples_ols = look.get("n_samples_ols")
     if not (
         tail_class in TAIL_ENVELOPE_CLASSES
         and _is_finite_snapshot_number(tail_origin) and 0 <= tail_origin < settled - passport.ols_window_s
-        and isinstance(times, (list, tuple)) and type(look.get("n_samples_ols")) is int
-        and len(times) == look["n_samples_ols"] and all(map(_is_finite_snapshot_number, times))
+        and isinstance(times, (list, tuple)) and type(n_samples_ols) is int
+        and all(map(_is_finite_snapshot_number, times))
     ):
         return False
     tail_cfg = replace(passport, tail_envelope_class=tail_class, tail_origin_s=tail_origin)
     expected_rho, expected_mean = replay_r4_ols_tail_ratios(
         np.asarray(times, dtype=float), off_s=off, look_s=settled, scheduled_s=scheduled, cfg=tail_cfg,
+        n_samples_ols=n_samples_ols,
     )
     rho_mean = eq_bounds.get("rho_mean600_t2_1200")
     return (
