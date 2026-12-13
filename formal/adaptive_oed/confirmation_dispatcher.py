@@ -29,6 +29,13 @@ from formal.adaptive_oed.rmax_blackman import (
     RMAX_RULE_ID,
     rmax_protocol_manifest,
 )
+from formal.adaptive_oed.settlement_v2 import (
+    DEFAULT_TAIL_ENVELOPE_CLASS,
+    R4_TAIL_ENVELOPE_RULE_ID,
+    TAIL_ENVELOPE_CLASSES,
+    TailEnvelopeClass,
+    r4_drift_budget_k,
+)
 
 LOG_T_POINTS = 2049
 DEFAULT_T_INIT_K = 300.0
@@ -485,6 +492,7 @@ def _observation_support(n_interior: Any, max_log_gap: Any, lo: float, hi: float
         type(n_interior) is int and n_interior >= _MIN_INTERIOR_OBSERVATIONS
         and _is_finite_snapshot_number(max_log_gap)
         and 0 < max_log_gap <= _MAX_LOG_GAP_FRACTION * math.log(hi / lo) + 1e-12
+        and max_log_gap + 1e-9 >= math.log(hi / lo) * (1 / (n_interior + 1))
     )
 
 
@@ -499,6 +507,15 @@ def _descent_timing_mask(
     if freeze_time_s is None:
         return np.ones(shape, dtype=bool)
     return times <= freeze_time_s
+
+
+def _evaluate_from_snapshot(
+    knots: Sequence[float], means: np.ndarray, grid: np.ndarray, reference: np.ndarray,
+) -> tuple[float, float]:
+    from formal.adaptive_oed.inference import q2_basis_weights
+
+    predictions = np.asarray([q2_basis_weights(t, knots) @ means for t in grid], dtype=float)
+    return _log_band_errors(predictions, reference)
 
 
 def score_frozen_descent(
@@ -521,8 +538,6 @@ def score_frozen_descent(
     series must already be the prefix to be scored. Window-supported knots
     are reported separately from the native spline domain.
     """
-    from formal.adaptive_oed.inference import q2_basis_weights
-
     if product not in _BAND_TARGETS_W:
         raise ValueError(f"unknown curve product: {product!r}")
     payload = None
@@ -613,18 +628,17 @@ def score_frozen_descent(
                 score.update(status="NO_ESTIMATE_SUPPORT", reason="too_few_window_supported_knots_in_band")
                 continue
             grid = log_temperature_grid(lo, hi)
-            q_est = np.asarray([q2_basis_weights(t, knots) @ means for t in grid], dtype=float)
             q_ref = _interpolate_first_crossings(temps, first_min, reference, grid)
             if not np.all(np.isfinite(q_ref)):
                 score.update(status="NO_ESTIMATE_SUPPORT", reason="nonfinite_reference_at_crossing")
                 continue
-            e_inf, e_2 = _log_band_errors(q_est, q_ref)
+            e_inf, e_2 = _evaluate_from_snapshot(knots, means, grid, q_ref)
             if not (math.isfinite(e_inf) and math.isfinite(e_2)):
                 score["status"] = "NO_ESTIMATE_SUPPORT"
                 continue
             score.update(
                 status="EVALUATED", e_inf_w=e_inf, e_2_w=e_2, rmse_w=e_2,
-                targets_met=e_inf <= target_inf and e_2 <= target_2, n_scored=grid.size,
+                targets_met=e_inf <= target_inf and e_2 <= target_2, n_scored=grid.size, reference_w=q_ref.tolist(),
             )
     return results
 
@@ -845,7 +859,10 @@ _LEGACY_METHODS = {
 }
 
 
-def build_dispatcher_controller(arm: str, config: Any, *, rmax_mode: Literal["E1", "E2"] = DEFAULT_PROTOCOL) -> Any:
+def build_dispatcher_controller(
+    arm: str, config: Any, *, rmax_mode: Literal["E1", "E2"] = DEFAULT_PROTOCOL,
+    tail_envelope_class: TailEnvelopeClass = DEFAULT_TAIL_ENVELOPE_CLASS, tail_origin_s: float | None = None,
+) -> Any:
     """Build an offline arm with the common R4 rule, or a labelled legacy diagnostic."""
     from formal.adaptive_oed.benchmark import build_controller
     from formal.adaptive_oed.settlement_v2 import wrap_r4_controller
@@ -862,7 +879,9 @@ def build_dispatcher_controller(arm: str, config: Any, *, rmax_mode: Literal["E1
     if hasattr(controller, "set_clock_fn"):
         # Open comparisons use the same deterministic virtual compute clock.
         controller.set_clock_fn(lambda: 0.0)
-    return wrap_r4_controller(controller, config, rmax_mode=rmax_mode)
+    return wrap_r4_controller(
+        controller, config, rmax_mode=rmax_mode, tail_envelope_class=tail_envelope_class, tail_origin_s=tail_origin_s,
+    )
 
 
 def _comparison_group(arm: str, horizon_s: float) -> str:
@@ -935,6 +954,7 @@ def _completed_lifecycle(lifecycle: dict[str, Any], elapsed_s: Any) -> bool:
 def _run_descent(
     scenario: Any, arm: str, horizon_s: float, *,
     t_init_k: float = DEFAULT_T_INIT_K, rmax_mode: Literal["E1", "E2"] = DEFAULT_PROTOCOL,
+    tail_envelope_class: TailEnvelopeClass = DEFAULT_TAIL_ENVELOPE_CLASS, tail_origin_s: float | None = None,
 ) -> dict[str, Any]:
     from formal.adaptive_oed.certify_trace import (
         RationalEvent,
@@ -950,7 +970,9 @@ def _run_descent(
     config = PlantConfig(
         t_init_k=t_init_k, max_horizon_s=horizon_s, ls218_poll_interval_s=R4_SAMPLE_INTERVAL_S,
     )
-    controller = build_dispatcher_controller(arm, config, rmax_mode=rmax_mode)
+    controller = build_dispatcher_controller(
+        arm, config, rmax_mode=rmax_mode, tail_envelope_class=tail_envelope_class, tail_origin_s=tail_origin_s,
+    )
     common = arm in COMPARISON_ARMS
     group = _comparison_group(arm, horizon_s)
     protocol = controller.protocol if common else {
@@ -1046,7 +1068,8 @@ def _run_descent(
     stopping_rule_id = protocol["stopping_rule_id"]
     cadence_hz = getattr(controller, "cadence_hz", None)
     protocol_digest = getattr(controller, "protocol_digest", None)
-    snapshot_sha256 = recorder.snapshot.get("snapshot_sha256") if recorder.snapshot else None
+    snapshot = _bind_band_evidence(recorder.snapshot, bands)
+    snapshot_sha256 = snapshot.get("snapshot_sha256") if snapshot else None
     return {
         "run_id": run_id, "scenario": scenario.scenario_id, "seed": scenario.seed, "arm": arm, "origin": "test_only",
         "elapsed_s": outcome.total_time_s, "energy_j": recorder.energy_j, "t_init_k": config.t_init_k,
@@ -1071,7 +1094,7 @@ def _run_descent(
         "stopping_rule_id": stopping_rule_id, "cadence_hz": cadence_hz, "protocol_digest": protocol_digest,
         "r4_decision": protocol.get("decision"),
         "common_protocol": protocol if common else None,
-        "snapshot": recorder.snapshot,
+        "snapshot": snapshot,
         "snapshot_sha256": snapshot_sha256,
         "lifecycle": lifecycle,
         "descent_quality_ok": direction_ok and rmax["verdict_full"].lower() == "pass",
@@ -1098,6 +1121,29 @@ def _band_results_sha256(snapshot_sha256: Any, bands: Any) -> str:
     from formal.adaptive_oed.evaluator import _sha256_json
 
     return _sha256_json({"snapshot_sha256": snapshot_sha256, "temperature_bands": bands})
+
+
+def _band_evidence_sha256(bands: dict[str, Any]) -> str:
+    from formal.adaptive_oed.evaluator import _sha256_json
+
+    return _sha256_json({
+        name: {key: band.get(key) for key in ("reference_w", "observed_interior_count", "observed_max_log_gap")}
+        for name, band in bands.items() if band["status"] == "EVALUATED"
+    })
+
+
+def _bind_band_evidence(snapshot: dict[str, Any] | None, bands: dict[str, Any]) -> dict[str, Any] | None:
+    """Bind the reference grid and coverage to a publication of the frozen belief.
+
+    Only the publication is extended. The causal belief and its freeze coordinates
+    are unchanged. These hashes are consistency checks, not signatures.
+    """
+    from formal.adaptive_oed.evaluator import _sha256_json
+
+    if snapshot is None or not any(band["status"] == "EVALUATED" for band in bands.values()):
+        return snapshot
+    payload = {**snapshot["payload"], "band_evidence_sha256": _band_evidence_sha256(bands)}
+    return {"payload": payload, "snapshot_sha256": _sha256_json(payload)}
 
 
 def _verified_evaluated_bands(run: dict[str, Any], *, qualified: bool) -> set[str]:
@@ -1167,12 +1213,26 @@ def _verified_evaluated_bands(run: dict[str, Any], *, qualified: bool) -> set[st
         belief = payload["belief"]
         if not all(map(_is_finite_snapshot_number, belief["q2_mean_w"])):
             raise ValueError("band_snapshot_estimate_nonfinite")
+        if payload.get("band_evidence_sha256") != _band_evidence_sha256(bands):
+            raise ValueError("band_snapshot_evidence_mismatch")
+        means = np.asarray(belief["q2_mean_w"], dtype=float)
         supported_knots = [k for k, seen in zip(belief["t_grid_k"], belief["visited_mask"], strict=True) if seen]
         for band in sorted(evaluated):
             lo, hi = TEMPERATURE_BANDS[band]
             knots = [k for k in supported_knots if lo <= k <= hi]
-            if len(knots) < _MIN_SUPPORTED_KNOTS or bands[band].get("window_supported_knots_k") != knots:
+            record = bands[band]
+            reference = record.get("reference_w")
+            if (
+                len(knots) < _MIN_SUPPORTED_KNOTS or record.get("window_supported_knots_k") != knots
+                or not isinstance(reference, list) or len(reference) != LOG_T_POINTS
+                or not all(map(_is_finite_snapshot_number, reference))
+            ):
                 raise ValueError(f"invalid_band_metrics:{band}")
+            e_inf, e_2 = _evaluate_from_snapshot(
+                belief["t_grid_k"], means, log_temperature_grid(lo, hi), np.asarray(reference, dtype=float),
+            )
+            if (e_inf, e_2) != (record["e_inf_w"], record["e_2_w"]):
+                raise ValueError(f"band_snapshot_score_mismatch:{band}")
     return evaluated
 
 
@@ -1184,8 +1244,12 @@ def _verified_protocol_digest(run: dict[str, Any]) -> str | None:
     if not isinstance(protocol, dict) or not isinstance(rmax, dict):
         return None
     rule = protocol.get("rmax")
+    simulator = protocol.get("simulator")
+    t_init = run.get("t_init_k")
     if (
-        not isinstance(rule, dict) or rule.get("mode") not in ("E1", "E2")
+        not isinstance(simulator, dict) or not _is_finite_snapshot_number(t_init) or t_init <= 0
+        or not _is_finite_snapshot_number(simulator.get("t_init_k")) or simulator["t_init_k"] != t_init
+        or not isinstance(rule, dict) or rule.get("mode") not in ("E1", "E2")
         or protocol.get("rmax_rule_id") != RMAX_RULE_ID
         or protocol.get("stopping_rule_id") != run.get("stopping_rule_id")
     ):
@@ -1236,6 +1300,21 @@ def _rmax_audits_match_rule(report: dict[str, Any], rule: dict[str, Any]) -> boo
             return False
         if _sha256_json({key: audit.get(key) for key in keys}) != _sha256_json({key: rule[key] for key in keys}):
             return False
+        if section == "eval_endpoint_audit" and rule["mode"] == "E1" and report.get("verdict_full") == "PASS":
+            window = report.get("eval_window_s")
+            if (
+                not isinstance(window, list) or len(window) != 2
+                or any(
+                    not _is_finite_snapshot_number(audit.get(f"requested_{edge}_s"))
+                    or audit[f"requested_{edge}_s"] != endpoint
+                    or audit.get(f"{side}_buffer_ok") is not True
+                    or not _is_finite_snapshot_number(audit.get(f"{side}_buffer_s"))
+                    or audit[f"{side}_buffer_s"] + 1e-12 < rule["required_buffer_s"]
+                    for edge, side, endpoint in zip(("start", "end"), ("left", "right"), window, strict=True)
+                )
+                or audit.get("explicit_right_endpoint_evaluated") is not True
+            ):
+                return False
         if section == "harmonic_bound_meta":
             step = audit.get("df_hz")
             if not _is_finite_snapshot_number(step) or not math.isclose(
@@ -1285,13 +1364,41 @@ def _qualified_descent(run: dict[str, Any]) -> bool:
     ):
         return False
 
+    terms = {key: look.get(key) for key in ("d_hat_full_k", "se_full_k", "b_gm_k", "b_init_k", "b_shape_k")}
+    two_block_diff, two_block_abs = look.get("two_block_diff_k"), look.get("two_block_abs_k")
+    if (
+        not all(map(_is_finite_snapshot_number, (*terms.values(), two_block_diff, two_block_abs)))
+        or any(terms[key] < 0 for key in ("se_full_k", "b_gm_k", "b_init_k", "b_shape_k"))
+        or abs(two_block_diff) != two_block_abs or two_block_abs > passport.two_block_tol_k
+    ):
+        return False
+    drift_base, drift = r4_drift_budget_k(passport, **terms)
+    if look.get("u_seq_base_k") != drift_base or look.get("u_seq_guarded_k") != drift or drift > passport.drift_tol_k:
+        return False
+
     eq_bounds = look.get("eq_bounds")
+    if not isinstance(eq_bounds, dict):
+        return False
+    rho = eq_bounds.get("rho_disc_t2_1200")
+    checks = eq_bounds.get("eq_verified_by_tol")
+    primary = checks.get("10mK") if isinstance(checks, dict) else None
     bound_a, decision, rmax_upper = r4.get("bound_a_1200_k"), protocol["decision"], rmax.get("u_full_k")
+    tail_class, tail_origin = (protocol["settlement"].get(key) for key in ("tail_envelope_class", "tail_origin_s"))
     return (
-        isinstance(eq_bounds, dict)
+        eq_bounds.get("channels_complete") is True
+        and isinstance(primary, dict) and primary.get("t2_1200") is True
+        and all(look.get(key) is True for key in (
+            "channels_complete", "cold_domain_ok", "shape_sign_ok", "two_block_ok",
+            "drift_verified_5mK", "equilibrium_proximity_verified_10mK",
+        ))
+        and tail_class in TAIL_ENVELOPE_CLASSES and eq_bounds.get("tail_envelope_class") == tail_class
+        and _is_finite_snapshot_number(tail_origin) and 0 <= tail_origin < settled - passport.ols_window_s
+        and _is_finite_snapshot_number(eq_bounds.get("tail_origin_s")) and eq_bounds["tail_origin_s"] == tail_origin
+        and decision.get("tail_envelope_rule_id") == R4_TAIL_ENVELOPE_RULE_ID
         and decision.get("equilibrium_bound") == "A" and decision.get("equilibrium_max_k") == passport.eq_tol_primary_k
         and _is_finite_snapshot_number(bound_a) and 0 <= bound_a <= passport.eq_tol_primary_k
-        and bound_a == eq_bounds.get("r_eq_upper_t2_1200_k")
+        and _is_finite_snapshot_number(rho) and rho > 0
+        and bound_a == eq_bounds.get("r_eq_upper_t2_1200_k") == rho * drift
         and rmax.get("eval_window_s") == [engage, off]
         and rmax.get("tol_k") == PASSPORT_TOL_K
         and _is_finite_snapshot_number(rmax_upper) and 0 <= rmax_upper <= PASSPORT_TOL_K
@@ -1331,7 +1438,8 @@ def compare_dispatcher_runs(
     protocol_digests = {}
     qualified = {}
     for job, run in by_job.items():
-        qualified[job] = _qualified_descent(run)
+        protocol_digests[job] = _verified_protocol_digest(run)
+        qualified[job] = protocol_digests[job] is not None and _qualified_descent(run)
         try:
             evaluated_bands[job] = _verified_evaluated_bands(run, qualified=qualified[job])
         except (TypeError, ValueError) as exc:
@@ -1339,7 +1447,6 @@ def compare_dispatcher_runs(
             run["band_results_integrity"] = {"status": "INVALID", "reason": str(exc)}
         else:
             run["band_results_integrity"] = {"status": "VALID", "reason": None}
-        protocol_digests[job] = _verified_protocol_digest(run)
 
     for job, group in planned_jobs.items():
         arm, scenario, seed = job
@@ -1392,6 +1499,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--arm", action="append")
     parser.add_argument("--reference-arm", default=DEFAULT_REFERENCE_ARM)
     parser.add_argument("--horizon-s", type=float, default=R4_HORIZON_S)
+    parser.add_argument("--tail-envelope-class", choices=TAIL_ENVELOPE_CLASSES, default=DEFAULT_TAIL_ENVELOPE_CLASS)
+    parser.add_argument("--tail-origin-s", type=float, help="Independently justified latest start of the free tail")
     parser.add_argument("--sbc-mode", choices=("matched", "production"), default="matched")
     parser.add_argument("--output-dir", type=Path, help="Fresh artifact directory for Panel D")
     parser.add_argument("--unlock-confirmation-panels", action="store_true")
@@ -1405,7 +1514,12 @@ def main(argv: list[str] | None = None) -> int:
         "scenario": args.scenario, "arms": arms, "reference_arm": args.reference_arm,
         "horizon_s": args.horizon_s, "sbc_mode": args.sbc_mode,
     }
+    tail = {"tail_envelope_class": args.tail_envelope_class, "tail_origin_s": args.tail_origin_s}
+    if panel != "panel-d":
+        request.update(tail)
     try:
+        if args.tail_origin_s is not None and (not math.isfinite(args.tail_origin_s) or args.tail_origin_s < 0):
+            raise ValueError("tail origin must be finite and nonnegative")
         seeds = enforce_confirmation_lock(
             panel=panel, planned_seeds=args.seed or ([1001] if panel == "open" else []), scenario_id=args.scenario,
             unlock_confirmation_panels=args.unlock_confirmation_panels,
@@ -1449,7 +1563,7 @@ def main(argv: list[str] | None = None) -> int:
                 for seed in seeds for arm in arms
             }
             runs = [
-                _run_descent(replace(scenario, seed=seed), arm, args.horizon_s)
+                _run_descent(replace(scenario, seed=seed), arm, args.horizon_s, **tail)
                 for arm, _, seed in planned_jobs
             ]
             denominators = compare_dispatcher_runs(

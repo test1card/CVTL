@@ -49,6 +49,10 @@ Z_SEQ_R4_3LOOKS = 2.1361563963421863
 # Causal event sample: either (sample_time_s, value) for synthetic tests with zero delay,
 # or (sample_time_s, available_time_s, value[, conversion_id[, aperture_s]]) for exact causal replay.
 CausalSample = tuple[float, ...]
+TailEnvelopeClass = Literal["single_exp", "cascade_monotone", "cascade_cone"]
+TAIL_ENVELOPE_CLASSES = ("single_exp", "cascade_monotone", "cascade_cone")
+DEFAULT_TAIL_ENVELOPE_CLASS: TailEnvelopeClass = "cascade_cone"
+R4_TAIL_ENVELOPE_RULE_ID = "positive_free_tail_v1"
 
 
 @dataclass(frozen=True)
@@ -100,6 +104,10 @@ class SequentialSettlementConfig:
     tau_max_scr_s: float = 1200.0
     tau_max_t2_s: float = 1200.0
     tau_max_t2_strict_s: float = 1500.0
+    # Caller must substantiate the class and latest free-tail origin. Launch
+    # is not an implicit origin for a powered descent.
+    tail_envelope_class: TailEnvelopeClass = DEFAULT_TAIL_ENVELOPE_CLASS
+    tail_origin_s: float | None = None
     k_t1_upper_w_per_k: float = 0.025  # covers stress_07 (0.018 W/K) with margin
     rad_eps_a_fallback_upper_m2: float = 0.016
     cold_slope_curvature_factor: float = 0.75
@@ -110,6 +118,15 @@ class SequentialSettlementConfig:
     # Absolute T_min_initial metrological uncertainty (includes sensor calibration/offset)
     sensor_offset_u95_k: float = 0.025
     abs_t_min_tol_k: float = 0.005
+
+
+def r4_drift_budget_k(
+    cfg: SequentialSettlementConfig, *, d_hat_full_k: float, se_full_k: float,
+    b_gm_k: float, b_init_k: float, b_shape_k: float,
+) -> tuple[float, float]:
+    """Return the base and shape-guarded drift budgets for the R4 look."""
+    base = abs(d_hat_full_k) + cfg.z_seq * se_full_k + b_gm_k + b_init_k
+    return base, base + b_shape_k
 
 
 @dataclass(frozen=True)
@@ -131,6 +148,8 @@ class EquilibriumBoundResult:
 
     channels_complete: bool
     missing_channels: tuple[str, ...]
+    tail_envelope_class: TailEnvelopeClass
+    tail_origin_s: float | None
     rho_disc_t2_1200: float
     rho_disc_t2_1500: float
     rho_mean600_t2_1200: float
@@ -164,7 +183,9 @@ class SequentialLookResult:
     actual_elapsed_s: float
     eval_time_s: float
     eval_tick_idx: int | None
-    status: Literal["passed", "failed", "insufficient_data", "unresolved_missing_channels", "skipped"]
+    status: Literal[
+        "passed", "failed", "insufficient_data", "unresolved_missing_channels", "unresolved_tail_envelope", "skipped",
+    ]
     schedule_ok: bool
     cold_domain_ok: bool
     channels_complete: bool
@@ -340,19 +361,87 @@ def compute_b_init_k(
     return max(val, float(floor_k))
 
 
+def _valid_tail_origin(value: float | None) -> bool:
+    return type(value) in (float, int) and math.isfinite(value) and value >= 0
+
+
+def _tail_ratios(
+    t: np.ndarray, w: np.ndarray, tau_s: float, *,
+    t_end_s: float | None, tail_envelope_class: TailEnvelopeClass, tail_origin_s: float | None,
+    mean_window_s: float,
+) -> tuple[float, float]:
+    unresolved = (math.inf, math.inf)
+    if (
+        t.ndim != 1 or t.size < 2 or t.shape != w.shape
+        or not np.all(np.isfinite(t) & np.isfinite(w)) or np.any(np.diff(t) <= 0)
+        or not math.isfinite(tau_s) or tau_s <= 0
+        or tail_envelope_class not in TAIL_ENVELOPE_CLASSES
+        or not _valid_tail_origin(tail_origin_s) or tail_origin_s >= t[0]
+    ):
+        return unresolved
+    te = float(t[-1]) if t_end_s is None else float(t_end_s)
+    if not math.isfinite(te) or te < t[-1]:
+        return unresolved
+
+    # Normalize at the earliest sample. The slow exponential never overflows,
+    # and expm1 preserves the difference near the start of the cascade.
+    times = np.r_[t, te]
+    response = np.exp(-(times - t[0]) / tau_s)
+    if tail_envelope_class != "single_exp":
+        fast_tau = SequentialSettlementConfig().tau_max_t1_s
+        if tau_s <= fast_tau:
+            return unresolved
+        a = fast_tau / tau_s if tail_envelope_class == "cascade_monotone" else 1.0
+        response *= (1 - a) - a * np.expm1(-(1 / fast_tau - 1 / tau_s) * (times - tail_origin_s))
+    weighted = w * response[:-1]
+    den = float(np.sum(weighted))
+    if not math.isfinite(den) or den <= max(1e-18, 1e-12 * float(np.sum(np.abs(weighted)))):
+        return unresolved
+    point = float(response[-1] / den)
+    if not math.isfinite(mean_window_s) or mean_window_s <= 0:
+        return point, math.inf
+    tail = t >= te - mean_window_s - 1e-9
+    if not np.any(tail) or float(np.mean(t)) > float(t[tail][0]):
+        return point, math.inf
+    return point, float(np.mean(response[:-1][tail]) / den)
+
+
 def rho_discrete_ols(
+    t: np.ndarray, w: np.ndarray, tau_s: float, *,
+    t_end_s: float | None = None,
+    tail_envelope_class: TailEnvelopeClass = DEFAULT_TAIL_ENVELOPE_CLASS,
+    tail_origin_s: float | None = None,
+) -> float:
+    """Convert discrete OLS drift to pointwise excess for the declared envelope."""
+    point, _ = _tail_ratios(
+        t, w, tau_s, t_end_s=t_end_s, tail_envelope_class=tail_envelope_class,
+        tail_origin_s=tail_origin_s, mean_window_s=0.0,
+    )
+    return point
+
+
+def rho_mean600_discrete_ols(
+    t: np.ndarray, w: np.ndarray, tau_s: float, *,
+    t_end_s: float | None = None, mean_window_s: float = 600.0,
+    tail_envelope_class: TailEnvelopeClass = DEFAULT_TAIL_ENVELOPE_CLASS,
+    tail_origin_s: float | None = None,
+) -> float:
+    """Convert drift to the actual trailing sample mean for the same envelope."""
+    _, mean = _tail_ratios(
+        t, w, tau_s, t_end_s=t_end_s, tail_envelope_class=tail_envelope_class,
+        tail_origin_s=tail_origin_s, mean_window_s=mean_window_s,
+    )
+    return mean
+
+
+def _homogeneous_response(
     t: np.ndarray,
     w: np.ndarray,
     tau_s: float,
     *,
     t_end_s: float | None = None,
 ) -> float:
-    """Exact discrete timestamp response rho_i(tau) = [sum_j w_j exp((t_end - t_j)/tau)]^{-1}.
-
-    Converts the discrete OLS drift functional D(e^{(t_end - t)/tau}) on the ACTUAL
-    (possibly irregular or thinned) timestamps `t` and weights `w` to the exact
-    remaining amplitude at `t_end` (Astra #44 §C, Phase2.md:94-99).
-    """
+    """Homogeneous basis term in Bound B, for which the time origin cancels."""
     if len(t) < 2:
         return math.inf
     te = float(t[-1]) if t_end_s is None else float(t_end_s)
@@ -364,37 +453,6 @@ def rho_discrete_ols(
     if g <= 1e-18:
         return math.inf
     return 1.0 / g
-
-
-def rho_mean600_discrete_ols(
-    t: np.ndarray,
-    w: np.ndarray,
-    tau_s: float,
-    *,
-    t_end_s: float | None = None,
-    mean_window_s: float = 600.0,
-) -> float:
-    """Exact discrete conversion from OLS drift to trailing-600s-mean excess above equilibrium.
-
-    For exponential decay exp((t_end - t)/tau), the trailing 600 s average exceeds equilibrium
-    by mean_{j in M_600} exp((t_end - t_j)/tau) > 1 (~2.672 at uniform 8 Hz, tau=1200 s; Astra #44 §C).
-    """
-    if len(t) < 2:
-        return math.inf
-    te = float(t[-1]) if t_end_s is None else float(t_end_s)
-    tau = max(float(tau_s), 1e-3)
-    dt = np.maximum(0.0, te - t)
-    if float(np.max(dt)) / tau > 500.0:
-        return 0.0
-    m_tail = t >= te - float(mean_window_s) - 1e-9
-    if not np.any(m_tail):
-        return math.inf
-    exps = np.exp(dt / tau)
-    num = float(np.mean(exps[m_tail]))
-    den = float(np.dot(w, exps))
-    if den <= 1e-18:
-        return math.inf
-    return num / den
 
 
 def cascade_coupling_coeff_discrete(
@@ -429,8 +487,8 @@ def cascade_coupling_coeff_discrete(
         if den <= 1e-18:
             return math.inf
         return float(np.dot(w_y, u_scaled * exps) / den)
-    rho_1 = rho_discrete_ols(t_y, w_y, t1, t_end_s=te)
-    rho_s = rho_discrete_ols(t_y, w_y, ts, t_end_s=te)
+    rho_1 = _homogeneous_response(t_y, w_y, t1, t_end_s=te)
+    rho_s = _homogeneous_response(t_y, w_y, ts, t_end_s=te)
     if not (math.isfinite(rho_1) and math.isfinite(rho_s)) or rho_1 <= 1e-18:
         return math.inf
     return (t1 / (ts - t1)) * (rho_s / rho_1 - 1.0)
@@ -464,8 +522,8 @@ def bound_2pole_screen_cascade_discrete(
     t1_grid = np.unique(np.concatenate([np.linspace(t1_lo, t1_hi, max(n_grid, 3)), [t1_hi]]))
     ts_grid = np.unique(np.concatenate([np.linspace(ts_lo, ts_hi, max(n_grid, 3)), [ts_hi]]))
 
-    rho_x_vals = [rho_discrete_ols(t_t1, w_t1, float(t1), t_end_s=t_end_s) for t1 in t1_grid]
-    rho_ys_vals = [rho_discrete_ols(t_scr, w_scr, float(ts), t_end_s=t_end_s) for ts in ts_grid]
+    rho_x_vals = [_homogeneous_response(t_t1, w_t1, float(t1), t_end_s=t_end_s) for t1 in t1_grid]
+    rho_ys_vals = [_homogeneous_response(t_scr, w_scr, float(ts), t_end_s=t_end_s) for ts in ts_grid]
 
     dt_t1_sup = max(rx * dx for rx in rho_x_vals)
     dt_scr_sup = -1.0
@@ -668,24 +726,27 @@ def evaluate_equilibrium_proximity(
 ) -> EquilibriumBoundResult:
     """Compute exact discrete causal upper bounds on remaining drop to stationary equilibrium.
 
-    - Bound A (Exponential-tail bound conditional on tau_max <= 1200 s: completely monotone
-      decay, or late-time 2-pole screen cascade t_end >= 3700 s, absent slower MLI/screen/memory
-      modes tau > 1200 s): computed strictly via exact discrete `rho_i(tau)` on actual T2 timestamps
-      and weights (plus trailing-600s-mean factor `rho_mean600_disc`).
+    - Bound A assumes the declared positive free-tail class since an independently
+      justified origin. It excludes later forcing, slower modes and modal cancellation.
+      The point and trailing-mean bounds use the same measured OLS timestamps.
     - Bound B (Exact discrete 2-pole coupled T_screen + T1 + Tf_top energy-balance bound):
       uses exact discrete `y(0) = rho_s * D_y + c(tau_1, tau_s) * rho_1 * D_x` maximized jointly
       over the `(tau_1, tau_s)` envelope, and FAILS CLOSED (`UNRESOLVED_MISSING_CHANNELS`,
       NEVER substituting 0.0) if ANY of `T_screen`, `T1`, or `Tf_top` is missing or stale.
     """
-    rho_1200 = rho_discrete_ols(t2_ols_times, w2_ols, cfg.tau_max_t2_s, t_end_s=t_now_s)
-    rho_1500 = rho_discrete_ols(t2_ols_times, w2_ols, cfg.tau_max_t2_strict_s, t_end_s=t_now_s)
-    rho_m600_1200 = rho_mean600_discrete_ols(
-        t2_ols_times, w2_ols, cfg.tau_max_t2_s, t_end_s=t_now_s, mean_window_s=2.0 * cfg.two_block_s
+    origin = cfg.tail_origin_s
+    tail = {
+        "t_end_s": t_now_s, "tail_envelope_class": cfg.tail_envelope_class,
+        "tail_origin_s": origin if _valid_tail_origin(origin) and origin < t_now_s - cfg.ols_window_s else None,
+    }
+    rho_1200, rho_m600_1200 = _tail_ratios(
+        t2_ols_times, w2_ols, cfg.tau_max_t2_s, mean_window_s=2.0 * cfg.two_block_s, **tail
     )
-    u_pos = max(0.0, float(u_seq_guarded_k))
-    r_t2_1200 = float(rho_1200 * u_pos)
-    r_t2_1500 = float(rho_1500 * u_pos)
-    r_t2_m600_1200 = float(rho_m600_1200 * u_pos)
+    rho_1500 = rho_discrete_ols(t2_ols_times, w2_ols, cfg.tau_max_t2_strict_s, **tail)
+    tail_resolved = all(map(math.isfinite, (rho_1200, rho_m600_1200, u_seq_guarded_k))) and u_seq_guarded_k >= 0
+    r_t2_1200 = rho_1200 * u_seq_guarded_k if tail_resolved else math.inf
+    r_t2_1500 = rho_1500 * u_seq_guarded_k if tail_resolved and math.isfinite(rho_1500) else math.inf
+    r_t2_m600_1200 = rho_m600_1200 * u_seq_guarded_k if tail_resolved else math.inf
 
     # Conservative lower bound on cold cooling slope dQ2/dT2 near T2_eq ~ 2.9 K
     q2_lo = max(0.4, float(q2_4p5_mean_w) - 2.0 * max(0.0, float(q2_4p5_sd_w)))
@@ -775,7 +836,7 @@ def evaluate_equilibrium_proximity(
         r_phys_fix = dq_fix_up / s_cold_lower
         r_phys_tot = r_phys_rad + r_phys_t1 + r_phys_fix
         r_comb = max(r_t2_1200, r_phys_tot)
-        reason = "ok"
+        reason = "ok" if tail_resolved else "UNRESOLVED_TAIL_ENVELOPE"
     else:
         dt_scr_rem_up = None
         dt_t1_rem_up = None
@@ -811,6 +872,8 @@ def evaluate_equilibrium_proximity(
     return EquilibriumBoundResult(
         channels_complete=channels_complete,
         missing_channels=tuple(missing_ch),
+        tail_envelope_class=cfg.tail_envelope_class,
+        tail_origin_s=cfg.tail_origin_s if _valid_tail_origin(cfg.tail_origin_s) else None,
         rho_disc_t2_1200=float(rho_1200),
         rho_disc_t2_1500=float(rho_1500),
         rho_mean600_t2_1200=float(rho_m600_1200),
@@ -917,7 +980,9 @@ def evaluate_r4_seq1500_look(
             reason=reason,
         )
 
-    if c != passport:
+    if replace(
+        c, tail_envelope_class=passport.tail_envelope_class, tail_origin_s=passport.tail_origin_s,
+    ) != passport:
         return _fail("failed", "settlement_parameters_outside_r4_passport")
 
     # Allow binary64 clock accumulation within a scheduled tick. A different
@@ -1067,8 +1132,9 @@ def evaluate_r4_seq1500_look(
     )
     shape_sign_ok = bool(d_hat_sub >= -c.shape_sign_gate_se_mult * se_sub)
 
-    u_seq_base = abs(d_hat_full) + c.z_seq * se_full + b_gm + b_init
-    u_seq_guarded = u_seq_base + b_shape
+    u_seq_base, u_seq_guarded = r4_drift_budget_k(
+        c, d_hat_full_k=d_hat_full, se_full_k=se_full, b_gm_k=b_gm, b_init_k=b_init, b_shape_k=b_shape,
+    )
 
     # 3. Mandatory trailing 300 s disjoint two-block check (Lean FastClosedLoop.lean compatibility)
     b2_start = float(t_now_s) - float(c.two_block_s)
@@ -1206,11 +1272,17 @@ def evaluate_r4_seq1500_look(
         reasons.append(
             f"two_block_300s_fail:{'missing' if two_blk_abs is None else f'{two_blk_abs*1e3:.2f}mK'}"
         )
-    if eq_bounds.channels_complete and cold_domain_ok and not eq_10mK:
+    if eq_bounds.channels_complete and not math.isfinite(eq_bounds.r_eq_upper_t2_1200_k):
+        reasons.append(eq_bounds.reason)
+    elif eq_bounds.channels_complete and cold_domain_ok and not eq_10mK:
         reasons.append(f"eq_prox_10mK_fail:r_t2_1200={eq_bounds.r_eq_upper_t2_1200_k*1e3:.2f}mK>10.0mK")
 
     if not eq_bounds.channels_complete:
-        status_out: Literal["passed", "failed", "unresolved_missing_channels"] = "unresolved_missing_channels"
+        status_out: Literal[
+            "passed", "failed", "unresolved_missing_channels", "unresolved_tail_envelope",
+        ] = "unresolved_missing_channels"
+    elif not math.isfinite(eq_bounds.r_eq_upper_t2_1200_k):
+        status_out = "unresolved_tail_envelope"
     elif settled_accepted:
         status_out = "passed"
     else:
@@ -1267,9 +1339,14 @@ _R4_CHANNELS = ("T2", "T_screen", "T1", "Tf_top")
 
 def r4_protocol_manifest(
     config: PlantConfig, *, rmax_mode: Literal["E1", "E2"] = DEFAULT_PROTOCOL,
+    tail_envelope_class: TailEnvelopeClass = DEFAULT_TAIL_ENVELOPE_CLASS, tail_origin_s: float | None = None,
 ) -> dict[str, Any]:
     """Record the arm-independent protocol used for the resource comparison."""
-    passport = SequentialSettlementConfig()
+    if tail_envelope_class not in TAIL_ENVELOPE_CLASSES or (
+        tail_origin_s is not None and not _valid_tail_origin(tail_origin_s)
+    ):
+        raise ValueError("invalid R4 tail envelope class or origin")
+    passport = SequentialSettlementConfig(tail_envelope_class=tail_envelope_class, tail_origin_s=tail_origin_s)
     rmax = rmax_protocol_manifest(rmax_mode)
     return {
         "stopping_rule_id": R4_STOPPING_RULE_ID,
@@ -1278,6 +1355,7 @@ def r4_protocol_manifest(
         "decision": {
             "drift_max_k": passport.drift_tol_k,
             "equilibrium_bound": "A",
+            "tail_envelope_rule_id": R4_TAIL_ENVELOPE_RULE_ID,
             "equilibrium_max_k": passport.eq_tol_primary_k,
             "conditional_tau_max_s": passport.tau_max_t2_s,
             "diagnostics_only": ["bound_b", "equilibrium_15_mk", "t_min_initial_uncertainty"],
@@ -1309,9 +1387,13 @@ class R4SettlementController:
     def __init__(
         self, controller: ControllerProtocol, config: PlantConfig, *,
         rmax_mode: Literal["E1", "E2"] = DEFAULT_PROTOCOL,
+        tail_envelope_class: TailEnvelopeClass = DEFAULT_TAIL_ENVELOPE_CLASS, tail_origin_s: float | None = None,
     ) -> None:
         self._controller = controller
         self._rmax_mode = rmax_mode
+        self._settlement = SequentialSettlementConfig(
+            tail_envelope_class=tail_envelope_class, tail_origin_s=tail_origin_s,
+        )
         self._prepare_run(config)
 
     def __getattr__(self, field: str) -> Any:
@@ -1321,7 +1403,7 @@ class R4SettlementController:
         from formal.adaptive_oed.benchmark import _TerminalZeroLoadSettleFSM
         from formal.adaptive_oed.planner import Oed2Planner
 
-        self._look_times = SequentialSettlementConfig().look_times_s
+        self._look_times = self._settlement.look_times_s
         if (
             config.ls218_poll_interval_s != R4_SAMPLE_INTERVAL_S
             or not math.isfinite(config.dt_control_s)
@@ -1337,7 +1419,10 @@ class R4SettlementController:
             raise ValueError("R4 requires an 8 Hz tract, exact look ticks, and a horizon no greater than 7200 s")
         self.config = config
         self._look_ticks = tuple(round(look / config.dt_control_s) for look in self._look_times)
-        self.protocol = r4_protocol_manifest(config, rmax_mode=self._rmax_mode)
+        self.protocol = r4_protocol_manifest(
+            config, rmax_mode=self._rmax_mode,
+            tail_envelope_class=self._settlement.tail_envelope_class, tail_origin_s=self._settlement.tail_origin_s,
+        )
         self._off_max_gap_s = self.protocol["dual_branch_off"]["max_gap_s"]
         encoded = json.dumps(self.protocol, sort_keys=True, separators=(",", ":"), allow_nan=False)
         self.protocol_digest = hashlib.sha256(encoded.encode()).hexdigest()
@@ -1525,12 +1610,13 @@ class R4SettlementController:
             c_fix_cold_upper_j_per_k=1.5 * _TerminalZeroLoadSettleFSM._local_updated_capacity_j_per_k(
                 3.0, belief, self.config,
             ),
+            cfg=self._settlement,
         )
         if not off.confirmed:
             look = replace(look, reason="dual_branch_off_unconfirmed:" + off.reason)
         self._looks.append(look)
         return self._settlement_result(
-            state, f"r4_seq1500_v22_look{index}:{look.reason}",
+            state, f"r4_seq1500_{R4_TAIL_ENVELOPE_RULE_ID}_look{index}:{look.reason}",
             look=look, branch_a=off.branch_a_confirmed, branch_b=off.branch_b_confirmed,
         )
 
@@ -1623,9 +1709,12 @@ class R4SettlementController:
 
 def wrap_r4_controller(
     controller: ControllerProtocol, config: PlantConfig, *, rmax_mode: Literal["E1", "E2"] = DEFAULT_PROTOCOL,
+    tail_envelope_class: TailEnvelopeClass = DEFAULT_TAIL_ENVELOPE_CLASS, tail_origin_s: float | None = None,
 ) -> R4SettlementController:
     """Use one R4 confirmation protocol with the controller's existing active policy."""
-    return R4SettlementController(controller, config, rmax_mode=rmax_mode)
+    return R4SettlementController(
+        controller, config, rmax_mode=rmax_mode, tail_envelope_class=tail_envelope_class, tail_origin_s=tail_origin_s,
+    )
 
 
 def build_sequential_r4_planner_class() -> type[Any]:
@@ -1648,7 +1737,9 @@ def build_sequential_r4_planner_class() -> type[Any]:
         ) -> None:
             if (
                 settlement_cap_s != 2400.0 or not require_eq_proximity_for_settle
-                or seq_cfg not in (None, SequentialSettlementConfig())
+                or (seq_cfg is not None and replace(
+                    seq_cfg, tail_envelope_class=DEFAULT_TAIL_ENVELOPE_CLASS, tail_origin_s=None,
+                ) != SequentialSettlementConfig())
                 or cool_rate_min_span_s not in (None, 4.2)
             ):
                 raise ValueError("cannot change the frozen R4 stopping rule")
@@ -1656,9 +1747,11 @@ def build_sequential_r4_planner_class() -> type[Any]:
                 planner_config or PlannerConfig(),
                 planning_settle_reserve_s=planning_settle_reserve_s,
             )
+            tail = seq_cfg or SequentialSettlementConfig()
             super().__init__(
                 Oed2Planner(planner_config=p_cfg, **kwargs),
                 PlantConfig(ls218_poll_interval_s=R4_SAMPLE_INTERVAL_S, max_horizon_s=R4_HORIZON_S),
+                tail_envelope_class=tail.tail_envelope_class, tail_origin_s=tail.tail_origin_s,
             )
 
     return SequentialR4Oed2Planner

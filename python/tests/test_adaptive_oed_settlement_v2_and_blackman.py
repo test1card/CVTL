@@ -75,13 +75,14 @@ def test_settlement_cascade_equal_reversed_and_thinned_timestamps() -> None:
     elapsed = times - 1500.0
     x = 0.4 * np.exp(-elapsed / 900.0)
     y = 0.8 * np.exp(-elapsed / 600.0) + 3.0 * x
-    rho = settlement_v2.rho_discrete_ols(times, weights, 600.0)
+    positive_tail = {"tail_envelope_class": "single_exp", "tail_origin_s": 0.0}
+    rho = settlement_v2.rho_discrete_ols(times + 1, weights, 600.0, **positive_tail)
     assert rho * (weights @ y) + coupling(times, weights, 900.0, 600.0) * x[-1] == pytest.approx(y[-1])
 
     thin = np.r_[np.arange(0.0, 750.0, 1.0), times[times >= 750.0]]
     thin_weights = settlement_v2.compute_ols_drift_weights(thin)
-    assert settlement_v2.rho_discrete_ols(thin, thin_weights, 1200.0) > 2.0595
-    assert settlement_v2.rho_mean600_discrete_ols(times, weights, 1200.0) == pytest.approx(2.672034829324)
+    assert settlement_v2.rho_discrete_ols(thin + 1, thin_weights, 1200.0, **positive_tail) > 2.0595
+    assert settlement_v2.rho_mean600_discrete_ols(times + 1, weights, 1200.0, **positive_tail) == pytest.approx(2.672034829324)
 
 
 @pytest.fixture(scope="module")
@@ -96,7 +97,11 @@ def settlement_samples() -> dict[str, list[settlement_v2.CausalSample]]:
 def _settlement_look(
     samples: dict[str, list[settlement_v2.CausalSample]], *, now: float = 2000.0, **qualification,
 ) -> settlement_v2.SequentialLookResult:
-    options = {"branch_a_off_confirmed": True, "branch_b_off_confirmed": True} | qualification
+    # This synthetic fixture declares a positive single-exponential tail.
+    options = {
+        "branch_a_off_confirmed": True, "branch_b_off_confirmed": True,
+        "cfg": settlement_v2.SequentialSettlementConfig(tail_envelope_class="single_exp", tail_origin_s=0.0),
+    } | qualification
     return settlement_v2.evaluate_r4_seq1500_look(
         look_index=0, scheduled_s_k=2000.0, t_off_s=0.0, t_now_s=now,
         t2_samples=samples["t2"], t_scr_samples=samples["t_scr"], t1_samples=samples["t1"],
@@ -309,12 +314,13 @@ def test_common_r4_trips_if_applied_power_resumes_after_confirmed_off():
 def _blackman(
     end_s: float, left_s: float, right_s: float, *, rebound_at_s: float = math.inf, protocol: str = "E1",
     tol_k: float = rmax_blackman.PASSPORT_TOL_K,
-    max_qualified_gap_s: float = rmax_blackman.MAX_QUALIFIED_GAP_S,
+    max_qualified_gap_s: float = rmax_blackman.MAX_QUALIFIED_GAP_S, time_offset_s: float = 0.0,
 ):
     time_s = np.arange(0.0, end_s + 0.125, 0.125)
     temperatures = np.where(time_s >= rebound_at_s, 20.350, 20.0)
     return rmax_blackman.evaluate_rmax_blackman_v2(
-        time_s, temperatures, t_eval_start_s=left_s, t_eval_end_s=right_s, protocol=protocol, tol_k=tol_k,
+        time_s + time_offset_s, temperatures, t_eval_start_s=left_s + time_offset_s,
+        t_eval_end_s=right_s + time_offset_s, protocol=protocol, tol_k=tol_k,
         max_qualified_gap_s=max_qualified_gap_s,
     )
 
@@ -499,32 +505,52 @@ def test_dispatcher_resource_protocol_precedes_energy_and_time(override, status,
     assert result == {"status": status, "reason": reason, "r_E": None, "r_t": None}
 
 
-def _comparison_run(arm, *, completed=True, evaluated=True, group="common_r4", rmax_mode="E1"):
+def _comparison_run(
+    arm, *, completed=True, evaluated=True, group="common_r4", rmax_mode="E1",
+    warm=False, tail_envelope_class="single_exp", tail_origin_s=0.0,
+):
     config = PlantConfig(
-        ls218_poll_interval_s=settlement_v2.R4_SAMPLE_INTERVAL_S, max_horizon_s=settlement_v2.R4_HORIZON_S,
+        t_init_k=300.0, ls218_poll_interval_s=settlement_v2.R4_SAMPLE_INTERVAL_S,
+        max_horizon_s=settlement_v2.R4_HORIZON_S,
     )
-    controller = dispatcher.build_dispatcher_controller(arm, config, rmax_mode=rmax_mode)
+    controller = dispatcher.build_dispatcher_controller(
+        arm, config, rmax_mode=rmax_mode, tail_envelope_class=tail_envelope_class, tail_origin_s=tail_origin_s,
+    )
     common = group == "common_r4"
     scenario, seed, run_id = "dev_01_nominal", 1001, f"open-{arm}"
-    engage, off = 3.375, 26.720
-    scheduled = settlement_v2.SequentialSettlementConfig().look_times_s[0]
+    # A late enough look permits a positive control for each declared envelope.
+    time_offset = 1700.0
+    engage, off = time_offset + 3.375, time_offset + 26.720
+    passport = settlement_v2.SequentialSettlementConfig()
+    scheduled = passport.look_times_s[0]
     settled = off + scheduled
+    drift_terms = {"d_hat_full_k": 0.001, "se_full_k": 0.0007, "b_gm_k": 0.0001, "b_init_k": 1e-8, "b_shape_k": 0.0}
+    drift_base, drift = settlement_v2.r4_drift_budget_k(passport, **drift_terms)
+    times = np.arange(settled - passport.ols_window_s, settled + 0.001, 0.125)
+    rho = settlement_v2.rho_discrete_ols(
+        times, settlement_v2.compute_ols_drift_weights(times), passport.tau_max_t2_s,
+        t_end_s=settled, tail_envelope_class=tail_envelope_class, tail_origin_s=tail_origin_s,
+    )
+    bound_a = rho * drift
     snapshot = dispatcher.capture_descent_snapshot(
         SimpleNamespace(belief=_snap_belief), run_id=run_id, arm=arm, scenario_id=scenario, seed=seed,
         tick_index=4, t_s=settled, ledger=ObservationLedger(), configuration={},
     )
-    temperatures = np.linspace(7.0, 4.5, 25) if evaluated else [7.0, 6.5]
+    temperatures = np.geomspace(300.0, 4.5, 128) if warm else (
+        np.linspace(7.0, 4.5, 25) if evaluated else [7.0, 6.5]
+    )
     bands = dispatcher.score_frozen_descent(
         snapshot, temperatures, [1.0] * len(temperatures), tripped_or_inhibited=False, completed=completed,
     )
+    snapshot = dispatcher._bind_band_evidence(snapshot, bands)
     snapshot_sha256 = snapshot["snapshot_sha256"]
     return {
         "scenario": scenario, "seed": seed, "run_id": run_id, "arm": arm, "comparison_group": group,
-        "energy_j": 100.0, "elapsed_s": settled + 0.2, "run_complete": completed, "cadence_hz": 8.0,
+        "t_init_k": config.t_init_k, "energy_j": 100.0, "elapsed_s": settled + 0.2, "run_complete": completed, "cadence_hz": 8.0,
         "stopping_rule_id": controller.stopping_rule_id if common else "legacy",
         "common_protocol": controller.protocol if common else None,
         "protocol_digest": controller.protocol_digest if common else None,
-        "rmax": _blackman(31.0, engage, off, protocol=rmax_mode),
+        "rmax": _blackman(31.0, 3.375, 26.720, protocol=rmax_mode, time_offset_s=time_offset),
         "temperature_bands": bands, "band_results_sha256": dispatcher._band_results_sha256(snapshot_sha256, bands),
         "snapshot": snapshot, "snapshot_sha256": snapshot_sha256,
         "lifecycle": {
@@ -535,13 +561,22 @@ def _comparison_run(arm, *, completed=True, evaluated=True, group="common_r4", r
         "tripped_or_inhibited": False, "off_ab_confirmed": completed, "descent_quality_ok": True,
         "r4_settlement": {
             "accepted": completed, "run_complete": completed,
-            "accepted_look_after_off_s": scheduled, "bound_a_1200_k": 0.006,
+            "accepted_look_after_off_s": scheduled, "bound_a_1200_k": bound_a,
         },
         "settlement_looks": [{
             "settled_accepted": completed, "status": "passed", "scheduled_s_k": scheduled,
             "eval_time_s": settled, "eval_tick_idx": 4, "look_index": 0,
             "actual_elapsed_s": scheduled, "schedule_ok": True,
-            "eq_bounds": {"r_eq_upper_t2_1200_k": 0.006},
+            "channels_complete": True, "cold_domain_ok": True, "shape_sign_ok": True,
+            "two_block_ok": True, "drift_verified_5mK": True,
+            **drift_terms, "u_seq_base_k": drift_base, "u_seq_guarded_k": drift,
+            "two_block_diff_k": 0.001, "two_block_abs_k": 0.001,
+            "equilibrium_proximity_verified_10mK": True,
+            "eq_bounds": {
+                "channels_complete": True, "r_eq_upper_t2_1200_k": bound_a, "rho_disc_t2_1200": rho,
+                "eq_verified_by_tol": {"10mK": {"t2_1200": True}},
+                "tail_envelope_class": tail_envelope_class, "tail_origin_s": tail_origin_s,
+            },
         }],
     }
 
@@ -842,14 +877,20 @@ from formal.adaptive_oed.confirmation_dispatcher import (
 from formal.adaptive_oed.plant import make_benchmark_scenarios
 
 scenario = next(item for item in make_benchmark_scenarios() if item.scenario_id == "dev_01_nominal")
-runs = [_run_descent(replace(scenario, seed=1001), arm, 7200.0, t_init_k=24.0) for arm in COMPARISON_ARMS]
+runs = [
+    _run_descent(
+        replace(scenario, seed=1001), arm, 7200.0,
+        t_init_k=24.0, tail_envelope_class="single_exp", tail_origin_s=0.0,
+    )
+    for arm in COMPARISON_ARMS
+]
 counts = compare_dispatcher_runs(runs, reference_arm="B3_oed2")
 print(json.dumps(_json_safe({"runs": runs, "counts": counts}), allow_nan=False))
 """
     env = {**os.environ, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "PYTHONDONTWRITEBYTECODE": "1"}
     process = subprocess.run(
         [sys.executable, "-B", "-c", code], cwd=_REPO_ROOT, env=env,
-        check=True, capture_output=True, text=True, timeout=180,
+        check=True, capture_output=True, text=True, timeout=300,
     )
     result = json.loads(process.stdout)
     runs = result["runs"]
@@ -1007,7 +1048,8 @@ def test_dispatcher_does_not_admit_unqualified_descent_pairs(failure, on_referen
     counts = dispatcher.compare_dispatcher_runs([reference, run], reference_arm="B3_oed2")["common_r4"]
     assert counts["launched"] == 1
     assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
-    assert run["resources_vs_reference"]["status"] == "UNDEFINED"
+    expected = "PROTOCOL_INCOMPARABLE" if failure == "blackman_end" else "UNDEFINED"
+    assert run["resources_vs_reference"]["status"] == expected
     assert changed["band_results_integrity"]["status"] == "INVALID"
 
 
@@ -1082,3 +1124,138 @@ def test_blackman_conformal_rank_fails_closed_and_keeps_passport_rank(monkeypatc
     result = rmax_blackman.calibrate_full_range_q(operator, n_cal=16384, multiplicity=3)
     assert result["rank_1based"] == 15675
     assert len(calls) == 16384
+
+
+@pytest.mark.parametrize(("scope", "point", "mean"), [
+    ("single_exp", 2.05945, 2.67203),
+    ("cascade_monotone", 2.76003, 3.45530),
+    ("cascade_cone", 3.35185, 4.11698),
+])
+def test_phase2_discrete_tail_coefficients(scope, point, mean) -> None:
+    times = np.arange(2200.0, 3700.1, 0.125)  # R4 trailing 1500 s within the 1700–3700 s record.
+    weights = settlement_v2.compute_ols_drift_weights(times)
+    kwargs = {"t_end_s": 3700.0, "tail_envelope_class": scope, "tail_origin_s": 0.0}
+    assert settlement_v2.rho_discrete_ols(times, weights, 1200.0, **kwargs) == pytest.approx(point, abs=5e-6)
+    assert settlement_v2.rho_mean600_discrete_ols(times, weights, 1200.0, **kwargs) == pytest.approx(mean, abs=5e-6)
+
+
+@pytest.mark.parametrize(("d", "excess", "seed", "expected"), [
+    (0.75, 0.011, 16, 0.014321),
+    (1.0, 0.0101, None, 0.015690),
+])
+def test_phase2_cone_rejects_phase1_cascade_counterexamples(d, excess, seed, expected) -> None:
+    times = np.arange(1700.0, 3700.1, 0.125)
+    y = np.exp(-times / 1200.0) - d * np.exp(-times / 900.0)
+    x = (4 * d / 3) * np.exp(-times / 900.0) / y[-1]
+    y = y / y[-1]
+    temperature = 3.2 + excess * y
+    if seed is not None:
+        temperature += rmax_blackman._simulate_irregular_ou_white(
+            times, sigma_white_k=0.003, sigma_ou_k=0.007, tau_ou_s=20, rng=np.random.default_rng(seed),
+        )
+    common = {
+        "look_index": 0, "scheduled_s_k": 2000.0, "t_off_s": 1700.0, "t_now_s": 3700.0,
+        "t2_samples": list(zip(times, temperature, strict=True)),
+        "t_scr_samples": list(zip(times, 82 + y, strict=True)),
+        "t1_samples": list(zip(times, 48 + x, strict=True)),
+        "tf_top_samples": list(zip(times, 3.21 + excess * y, strict=True)),
+        "branch_a_off_confirmed": True, "branch_b_off_confirmed": True,
+    }
+    old = settlement_v2.evaluate_r4_seq1500_look(
+        **common, cfg=settlement_v2.SequentialSettlementConfig(tail_envelope_class="single_exp", tail_origin_s=0.0),
+    )
+    fixed = settlement_v2.evaluate_r4_seq1500_look(
+        **common, cfg=settlement_v2.SequentialSettlementConfig(tail_origin_s=0.0),
+    )
+    assert old.settled_accepted
+    assert fixed.drift_verified_5mK and not fixed.settled_accepted
+    assert fixed.u_seq_guarded_k == old.u_seq_guarded_k
+    assert fixed.eq_bounds.tail_envelope_class == "cascade_cone"
+    assert fixed.eq_bounds.tail_origin_s == 0.0
+    assert fixed.eq_bounds.r_eq_upper_t2_1200_k == pytest.approx(expected, abs=2e-6)
+
+
+@pytest.mark.parametrize("origin", [None, float("nan"), -1.0, 500.0, 501.0])
+def test_settlement_without_a_valid_prior_origin_preserves_drift_only(settlement_samples, origin) -> None:
+    result = _settlement_look(settlement_samples, cfg=settlement_v2.SequentialSettlementConfig(tail_origin_s=origin))
+    assert result.drift_verified_5mK
+    assert result.status == "unresolved_tail_envelope" and "UNRESOLVED_TAIL_ENVELOPE" in result.reason
+    assert not result.settled_accepted
+    assert not result.equilibrium_proximity_verified_10mK
+
+
+def test_tail_coefficients_fail_closed_on_invalid_denominator_or_trailing_mean() -> None:
+    kwargs = {"tail_envelope_class": "single_exp", "tail_origin_s": 0.0}
+    point = settlement_v2.rho_discrete_ols
+    mean = settlement_v2.rho_mean600_discrete_ols
+    t = np.linspace(2200.0, 3700.0, 9)
+    w = settlement_v2.compute_ols_drift_weights(t)
+    for invalid_weights in (-w, w * 1e-22, np.full_like(w, math.nan), np.zeros_like(w)):
+        assert math.isinf(point(t, invalid_weights, 1200.0, **kwargs))
+    assert math.isinf(point(np.array([]), np.array([]), 1200.0, **kwargs))
+    assert math.isinf(point(t, w, 1200.0))
+    assert math.isinf(mean(t, w, 1200.0, t_end_s=5000.0, **kwargs))
+    assert math.isinf(mean(t, w, 1200.0, mean_window_s=1300.0, **kwargs))
+
+
+@pytest.mark.parametrize("reference_side", [False, True])
+@pytest.mark.parametrize(("section", "key", "value"), [
+    ("look", "channels_complete", False), ("look", "drift_verified_5mK", False),
+    ("look", "two_block_ok", False), ("look", "u_seq_guarded_k", 0.080),
+    ("look", "equilibrium_proximity_verified_10mK", False),
+    ("look", "u_seq_guarded_k", 0.005), ("look", "u_seq_base_k", 0.080),
+    ("look", "d_hat_full_k", 0.080), ("look", "two_block_abs_k", 0.080),
+    ("eq", "rho_disc_t2_1200", 30.0), ("eq", "eq_verified_by_tol", {"10mK": {"t2_1200": False}}),
+    ("endpoint", "requested_end_s", 1724.720), ("endpoint", "right_buffer_ok", False),
+    ("endpoint", "explicit_right_endpoint_evaluated", False),
+    ("endpoint", "requested_start_s", 1.0), ("endpoint", "left_buffer_ok", False),
+    ("endpoint", "left_buffer_s", 0.0), ("endpoint", "right_buffer_s", 0.0),
+])
+def test_dispatcher_fails_closed_on_nested_r4_or_e1_tampering(reference_side, section, key, value) -> None:
+    reference, competitor = _comparison_run("B3_oed2"), _comparison_run("ClassicFeedback")
+    changed = reference if reference_side else competitor
+    look = changed["settlement_looks"][-1]
+    target = {"look": look, "eq": look["eq_bounds"], "endpoint": changed["rmax"]["eval_endpoint_audit"]}
+    target[section][key] = value
+    counts = dispatcher.compare_dispatcher_runs([reference, competitor], reference_arm="B3_oed2")["common_r4"]
+    assert counts["launched"] == 1
+    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
+
+
+@pytest.mark.parametrize("reference_side", [False, True])
+@pytest.mark.parametrize("forgery", ["geometry", "zero_error", "reference_vector", "initial_temperature"])
+def test_dispatcher_rejects_rehashed_impossible_warm_bands_and_t0(reference_side, forgery) -> None:
+    reference = _comparison_run("B3_oed2", warm=True)
+    competitor = _comparison_run("ClassicFeedback", warm=True)
+    changed = reference if reference_side else competitor
+    bands = changed["temperature_bands"]
+    warm = bands["80_280K"]
+    assert warm["status"] == "EVALUATED" and warm["rmse_w"] > 0
+    if forgery == "geometry":
+        warm.update(observed_interior_count=3, observed_max_log_gap=0.001)
+    elif forgery == "zero_error":
+        warm.update(e_inf_w=0.0, e_2_w=0.0, rmse_w=0.0, targets_met=True)
+    elif forgery == "reference_vector":
+        warm["reference_w"][0] += 0.1
+    else:
+        changed["t_init_k"] = 297.0
+    changed["band_results_sha256"] = dispatcher._band_results_sha256(changed["snapshot_sha256"], bands)
+    counts = dispatcher.compare_dispatcher_runs([reference, competitor], reference_arm="B3_oed2")["common_r4"]
+    assert counts["evaluated_valid"] == 0
+    assert changed["band_results_integrity"]["status"] == "INVALID"
+    if forgery == "initial_temperature":
+        assert counts["completed_qualified"] == counts["matched_resources"] == 0
+        assert competitor["resources_vs_reference"]["status"] == "PROTOCOL_INCOMPARABLE"
+
+
+@pytest.mark.parametrize("tail", [{"tail_envelope_class": "cascade_cone"}, {"tail_origin_s": 1.0}])
+def test_dispatcher_tail_envelope_is_bound_to_protocol_and_accepted_look(tail) -> None:
+    reference = _comparison_run("B3_oed2")
+    competitor = _comparison_run("ClassicFeedback", **tail)
+    counts = dispatcher.compare_dispatcher_runs([reference, competitor], reference_arm="B3_oed2")["common_r4"]
+    assert counts["completed_qualified"] == 1
+    assert counts["matched_resources"] == counts["evaluated_valid"] == 0
+    assert competitor["resources_vs_reference"]["status"] == "PROTOCOL_INCOMPARABLE"
+    competitor["settlement_looks"][-1]["eq_bounds"]["tail_origin_s"] = 2.0
+    counts = dispatcher.compare_dispatcher_runs([reference, competitor], reference_arm="B3_oed2")["common_r4"]
+    assert counts["completed_qualified"] == 0
