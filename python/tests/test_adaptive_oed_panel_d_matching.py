@@ -485,11 +485,10 @@ def test_return_mixture_components_exact_parity_and_backward_compat(
     assert 0.0 <= diag["q2_mix_hpd_rank"] <= 1.0
 
 
-def test_matched_background_fraction_rejects_out_of_support_draws() -> None:
-    """The matched generator does not replace a rejected latent fraction with a boundary value."""
+def test_unconstrained_bg_fix_frac_not_flagged_and_matched_rejection() -> None:
+    """Keep the Gaussian draw and the evaluator's forward clip (TV = 0 for this coordinate)."""
     prior13 = build_prior_from_assembly(AssemblyPriorSpec(), t_grid_k=DEFAULT_T_GRID_K)
     prior17 = build_prior_from_assembly(AssemblyPriorSpec(), t_grid_k=B2A_NAT17_MID_T_GRID_K)
-    f_idx13 = prior13.n_knots + IDX_BG_FIX_FRAC
 
     # Confirm split-RNG assembly parity across 13 vs 17 on open seed 60801
     d13, obs13 = draw_prior_theta_matched(prior13, 60801)
@@ -498,20 +497,22 @@ def test_matched_background_fraction_rejects_out_of_support_draws() -> None:
     assert np.array_equal(d13.theta_true[13:], d17.theta_true[17:])
 
     wide_ap = AssemblyPriorSpec(bg_fix_frac_sd=0.40)
-    wide_prior = build_prior_from_assembly(wide_ap, t_grid_k=DEFAULT_T_GRID_K)
-    found_rejection = False
-    for s in range(60801, 60840):
-        rng = np.random.default_rng(np.random.SeedSequence(s).spawn(4)[0])
-        first = rng.multivariate_normal(wide_prior.mean[13:], wide_prior.cov[13:, 13:])
-        if not 0.05 <= first[IDX_BG_FIX_FRAC] <= 0.95:
-            found_rejection = True
-            rec, _ = draw_prior_theta_matched(wide_prior, s)
-            assert rec.n_rejected_draws > 0
-            assert 0.05 <= rec.bg_fix_frac <= 0.95
-            assert rec.bg_fix_frac == rec.theta_true[f_idx13]
-            assert not rec.bg_fix_frac_saturated
-            break
-    assert found_rejection
+    for grid in (DEFAULT_T_GRID_K, B2A_NAT17_MID_T_GRID_K):
+        wide_prior = build_prior_from_assembly(wide_ap, t_grid_k=grid)
+        n = wide_prior.n_knots
+        for seed, clip_edge in ((60801, None), (60816, 0.05), (60828, 0.95)):
+            assembly_seed = np.random.SeedSequence(seed).spawn(4)[0]
+            rng = np.random.default_rng(assembly_seed)
+            first_assembly = rng.multivariate_normal(wide_prior.mean[n:], wide_prior.cov[n:, n:])
+            rec, _ = draw_prior_theta_matched(wide_prior, seed, max_rejections=0)
+            raw_f = float(rec.theta_true[n + IDX_BG_FIX_FRAC])
+            assert raw_f == float(first_assembly[IDX_BG_FIX_FRAC])
+            assert rec.n_rejected_draws == 0
+            assert rec.bg_fix_frac == float(np.clip(raw_f, 0.05, 0.95))
+            assert rec.bg_fix_frac == (raw_f if clip_edge is None else clip_edge)
+            assert rec.bg_fix_frac_saturated is (clip_edge is not None)
+            assert "bg_fix_frac" not in rec.clipped_fields
+            assert rec.any_physical_clipped is False
 
     # Verify MatchedPriorPredictivePlant does NOT hard-clamp negative spline values inside [4.5, 280] K
     # while PriorPredictivePlant clamps them to 0.0

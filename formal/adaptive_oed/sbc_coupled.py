@@ -320,9 +320,12 @@ def draw_prior_theta_matched(
     """Draw a matched SBC parameter vector with split-RNG pairing & exact domain rejection.
 
     Rules (aligned with `inference.py` on `ac36b11` / `E1a` / `E1b`):
-      1. Reject out-of-support `bg_fix_frac` rather than map draws to boundary atoms.
-      2. Use the same deterministic prior-child rejection streams as for RRR,
-         the Q2 knot floor, and the stage-2 mass floor. Record each rejected draw.
+      1. `bg_fix_frac` is drawn unconstrained `N(0.45, 0.15^2)` into `theta_true` and passed
+         through the identical forward clip `clip(f_bg, 0.05, 0.95)` (`TV = 0.0`); it is NEVER
+         rejected and NEVER flagged as a `physical_clip` violation.
+      2. Deterministic rejection sampling from the prior child RNG streams is applied ONLY to
+         `{cu_rrr not in [10.0, 500.0], any(q2_knots < 0.05), stage2_mass_cu_kg < 0.02}` (total
+         exact rejection probability ~0.69%), recording exact `n_rejected_draws`.
       3. Decoupled `SeedSequence` streams keep `obs_seed_int`, the 11-D assembly draw, and the
          13 canonical core `Q2` knots invariant between 13-knot and 17-knot grids (whenever no
          extra knot triggers rejection).
@@ -394,12 +397,10 @@ def draw_prior_theta_matched(
         raw[n:] = asm
 
         rrr_raw = _get_asm(asm, 100.0, "cu_rrr")
-        bg_fix_frac = _get_asm(asm, 0.45, "bg_fix_frac", "background_fix_frac")
         m_s2_raw = _get_asm(asm, 0.65, "stage2_mass_cu_kg")
         q2_knots = tuple(float(x) for x in raw[:n])
         if (
             not (10.0 <= rrr_raw <= 500.0)
-            or not (0.05 <= bg_fix_frac <= 0.95)
             or m_s2_raw < 0.02
             or any(x < 0.05 for x in q2_knots)
         ):
@@ -438,6 +439,14 @@ def draw_prior_theta_matched(
         if not (-4.0 <= ln_gh <= 4.0):
             clipped.append("ln_heater_contact")
 
+        # Matched unconstrained bg_fix_frac with identical forward clip [0.05, 0.95] (NOT a clip violation!)
+        bg_fix_raw = _get_asm(asm, 0.45, "bg_fix_frac", "background_fix_frac")
+        bg_fix_frac = float(np.clip(bg_fix_raw, 0.05, 0.95))
+        bg_fix_sat = bool(
+            _param_index(names, "bg_fix_frac", "background_fix_frac") is not None
+            and not (0.05 <= bg_fix_raw <= 0.95)
+        )
+
         if _param_index(names, "ln_power_gain") is not None:
             ln_pg = _get_asm(asm, 0.0, "ln_power_gain")
             power_gain = math.exp(float(np.clip(ln_pg, -0.10, 0.10)))
@@ -468,7 +477,7 @@ def draw_prior_theta_matched(
             any_physical_clipped=bool(clipped),
             clipped_fields=tuple(clipped),
             n_rejected_draws=n_rejected,
-            bg_fix_frac_saturated=False,
+            bg_fix_frac_saturated=bg_fix_sat,
         )
         return rec, obs_seed_int
 
