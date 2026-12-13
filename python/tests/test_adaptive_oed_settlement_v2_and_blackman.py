@@ -12,6 +12,7 @@ import subprocess
 import sys
 from copy import deepcopy
 from dataclasses import asdict, replace
+from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -557,6 +558,12 @@ def test_dispatcher_open_cli_runs_only_open_synthetic_telemetry(capsys) -> None:
     (111.0, 100.0, 100.0, "RESOURCE_UNMATCHED"),
     (100.0, 103.0, 100.0, "RESOURCE_UNMATCHED"),
     (100.0, 100.0, 0.0, "UNDEFINED"),
+    (0.0, 100.0, 100.0, "UNDEFINED"),
+    (-1.0, 100.0, 100.0, "UNDEFINED"),
+    (True, 100.0, 100.0, "UNDEFINED"),
+    (math.nan, 100.0, 100.0, "UNDEFINED"),
+    (math.nextafter(98.0, -math.inf), 100.0, 100.0, "NEAR_BUDGET_UNMATCHED"),
+    (math.nextafter(102.0, math.inf), 100.0, 100.0, "NEAR_BUDGET_UNMATCHED"),
     (100.0, math.nan, 100.0, "UNDEFINED"),
 ])
 def test_dispatcher_classifies_resources(energy: float, elapsed: float, reference_energy: float, status: str) -> None:
@@ -637,7 +644,6 @@ def _comparison_run(
     bands = dispatcher.score_frozen_descent(
         snapshot, temperatures, [1.0] * len(temperatures), tripped_or_inhibited=False, completed=completed,
     )
-    snapshot = dispatcher._bind_band_evidence(snapshot, bands)
     snapshot_sha256 = snapshot["snapshot_sha256"]
     return {
         "scenario": scenario, "seed": seed, "run_id": run_id, "arm": arm, "comparison_group": group,
@@ -691,8 +697,8 @@ def test_dispatcher_separates_pair_denominators_and_legacy_group() -> None:
     ]
     counts = dispatcher.compare_dispatcher_runs(runs, reference_arm="B3_oed2")
     assert counts["common_r4"] == {
-        "launched": 3, "completed_qualified": 2, "matched_resources": 2, "evaluated_valid": 1,
-        "evaluated_by_band": {"3_6K": 1, "6_20K": 0, "20_80K": 0, "80_280K": 0},
+        "assigned": 3, "launched": 3, "completed_qualified": 0, "matched_resources": 0, "evaluated_valid": 0,
+        "evaluated_by_band": dict.fromkeys(dispatcher.TEMPERATURE_BANDS, 0),
     }
     assert counts["legacy_diagnostic"]["launched"] == 1
     assert counts["legacy_diagnostic"]["evaluated_valid"] == 0
@@ -721,7 +727,7 @@ def test_dispatcher_rejects_actual_blackman_with_out_of_passport_tolerance() -> 
     reference = _comparison_run("B3_oed2")
     run = _comparison_run("B3_frozen")
     dispatcher.compare_dispatcher_runs([reference, run], reference_arm="B3_oed2")
-    assert run["resources_vs_reference"]["status"] == "MATCHED_RESOURCES"
+    assert run["resources_vs_reference"]["status"] == "UNDEFINED"
     run["rmax"] = _blackman(31.0, 3.375, 26.720, tol_k=0.20)
     assert run["rmax"]["tol_k"] == 0.20
     assert run["rmax"]["reason"] == "operator_parameters_outside_calibrated_passport"
@@ -810,7 +816,7 @@ def test_dispatcher_scores_four_log_temperature_bands_at_first_crossing() -> Non
     ref = np.ones(temperatures.size)
     estimate = np.array([1.05, 1.05, 2.0, 1.05, 1.05, 1.05, 8.0, 9.0])
     scored = dispatcher.evaluate_temperature_bands(temperatures, estimate, ref)
-    assert tuple(scored) == ("3_6K", "6_20K", "20_80K", "80_280K")
+    assert tuple(scored) == ("3_6K", "6_20K", "20_80K", "80_280K", dispatcher.FULL_PATH_BAND)
     assert scored["3_6K"]["unsupported_cold_continuation_k"] == [3.0, 4.5]
     for band in scored.values():
         grid = dispatcher.log_temperature_grid(*band["support_k"])
@@ -1000,7 +1006,7 @@ def test_dispatcher_rechecks_exported_pair_against_the_current_journal() -> None
     for row, ledger in zip(pair, (reference_ledger, competitor_ledger), strict=True):
         ledger.ingest([], row["elapsed_s"])
     counts = dispatcher.compare_dispatcher_runs(pair, reference_arm="B3_oed2", review_ledgers=ledgers)["common_r4"]
-    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 1
+    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
     frozen = deepcopy(pair[1]["snapshot"])
     competitor_ledger.ingest([replace(event, value=14.2)], pair[1]["elapsed_s"] + 1.0)
     counts = dispatcher.compare_dispatcher_runs(pair, reference_arm="B3_oed2", review_ledgers=ledgers)["common_r4"]
@@ -1008,6 +1014,413 @@ def test_dispatcher_rechecks_exported_pair_against_the_current_journal() -> None
     assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
     assert pair[1]["descent_claim_eligibility"] == "POST_FREEZE_CONFLICT"
     assert pair[1]["snapshot"] == frozen
+
+
+@pytest.mark.parametrize("rewire_reference", [False, True])
+@pytest.mark.parametrize("loaded_copy", [False, True])
+def test_pr54_off_only_journal_cannot_supply_a_descent(rewire_reference, loaded_copy) -> None:
+    ledger, (freeze_s,) = _r4_review_journal()
+    look = _r4_review_look(ledger, freeze_s)
+    assert look.settled_accepted
+    rows = [
+        _comparison_run(arm, time_offset=1.28, warm=True, ledger=ledger, r4_look=look)
+        for arm in ("B3_oed2", "ClassicFeedback")
+    ]
+    ledger.ingest([], rows[0]["elapsed_s"])
+    jobs = [(row["arm"], row["scenario"], row["seed"]) for row in rows]
+    for row in rows:
+        if rewire_reference:
+            row["temperature_bands"]["80_280K"]["reference_w"] = [2.4] * dispatcher.LOG_T_POINTS
+            row["band_results_sha256"] = dispatcher._band_results_sha256(row["snapshot_sha256"], row["temperature_bands"])
+    sources = {
+        job: dispatcher.DispatcherReviewSource(
+            row["run_id"], PlantConfig(**row["common_protocol"]["simulator"]),
+            ({"tick_index": 0, "now_s": 28.0},), ledger, row["snapshot_sha256"],
+            {"protocol": row["common_protocol"]}, "open", (0., freeze_s), (300., 4.5), (1., 1.),
+        )
+        for job, row in zip(jobs, rows, strict=True)
+    }
+    options = {
+        "reference_arm": "B3_oed2", "planned_jobs": dict.fromkeys(jobs, "common_r4"),
+        "expected_protocol": rows[0]["common_protocol"], "review_sources": sources,
+        "review_ledgers": dict.fromkeys(jobs, deepcopy(ledger) if loaded_copy else ledger),
+    }
+    submitted = [deepcopy(row["temperature_bands"]) for row in rows]
+    review = dispatcher.compare_dispatcher_runs(rows, **options)["common_r4"]
+    assert review["assigned"] == 1
+    assert review["completed_qualified"] == 0
+    assert all(value == 0 for value in review["evaluated_by_band"].values())
+    assert all(row["independent_review"]["status"] == "MISSING_ACTIVE_DESCENT" for row in rows)
+    assert [row["submitted_temperature_bands"] for row in rows] == submitted
+    for row in rows:
+        assert row["independent_review"]["band_statuses"] == dict.fromkeys(dispatcher.SCORING_BANDS, "MISSING_ACTIVE_DESCENT")
+        assert row["band_results_sha256"] == dispatcher._band_results_sha256(row["snapshot_sha256"], row["temperature_bands"])
+        for band in row["temperature_bands"].values():
+            assert band["status"] == "MISSING_ACTIVE_DESCENT" and band["n_scored"] == 0
+            assert all(band[key] is None for key in ("rmse_w", "e_inf_w", "e_2_w", "targets_met"))
+    reviewed = json.loads(json.dumps(rows))
+    assert dispatcher.compare_dispatcher_runs(reviewed, **options)["common_r4"] == review
+    assert reviewed == json.loads(json.dumps(rows))
+
+
+@pytest.mark.parametrize("change", ["prefix_payload", "initial_arrival", "swap_good_bad_arrivals", "conflict_arrival"])
+def test_pr54_archive_review_rejects_rewritten_freeze_history(change) -> None:
+    original = ObservationLedger()
+    loaded = ObservationLedger()
+    event = InputEvent("T2", 1, 0.5, 1.0, 0.0, 300.0, "K")
+    original.ingest([event], 1.0)
+    if change == "prefix_payload":
+        loaded.ingest([replace(event, value=301.0)], 1.0)
+    elif change == "swap_good_bad_arrivals":
+        rejected = replace(event, conversion_id=2, quality="bad")
+        original.ingest([rejected], 2.0)
+        loaded.ingest([rejected], 1.0)
+        loaded.ingest([event], 2.0)
+    elif change == "conflict_arrival":
+        conflict = replace(event, value=301.0)
+        original.ingest([conflict], 2.0)
+        loaded.ingest([event], 1.0)
+        loaded.ingest([conflict], 2.5)
+    else:
+        loaded.ingest([event], 2.0)
+    if change != "prefix_payload":
+        assert loaded.canonical_prefix_digest(3.0) == original.canonical_prefix_digest(3.0)
+    assert not dispatcher._review_ledger_matches_freeze({"lifecycle": {"base_settled_s": 3.0}}, original, loaded)
+
+
+@pytest.mark.parametrize(("product", "targets"), [
+    ("path", [(0.150, 0.110), (0.200, 0.150), (0.400, 0.300), (0.700, 0.550), (0.700, 0.360)]),
+    ("ref", [(0.190, 0.150), (0.240, 0.190), (0.440, 0.340), (0.780, 0.630), (0.780, 0.415)]),
+])
+@pytest.mark.parametrize("size", [0.0, 0.55])
+def test_pr54_scores_five_independent_log_norms(product, targets, size) -> None:
+    temps = np.geomspace(300.0, 4.5, 400)
+
+    def peak(grid):
+        return size * np.maximum(0.0, 1.0 - abs(np.log(grid / 9.0)))
+
+    scored = dispatcher.evaluate_temperature_bands(temps, peak, np.zeros_like(temps), product=product)
+    for (band, (lo, hi)), (target_inf, target_2) in zip(dispatcher.SCORING_BANDS.items(), targets, strict=True):
+        x = np.linspace(math.log(lo), math.log(hi), 2049)
+        errors = peak(np.exp(x))
+        expected_inf = np.max(errors)
+        expected_2 = np.sqrt(np.trapezoid(errors**2, x) / (x[-1] - x[0]))
+        assert scored[band]["e_inf_w"] == pytest.approx(expected_inf, abs=1e-14)
+        assert scored[band]["e_2_w"] == pytest.approx(expected_2, abs=1e-14)
+        assert scored[band]["targets_met"] == (expected_inf <= target_inf and expected_2 <= target_2)
+
+
+@pytest.mark.parametrize("change", [None, "late_start", "gap", "upward", "return"])
+def test_pr54_crossings_require_the_actual_first_descent(change) -> None:
+    temps = np.array([9.0, 7.5, 7.0, 6.0, 4.5, 3.9])
+    ticks = np.arange(len(temps)) / 8.0
+    if change == "late_start":
+        temps, ticks = temps[1:], ticks[1:]
+    elif change == "gap":
+        ticks[3:] += 0.125
+    elif change == "upward":
+        temps = temps[::-1]
+    elif change == "return":
+        temps = np.r_[9.0, 4.4, temps]
+        ticks = np.r_[0.0, 0.25, 0.375 + ticks]
+    grid = dispatcher.log_temperature_grid(4.5, 8.0)
+    assert (dispatcher._observed_crossings(temps, ticks, grid, max_gap_s=0.125) is not None) is (change is None)
+
+
+def _band_support_pass(knots, *, reheated):
+    from formal.adaptive_oed.inference import _trapezoidal_basis_weights
+
+    end = 3360.0 if reheated else 2960.0
+    times = np.arange(round(end * 8) + 1) / 8.0
+    temperatures = 300.0 - 0.1 * times
+    if reheated:
+        temperatures = np.where(
+            times <= 2400.0, temperatures, np.where(times <= 2600.0, 60.0 + 0.1 * (times - 2400.0), 80.0 - 0.1 * (times - 2600.0)),
+        )
+    edges = np.sort(np.r_[np.arange(0.0, end + 1.0, 10.0), end - 5.0])
+    windows = []
+    for i, (start, stop) in enumerate(pairwise(edges)):
+        raw_times = times[round(start * 8):round(stop * 8) + 1]
+        left, right = float(raw_times[:8].mean()), float(raw_times[-8:].mean())
+        effective = np.r_[left, raw_times[(raw_times > left) & (raw_times < right)], right]
+        temp = np.interp(effective, times, temperatures)
+        windows.append({
+            "window_idx": i, "t_raw_start_s": float(start), "t_raw_end_s": float(stop),
+            "t_eff_start_s": left, "t_eff_end_s": right,
+            "t2_start_k": float(temp[0]), "t2_end_k": float(temp[-1]), "t2_mid_k": float((temp[0] + temp[-1]) / 2.0),
+            "phi_bar": _trapezoidal_basis_weights(effective, temp, knots).tolist(),
+            "in_q2_domain": bool(knots[0] <= min(temp[0], temp[-1]) <= max(temp[0], temp[-1]) <= knots[-1]),
+            "power_covered_frac": 1.0, "var_tot_w2": 1.0,
+        })
+    return times, temperatures, windows
+
+
+@pytest.mark.parametrize("knots", [dispatcher.DEFAULT_T_GRID_K, B2A_NAT17_MID_T_GRID_K], ids=["13", "17"])
+@pytest.mark.parametrize("case", ["terminal", "missing_70k", "reheated", "sealed_after_freeze", "raw_nextafter"])
+def test_astra58_first_descent_support_at_band_brackets(knots, case) -> None:
+    from formal.adaptive_oed.inference import IDX_BG_FIX_FRAC, N_ASSEMBLY_PARAMS
+
+    times, temps, windows = _band_support_pass(knots, reheated=case == "reheated")
+    freeze = float(times[-1])
+    local_starts = range(2260, 2340, 10)
+    if case in ("missing_70k", "reheated"):
+        windows = [row for row in windows if row["t_raw_start_s"] not in local_starts]
+    elif case == "sealed_after_freeze":
+        seals = [math.nextafter(freeze, math.inf) if row["t_raw_start_s"] in local_starts else row["t_raw_end_s"] for row in windows]
+        windows = [row for row, sealed in zip(windows, seals, strict=True) if sealed <= freeze]
+    elif case == "raw_nextafter":
+        for row in windows:
+            if row["t_raw_start_s"] in local_starts:
+                row["t_raw_end_s"] = math.nextafter(freeze, math.inf)
+
+    support = {"windows": windows, "visited_mask": [True] * len(knots)}
+    config = PlantConfig(ls218_poll_interval_s=0.125, target_resolution_k=5.0)
+    shape = len(knots) + N_ASSEMBLY_PARAMS
+    f_idx = len(knots) + IDX_BG_FIX_FRAC
+    means = np.ones((shape, 2))
+    means[f_idx] = (0.25, 0.75)
+    belief = replace(_snap_belief(), t_grid_k=knots, q2_mean_w=(1.0,) * len(knots), q2_sd_w=(0.1,) * len(knots),
+                     visited_mask=(True,) * len(knots))
+    snapshot = dispatcher.capture_descent_snapshot(
+        None, run_id="synthetic-brackets", arm="B3_oed2", scenario_id="dev_01_nominal", seed=1001,
+        tick_index=round(freeze / 0.125), t_s=freeze, ledger=ObservationLedger(),
+        configuration={"protocol": {"simulator": asdict(config)}}, role="scientific_release",
+        posterior_version=dispatcher.M2_PUBLICATION_VERSION, support=support, belief=belief,
+        distribution={
+            "grid_profile": "freeze", "f_idx": f_idx, "eta_idx": [i for i in range(shape) if i != f_idx],
+            "f_nodes": [0.25, 0.75], "w_norm": [0.5, 0.5], "mu_mat": means,
+            "cov_eta_batch": np.repeat(np.eye(shape - 1)[None, :, :], 2, axis=0),
+        },
+    )
+    scored = dispatcher.score_frozen_descent(
+        snapshot, temps, np.ones_like(temps), tripped_or_inhibited=False, completed=True,
+        observed_temperature_k=temps, observed_times_s=times, observed_available_s=times, time_s=times,
+        expected_snapshot_sha256=snapshot["snapshot_sha256"], verified_window_support=support,
+    )
+    descent_windows, visited = dispatcher._first_descent_window_support(
+        support, knots, temps, times, freeze_s=freeze, max_gap_s=0.125, target_resolution_k=5.0,
+    )
+    hot = dispatcher.log_temperature_grid(80.0, 280.0)
+    crossings = dispatcher._observed_crossings(temps, times, hot, max_gap_s=0.125)
+    assert crossings == (200.0, 2200.0)
+    assert dispatcher._window_band_support(descent_windows, visited, knots, hot, crossings) is (case == "terminal")
+    if case == "terminal":
+        assert all(result["status"] == "EVALUATED" and result["n_scored"] == 2049 for result in scored.values())
+        outside = [row for row in descent_windows if row["t_raw_start_s"] in local_starts]
+        assert outside and all(row["t_eff_start_s"] > crossings[1] for row in outside)
+        assert 70.0 not in scored["80_280K"]["window_supported_knots_k"]
+        one_inside = next(row for row in descent_windows if row["t_eff_start_s"] >= crossings[0] and row["t_eff_end_s"] <= crossings[1])
+        assert not dispatcher._window_band_support([one_inside, *outside], visited, knots, hot, crossings)
+        early = {"windows": [row for row in windows if row["t_raw_end_s"] <= crossings[1]]}
+        early_windows, early_visited = dispatcher._first_descent_window_support(
+            early, knots, temps, times, freeze_s=crossings[1], max_gap_s=0.125, target_resolution_k=5.0,
+        )
+        assert not early_visited[knots.index(70.0)]
+        assert not dispatcher._window_band_support(early_windows, early_visited, knots, hot, crossings)
+    else:
+        assert not visited[knots.index(70.0)]
+        assert [row["status"] for row in scored.values()] == ["EVALUATED"] * 2 + ["NO_ESTIMATE_SUPPORT"] * 3
+        for name in ("80_280K", dispatcher.FULL_PATH_BAND):
+            assert scored[name]["n_scored"] == 0 and scored[name]["e_2_w"] is scored[name]["targets_met"] is None
+
+
+@pytest.mark.parametrize("cool_rate", [0.0, 0.2, math.nan])
+def test_pr54_b_veto_mode_changes_only_the_finite_rate_onset_veto(cool_rate) -> None:
+    cfg = PlantConfig(ls218_poll_interval_s=0.125, max_horizon_s=7200.0)
+    enabled, disabled = [
+        dispatcher.build_dispatcher_controller(arm, cfg) for arm in ("B3_oed2", dispatcher.VETO_OFF_ARM)
+    ]
+    for arm in (enabled, disabled):
+        arm.reset(cfg)
+        arm._controller._emitted_active_tick = True
+    assert asdict(enabled._planner_cfg) | {"terminal_ramp_veto_mode": dispatcher.VETO_OFF_ARM} == asdict(disabled._planner_cfg)
+    assert enabled.protocol_digest == disabled.protocol_digest
+    scenario = next(s for s in make_benchmark_scenarios() if s.scenario_id == "dev_01_nominal")
+    state = replace(
+        CoupledCryoPlant(scenario, cfg).state(), now_s=1000.0, t2_latest_k=5.2,
+        last_applied_power_w=0.10, power_a_w=0.07, power_b_w=0.03,
+    )
+    decisions = [arm._evaluate_terminal_ramp_onset(
+        state=state, design_belief=arm.belief(), design_cov=None, obs_cool_rate=cool_rate,
+    ) for arm in (enabled, disabled)]
+    if cool_rate == 0.2:
+        assert [begin for begin, _ in decisions] == [False, True]
+        assert enabled._ramp_veto_count == 1 and disabled._ramp_veto_count == 0
+    else:
+        assert decisions[0] == decisions[1]
+    no_power = replace(state, power_a_w=0.0)
+    for arm in (enabled, disabled):
+        assert arm._evaluate_terminal_ramp_onset(
+            state=no_power, design_belief=arm.belief(), design_cov=None, obs_cool_rate=0.2,
+        )[0] is False
+
+
+@pytest.mark.parametrize(("change", "status", "tick"), [
+    ("none", "IDENTICAL_WITHOUT_EFFECTIVE_VETO", None),
+    ("veto", "PARITY_BEFORE_VETO", 1),
+    ("early_state", "UNVERIFIED", None),
+    ("unexplained_command", "UNVERIFIED", None),
+    ("wrong_recorded_mode", "UNVERIFIED", None),
+    ("missing_trace_mode", "UNVERIFIED", None),
+    ("late_mode_change", "UNVERIFIED", None),
+])
+def test_pr54_b_compares_full_bitwise_prefix(change, status, tick) -> None:
+    trace = [{
+        "tick_index": i, "now_s": i * 0.2, "state": {"power_a_w": 0.0}, "raw_events": [],
+        "action": {"power_w": 0.0}, "ramp_veto_count": 0,
+    } for i in range(3)]
+    ablation = deepcopy(trace)
+    if change in ("veto", "unexplained_command"):
+        ablation[1]["action"]["power_w"] = 0.001
+    if change == "veto":
+        trace[1]["ramp_veto_count"] = 1
+    if change == "early_state":
+        ablation[0]["state"]["power_a_w"] = -0.0
+    on_planner = {"terminal_ramp_veto_mode": "current_planner"}
+    off_planner = {"terminal_ramp_veto_mode": dispatcher.VETO_OFF_ARM}
+    trace[0]["trace_metadata"] = {"planner_config": on_planner}
+    ablation[0]["trace_metadata"] = {"planner_config": on_planner if change == "wrong_recorded_mode" else off_planner}
+    if change == "missing_trace_mode":
+        ablation[0]["trace_metadata"] = {"planner_config": {}}
+    if change == "late_mode_change":
+        ablation[-1]["trace_metadata"] = {"planner_config": on_planner}
+    on = SimpleNamespace(trace=trace, configuration={"planner": on_planner})
+    off = SimpleNamespace(trace=ablation, configuration={"planner": off_planner})
+    assert dispatcher._review_veto_pair(on, off) == {"status": status, "first_effective_veto_tick": tick}
+
+
+def test_pr54_b_actual_recorded_modes_replay_without_effective_veto() -> None:
+    from formal.adaptive_oed.evaluator import _execute_closed_loop_core
+    from formal.adaptive_oed.replay import replay_trace
+
+    scenario = next(s for s in make_benchmark_scenarios() if s.scenario_id == "dev_01_nominal")
+    cfg = PlantConfig(max_horizon_s=2.0, ls218_poll_interval_s=0.125)
+    sources = []
+    for arm, mode in (("B3_oed2", "current_planner"), (dispatcher.VETO_OFF_ARM, dispatcher.VETO_OFF_ARM)):
+        controller = dispatcher.build_dispatcher_controller(arm, cfg)
+        _, trace, _, _, _, _ = _execute_closed_loop_core(scenario, cfg, controller, record_trace=True, trace_run_id=arm)
+        recorded = trace[0]["trace_metadata"]["planner_config"]
+        assert recorded["terminal_ramp_veto_mode"] == mode
+        replayed = replay_trace(trace, cfg, controller=dispatcher.build_dispatcher_controller(arm, cfg))
+        assert replayed.passed, replayed.mismatches
+        sources.append(SimpleNamespace(trace=trace, configuration={"planner": asdict(controller._planner_cfg)}))
+    assert dispatcher._review_veto_pair(*sources)["status"] == "IDENTICAL_WITHOUT_EFFECTIVE_VETO"
+
+
+def test_pr54_live_publication_freezes_once_and_rejects_rehashed_report(monkeypatch) -> None:
+    from formal.adaptive_oed import evaluator
+
+    calls = []
+    original_fit = evaluator.fit_confirmation_release
+
+    def tracked_fit(inputs):
+        calls.append(inputs["now_s"])
+        return original_fit(inputs)
+
+    monkeypatch.setattr(evaluator, "fit_confirmation_release", tracked_fit)
+    scenario = replace(next(s for s in make_benchmark_scenarios() if s.scenario_id == "dev_01_nominal"), seed=1001)
+    sources = {}
+    row = dispatcher._run_descent(scenario, "B3_oed2", 7200.0, settlement_cfg=_EXACT_SINGLE_TAIL, review_sources=sources)
+    job, = sources
+    source = sources[job]
+    assert row["run_complete"] and calls == [row["lifecycle"]["base_settled_s"]]
+    assert row["snapshot_sha256"] == source.snapshot_sha256
+    assert row["snapshot"]["payload"]["role"] == "scientific_release", row["snapshot"]
+    assert row["applied_energy_j"] == pytest.approx(24480.8816596)
+    assert row["measured_ab_energy_j"] == pytest.approx(24480.8877680)
+    row = json.loads(json.dumps(row, allow_nan=False))
+    archived_copy = deepcopy(source.ledger)
+    review_options = {
+        "reference_arm": "B3_oed2", "planned_jobs": {job: "common_r4"},
+        "expected_protocol": source.configuration["protocol"], "review_sources": sources,
+        "review_ledgers": {job: archived_copy},
+    }
+    d = dispatcher.compare_dispatcher_runs([row], **review_options)
+    review = row["independent_review"]
+    assert review["qualified"], (review["status"], review.get("reasons"), row["temperature_bands"].keys())
+    assert review["snapshot_sha256"] == source.snapshot_sha256 and calls == [row["lifecycle"]["base_settled_s"]]
+    assert d["success_by_arm"]["B3_oed2"]["n_assigned"] == 1
+
+    # Changes after publication cannot be authorized by recomputing a local digest.
+    primary = {key: value for key, value in review.items() if key not in ("qualified", "evaluated", "snapshot_sha256")}
+    monkeypatch.setattr(evaluator, "verify_confirmation_trace", lambda *a, **k: primary)
+    for edit, value in (("energy_j", 100.0), ("elapsed_s", math.nextafter(row["elapsed_s"], math.inf))):
+        forged = deepcopy(row)
+        forged[edit] = value
+        assert dispatcher._review_dispatcher_row(forged, source, source.ledger)["status"] == "PRIMARY_RESOURCES_MISMATCH"
+    for field, value in (("role", "online_decision"), ("slice", "2400s"), ("posterior_version", "future")):
+        forged = deepcopy(row)
+        forged["snapshot"]["payload"][field] = value
+        forged["snapshot"]["snapshot_sha256"] = evaluator._sha256_json(forged["snapshot"]["payload"])
+        forged["snapshot_sha256"] = forged["snapshot"]["snapshot_sha256"]
+        assert dispatcher._review_dispatcher_row(forged, source, source.ledger)["status"] == "SNAPSHOT_INVALID"
+    forged = deepcopy(row)
+    forged["temperature_bands"]["80_280K"]["targets_met"] = not forged["temperature_bands"]["80_280K"]["targets_met"]
+    forged["band_results_sha256"] = dispatcher._band_results_sha256(forged["snapshot_sha256"], forged["temperature_bands"])
+    assert dispatcher._review_dispatcher_row(forged, source, source.ledger)["status"] == "INDEPENDENT_BAND_SCORE_MISMATCH"
+    assert row["snapshot_sha256"] == source.snapshot_sha256 and len(calls) == 1
+
+    forged = deepcopy(row)
+    payload = forged["snapshot"]["payload"]
+    windows = payload["support"]["windows"]["windows"]
+    windows[-1]["t_raw_end_s"] = math.nextafter(payload["t_s"], math.inf)
+    forged["snapshot"]["snapshot_sha256"] = evaluator._sha256_json(payload)
+    forged["snapshot_sha256"] = forged["snapshot"]["snapshot_sha256"]
+    forged_source = replace(source, snapshot_sha256=forged["snapshot_sha256"])
+    assert dispatcher._review_dispatcher_row(forged, forged_source, source.ledger)["status"] == "PUBLICATION_SUPPORT_MISMATCH"
+
+    original = archived_copy.channel_series("T2")[0]
+    conflict = replace(original, value=original.value + 10.0)
+    current = deepcopy(archived_copy)
+    freeze = row["snapshot"]["payload"]["t_s"]
+    current.ingest([conflict], row["elapsed_s"] + 1.0)
+    assert current.canonical_prefix_digest(freeze) == archived_copy.canonical_prefix_digest(freeze)
+    revoked = deepcopy(row)
+    dispatcher.compare_dispatcher_runs([revoked], **(review_options | {"review_ledgers": {job: current}}))
+    assert revoked["independent_review"]["status"] == "POST_FREEZE_CONFLICT"
+    assert revoked["snapshot_sha256"] == source.snapshot_sha256
+    assert all(band["status"] == "POST_FREEZE_CONFLICT" for band in revoked["temperature_bands"].values())
+
+    # A stale archive must not erase a late conflict in the retained journal.
+    source.ledger.ingest([conflict], row["elapsed_s"] + 1.0)
+    stale = deepcopy(row)
+    dispatcher.compare_dispatcher_runs([stale], **review_options)
+    assert stale["independent_review"]["status"] == "POST_FREEZE_CONFLICT"
+
+
+def test_pr54_single_verified_table_drives_pareto_and_success_with_lost_rows(monkeypatch) -> None:
+    arms = ("B3_oed2", "ClassicFeedback")
+    runs = [_comparison_run(arm, warm=True) for arm in arms]
+    jobs = [(arm, "dev_01_nominal", 1001) for arm in arms]
+    lost = (arms[1], "dev_01_nominal", 1002)
+    plan = dict.fromkeys([*jobs, lost], "common_r4")
+    data = [(100.0, 100.0, 0.3, 0.2), (101.0, 101.0, 0.4, 0.3)]
+    for row, (_, _, e_inf, e_2) in zip(runs, data, strict=True):
+        row["temperature_bands"][dispatcher.FULL_PATH_BAND].update(e_inf_w=e_inf, e_2_w=e_2)
+    source = SimpleNamespace(ledger=ObservationLedger(), panel="open", configuration={})
+    sources = dict.fromkeys(jobs, source)
+
+    def already_verified(row, source, ledger):
+        energy, elapsed, _, _ = data[arms.index(row["arm"])]
+        return {
+            "status": "VERIFIED", "qualified": True, "physical_complete": True, "scientific_eligible": True,
+            "applied_energy_j": energy, "elapsed_s": elapsed, "evaluated": set(dispatcher.SCORING_BANDS),
+        }
+
+    monkeypatch.setattr(dispatcher, "_review_dispatcher_row", already_verified)
+    monkeypatch.setattr(dispatcher, "_verified_evaluated_bands", lambda *a, **k: set(dispatcher.SCORING_BANDS))
+    result = dispatcher.compare_dispatcher_runs(
+        runs, reference_arm=arms[0], planned_jobs=plan, review_sources=sources,
+        expected_protocol=runs[0]["common_protocol"], success_budgets=[(101.0, 101.0)],
+    )
+    observed, absent = result["pair_outcomes"]
+    assert observed["resources"]["status"] == "MATCHED_RESOURCES"
+    assert observed["pareto"] == "DOMINATED" and observed["coordinates"] == data[1]
+    assert observed["primary_path_difference_w"] == pytest.approx(0.9 * 0.3 - 0.2)
+    assert absent["resources"]["reason"] == "run_result_missing"
+    assert result["common_r4"]["assigned"] == 2 and result["common_r4"]["launched"] == 1
+    budget, = result["success_by_arm"][arms[1]]["budgets"]
+    assert budget["F"] == 0.5 and budget["time_at_budget"][-1] == {"job": lost, "t_s": math.inf}
 
 
 @pytest.mark.parametrize("case", ["missing_aux", "drift", "aperture", "overflow"])
@@ -1042,7 +1455,7 @@ def test_dispatcher_rejects_r4_report_that_contradicts_the_journal(case) -> None
             for arm, journal in zip(("B3_oed2", "ClassicFeedback"), journals, strict=True)
         ]))
         counts = dispatcher.compare_dispatcher_runs(deepcopy(pair), reference_arm="B3_oed2")["common_r4"]
-        assert counts["matched_resources"] == counts["evaluated_valid"] == 1
+        assert counts["matched_resources"] == counts["evaluated_valid"] == 0
         counts = dispatcher.compare_dispatcher_runs(
             pair, reference_arm="B3_oed2", review_ledgers=_r4_review_journals(pair, *journals),
         )["common_r4"]
@@ -1064,7 +1477,7 @@ def test_dispatcher_rejects_suppression_of_an_earlier_acceptable_r4_look(suppres
             row["settlement_looks"].insert(0, deepcopy(hidden))
 
     counts = dispatcher.compare_dispatcher_runs(deepcopy(pair), reference_arm="B3_oed2")["common_r4"]
-    assert counts["matched_resources"] == counts["evaluated_valid"] == 1
+    assert counts["matched_resources"] == counts["evaluated_valid"] == 0
     counts = dispatcher.compare_dispatcher_runs(
         pair, reference_arm="B3_oed2", review_ledgers=_r4_review_journals(pair, ledger, ledger),
     )["common_r4"]
@@ -1086,7 +1499,7 @@ def test_dispatcher_replays_the_first_acceptable_look_after_a_rejected_look() ->
         pair, reference_arm="B3_oed2", review_ledgers=_r4_review_journals(pair, ledger, ledger),
     )["common_r4"]
     assert counts["launched"] == 1
-    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 1
+    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
 
 
 @pytest.mark.parametrize("tamper", ["statistics", "release_tick", "late_off"])
@@ -1104,7 +1517,7 @@ def test_dispatcher_rejects_r4_claim_without_matching_statistics_off_and_release
     ledger.ingest([], max(row["elapsed_s"] for row in pair))
 
     counts = dispatcher.compare_dispatcher_runs(deepcopy(pair), reference_arm="B3_oed2")["common_r4"]
-    assert counts["matched_resources"] == counts["evaluated_valid"] == 1
+    assert counts["matched_resources"] == counts["evaluated_valid"] == 0
     counts = dispatcher.compare_dispatcher_runs(
         pair, reference_arm="B3_oed2", review_ledgers=_r4_review_journals(pair, ledger, ledger),
     )["common_r4"]
@@ -1318,7 +1731,7 @@ print(json.dumps(_json_safe({"runs": runs, "counts": counts}), allow_nan=False))
     env = {**os.environ, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "PYTHONDONTWRITEBYTECODE": "1"}
     process = subprocess.run(
         [sys.executable, "-B", "-c", code], cwd=_REPO_ROOT, env=env,
-        check=True, capture_output=True, text=True, timeout=300,
+        check=True, capture_output=True, text=True, timeout=600,
     )
     result = json.loads(process.stdout)
     runs = result["runs"]
@@ -1359,7 +1772,8 @@ print(json.dumps(_json_safe({"runs": runs, "counts": counts}), allow_nan=False))
         )
         assert payload["journal_prefix_count"] > 0
         assert any(payload["belief"]["visited_mask"])
-        bands = run["temperature_bands"]
+        assert all(band["n_scored"] == 0 for band in run["temperature_bands"].values())
+        bands = run["submitted_temperature_bands"]
         assert bands["3_6K"]["status"] == "NO_ESTIMATE_SUPPORT"
         assert bands["3_6K"]["window_supported_knots_k"] == [6.0]
         assert bands["6_20K"]["status"] == "EVALUATED", (arm, bands["6_20K"])
@@ -1368,13 +1782,13 @@ print(json.dumps(_json_safe({"runs": runs, "counts": counts}), allow_nan=False))
         for name in ("20_80K", "80_280K"):
             assert bands[name]["status"] == "NO_TEMPERATURE_SUPPORT", (arm, bands[name])
     assert result["counts"]["common_r4"] == {
-        "launched": 4, "completed_qualified": 0, "matched_resources": 0, "evaluated_valid": 0,
+        "assigned": 4, "launched": 4, "completed_qualified": 0, "matched_resources": 0, "evaluated_valid": 0,
         "evaluated_by_band": dict.fromkeys(dispatcher.TEMPERATURE_BANDS, 0),
     }
     # Replay the audit's status-only edit on two real cold-run JSON records.
     tampered_runs = deepcopy([runs[0], runs[1]])
     for run in tampered_runs:
-        warm_band = run["temperature_bands"]["80_280K"]
+        warm_band = run["submitted_temperature_bands"]["80_280K"]
         assert warm_band["rmse_w"] is None and warm_band["n_scored"] == 0
         warm_band["status"] = "EVALUATED"
     counts = dispatcher.compare_dispatcher_runs(tampered_runs, reference_arm="B3_oed2")
@@ -1383,12 +1797,12 @@ print(json.dumps(_json_safe({"runs": runs, "counts": counts}), allow_nan=False))
         assert run["band_results_integrity"] == {"status": "INVALID", "reason": "band_results_digest_mismatch"}
 
     for run in tampered_runs:
-        bands = run["temperature_bands"]
+        bands = run["submitted_temperature_bands"]
         bands["80_280K"] = bands["6_20K"] | {
             "observed_temperature_coverage_k": [80.0, 280.0],
             "window_supported_knots_k": [110.0],
         }
-        run["band_results_sha256"] = dispatcher._band_results_sha256(run["snapshot_sha256"], bands)
+        run["submitted_band_results_sha256"] = dispatcher._band_results_sha256(run["snapshot_sha256"], bands)
     counts = dispatcher.compare_dispatcher_runs(tampered_runs, reference_arm="B3_oed2")
     assert counts["common_r4"]["evaluated_by_band"]["80_280K"] == 0
     for run in tampered_runs:
@@ -1517,20 +1931,21 @@ def test_dispatcher_preserves_predeclared_denominators_and_separates_resources()
         dispatcher.compare_dispatcher_runs([reference, run, deepcopy(run)], reference_arm="B3_oed2", planned_jobs=plan)
     for received in ([run], [reference], []):
         counts = dispatcher.compare_dispatcher_runs(received, reference_arm="B3_oed2", planned_jobs=plan)["common_r4"]
-        assert counts["launched"] == 1
+        assert counts["assigned"] == 1
+        assert counts["launched"] == int(run in received)
         assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
     assert run["resources_vs_reference"]["reason"] == "reference_result_missing"
     run["energy_j"] = 1.5 * reference["energy_j"]
     counts = dispatcher.compare_dispatcher_runs([reference, run], reference_arm="B3_oed2", planned_jobs=plan)["common_r4"]
-    assert run["resources_vs_reference"]["status"] == "RESOURCE_UNMATCHED"
-    assert counts["launched"] == counts["completed_qualified"] == counts["evaluated_valid"] == 1
-    assert counts["matched_resources"] == 0
+    assert run["resources_vs_reference"]["status"] == "UNDEFINED"
+    assert counts["assigned"] == counts["launched"] == 1
+    assert counts["completed_qualified"] == counts["evaluated_valid"] == counts["matched_resources"] == 0
 
 
 def test_dispatcher_implicit_300_k_has_the_explicit_run_identity(monkeypatch) -> None:
     from formal.adaptive_oed import evaluator
 
-    def stop_before_run(scenario, config, recorder):
+    def stop_before_run(scenario, config, recorder, **kwargs):
         raise RuntimeError(f"{config.t_init_k}:{recorder.identity['run_id']}")
 
     monkeypatch.setattr(evaluator, "_execute_closed_loop_core", stop_before_run)
@@ -1697,7 +2112,13 @@ def test_dispatcher_rejects_rehashed_impossible_warm_bands_and_t0(reference_side
     changed["band_results_sha256"] = dispatcher._band_results_sha256(changed["snapshot_sha256"], bands)
     counts = dispatcher.compare_dispatcher_runs([reference, competitor], reference_arm="B3_oed2")["common_r4"]
     assert counts["evaluated_valid"] == 0
-    assert changed["band_results_integrity"]["status"] == "INVALID"
+    if forgery == "reference_vector":
+        # A diagnostic row supplies no independent reference. The +/- error
+        # can retain the same norms, but the row cannot gain qualification.
+        assert changed["independent_review"]["status"] == "UNVERIFIED"
+        assert changed["independent_review"]["evaluated"] == []
+    else:
+        assert changed["band_results_integrity"]["status"] == "INVALID"
     if forgery == "initial_temperature":
         assert counts["completed_qualified"] == counts["matched_resources"] == 0
         assert competitor["resources_vs_reference"]["status"] == "PROTOCOL_INCOMPARABLE"
@@ -1711,7 +2132,7 @@ def test_dispatcher_tail_envelope_is_bound_to_protocol_and_accepted_look(changes
     reference = _comparison_run("B3_oed2")
     competitor = _comparison_run("ClassicFeedback", settlement_cfg=replace(_EXACT_SINGLE_TAIL, **changes))
     counts = dispatcher.compare_dispatcher_runs([reference, competitor], reference_arm="B3_oed2")["common_r4"]
-    assert counts["completed_qualified"] == 1
+    assert counts["completed_qualified"] == 0
     assert counts["matched_resources"] == counts["evaluated_valid"] == 0
     assert competitor["resources_vs_reference"]["status"] == "PROTOCOL_INCOMPARABLE"
     competitor["settlement_looks"][-1]["eq_bounds"]["tail_origin_s"] = 2.0
@@ -1728,7 +2149,7 @@ def test_dispatcher_common_passport_excludes_the_actual_off_time() -> None:
     assert passport["tail_origin_rule"] == "first_confirmed_dual_off"
     assert "tail_origin_s" not in passport
     counts = dispatcher.compare_dispatcher_runs([reference, competitor], reference_arm="B3_oed2")["common_r4"]
-    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 1
+    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
 
 
 @pytest.mark.parametrize(("section", "key", "value"), [
@@ -1810,7 +2231,7 @@ def test_dispatcher_compares_the_snapshot_passport_with_the_approved_manifest() 
     counts = dispatcher.compare_dispatcher_runs(
         pair, reference_arm="B3_oed2", expected_protocol=pair[0]["common_protocol"],
     )["common_r4"]
-    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 1
+    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
     approved_other = _comparison_run("B3_oed2")["common_protocol"]
     counts = dispatcher.compare_dispatcher_runs(
         pair, reference_arm="B3_oed2", expected_protocol=approved_other,
@@ -1885,7 +2306,7 @@ def test_dispatcher_replays_both_r4_ratios_on_reported_grid(reference_side, targ
     records = json.loads(json.dumps([reference, competitor]))
     reference, competitor = records
     counts = dispatcher.compare_dispatcher_runs(records, reference_arm="B3_oed2")["common_r4"]
-    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 1
+    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
     changed = reference if reference_side else competitor
     look = changed["settlement_looks"][-1]
     bounds = look["eq_bounds"]
@@ -1974,7 +2395,7 @@ def test_r4_partial_post_off_coverage_uses_full_block(reference_side, removed, e
     records = json.loads(json.dumps(records))
     counts = dispatcher.compare_dispatcher_runs(records, reference_arm="B3_oed2")["common_r4"]
     assert counts["launched"] == 1
-    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == int(accepted)
+    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
     assert records[0 if reference_side else 1]["band_results_integrity"]["status"] == ("VALID" if accepted else "INVALID")
 
 

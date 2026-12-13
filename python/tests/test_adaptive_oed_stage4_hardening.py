@@ -6,7 +6,7 @@ import copy
 import json
 import math
 import sys
-from dataclasses import replace
+from dataclasses import asdict, replace
 from itertools import product
 from pathlib import Path
 
@@ -20,7 +20,10 @@ if str(ROOT) not in sys.path:
 from formal.adaptive_oed import certify_trace, evaluator
 from formal.adaptive_oed import confirmation_dispatcher as dispatcher
 from formal.adaptive_oed import sbc_coupled as sbc
-from formal.adaptive_oed.baselines import audit_continuous_heating
+from formal.adaptive_oed.baselines import (
+    B1FreeCooldownController,
+    audit_continuous_heating,
+)
 from formal.adaptive_oed.contracts import (
     REPLAY_CONFLICT_CHANNELS,
     InputEvent,
@@ -33,6 +36,7 @@ from formal.adaptive_oed.evaluator import (
     _invoke_audit_continuous_heating,
     run_terminal_stationary_shelves_post_freeze,
 )
+from formal.adaptive_oed.inference import SequentialBayesianEstimator
 from formal.adaptive_oed.physics import (
     specific_enthalpy_j_kg,
     temperature_from_specific_enthalpy_k,
@@ -50,6 +54,316 @@ from test_adaptive_oed_aba_regressions import (
     _clone_bundle,
 )
 from test_adaptive_oed_witness_cert_audit import _run_short_certified_trace
+
+
+def _pr54_primary_power_trace(scale, *, terminal_menu=None, off_tick=1110, resumed_power=False, wait_for_b=False):
+    scenario = next(s for s in make_benchmark_scenarios() if s.scenario_id == "dev_01_nominal")
+    complete = terminal_menu is not None
+    cfg = PlantConfig(t_init_k=300.0, ls218_poll_interval_s=0.125, dt_control_s=1.0 if complete else 0.2)
+    if wait_for_b:
+        # A is delivered at 219.987 s, B at 220.007 s, straddling the wait tick.
+        cfg = replace(cfg, keithley_poll_interval_s=1.9997)
+    plant = CoupledCryoPlant()
+    state = plant.reset(replace(scenario, seed=1001), cfg)
+    ledger = ObservationLedger()
+    trace = []
+    pulse_start, ramp_tick, pulse_end = (10, 100, 110) if complete else (100, 1000, 1100)
+    stop_tick = off_tick + 10 if complete else 1200
+    linear_ramp = terminal_menu in ("b2_preopt_terminal_ramp", "snodgrass_m2_terminal_ramp")
+    drive_end = off_tick - 2 if wait_for_b else pulse_end
+    for tick in range(stop_tick + 1):
+        events = plant.observe()
+        accepted = ledger.ingest(events, state.now_s)
+        command = 0.0
+        if pulse_start < tick < pulse_end:
+            command = scale * math.sin(math.pi * (tick - pulse_start) / (pulse_end - pulse_start))**2
+            if complete:
+                command += 0.002
+        if (linear_ramp or wait_for_b) and ramp_tick <= tick < drive_end:
+            if tick == ramp_tick:
+                ramp_start_w = state.last_applied_power_w
+            command = ramp_start_w * (drive_end - tick) / (drive_end - ramp_tick)
+        if resumed_power and tick == off_tick - 3:
+            command = 0.1
+        if tick == stop_tick:
+            phase = "RUN_COMPLETE"
+        elif complete and tick == stop_tick - 1:
+            phase = "BASE_SETTLED"
+        elif tick >= off_tick:
+            phase = "ZERO_LOAD_COOLDOWN_SETTLE"
+        elif tick >= ramp_tick:
+            phase = "TERMINAL_RAMP_DOWN"
+        elif tick > pulse_start:
+            phase = "ACTIVE_CONTINUOUS_HEATING"
+        else:
+            phase = "PRE_ENGAGE"
+        menu = terminal_menu if complete and phase == "TERMINAL_RAMP_DOWN" else "test_only"
+        if wait_for_b and tick == off_tick - 1:
+            menu = "terminal_ramp_waiting_off"
+        trace.append({
+            "tick_index": tick, "run_id": "primary-power-control", "now_s": state.now_s,
+            "state": evaluator.serialize_plant_state(state),
+            "raw_events": [evaluator.serialize_input_event(event) for event in events],
+            "new_event_count": len(accepted), "ledger_unique_count": ledger.unique_count,
+            "ledger_duplicate_count": ledger.duplicate_count, "ledger_prefix_schema_version": 2,
+            "action": {
+                "power_w": command, "actuator_mode": "TRACK", "lifecycle_phase": phase,
+                "mode": "stop" if tick == stop_tick else "virtual_body",
+                "stopping_status": ("target_reached" if complete else "incomplete") if tick == stop_tick else "continue",
+                "menu_id": menu,
+            },
+        })
+        if tick < stop_tick:
+            state = plant.advance(command, dt_s=cfg.dt_control_s, actuator_mode="TRACK")
+    trace[0]["trace_metadata"] = {
+        "plant_config_sha256": evaluator._sha256_json(asdict(cfg)), "initial_t2_error_bound_k": 0.1,
+    }
+    return trace, ledger, cfg
+
+
+@pytest.mark.parametrize(("scale", "energy", "status"), [(1.0, 100, "RUN_INCOMPLETE"), (1.5, 150, "RUN_INCOMPLETE"),
+                                                        (0.0, 0, "MISSING_ACTIVE_DESCENT")])
+def test_pr54_primary_power_apertures_and_incomplete_stop(scale, energy, status):
+    trace, ledger, cfg = _pr54_primary_power_trace(scale)
+    proof = evaluator.verify_confirmation_trace(trace, ledger, run_id="primary-power-control", config=cfg)
+    assert proof["status"] == status, proof
+    assert proof["physical_complete"] is False
+    assert proof["elapsed_s"] is None
+    # CoupledCryoPlant's joint minimum drive threshold clips the tiny skirts of the pulse.
+    assert proof["applied_energy_j"] == pytest.approx(energy, abs=0.003)
+    assert proof["stop_s"] == pytest.approx(240.0, abs=1e-10)
+    if scale:
+        assert proof["measured_ab_energy_j"] == pytest.approx(energy, abs=0.004)
+        assert set(proof["branch_measurements"]) == {"P_a", "P_b"}
+        for branch in proof["branch_measurements"].values():
+            assert abs(branch["residual_j"]) < branch["bound_j"]
+            assert branch["energy_zoh_j"] - branch["applied_energy_j"] == pytest.approx(
+                branch["aperture_correction_j"] + branch["residual_j"], abs=1e-13,
+            )
+
+
+@pytest.mark.parametrize(("menu", "off_tick"), [
+    ("terminal_ramp_R120", 220), ("terminal_ramp_R240", 340), ("terminal_ramp_R320", 420),
+    ("b2_preopt_terminal_ramp", 111), ("snodgrass_m2_terminal_ramp", 111),
+])
+def test_pr54_primary_off_requires_nominal_hermite_end(menu, off_tick):
+    trace, ledger, cfg = _pr54_primary_power_trace(1.5, terminal_menu=menu, off_tick=off_tick)
+    assert trace[111]["state"]["power_a_w"] == trace[111]["state"]["power_b_w"] == 0.0
+    assert verify_dual_branch_off(ledger, t_off_s=110.0, t_end_s=111.0, max_gap_s=2.0, require_continuous=False).confirmed
+    proof = evaluator.verify_confirmation_trace(trace, ledger, run_id="primary-power-control", config=cfg)
+    assert proof["status"] == "VERIFIED", proof.get("reasons")
+    assert proof["off_tick"] == off_tick
+    assert proof["off_candidate_since_s"] == trace[110]["now_s"]
+
+
+@pytest.mark.parametrize("command_w", [0.0, 1e-7])
+def test_pr54_primary_off_waits_for_causal_branch_b(command_w):
+    trace, ledger, cfg = _pr54_primary_power_trace(1.5, terminal_menu="terminal_ramp_R120", off_tick=221, wait_for_b=True)
+    wait = trace[220]
+    assert wait["action"]["menu_id"] == "terminal_ramp_waiting_off"
+    assert wait["state"]["power_a_w"] == wait["state"]["power_b_w"] == wait["action"]["power_w"] == 0.0
+    witness = verify_dual_branch_off(ledger, t_off_s=219.0, t_end_s=220.0, max_gap_s=2.0, require_continuous=False)
+    assert witness.branch_a_confirmed and witness.reason_b == "missing_branch_off_measurements:P_b"
+    wait["action"]["power_w"] = command_w
+    proof = evaluator.verify_confirmation_trace(trace, ledger, run_id="primary-power-control", config=cfg)
+    if command_w == 0.0:
+        assert proof["status"] == "VERIFIED", proof.get("reasons")
+        assert proof["off_tick"] == 221
+    else:
+        assert proof["status"] == "UNVERIFIED"
+        assert proof["reasons"] == ["invalid_terminal_ramp_waiting_off"]
+
+
+@pytest.mark.parametrize(("mutation", "reason"), [
+    ("one_tick_early", "first_confirmed_off_missing"),
+    ("one_tick_late", "first_confirmed_off_tick_disagrees"),
+    ("missing_b", "power_readback_incomplete:P_b"),
+    ("conflicting_b", "conflicting_applied_power_readback"),
+    ("resumed_power", "nonmonotone_applied_terminal_ramp"),
+    ("empty_menu", "not enough values to unpack"),
+    ("mixed_menu", "too many values to unpack"),
+    ("unknown_menu", "unknown_ramp"),
+    ("longer_r", "first_confirmed_off_missing"),
+    ("shorter_r", "first_confirmed_off_tick_disagrees"),
+    ("hermite_as_linear", "first_confirmed_off_tick_disagrees"),
+    ("waiting_with_power", "invalid_terminal_ramp_waiting_off"),
+    ("waiting_before_hermite_end", "invalid_terminal_ramp_waiting_off"),
+    ("waiting_after_off", "invalid_terminal_ramp_waiting_off"),
+    ("waiting_with_power_incomplete", "invalid_terminal_ramp_waiting_off"),
+])
+def test_pr54_primary_off_rejects_unqualified_terminal_trace(mutation, reason):
+    duration = 240 if mutation == "shorter_r" else 120
+    off_tick = 100 + duration
+    menu = f"terminal_ramp_R{duration}"
+    trace, ledger, cfg = _pr54_primary_power_trace(
+        1.5, terminal_menu=menu, off_tick=off_tick, resumed_power=mutation == "resumed_power",
+    )
+    if mutation == "one_tick_early":
+        trace[off_tick - 1]["action"]["lifecycle_phase"] = "ZERO_LOAD_COOLDOWN_SETTLE"
+    elif mutation == "one_tick_late":
+        trace[off_tick]["action"].update(lifecycle_phase="TERMINAL_RAMP_DOWN", menu_id="terminal_ramp_waiting_off")
+    elif mutation == "mixed_menu":
+        trace[101]["action"]["menu_id"] = "b2_preopt_terminal_ramp"
+    elif mutation.startswith("waiting_"):
+        tick = {"waiting_with_power": 101, "waiting_before_hermite_end": 111,
+                "waiting_after_off": off_tick, "waiting_with_power_incomplete": 101}[mutation]
+        trace[tick]["action"]["menu_id"] = "terminal_ramp_waiting_off"
+        if mutation == "waiting_with_power_incomplete":
+            trace[-1]["action"]["stopping_status"] = "incomplete"
+    elif mutation in ("empty_menu", "unknown_menu", "longer_r", "shorter_r", "hermite_as_linear"):
+        replacement = {
+            "empty_menu": "terminal_ramp_waiting_off", "unknown_menu": "unknown_ramp",
+            "longer_r": "terminal_ramp_R240", "shorter_r": "terminal_ramp_R120",
+            "hermite_as_linear": "b2_preopt_terminal_ramp",
+        }[mutation]
+        for row in trace[100:off_tick]:
+            if row["action"]["menu_id"] == menu:
+                row["action"]["menu_id"] = replacement
+    elif mutation in ("missing_b", "conflicting_b"):
+        ledger = ObservationLedger()
+        for row in trace:
+            events = [evaluator._confirmation_event(raw) for raw in row["raw_events"]]
+            if mutation == "missing_b":
+                events = [event for event in events if event.channel != "P_b"]
+            elif row["tick_index"] == off_tick:
+                event = next(event for event in events if event.channel == "P_b")
+                events.append(replace(event, value=event.value + 0.7))
+            accepted = ledger.ingest(events, row["now_s"])
+            row.update(
+                raw_events=[evaluator.serialize_input_event(event) for event in events],
+                new_event_count=len(accepted), ledger_unique_count=ledger.unique_count,
+                ledger_duplicate_count=ledger.duplicate_count,
+            )
+    proof = evaluator.verify_confirmation_trace(trace, ledger, run_id="primary-power-control", config=cfg)
+    assert proof["status"] == "UNVERIFIED", proof
+    assert reason in proof["reasons"][0], proof["reasons"]
+
+
+@pytest.fixture(scope="module")
+def _pr54_primary_power_bundle():
+    return _pr54_primary_power_trace(1.5)
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ("tick", "tick_index"), ("clock", "primary_tick_clock_or_run_id"), ("drop_last", "primary_trace_does_not_end_at_stop"),
+    ("branches", "applied_branches_disagree_with_previous_action"), ("bool", "invalid_applied_power_or_energy"),
+    ("zero_command_binding", "applied_branches_disagree_with_previous_action"),
+    ("nan", "invalid_applied_power_or_energy"), ("energy", "applied_energy_recurrence"),
+    ("late_first", "primary_journal_arrival_mismatch"), ("wrong_t2_unit", "invalid_primary_channel_metadata:T2"),
+    ("drop_b_conversion", "power_readback_incomplete:P_b"), ("drop_b_branch", "power_readback_incomplete:P_b"),
+])
+def test_pr54_primary_trace_rejects_resource_mutations(_pr54_primary_power_bundle, change, reason):
+    trace, ledger, cfg = _pr54_primary_power_bundle
+    trace = copy.deepcopy(trace)
+    if change == "tick":
+        trace.pop(300)
+    elif change == "clock":
+        now = math.nextafter(trace[300]["now_s"], math.inf)
+        trace[300]["now_s"] = trace[300]["state"]["now_s"] = now
+    elif change == "drop_last":
+        trace.pop()
+    elif change == "branches":
+        state = trace[300]["state"]
+        state["power_a_w"], state["power_b_w"] = state["power_b_w"], state["power_a_w"]
+    elif change == "zero_command_binding":
+        trace[0]["action"]["power_w"] = 1.0
+    elif change in ("bool", "nan", "energy"):
+        trace[-1]["state"]["energy_delivered_j"] = {"bool": True, "nan": math.nan, "energy": 100.0}[change]
+    elif change == "wrong_t2_unit":
+        next(raw for raw in trace[300]["raw_events"] if raw["channel"] == "T2")["unit"] = "degC"
+    else:
+        ledger = ObservationLedger()
+        delayed = trace[2]["raw_events"]
+        for row in trace:
+            original = row["raw_events"]
+            replayed = original
+            if change == "late_first":
+                if row["tick_index"] == 2:
+                    replayed = []
+                elif row["tick_index"] == 3:
+                    replayed = delayed + original
+            else:
+                replayed = [
+                    raw for raw in original
+                    if not (raw["channel"] == "P_b" and (change == "drop_b_branch" or raw["conversion_id"] == 1))
+                ]
+                row["raw_events"] = replayed
+            accepted = ledger.ingest([evaluator._coerce_input_event_for_replay(raw) for raw in replayed], row["now_s"])
+            if change != "late_first":
+                row.update(
+                    new_event_count=len(accepted), ledger_unique_count=ledger.unique_count,
+                    ledger_duplicate_count=ledger.duplicate_count,
+                )
+    proof = evaluator.verify_confirmation_trace(trace, ledger, run_id="primary-power-control", config=cfg)
+    assert proof["status"] == "UNVERIFIED", proof
+    assert reason in proof["reasons"][0], proof
+    assert proof["physical_complete"] is False
+
+
+@pytest.mark.parametrize("diagnostic", [None, "Tf_check", "T_screen_flange"])
+def test_pr54_window_inputs_reconstruct_without_a_second_fit(_pr54_primary_power_bundle, monkeypatch, diagnostic):
+    source, ledger, cfg = _pr54_primary_power_bundle
+    trace = copy.deepcopy(source)
+    estimator = SequentialBayesianEstimator(cfg)
+    trace[0]["trace_metadata"]["confirmation_window_model"] = evaluator._confirmation_window_model(estimator)
+    trace[-2]["action"]["lifecycle_phase"] = "BASE_SETTLED"
+    replayed = ObservationLedger()
+    for row in trace[:-1]:
+        target = 7.0 if row["tick_index"] % 20 < 10 else 13.0
+        row["estimator_window_target_s"] = target
+        now = row["now_s"]
+        if diagnostic is not None and row["tick_index"] == 10:
+            event = InputEvent(diagnostic, 1, now, now, 0.0, math.nan, "K", quality="bad")
+            row["raw_events"].extend(
+                evaluator.serialize_input_event(record) for record in (event, event, replace(event, value=120.0))
+            )
+        new = replayed.ingest([evaluator._coerce_input_event_for_replay(raw) for raw in row["raw_events"]], now)
+        estimator.update(evaluator._coerce_plant_state_for_replay(row["state"]), new, replayed, target_window_s=target)
+    support = evaluator.confirmation_window_support(estimator)
+    assert len(support["windows"]) >= 2
+    before = estimator.snapshot()
+    calls = []
+
+    def fitted(windows, prior, noise, **kwargs):
+        calls.append((windows, kwargs))
+        return "fit result"
+
+    monkeypatch.setattr(evaluator, "solve_map_laplace", fitted)
+    freeze_s = trace[-2]["now_s"]
+    fit_inputs = evaluator.confirmation_release_fit_inputs(estimator, freeze_s)
+    assert fit_inputs["windows"][0] is not estimator.windows[0]
+    assert evaluator.fit_confirmation_release(fit_inputs) == "fit result"
+    verified, *_ = evaluator._verify_confirmation_clock_and_journal(trace, ledger, "primary-power-control", cfg)
+    assert len(calls) == 1
+    assert calls[0][1]["now_s"] == freeze_s
+    assert calls[0][1]["return_mixture_components"] is True
+    assert verified["window_support"] == support
+    assert estimator.snapshot() == before
+
+
+def test_pr54_publication_finalizer_runs_after_last_action_before_truth(monkeypatch):
+    scenario = next(s for s in make_benchmark_scenarios() if s.scenario_id == "dev_01_nominal")
+    cfg = PlantConfig(max_horizon_s=0.6)
+    ctrl = B1FreeCooldownController()
+    order = []
+    step = ctrl.step
+    truth_for_evaluator = CoupledCryoPlant.truth_for_evaluator
+
+    def controller_step(*args):
+        order.append("step")
+        return step(*args)
+
+    def read_truth(plant, *args, **kwargs):
+        order.append("truth")
+        return truth_for_evaluator(plant, *args, **kwargs)
+
+    monkeypatch.setattr(ctrl, "step", controller_step)
+    monkeypatch.setattr(CoupledCryoPlant, "truth_for_evaluator", read_truth)
+    _, trace, *_ = evaluator._execute_closed_loop_core(
+        scenario, cfg, ctrl, record_trace=True, trace_run_id="publication-order",
+        before_truth=lambda: order.append("finalize"),
+    )
+    assert order == ["step"] * len(trace) + ["finalize", "truth"]
 
 
 def _stage4_branch_reading(branch, second):
@@ -392,7 +706,7 @@ def test_sbc_rejects_invalid_covariance(covariance: np.ndarray, reason: str):
 
 def test_sbc_scores_only_completed_stop_and_exact_mode_requires_mixture(tmp_path: Path, monkeypatch):
     example = sbc._run_single_trial(sbc.TrialSpec(
-        trial_idx=0, seed=1001, policy="free", checkpoint_s=999.0, max_horizon_s=24.0,
+        trial_idx=0, seed=1001, policy="free", checkpoint_s=2.0, max_horizon_s=24.0,
         dt_control_s=2.0, target_sd_w=0.25, with_ripple=False,
     ))
 
@@ -401,13 +715,19 @@ def test_sbc_scores_only_completed_stop_and_exact_mode_requires_mixture(tmp_path
         trial.update(seed=spec.seed, trial_idx=spec.trial_idx)
         if spec.trial_idx == 0:
             trial.update(
-                reached_checkpoint=True, checkpoint=copy.deepcopy(example["stop"]),
+                reached_checkpoint=True, checkpoint=copy.deepcopy(example["checkpoint"]),
+                checkpoint_evidence=copy.deepcopy(example["checkpoint_evidence"]),
                 stop_status="target_reached", stop_reason="probe_completed",
             )
+        else:
+            trial.update(reached_checkpoint=False, checkpoint=None, checkpoint_evidence=None)
         return trial
 
     monkeypatch.setattr(sbc, "_run_single_trial", fake_run)
-    kwargs = {"n_trials": 2, "workers": 1, "policy": "free", "output_dir": tmp_path, "seed_base": 1001}
+    kwargs = {
+        "n_trials": 2, "workers": 1, "policy": "free", "output_dir": tmp_path, "seed_base": 1001,
+        "checkpoint_s": 2.0, "dt_control_s": 2.0,
+    }
     summary = sbc.run_sbc_campaign(**kwargs)
     expected = {"launched": 2, "reached_checkpoint": 1, "completed": 1, "aborted": 1}
     assert {key: summary["denominators"][key] for key in expected} == expected
@@ -420,7 +740,7 @@ def test_sbc_scores_only_completed_stop_and_exact_mode_requires_mixture(tmp_path
         sbc.run_sbc_campaign(**kwargs, mode="matched")
 
     malformed = fake_run(sbc.TrialSpec(
-        trial_idx=0, seed=1001, policy="free", checkpoint_s=999.0, max_horizon_s=24.0,
+        trial_idx=0, seed=1001, policy="free", checkpoint_s=2.0, max_horizon_s=24.0,
         dt_control_s=2.0, target_sd_w=0.25, with_ripple=False,
     ))
     malformed["stop"]["net_hit90"][0] = "False"
