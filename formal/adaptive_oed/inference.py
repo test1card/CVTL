@@ -61,6 +61,7 @@ from scipy.optimize import brentq
 from scipy.special import ndtr
 
 from .contracts import (
+    SCIENTIFIC_CHANNELS,
     AssemblyPriorSpec,
     BeliefSnapshot,
     InputEvent,
@@ -68,6 +69,7 @@ from .contracts import (
     PlantConfig,
     PlantState,
     _conversion_key,
+    _observation_channel,
 )
 from .physics import (
     _GL8_W,
@@ -1965,26 +1967,10 @@ class PredictedGain:
 
 
 def _normalize_channel(channel: str) -> str:
-    c = channel.strip().lower()
-    if c in ("t2", "stage2", "stage2_k", "t_stage2", "t2_k"):
-        return "t2"
-    if c in ("t1", "stage1", "stage1_k", "t_stage1", "t1_k"):
-        return "t1"
-    if c in ("tf_top", "tf_hot", "tf1"):
-        return "tf_top"
-    if c in ("tf_mid", "tf2", "tf", "t_fixture", "tf_k"):
-        return "tf_mid"
-    if c in ("tf_bot", "tf_tail", "tf3"):
-        return "tf_bot"
-    if c == "t_screen" or c.startswith("t_screen_") or c in ("screen", "screen_k", "t_shield"):
-        return "t_screen"
-    if c in ("p_h", "p_total", "power", "power_w", "p_heater", "heater_w"):
-        return "power_total"
-    if c in ("p_a", "power_a", "power_a_w", "smua_p", "branch_a_w"):
-        return "power_a"
-    if c in ("p_b", "power_b", "power_b_w", "smub_p", "branch_b_w"):
-        return "power_b"
-    return c
+    c = _observation_channel(channel)
+    if c in ("P_a", "P_b", "P_total"):
+        return "power_" + c[2:]
+    return c.lower()
 
 
 def integrate_power_zoh(
@@ -9479,14 +9465,14 @@ class SequentialBayesianEstimator:
         inline_bad: list[tuple[str, float]] = []
         for ev in new_events:
             key = _conversion_key(ev)
-            if key in self._seen_keys:
+            if key[1] not in SCIENTIFIC_CHANNELS or key in self._seen_keys:
                 continue
             if ev.quality != "good" or not math.isfinite(ev.value):
                 self._seen_keys.add(key)
-                inline_bad.append((ev.channel, float(ev.sample_time_s)))
+                inline_bad.append((key[1], float(ev.sample_time_s)))
                 continue
             self._seen_keys.add(key)
-            fresh.append(ev)
+            fresh.append(ev if ev.channel == key[1] else replace(ev, channel=key[1]))
 
         if ledger is not None:
             bad_now = ledger.bad_events_as_of(state.now_s)

@@ -177,7 +177,7 @@ def _simulate_single_node_cooldown(
                 unit="K",
             ),
             InputEvent(
-                channel="P_h",
+                channel="P_total",
                 conversion_id=conv_id,
                 sample_time_s=t_now,
                 available_time_s=t_now + 0.05,
@@ -304,6 +304,7 @@ def test_deduplication_invariance_exact_and_future_leakage_rejected() -> None:
     snap_before = est.snapshot()
 
     dup_state, dup_events = steps[-1]
+    duplicates_before = ledger.duplicate_count
     for _ in range(25):
         accepted = ledger.ingest(dup_events, dup_state.now_s + 1.0)
         assert accepted == []
@@ -311,7 +312,9 @@ def test_deduplication_invariance_exact_and_future_leakage_rejected() -> None:
         assert np.array_equal(est.posterior_mean, mean_before)
         assert np.array_equal(est.posterior_cov, cov_before)
         assert snap_after == snap_before
-    assert ledger.duplicate_count >= 25 * len(dup_events)
+    assert {ev.channel for ev in dup_events} == {"P_total", "T2", "T_screen"}
+    assert ledger.duplicate_count - duplicates_before == 25 * len(dup_events)
+    assert ledger.conflict_count == 0
 
 
 def test_power_zoh_no_backward_extrapolation_and_weighted_variance() -> None:

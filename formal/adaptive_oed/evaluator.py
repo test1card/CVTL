@@ -70,6 +70,7 @@ from .contracts import (
     StoppingStatus,
     TruthReference,
     _conversion_key,
+    _observation_channel,
     check_claim_eligibility,
     normalize_branch_power_channel,
     validate_external_actuator_permission,
@@ -1037,7 +1038,7 @@ def verify_release_by_replay(
             _, ev = records[idx]
             batch.append(ev)
             if ev.quality == "good" and math.isfinite(ev.value):
-                latest_vals[ev.channel] = float(ev.value)
+                latest_vals[_observation_channel(ev.channel)] = float(ev.value)
             idx += 1
         while w_idx < len(win_sched) and win_sched[w_idx][0] <= t_now + 1e-12:
             cur_win_s = win_sched[w_idx][1]
@@ -3395,8 +3396,9 @@ def _extract_causal_channel_samples(
     """Extract unique good finite `(sample_time_s, value)` pairs sorted by sample time."""
     seen: set[tuple[str, int]] = set()
     pts: list[tuple[float, float]] = []
+    channel = _observation_channel(channel)
     events = (
-        (ev for _, ev in ledger._scientific_prefix_records(t_end) if ev.channel == channel)
+        (ev for _, ev in ledger._scientific_prefix_records(t_end) if _observation_channel(ev.channel) == channel)
         if enforce_available_cutoff and t_end is not None
         else ledger.channel_series(channel)
     )
