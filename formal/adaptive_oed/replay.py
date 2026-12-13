@@ -31,6 +31,7 @@ from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import UTC, datetime
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -3309,6 +3310,7 @@ def _retrospective_cartridge_history(
     validator: JournalSupportValidator,
     temp_events: Sequence[InputEvent],
     power_events: Sequence[InputEvent],
+    history_start_s: float,
     config: PlantConfig,
     noise: NoiseModelConfig,
     prior: PriorSpec,
@@ -3344,7 +3346,6 @@ def _retrospective_cartridge_history(
         if ev.quality == "good" and math.isfinite(ev.value):
             builder.ingest_event(ev)
 
-    initial_sample = min(ev.sample_time_s for events in (temp_events, power_events) for ev in events)
     top_t = [ev.sample_time_s for ev in top_events]
     top_v = [ev.value for ev in top_events]
     history: list[CartridgeWindowInput] = []
@@ -3385,7 +3386,7 @@ def _retrospective_cartridge_history(
                 first_end = bridge.t_end_s if bridge is not None else end
                 lead = builder._window_power(first_start, min(first_end, first_start + config.keithley_poll_interval_s))
                 if (
-                    support is None or support[0] > initial_sample + _SUPPORT_TOL_S
+                    support is None or support[0] > history_start_s + _SUPPORT_TOL_S
                     or any(lo < first_start - _SUPPORT_TOL_S for lo, _ in validator.exclude_intervals)
                     or (bridge is None and gap > _SUPPORT_TOL_S)
                     or lead.covered_frac < 1.0 - 1e-9 or abs(lead.power_avg_w) > noise.power_noise_w
@@ -4181,8 +4182,16 @@ def run_journal_shadow_replay_objects(
         power_max_gap_s=power_max_gap_s,
         power_max_gap_by_channel=power_max_gap_by_channel,
     )
+    # The retained samples can begin late, even if every retained channel
+    # starts together. Keep the passport start as a lower bound on history.
+    passport_start_s = float(canonical_passport["start_s"])
+    history_start_s = min(
+        passport_start_s,
+        min((ev.sample_time_s for ev in chain(temp_events, power_events)), default=passport_start_s),
+    )
     state_history_windows = _retrospective_cartridge_history(
         retro_all_wins, validator=validator, temp_events=temp_events, power_events=power_events,
+        history_start_s=history_start_s,
         config=config, noise=noise, prior=prior, declared_power_channels=declared_p_chs,
         power_max_gap_s=power_max_gap_s, power_max_gap_by_channel=power_max_gap_by_channel,
     )
@@ -4207,10 +4216,7 @@ def run_journal_shadow_replay_objects(
         state_segments = {w.segment_id for w in state_history_windows}
         first_drive = state_history_windows[0]
         missing_prehistory = (
-            any(
-                ev.sample_time_s < first_drive.t_start_s - _SUPPORT_TOL_S
-                for events in (temp_events, power_events) for ev in events
-            )
+            history_start_s < first_drive.t_start_s - _SUPPORT_TOL_S
             or any(lo < first_drive.t_start_s - _SUPPORT_TOL_S for lo, _ in validator.exclude_intervals)
         )
         cartridge_resets = len(state_segments) - 1 + int(first_drive.segment_id != 0 and missing_prehistory)

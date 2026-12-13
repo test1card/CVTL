@@ -5839,8 +5839,19 @@ def _srif_qr_update_batch(
     return signs[:, None] * r_new, signs * rhs_new
 
 
+def _cartridge_segment_initial_power(window: WindowSummary | CartridgeWindowInput) -> float:
+    """Use power at the first drive's start when deciding if segment zero starts cold."""
+    if window.segment_id == 0:
+        if window.substep_profile:
+            _, p1, p2, _, _ = window.substep_profile[0]
+            return p1 - _SDIRK2_GAMMA * (p2 - p1) / _SDIRK2_1MG
+        if window.power_first_half_w is not None and window.power_second_half_w is not None:
+            return float(window.power_first_half_w)
+    return float(window.power_avg_w)
+
+
 def _restart_sigma_th0(sigma_th0_k: float, first_power_w: float, gh_prior: float) -> float:
-    """Restart-segment initial cartridge temperature uncertainty (`segment_id != 0`)."""
+    """Initial cartridge uncertainty after a gap or at an already powered start."""
     return math.hypot(
         sigma_th0_k,
         max(2.0, abs(float(first_power_w)) / max(gh_prior, 0.1) + 2.0),
@@ -7473,18 +7484,20 @@ def solve_map_laplace(
 
     # Thermal history can be continuous across a likelihood segment break. Whitening
     # still uses seg_arr; only cartridge initialization and its uncertainty use this map.
-    is_restart_seg_arr = cart_seg_arr != 0
     seg_first_power: dict[int, float] = {}
     if state_history_windows is None:
         for w in windows:
-            seg_first_power.setdefault(w.segment_id, float(w.power_avg_w))
+            if w.segment_id not in seg_first_power:
+                seg_first_power[w.segment_id] = _cartridge_segment_initial_power(w)
     else:
         for _, drive in cart_inputs:
-            seg_first_power.setdefault(drive.segment_id, float(drive.power_avg_w))
+            if drive.segment_id not in seg_first_power:
+                seg_first_power[drive.segment_id] = _cartridge_segment_initial_power(drive)
+    is_restart_seg_arr = (cart_seg_arr != 0) | (seg_first_power.get(0, 0.0) > noise.power_noise_w)
     sigma_th0_arr = np.array(
         [
-            sigma_th0_k if sid == 0 else _restart_sigma_th0(sigma_th0_k, seg_first_power.get(sid, 0.0), gh_prior)
-            for sid in cart_seg_arr.tolist()
+            _restart_sigma_th0(sigma_th0_k, seg_first_power.get(sid, 0.0), gh_prior) if restart else sigma_th0_k
+            for sid, restart in zip(cart_seg_arr, is_restart_seg_arr, strict=True)
         ],
         dtype=np.float64,
     )
@@ -9052,14 +9065,15 @@ class SequentialBayesianEstimator:
         for k, w in enumerate(self._windows):
             cur_seg = int(w.segment_id)
             if cur_seg not in seg_first_power:
-                seg_first_power[cur_seg] = float(w.power_avg_w)
+                seg_first_power[cur_seg] = _cartridge_segment_initial_power(w)
+            is_restart_seg = cur_seg != 0 or seg_first_power[cur_seg] > self._noise.power_noise_w
             is_break = last_seg is not None and cur_seg != last_seg
             if w.has_fixture_sensor and last_fix_seg is not None and cur_seg != last_fix_seg:
                 cart_state = UnifiedCartridgeState()
                 joint_whitener = _Joint2x2OuWhitenerState()
             sigma_th0_eff = (
                 self._sigma_th0_k
-                if cur_seg == 0
+                if not is_restart_seg
                 else _restart_sigma_th0(self._sigma_th0_k, seg_first_power[cur_seg], gh_prior)
             )
             pre_cart = (
@@ -9083,7 +9097,7 @@ class SequentialBayesianEstimator:
                 sigma_th0_k=sigma_th0_eff,
                 table=self._node0_table,
                 q01_out=q01_box,
-                is_restart_seg=(cur_seg != 0),
+                is_restart_seg=is_restart_seg,
                 clear_gap=is_break,
                 gnl_out=gnl_raw_list,
                 precomputed_cart=pre_cart,
@@ -9247,13 +9261,14 @@ class SequentialBayesianEstimator:
         cur_seg = int(w.segment_id)
         is_break = self._last_seg_id is not None and cur_seg != self._last_seg_id
         if cur_seg not in self._seg_first_power:
-            self._seg_first_power[cur_seg] = float(w.power_avg_w)
+            self._seg_first_power[cur_seg] = _cartridge_segment_initial_power(w)
+        is_restart_seg = cur_seg != 0 or self._seg_first_power[cur_seg] > self._noise.power_noise_w
         if w.has_fixture_sensor and self._last_fix_seg_id is not None and cur_seg != self._last_fix_seg_id:
             self._cart_state = UnifiedCartridgeState()
             self._joint_whitener = _Joint2x2OuWhitenerState()
         sigma_th0_eff = (
             self._sigma_th0_k
-            if cur_seg == 0
+            if not is_restart_seg
             else _restart_sigma_th0(self._sigma_th0_k, self._seg_first_power[cur_seg], gh_prior)
         )
 
@@ -9268,7 +9283,7 @@ class SequentialBayesianEstimator:
             sigma_th0_k=sigma_th0_eff,
             table=self._node0_table,
             q01_out=q01_box,
-            is_restart_seg=(cur_seg != 0),
+            is_restart_seg=is_restart_seg,
             clear_gap=is_break,
             gnl_out=gnl_raw_list,
         )

@@ -1116,15 +1116,22 @@ def test_e1_window_joint_3channel_pred_nis_and_immutable_history_across_relin() 
     gnl_box: list[float] = []
     from formal.adaptive_oed.inference import _forward_window_channels
 
+    # Recover the start of the first affine heater substep from its SDIRK stages.
+    _, p1, p2, _, _ = three_chan[0].substep_profile[0]
+    gamma = 1.0 - math.sqrt(0.5)
+    startup_power_w = (p1 - gamma * p2) / (1.0 - gamma)
+    assert startup_power_w > nm.power_noise_w
+    gh_prior = prior.assembly_prior.heater_contact_w_per_k_mean
+    sigma_th0_k = math.hypot(prior.assembly_prior.initial_heater_temp_sd_k, 2.0 + startup_power_w / gh_prior)
     chans = _forward_window_channels(
         est_shadow._theta_lin,
         w_probe,
         prior.n_knots,
         est_shadow._cart_state,
-        sigma_th0_k=est_shadow._sigma_th0_k,
+        sigma_th0_k=sigma_th0_k,
         table=est_shadow._node0_table,
         q01_out=q01_box,
-        is_restart_seg=False,
+        is_restart_seg=True,
         clear_gap=False,
         gnl_out=gnl_box,
     )
