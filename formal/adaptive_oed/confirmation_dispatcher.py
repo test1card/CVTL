@@ -18,6 +18,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
+from itertools import pairwise
 from numbers import Real
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,6 +30,7 @@ from formal.adaptive_oed.contracts import (
     REPLAY_CONFLICT_CHANNELS,
     ObservationLedger,
     PlantConfig,
+    _conversion_payload,
     _observation_channel,
     check_claim_eligibility,
 )
@@ -637,18 +639,56 @@ def _observed_crossings(
     return float(times[1]), float(times[0])
 
 
-def _window_band_support(
-    support: Mapping[str, Any], knots: Sequence[float], grid: np.ndarray, crossing_s: tuple[float, float],
-    temperatures: np.ndarray, observation_times: np.ndarray, *, target_resolution_k: float,
-) -> bool:
-    """Use independently reconstructed windows and the native supported interpolation domain."""
+def _first_descent_window_support(
+    support: Mapping[str, Any], knots: Sequence[float], temperatures: np.ndarray, observation_times: np.ndarray | None,
+    *, freeze_s: float, max_gap_s: float, target_resolution_k: float,
+) -> tuple[list[dict[str, Any]], np.ndarray]:
+    """Use the independently reconstructed builder's windows at freeze for every band's brackets."""
     from formal.adaptive_oed.inference import _compute_visited_mask
 
-    start, stop = crossing_s
-    causal_windows = [row for row in support["windows"] if row["t_raw_start_s"] < stop]
+    if observation_times is None:
+        return [], np.zeros(len(knots), dtype=bool)
+    causal = observation_times <= freeze_s
+    temperatures, observation_times = temperatures[causal], observation_times[causal]
+    if temperatures.size < 2:
+        return [], np.zeros(len(knots), dtype=bool)
+    descending_keys = -np.minimum.accumulate(temperatures)
+    windows = []
+    for row in support["windows"]:
+        start, stop = row["t_raw_start_s"], row["t_raw_end_s"]
+        if not start <= row["t_eff_start_s"] < row["t_eff_end_s"] <= stop <= freeze_s:
+            continue
+        level, variance = row["t2_mid_k"], row["var_tot_w2"]
+        phi = np.asarray(row["phi_bar"], dtype=float)
+        if not (
+            row["in_q2_domain"] and row["power_covered_frac"] == 1.0
+            and math.isfinite(variance) and variance > 0.0 and phi.shape == (len(knots),) and np.all(np.isfinite(phi))
+            and row["t2_end_k"] < row["t2_start_k"] and knots[0] <= level <= min(280.0, knots[-1])
+        ):
+            continue
+        j = int(np.searchsorted(descending_keys, -level, side="left"))
+        if not 0 < j < temperatures.size:
+            continue
+        left, right = observation_times[j - 1:j + 1]
+        upper, lower = temperatures[j - 1:j + 1]
+        if not (upper > level >= lower and 0.0 < right - left <= max_gap_s):
+            continue
+        crossing = right if level == lower else left + (right - left) * math.log(upper / level) / math.log(upper / lower)
+        if start <= crossing <= stop:
+            windows.append(row)
     supported = np.asarray(_compute_visited_mask(
-        knots, [SimpleNamespace(**row) for row in causal_windows], temperatures.tolist(), target_resolution_k,
+        knots, [SimpleNamespace(**row) for row in windows], temperatures.tolist(), target_resolution_k,
     ), dtype=bool)
+    native_knots = np.asarray(knots)
+    return windows, supported & (np.min(temperatures) <= native_knots) & (native_knots <= np.max(temperatures))
+
+
+def _window_band_support(
+    windows: Sequence[dict[str, Any]], supported: np.ndarray, knots: Sequence[float], grid: np.ndarray,
+    crossing_s: tuple[float, float],
+) -> bool:
+    """Check the spline brackets and require independent information within the band."""
+    start, stop = crossing_s
     knot_array = np.asarray(knots, dtype=float)
     hi = np.searchsorted(knot_array, grid, side="left")
     if np.any(hi == len(knot_array)) or grid[0] < knot_array[0]:
@@ -656,21 +696,18 @@ def _window_band_support(
     lo = np.where(knot_array[hi] == grid, hi, np.maximum(0, hi - 1))
     if not np.all(supported[lo] & supported[hi]):
         return False
-    candidates = [
-        row for row in causal_windows if row["in_q2_domain"] and row["power_covered_frac"] == 1.0
-        and row["var_tot_w2"] > 0 and row["t2_end_k"] < row["t2_start_k"]
-        and row["t_raw_end_s"] > start and grid[0] <= row["t2_mid_k"] <= grid[-1]
+    rows = [
+        row for row in windows if grid[0] <= row["t2_mid_k"] <= grid[-1]
+        and start <= row["t_eff_start_s"] < row["t_eff_end_s"] <= stop
     ]
-    times = _interpolate_first_crossings(
-        temperatures, np.minimum.accumulate(temperatures), observation_times,
-        np.asarray([row["t2_mid_k"] for row in candidates]),
-    )
-    rows = [row for row, t in zip(candidates, times, strict=True) if row["t_raw_start_s"] <= t <= row["t_raw_end_s"]]
-    if len(rows) < 2 or rows[0]["t_end_s"] > rows[-1]["t_start_s"]:
+    if (
+        len(rows) < 2 or len({row["window_idx"] for row in rows}) != len(rows)
+        or any(a["t_eff_end_s"] > b["t_eff_start_s"] for a, b in pairwise(rows))
+    ):
         return False
     columns = supported & (knot_array >= grid[0]) & (knot_array <= grid[-1])
     information_rows = np.asarray([np.asarray(row["phi_bar"]) / math.sqrt(row["var_tot_w2"]) for row in rows])[:, columns]
-    return information_rows.shape[1] >= 2 and np.linalg.matrix_rank(information_rows) >= 2
+    return information_rows.shape[1] >= 2 and int(np.linalg.matrix_rank(information_rows)) >= 2
 
 
 def _evaluate_from_snapshot(
@@ -680,6 +717,19 @@ def _evaluate_from_snapshot(
 
     predictions = np.asarray([q2_basis_weights(t, knots) @ means for t in grid], dtype=float)
     return _log_band_errors(predictions, reference)
+
+
+def _unscored_band(band: str, targets: tuple[float, float], status: str | None) -> dict[str, Any]:
+    result = {
+        "status": status, "support_k": list(SCORING_BANDS[band]), "n_points": LOG_T_POINTS,
+        "e_inf_w": None, "e_2_w": None, "rmse_w": None, "targets_met": None, "n_scored": 0,
+        "target_e_inf_w": targets[0], "target_e_2_w": targets[1],
+        "observed_temperature_coverage_k": None, "observed_temperature_band_fully_covered": False,
+        "observed_interior_count": 0, "observed_max_log_gap": None,
+    }
+    if band == "3_6K":
+        result["unsupported_cold_continuation_k"] = [3.0, 4.5]
+    return result
 
 
 def score_frozen_descent(
@@ -765,7 +815,14 @@ def score_frozen_descent(
         knots = tuple(belief["t_grid_k"])
         wire_means = belief["q2_mean_w"]
         means = np.asarray(wire_means, dtype=float) if all(map(_is_finite_snapshot_number, wire_means)) else None
-        visited_mask = verified_window_support["visited_mask"] if scientific else belief["visited_mask"]
+        visited_mask = belief["visited_mask"]
+        if scientific:
+            simulator = payload["configuration"]["protocol"]["simulator"]
+            max_gap_s = simulator["ls218_poll_interval_s"] + 1e-8
+            first_descent_windows, visited_mask = _first_descent_window_support(
+                verified_window_support, knots, observed, observation_times, freeze_s=freeze_time,
+                max_gap_s=max_gap_s, target_resolution_k=simulator["target_resolution_k"],
+            )
         visited = [float(t) for t, supported in zip(knots, visited_mask, strict=True) if supported]
         reference = np.asarray(reference_w, dtype=float)
         if temps.ndim != 1 or reference.shape != temps.shape:
@@ -797,16 +854,12 @@ def score_frozen_descent(
                     max_gap_s=payload["configuration"]["protocol"]["simulator"]["ls218_poll_interval_s"] + 1e-8,
                 )
                 covered = crossings is not None
-        score = {
-            "status": run_status, "support_k": [lo, hi], "n_points": LOG_T_POINTS,
-            "e_inf_w": None, "e_2_w": None, "rmse_w": None, "targets_met": None, "n_scored": 0,
-            "target_e_inf_w": target_inf, "target_e_2_w": target_2,
-            "observed_temperature_coverage_k": coverage, "observed_temperature_band_fully_covered": covered,
-            "observed_interior_count": n_interior, "observed_max_log_gap": max_log_gap,
-        }
+        score = _unscored_band(band, (target_inf, target_2), run_status)
+        score.update(
+            observed_temperature_coverage_k=coverage, observed_temperature_band_fully_covered=covered,
+            observed_interior_count=n_interior, observed_max_log_gap=max_log_gap,
+        )
         results[band] = score
-        if band == "3_6K":
-            score["unsupported_cold_continuation_k"] = [3.0, 4.5]
         if run_status is not None:
             if run_status == "SNAPSHOT_INVALID":
                 score["reason"] = invalid_reason
@@ -822,9 +875,7 @@ def score_frozen_descent(
                 continue
             grid = log_temperature_grid(lo, hi)
             if scientific and (not _window_band_support(
-                verified_window_support, knots, grid, crossings,
-                observed, observation_times,
-                target_resolution_k=payload["configuration"]["protocol"]["simulator"]["target_resolution_k"],
+                first_descent_windows, visited_mask, knots, grid, crossings,
             ) or (
                 band == FULL_PATH_BAND and any(results[name]["status"] != "EVALUATED" for name in TEMPERATURE_BANDS)
             )):
@@ -1517,6 +1568,21 @@ def _band_results_sha256(snapshot_sha256: Any, bands: Any) -> str:
     return _sha256_json({"snapshot_sha256": snapshot_sha256, "temperature_bands": bands})
 
 
+def _publish_reviewed_bands(run: dict[str, Any], submitted: dict[str, Any], review: dict[str, Any]) -> None:
+    bands, digest = submitted.get("temperature_bands"), submitted.get("band_results_sha256")
+    if not review["qualified"] and (
+        run["band_results_integrity"]["status"] == "INVALID" or review["status"] != "UNVERIFIED"
+        or any(band["status"] == "EVALUATED" for band in bands.values())
+    ):
+        run["submitted_temperature_bands"], run["submitted_band_results_sha256"] = bands, digest
+        bands = {
+            name: _unscored_band(name, targets, review["status"])
+            for name, targets in zip(SCORING_BANDS, _BAND_TARGETS_W["path"], strict=True)
+        }
+        digest = _band_results_sha256(run.get("snapshot_sha256"), bands)
+    run["temperature_bands"], run["band_results_sha256"] = bands, digest
+
+
 def _verified_evaluated_bands(run: dict[str, Any], *, qualified: bool) -> set[str]:
     bands = run.get("temperature_bands")
     snapshot_sha256 = run.get("snapshot_sha256")
@@ -1582,9 +1648,14 @@ def _verified_evaluated_bands(run: dict[str, Any], *, qualified: bool) -> set[st
             lo, hi = SCORING_BANDS[band]
             knots = [k for k in supported_knots if lo <= k <= hi]
             record = bands[band]
+            reported_knots = record.get("window_supported_knots_k")
+            if payload["role"] == "scientific_release" and isinstance(reported_knots, list):
+                # The independent scorer already rechecked the first-descent
+                # subset. The builder's original mask may include return windows.
+                knots = [k for k in knots if k in reported_knots]
             reference = record.get("reference_w")
             if (
-                len(knots) < _MIN_SUPPORTED_KNOTS or record.get("window_supported_knots_k") != knots
+                len(knots) < _MIN_SUPPORTED_KNOTS or reported_knots != knots
                 or not isinstance(reference, list) or len(reference) != LOG_T_POINTS
                 or not all(map(_is_finite_snapshot_number, reference))
             ):
@@ -1907,7 +1978,7 @@ def _review_dispatcher_row(
     )
     from formal.adaptive_oed.rmax_blackman import evaluate_rmax_blackman_v2
 
-    verified = verify_confirmation_trace(source.trace, ledger, run_id=source.run_id, config=source.config)
+    verified = verify_confirmation_trace(source.trace, source.ledger, run_id=source.run_id, config=source.config)
     publication_sha = source.snapshot_sha256
     result = {**verified, "snapshot_sha256": publication_sha, "qualified": False, "evaluated": set()}
     if verified["status"] != "VERIFIED":
@@ -1946,6 +2017,9 @@ def _review_dispatcher_row(
         ("zero_confirmed_s", off), ("base_settled_s", freeze), ("stop_time_s", stop),
     )):
         return reject("PRIMARY_LIFECYCLE_MISMATCH")
+    claim = run.get("descent_claim_eligibility")
+    if claim in ("CONFLICTING_CONVERSION", "POST_FREEZE_CONFLICT"):
+        return reject(claim)
     claim = _descent_claim_status(ledger, freeze, off, stop)
     if claim != "ELIGIBLE":
         return reject(claim)
@@ -2037,6 +2111,17 @@ def _review_veto_pair(on: DispatcherReviewSource, off: DispatcherReviewSource) -
     on_config["planner"] = {**on_planner, "terminal_ramp_veto_mode": VETO_OFF_ARM}
     if _sha256_json(on_config) != _sha256_json(off.configuration):
         return failure
+    for source in (on, off):
+        if not source.trace or "trace_metadata" not in source.trace[0]:
+            return failure
+        for row in source.trace:
+            if "trace_metadata" not in row:
+                continue
+            metadata = row["trace_metadata"]
+            if not isinstance(metadata, Mapping) or _sha256_json(metadata.get("planner_config")) != _sha256_json(
+                source.configuration.get("planner"),
+            ):
+                return failure
     previous_veto_count = 0
     for i, (left, right) in enumerate(zip(on.trace, off.trace, strict=False)):
         veto_count = left.get("ramp_veto_count")
@@ -2054,6 +2139,29 @@ def _review_veto_pair(on: DispatcherReviewSource, off: DispatcherReviewSource) -
     if not on.trace or len(on.trace) != len(off.trace):
         return failure
     return {"status": "IDENTICAL_WITHOUT_EFFECTIVE_VETO", "first_effective_veto_tick": None}
+
+
+def _review_ledger_matches_freeze(
+    run: Mapping[str, Any], archived: ObservationLedger, current: ObservationLedger,
+) -> bool:
+    from formal.adaptive_oed.evaluator import _confirmation_conflict_arrivals
+
+    lifecycle = run.get("lifecycle")
+    freeze = lifecycle.get("base_settled_s") if isinstance(lifecycle, dict) else None
+    if not _is_finite_snapshot_number(freeze):
+        freeze = max(0.0, archived.latest_ingest_s)
+    if archived.canonical_prefix_digest(freeze) != current.canonical_prefix_digest(freeze):
+        return False
+    # The canonical digest does not include each record's actual arrival tick.
+    return (
+        all(
+            t_expected == t_actual and _conversion_payload(expected) == _conversion_payload(actual)
+            for (t_expected, expected), (t_actual, actual) in zip(
+                archived._scientific_prefix_records(freeze), current._scientific_prefix_records(freeze), strict=True,
+            )
+        )
+        and _confirmation_conflict_arrivals(archived, freeze) == _confirmation_conflict_arrivals(current, freeze)
+    )
 
 
 def compare_dispatcher_runs(
@@ -2107,42 +2215,52 @@ def compare_dispatcher_runs(
     reviews, protocol_digests, vectors = {}, {}, {}
     for job, run in by_job.items():
         source = review_sources.get(job) if assigned else None
-        ledger = source.ledger if source is not None else review_ledgers.get(job) if review_ledgers is not None else None
+        ledger = review_ledgers.get(job) if review_ledgers is not None else (source.ledger if source is not None else None)
         if not isinstance(ledger, ObservationLedger):
             ledger = None
+        agrees_with_source = source is None or review_ledgers is None or (
+            ledger is not None and _review_ledger_matches_freeze(run, source.ledger, ledger)
+        )
+        if source is not None and review_ledgers is not None:
+            # A separately loaded journal can add evidence. It cannot revoke
+            # an adverse finding already established by the original journal.
+            _review_dispatcher_claims(run, source.ledger)
         if review_ledgers is not None or source is not None:
-            _review_dispatcher_claims(run, ledger)
+            _review_dispatcher_claims(run, ledger if agrees_with_source else None)
+        submitted = run
+        if "submitted_temperature_bands" in run:
+            submitted = {
+                **run, "temperature_bands": run["submitted_temperature_bands"],
+                "band_results_sha256": run.get("submitted_band_results_sha256"),
+            }
         digest = _verified_protocol_digest(run)
         protocol_digests[job] = digest if expected_digest is None or digest == expected_digest else None
         review = {"status": "UNVERIFIED", "qualified": False, "evaluated": set(), "physical_complete": False}
-        agrees_with_source = source is None or review_ledgers is None or review_ledgers.get(job) is ledger
         if not agrees_with_source:
             review["status"] = "REVIEW_LEDGER_SOURCE_MISMATCH"
         if source is not None and ledger is not None and agrees_with_source and planned_jobs[job] == "common_r4" and protocol_digests[job]:
             try:
-                review = _review_dispatcher_row(run, source, ledger)
+                review = _review_dispatcher_row(submitted, source, ledger)
             except (ArithmeticError, IndexError, KeyError, TypeError, ValueError) as exc:
                 review["reasons"] = [str(exc)]
         try:
             _verified_evaluated_bands(
-                run, qualified=review["qualified"] or (
+                submitted, qualified=review["qualified"] or (
                     source is None and protocol_digests[job] is not None and _qualified_descent(run, ledger=ledger)
                 ),
             )
         except (TypeError, ValueError) as exc:
             review["evaluated"] = set()
+            if review["qualified"]:
+                review.update(qualified=False, status="SNAPSHOT_INVALID", reasons=[str(exc)])
             run["band_results_integrity"] = {"status": "INVALID", "reason": str(exc)}
         else:
             run["band_results_integrity"] = {"status": "VALID", "reason": None}
         reviews[job] = review
-        reviewed_status = review["status"]
+        _publish_reviewed_bands(run, submitted, review)
         run["independent_review"] = {
             **review, "evaluated": sorted(review["evaluated"]),
-            "band_statuses": {
-                name: run["temperature_bands"][name]["status"] if review["qualified"]
-                and run["band_results_integrity"]["status"] == "VALID" else reviewed_status
-                for name in SCORING_BANDS
-            },
+            "band_statuses": {name: band["status"] for name, band in run["temperature_bands"].items()},
         }
         if FULL_PATH_BAND in review["evaluated"]:
             norm = run["temperature_bands"][FULL_PATH_BAND]
