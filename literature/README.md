@@ -16,6 +16,15 @@ The indexes are:
   root for files copied from inside the repository, and the original file name for files
   copied from the owner's `~/Downloads`.
 
+## Reading for C1 and OED2
+
+The [interdisciplinary review](../docs/KVTN_LITERATURE_REVIEW.md#15-как-проектировать-измерение-неизвестной-кривой)
+connects transient boiling and quenching, reaction calorimetry, battery testing,
+closed-loop identification and goal-oriented experimental design. The
+[comparison plan](../docs/KVTN_LITERATURE_REVIEW.md#16-что-меняется-в-программе-c1-и-oed2)
+explains how to distinguish processing, control and physical changes in the curve.
+Both sections cite publications inline. The CSV inventories only local PDF files.
+
 ## Scope
 
 The set answers three questions the project asks of the literature:
