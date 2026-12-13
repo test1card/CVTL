@@ -1,0 +1,91 @@
+{
+  "profile_id": "C1-LN2-MGTF012-v3",
+  "revision_date": "2026-12-13",
+  "status": "design_only",
+  "owner_report": {
+    "fixture_mass_kg": 0.972,
+    "weighed_parts": null,
+    "mass_uncertainty_kg": null,
+    "force_order": {"type": "MGTF", "material": "Cu", "nominal_area_mm2": 0.12},
+    "sensor_lead_hypothesis": {"material": "phosphor_bronze", "awg": 36, "verified": false}
+  },
+  "target": {
+    "scheme": "new_50_25_ln2",
+    "head": "KDE420SA",
+    "compressor": "KDC6000V",
+    "stage1_added_mass_kg": 0,
+    "screen": "LN2",
+    "smu": "Keithley 2604B",
+    "heater_maker": "Lake Shore",
+    "heater_nominal_ohm": 25,
+    "spacing_deg": 120,
+    "branches": {
+      "A": {"series": ["H1", "H2"], "nominal_ohm": 50, "sense": "across_H1_H2"},
+      "B": {"series": ["H3"], "nominal_ohm": 25, "sense": "across_H3"}
+    },
+    "monitors": {"LS1": "218S", "LS2": "218S", "LS3": "218S"},
+    "sensor": "DT-670",
+    "sensor_wires": 4
+  },
+  "temperature_roles": {
+    "T2_primary": {"monitor": "LS1", "input": 1, "site": "stage2_30deg"},
+    "T2_opp": {"monitor": "LS1", "input": 5, "site": "stage2_210deg"},
+    "Tf_hot": {"monitor": "LS2", "input": null, "site": "fixture_hot"},
+    "Tf_mid": {"monitor": "LS2", "input": null, "site": "fixture_mid"},
+    "Tf_tail": {"monitor": "LS2", "input": null, "site": "fixture_tail"},
+    "Tf_check": {"monitor": "LS3", "input": null, "site": "fixture_opposite_mid"},
+    "T1": {"monitor": "LS3", "input": null, "site": "stage1_flange"},
+    "T2_60": {"monitor": "LS3", "input": null, "site": "stage2_60deg"},
+    "T_heater": {"monitor": "LS3", "input": null, "site": "heater_block"},
+    "T_screen": {"monitor": "LS3", "input": null, "site": "screen_top"},
+    "T_screen_flange": {"monitor": "LS3", "input": null, "site": "screen_flange"},
+    "T_tank_plate": {"monitor": "LS3", "input": null, "site": "tank_plate"}
+  },
+  "shield_sensor_sites": {
+    "basis": "Ansys v4, CAD coordinates in mm, nominal +Y side",
+    "T_screen": {"region": "N_SENS1_TOP", "z_mm": -287},
+    "T_screen_flange": {"region": "N_SENS2_FLG", "z_mm": -3.5},
+    "T_tank_plate": {"region": "N_SENS3_TANK", "z_mm": 0, "radius_mm": 86}
+  },
+  "holdout": "Tf_check",
+  "route_candidate": {
+    "basis": "2026-12-12 compact scenario per Force conductor",
+    "segment_order": ["feedthrough_to_screen", "in_screen_clamp", "screen_to_stage1", "in_stage1_clamp", "stage1_to_load"],
+    "lengths_m": [0.25, 0.10, 0.25, 0.10, 0.30],
+    "alternative_lengths_m": [0.35, 0.10, 0.25, 0.10, 0.30]
+  },
+  "shield_reference": {
+    "source": "Ansys cryoshield REPORT v4 sections 4 and 6.3, R6",
+    "report_sha256": "2b9645fa0d76212cea820b1a84b30ceb6540a8528d411890410d27be4d442267",
+    "scope": "DIAGNOSTIC_STATIONARY_ONLY",
+    "cad_293K": {"material": "AMg6", "radial_gap_mm": 1.98, "axial_overlap_mm": 8.5},
+    "prestart_bath_K": 77.4,
+    "prestart_local_sensors_K": {
+      "P1_bare": {"top": 103.86, "flange": 79.58, "tank": 77.66},
+      "P2_oxidized_dry": {"top": 134.25, "flange": 104.32, "tank": 77.77},
+      "P4_MLI": {"top": 84.59, "flange": 77.91, "tank": 77.49},
+      "P6_MLI_indium": {"top": 84.29, "flange": 77.59, "tank": 77.49}
+    },
+    "on_housing_K": 300,
+    "on_external_radiation_mW": [
+      {"case": "P8-LHe", "T1_K": 35, "T2_K": 4.2, "aperture": "open", "bounds": [4.98, 31.20]},
+      {"case": "P9-LHe", "T1_K": 35, "T2_K": 4.2, "aperture": "open", "bounds": [3.72, 21.50]},
+      {"case": "P9-LHe-Baffle", "T1_K": 35, "T2_K": 4.2, "aperture": "collar", "bounds": [2.63, 12.90]},
+      {"case": "P8", "T1_K": 50, "T2_K": 10, "aperture": "open", "bounds": [5.00, 30.91]},
+      {"case": "P8b", "T1_K": 50, "T2_K": 10, "aperture": "open", "bounds": [10.72, 68.16]},
+      {"case": "P9-In", "T1_K": 50, "T2_K": 10, "aperture": "open", "bounds": [3.75, 21.17]},
+      {"case": "P9-Baffle", "T1_K": 50, "T2_K": 10, "aperture": "collar", "bounds": [2.65, 12.71]}
+    ]
+  },
+  "as_built": {
+    "evidence_id": null,
+    "force_lengths_m": null,
+    "sense_material_and_geometry": null,
+    "sensor_leads": null,
+    "terminal_thermal_addresses": null,
+    "jumper_A": null,
+    "pin_map": null,
+    "vacuum_gauge": null,
+    "radiation_config": null
+  }
+}
