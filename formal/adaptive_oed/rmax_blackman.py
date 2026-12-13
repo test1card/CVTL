@@ -932,6 +932,15 @@ def calibrate_full_range_q(
     seed: int = 38881,
 ) -> dict[str, Any]:
     """Calibrate joint full-range `Q(Z)` quantile `q` with exact binomial rank (Astra #38 §5)."""
+    if type(n_cal) is not int or n_cal <= 0 or type(multiplicity) is not int or multiplicity <= 0:
+        raise ValueError("n_cal and multiplicity must be positive integers")
+    if not 0 < delta_mc < alpha < 1:
+        raise ValueError("calibration requires 0 < delta_mc < alpha < 1")
+    p_target = 1.0 - alpha + delta_mc
+    rank_0based = int(stats.binom.ppf(1.0 - delta_mc / multiplicity, n_cal, p_target))
+    if rank_0based >= n_cal:
+        raise ValueError(f"insufficient n_cal={n_cal} for requested calibration rank {rank_0based + 1}")
+
     if row_indices is None:
         idx_keep = np.flatnonzero(op.row_valid & op.is_interior)
     else:
@@ -978,8 +987,6 @@ def calibrate_full_range_q(
         q_samples[k] = val
 
     q_samples.sort()
-    p_target = 1.0 - alpha + delta_mc
-    rank_0based = min(n_cal - 1, int(stats.binom.ppf(1.0 - delta_mc / max(multiplicity, 1), n_cal, p_target)))
     q_raw_k = float(q_samples[rank_0based])
     q_ceil_0p1mk_k = math.ceil(q_raw_k * 1e4) / 1e4
     return {
@@ -1148,6 +1155,7 @@ def evaluate_rmax_blackman_v2(
     # edges. Measuring from an edge to the next sample can hide a real gap.
     brackets_lo = np.searchsorted(good_times, interior[0] - half, side="right") - 1
     brackets_hi = np.searchsorted(good_times, interior[-1] + half, side="left")
+    report["observation_support_s"] = [float(good_times[brackets_lo]), float(good_times[brackets_hi])]
     support_gap_s = float(np.max(np.diff(good_times[brackets_lo : brackets_hi + 1])))
     report["max_qualified_support_gap_s"] = support_gap_s
 
