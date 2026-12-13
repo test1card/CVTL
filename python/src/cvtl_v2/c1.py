@@ -1,4 +1,4 @@
-"""Offline C1 pipeline for a saved journal, CryoDAQ table, or Rust raw capture."""
+"""Offline C1 pipeline for saved Journal, CryoDAQ and Rust captures."""
 
 import argparse
 import csv
@@ -16,7 +16,13 @@ from pathlib import Path
 import numpy as np
 
 from . import __version__
-from ._c1_cryodaq_v1 import adapt_cryodaq_v1_to_journal, resolve_cryodaq_v1_inputs
+from ._c1_cryodaq_v1 import (
+    adapt_cryodaq2_to_journal,
+    adapt_cryodaq_v1_to_journal,
+    normalize_aperture_assumption,
+    resolve_cryodaq2_inputs,
+    resolve_cryodaq_v1_inputs,
+)
 from ._c1_plateaus import (
     channel_gap_limit_s,
     channel_trace,
@@ -25,7 +31,7 @@ from ._c1_plateaus import (
 )
 from ._c1_plots import plot_capacity, plot_fixture, plot_stationary_capacity
 from ._c1_tabular import adapt_tabular_to_journal
-from .contracts import _decode, _validate_journal, load_journal, load_passport
+from .contracts import _decode, _validate_journal, load_passport
 
 __all__ = [
     "PLATEAUS_CSV_COLUMNS",
@@ -36,6 +42,8 @@ __all__ = [
     "run_c1_pipeline",
 ]
 ROOT = Path(__file__).resolve().parents[3]
+CRYODAQ2_FORMATS = ("cryodaq2-wal", "cryodaq2-journal")
+C1_FORMATS = ("journal", "tabular", "cryodaq-v1", "rust", *CRYODAQ2_FORMATS)
 PLATEAUS_CSV_SCHEMA_VERSION = 2
 PLATEAUS_CSV_COLUMNS = (
     "plateau_id",
@@ -85,6 +93,17 @@ PLATEAUS_CSV_COLUMNS = (
     "stage_anticorrelation_scope",
     "stage_anticorrelation",
 )
+STATIONARY_EVIDENCE_COLUMNS = (
+    "nominal_id",
+    "stationary_evidence_status",
+    "stationary_evidence_reasons",
+    "uncertainty_budget_kind",
+    "T2_uncertainty_components_K",
+    "P_uncertainty_components_W",
+    "VI_branch_uncertainty",
+    "off_residual_bound_W",
+    "repeat_differences",
+)
 
 
 def _dump(path, value):
@@ -114,8 +133,9 @@ def _sha(path):
 
 
 def _sha_input(path, input_format):
-    if input_format == "cryodaq-v1" and path.is_dir():
-        files = resolve_cryodaq_v1_inputs(path)
+    if path.is_dir() and input_format in ("cryodaq-v1", "cryodaq2-wal"):
+        files = (resolve_cryodaq_v1_inputs(path) if input_format == "cryodaq-v1"
+                 else resolve_cryodaq2_inputs(path, input_format))
         manifest = "\n".join(f"{p.relative_to(path)}:{_sha(p)}" for p in files)
         return hashlib.sha256(manifest.encode("utf-8")).hexdigest()
     return _sha(path)
@@ -259,7 +279,8 @@ def _transition(windows, journal, passport, accepted, cooldown_end_s, plot_windo
 def _outcomes(path, summary):
     lims = summary.get("limitations") or []
     lim_text = f" Ограничения: {', '.join(lims)}." if lims else ""
-    plateau_text = f"Полки: {summary['accepted_plateaus']}"
+    plateau_text = (f"Квалифицированные полки полезной нагрузки: {summary['qualified_stationary_plateaus']}. "
+                    f"Принятые кандидаты: {summary['accepted_plateaus']}")
     if summary.get("rejected_plateaus", 0):
         plateau_text += f" (кандидатов: {summary['plateau_candidates']}, отклонено: {summary['rejected_plateaus']})"
     anom = summary.get("clock_anomalies")
@@ -302,10 +323,8 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
     source, passport_path, out = map(Path, (input_path, passport_path, output_dir))
     mapping = Path(mapping_path) if mapping_path is not None else None
     reference = Path(reference_stage1_csv) if reference_stage1_csv is not None else None
-    if input_format not in {"journal", "tabular", "cryodaq-v1", "rust"} or (
-        (mapping is None) != (input_format == "journal")
-    ):
-        raise ValueError("tabular/cryodaq-v1/rust require mapping, journal must not use a mapping")
+    if input_format not in C1_FORMATS or (mapping is None) != (input_format == "journal"):
+        raise ValueError("journal accepts no mapping; every other input format requires a mapping")
     if out.exists() or out.is_symlink():
         raise FileExistsError(f"output already exists: {out}")
     if cooldown_end_s is not None and not math.isfinite(cooldown_end_s):
@@ -330,6 +349,9 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
                                     ("plateaus", intervals_path)) if v is not None})
     hashes = {name: (_sha_input(path, input_format) if name == "input" else _sha(path))
               for name, path in inputs.items()}
+    if intervals is not None and intervals_path is None:
+        canonical_intervals = json.dumps(intervals, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        hashes["plateaus"] = hashlib.sha256(canonical_intervals.encode("utf-8")).hexdigest()
     passport = load_passport(passport_path)
     uncertainty_targets = [target for p in passport["uncertainty"].get("parameters", [])
                            for target in p.get("targets", [p.get("target")])]
@@ -340,25 +362,41 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
         raise ValueError("Tf_check is reserved for diagnostics")
     if any(t in {"offset:Tf_check", "gain:Tf_check"} for t in uncertainty_targets):
         raise ValueError("Tf_check must not enter the estimator's uncertainty model")
-    if out.resolve().is_relative_to(source.resolve()) and input_format in {"rust", "cryodaq-v1"}:
+    if source.is_dir() and out.resolve().is_relative_to(source.resolve()):
         raise ValueError("output must be outside the raw capture")
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".c1-", dir=out.parent) as tmp:
         stage = Path(tmp) / "result"
         stage.mkdir()
         normalized = stage / "normalized-journal.json"
+        # Replay authenticates the exact serialization emitted by legacy adapters.
+        adapter_output = Path(tmp) / "adapter-journal.json"
         if input_format == "tabular":
-            journal = adapt_tabular_to_journal(source, mapping, normalized)
+            journal = adapt_tabular_to_journal(source, mapping, adapter_output)
         elif input_format == "cryodaq-v1":
             journal = adapt_cryodaq_v1_to_journal(
-                source, mapping, normalized, max_clock_rollback_s=max_clock_rollback_s
+                source, mapping, adapter_output, max_clock_rollback_s=max_clock_rollback_s
             )
+        elif input_format in CRYODAQ2_FORMATS:
+            journal = adapt_cryodaq2_to_journal(source, mapping, input_format=input_format)
+        elif input_format == "journal":
+            journal = _decode(source.read_bytes(), source)
         else:
-            journal = (load_journal(source) if input_format == "journal" else
-                       _oracle("adapters").adapt_rust(str(source), str(mapping)))
-            _validate_journal(journal)
-            _dump(normalized, journal)
-        cmd = [sys.executable, "-B", "-m", "tools.contact_flow.analyze", str(normalized.resolve()),
+            journal = _oracle("adapters").adapt_rust(str(source), str(mapping))
+        canonical = normalize_aperture_assumption(journal)
+        _validate_journal(canonical)
+        analysis_input = normalized
+        if adapter_output.is_file():
+            adapter_output.rename(normalized)
+            if canonical is not journal:
+                # The tabular replay hashes the adapter's JSON verbatim. Give
+                # contact_flow the equivalent canonical metadata on a copy.
+                analysis_input = Path(tmp) / "analysis-journal.json"
+                _dump(analysis_input, canonical)
+        else:
+            _dump(normalized, canonical)
+        journal = canonical
+        cmd = [sys.executable, "-B", "-m", "tools.contact_flow.analyze", str(analysis_input.resolve()),
                str(passport_path.resolve()), "--output", str((stage / "contact_flow").resolve())]
         run = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=False)
         if run.returncode:
@@ -372,9 +410,11 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
         rows = detect_stationary_plateaus(journal, passport, **options, include_rejected=True)
         if instrument_t2_u_k is not None or instrument_p_rel is not None or instrument_p_abs_w is not None:
             for row in rows:
-                if instrument_t2_u_k is not None and row["T2_sd_K"] is not None:
+                if (instrument_t2_u_k is not None and row["T2_sd_K"] is not None
+                        and row.get("T2_u_combined_K") is None):
                     row["T2_u_combined_K"] = math.hypot(row["T2_sd_K"], instrument_t2_u_k)
-                if (instrument_p_rel is not None or instrument_p_abs_w is not None) and row["P_heater_mean_W"] is not None:
+                if ((instrument_p_rel is not None or instrument_p_abs_w is not None)
+                        and row["P_heater_mean_W"] is not None and row.get("P_heater_u_combined_W") is None):
                     u_inst = math.hypot(
                         (instrument_p_rel or 0.0) * abs(row["P_heater_mean_W"]),
                         instrument_p_abs_w or 0.0,
@@ -430,6 +470,10 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
             limitations.append("background_unknown")
         ts = [r["T2_mean_K"] for r in transition if r["T2_mean_K"] is not None and r["value_W"] is not None]
         vac_max_vals = [r["P_vac_max_Pa"] for r in accepted if r.get("P_vac_max_Pa") is not None]
+        evidence_report = input_format in CRYODAQ2_FORMATS or isinstance(intervals, dict)
+        # Legacy consumers retain the v2 header. Evidence reports also carry the budget components.
+        plateau_columns = PLATEAUS_CSV_COLUMNS + STATIONARY_EVIDENCE_COLUMNS if evidence_report else PLATEAUS_CSV_COLUMNS
+        evidence_columns = (*STATIONARY_EVIDENCE_COLUMNS, "T2_u_combined_K", "P_heater_u_combined_W")
         plateau_diagnostics = [
             {
                 "plateau_id": r["plateau_id"],
@@ -452,12 +496,13 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
                 "T2_regime_tags_gating": bool(r.get("T2_regime_tags_gating", False)),
                 "T2_regime_tags_scope": r.get("T2_regime_tags_scope", "non_admission_diagnostic_tag_only"),
                 "stage_anticorrelation": r.get("stage_anticorrelation"),
+                **{name: r.get(name) for name in evidence_columns},
             }
             for r in rows
         ]
         summary = {"schema_version": 2,
-                   "plateaus_csv_schema_version": PLATEAUS_CSV_SCHEMA_VERSION,
-                   "plateaus_csv_columns": list(PLATEAUS_CSV_COLUMNS),
+                   "plateaus_csv_schema_version": 3 if evidence_report else PLATEAUS_CSV_SCHEMA_VERSION,
+                   "plateaus_csv_columns": list(plateau_columns),
                    "origin": origin, "run_id": journal["run_id"],
                    "conditions": conditions, "record_count": len(journal["records"]),
                    "non_good_records": sum(x["quality"] != "good" for x in journal["records"]),
@@ -474,6 +519,16 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
                    "transition_window_s": length, "transition_interval_windows": sum(r["lower_W"] is not None for r in transition),
                    "historical_reference_points": len(history), "plateau_candidates": len(rows),
                    "accepted_plateaus": len(accepted), "rejected_plateaus": len(rejected),
+                   "qualified_stationary_plateaus": sum(
+                       r.get("stationary_evidence_status") == "qualified" for r in accepted),
+                   "stationary_quantity": "P_useful_W", "stationary_Q2": None,
+                   "stationary_Q1_zero_verified": False,
+                   "stationary_repeatability": (
+                       "observed_half_span_of_measured_power_and_temperature_at_same_nominal_load"
+                       if evidence_report else None),
+                   "stationary_uncertainty_assumptions": (
+                       "conditional_quadrature_assumes_independent_components_and_branches_except_declared_UI_covariance"
+                       if evidence_report else None),
                    "plateau_rejection_reasons": dict(Counter(
                        reason for r in rejected for reason in r.get("rejection_reasons", ())
                    )),
@@ -484,15 +539,15 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
                    "off_a": "Unknown", "off_b": "Unknown",
                    "independent_accuracy": "not_confirmed"}
         _dump(stage / "c1-summary.json", summary)
-        _csv(stage / "plateaus.csv", rows, PLATEAUS_CSV_COLUMNS, fixed_columns=True)
+        _csv(stage / "plateaus.csv", rows, plateau_columns, fixed_columns=True)
         _csv(stage / "fixture_diagnostics.csv", gradients, ["t_s", "hot_minus_tail_K", "check_minus_mid_K"],
              fixed_columns=True)
         _csv(stage / "transition.csv", transition, ["window_id", "a_s", "b_s", "T2_mean_K", "status",
              "value_W", "lower_W", "upper_W", "sensor_combination_W"], fixed_columns=True)
         _outcomes(stage / "c1_three_outcomes.md", summary)
         plot_stationary_capacity(stage / "stationary_cooling_capacity", rows, history,
-                                 origin=origin, conditions=conditions, limitations=limitations)
-        plot_capacity(stage / "cooling_capacity_curve", transition, rows, history,
+                                 origin=origin, limitations=limitations)
+        plot_capacity(stage / "cooling_capacity_curve", transition,
                       quantity=r"$\bar q_c-\bar B_{\rm об}$" if unknown else r"$\bar q_c$",
                       interval_label=band, origin=origin, conditions=conditions)
         plot_fixture(stage / "fixture_diagnostics", traces, gradients, origin=origin)
@@ -502,7 +557,9 @@ def run_c1_pipeline(input_path, passport_path, output_dir, *, input_format="jour
         modules = [*sorted(Path(__file__).parent.glob("*c1*.py")), Path(__file__).parent / "contracts.py",
                    ROOT / "python/uv.lock", *(ROOT / "tools/contact_flow" / name for name in
                    ("analyze.py", "adapters.py", "journal.schema.json", "passport.schema.json"))]
+        import_info = journal["snapshot"].get("cryodaq2_import") if input_format in CRYODAQ2_FORMATS else None
         _dump(stage / "receipt.json", {"schema_version": 1, "code_version": __version__, "input_format": input_format,
+              **({"cryodaq2_import": import_info} if import_info is not None else {}),
               "input_sha256": hashes, "code_sha256": {str(p.relative_to(ROOT)): _sha(p) for p in modules},
               "output_sha256": {str(p.relative_to(stage)): _sha(p) for p in sorted(stage.rglob("*")) if p.is_file()},
               "settings": {**options, "plot_window_s": length, "cooldown_end_s": cooldown_end_s, "conditions": conditions,
@@ -517,10 +574,10 @@ def main(argv=None):
     parser.add_argument("input", type=Path)
     parser.add_argument("passport", type=Path)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--format", choices=("journal", "tabular", "cryodaq-v1", "rust"), default="journal")
+    parser.add_argument("--format", choices=C1_FORMATS, default="journal")
     parser.add_argument("--mapping", dest="mapping_path", type=Path)
     parser.add_argument("--reference-stage1-csv", type=Path)
-    parser.add_argument("--plateaus", type=Path, help="JSON list of [start_s, end_s] candidates")
+    parser.add_argument("--plateaus", type=Path, help="JSON [start_s, end_s] pairs or an object with windows and stationary_evidence")
     parser.add_argument("--min-duration-s", type=float, default=300.)
     parser.add_argument("--slope-limit-k-min", type=float, default=.005)
     parser.add_argument("--range-limit-k", type=float, default=.05)

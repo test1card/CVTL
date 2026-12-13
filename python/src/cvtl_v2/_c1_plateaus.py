@@ -16,6 +16,8 @@ from pathlib import Path
 
 import numpy as np
 
+from ._c1_cryodaq_v1 import normalize_aperture_assumption
+
 _EPS_S = 1e-10  # contact_flow measurement-gap tolerance
 _ZERO_POWER_NOISE_TOL_W = 5e-4  # 0.5 mW ADC zero-offset floor on OFF / 0 W Keithley 2604B ranges
 _HF_MAX_LAG_S = 10.0  # maximum median/75th-pct cadence eligible for HF GM-ripple separation
@@ -178,11 +180,7 @@ def _trace(journal, name, unit, rows, *, allow_unvalidated_aperture=False, respe
         fault = "unknown_aperture"
     elif model == "effective_midpoint":
         cal = journal["snapshot"].get("calibration", {})
-        ap = cal.get("aperture")
-        has_assumption = bool(
-            cal.get("aperture_assumption")
-            or (isinstance(ap, dict) and ap.get("aperture_assumption"))
-        )
+        has_assumption = bool(cal.get("aperture_assumption"))
         if not has_assumption:
             if allow_unvalidated_aperture:
                 aperture_notes.append(f"unqualified_effective_aperture:{name}")
@@ -1311,7 +1309,7 @@ def diagnose_stage_anticorrelation(
 
 def _summarize(journal, passport, traces, sources, required, objects, branches, a, b,
                duration, slope_limit, range_limit, source, *, t1_slope_limit=None, t2_range_limit=None,
-               vacuum_trace=None, forward_jumps=()):
+               vacuum_trace=None, forward_jumps=(), evidence=None, wiring_reasons=(), nominal_id=None):
     oracle = _oracle()
     length = b - a
     reasons, issues, data, temperature = [], {}, {}, {}
@@ -1457,6 +1455,23 @@ def _summarize(journal, passport, traces, sources, required, objects, branches, 
             reason=";".join(missing_parts) or "missing_t1_or_t2_series",
             t2_mean_k=t2_mean_k,
         )
+    evidence_reasons = ["missing_stationary_evidence"]
+    uncertainty = {}
+    if evidence is not None:
+        evidence_reasons = list(wiring_reasons)
+        if t1_slope_limit is None:
+            evidence_reasons.append("missing_t1_slope_limit")
+        for name in sorted({*tmap["screens"], "T_screen"} - data.keys()):
+            evidence_reasons.append(f"missing_screen_support:{name}")
+        vacuum = _section(evidence, "vacuum")
+        if not _vacuum_covers(vacuum, a, b, p_vac_max):
+            evidence_reasons.append("vacuum_conditions_unverified")
+        if not reasons and not evidence_reasons and mean is not None and t2_name in data:
+            uncertainty, failures = _stationary_uncertainty(
+                journal, passport, evidence, data, budget, std, t2, a, b
+            )
+            evidence_reasons.extend(failures)
+        reasons.extend(evidence_reasons)
     out = {"plateau_id": None, "direction": None, "start_s": a, "end_s": b, "duration_s": length,
            "T2_mean_K": (t2 or {}).get("mean_K"), "T2_sd_K": (t2 or {}).get("std_K"),
            "T1_mean_K": (t1 or {}).get("mean_K"), **{f"{n}_mean_K": v for n, v in copper.items()},
@@ -1496,11 +1511,253 @@ def _summarize(journal, passport, traces, sources, required, objects, branches, 
            "stage_anticorrelation_gating": stage_anticorr["gating"],
            "stage_anticorrelation_scope": stage_anticorr["diagnostic_role"],
            "stage_anticorrelation": stage_anticorr,
+           "nominal_id": nominal_id,
+           "stationary_evidence_status": "qualified" if not reasons and not evidence_reasons else "diagnostic_only",
+           "stationary_evidence_reasons": evidence_reasons,
+           **uncertainty,
            **budget}
     for role in ("Tf", "T2", "T1"):
         for key in ("mean_K", "std_K", "slope_K_min", "max_local_slope_K_min", "span_K", "min_K", "max_K"):
             out[f"{role}_{key}"] = (temperature[tmap[role]] or {}).get(key)
     return out
+
+
+def _finite_number(value):
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _nonnegative(value):
+    return _finite_number(value) and value >= 0
+
+
+def _source(meta):
+    return meta.get("instrument_id"), meta.get("source_channel")
+
+
+def _section(data, key):
+    child = data.get(key, {})
+    if not isinstance(child, dict):
+        raise TypeError(f"stationary evidence {key} must be an object")
+    return child
+
+
+def _wiring_reasons(journal, passport, names, wiring):
+    channels = journal["channels"]
+    temperatures = passport["temperatures"]
+    expected_locations = {temperatures["T2"]: "T2_primary", temperatures["T1"]: "T1",
+                          "T2_opp": "T2_opp", "T_screen": "T_screen"}
+    for branch in passport["branches"]:
+        branch_id = branch["id"]
+        expected_locations[branch["voltage_channel"]] = f"heater_sense_{branch_id}"
+        expected_locations[branch["current_channel"]] = f"heater_branch_{branch_id}"
+    reasons, used = [], set()
+    if len({temperatures["Tf"], temperatures["T2"], temperatures["T1"], "T2_opp", "T_screen"}) != 5:
+        reasons.append("physical_temperature_role_collision")
+    if {b["id"] for b in passport["branches"]} != {"A", "B"}:
+        reasons.append("missing_dual_branch_inventory")
+    if journal["origin"]["kind"] != "test_only" and passport["status"] != "owner_accepted":
+        reasons.append("assembly_passport_not_owner_accepted")
+    quarantine = _source(channels.get("Tf_check", {}))
+    for name in sorted(names | expected_locations.keys()):
+        meta = channels.get(name, {})
+        binding = _section(wiring, name)
+        key = _source(meta)
+        location = meta.get("location")
+        if (not all(isinstance(part, str) and part for part in key) or key != _source(binding)
+                or not location or location != binding.get("location")
+                or location != expected_locations.get(name, location) or key in used or key == quarantine):
+            reasons.append(f"physical_wiring_unverified:{name}")
+        used.add(key)
+    return reasons
+
+
+def _vacuum_covers(vacuum, a, b, observed_max):
+    lo, hi = vacuum.get("start_s"), vacuum.get("end_s")
+    maximum, limit = vacuum.get("max_pa"), vacuum.get("max_allowed_pa")
+    return (
+        isinstance(vacuum.get("source"), str) and bool(vacuum["source"].strip())
+        and _finite_number(lo) and _finite_number(hi) and lo <= a < b <= hi
+        and _nonnegative(maximum) and _nonnegative(limit) and maximum <= limit
+        and (observed_max is None or 0 <= observed_max <= limit)
+    )
+
+
+def _output_readbacks(journal, electrical, branch):
+    channel = electrical["source_channel"].removesuffix("_V") + "_output"
+    expected = electrical["instrument_id"], channel
+    wal = [(r, _source(r) == expected) for r in journal["snapshot"].get("output_readbacks", ())
+           if r.get("source_channel") == channel]
+    independent = [(r, _source(r) == expected and isinstance(r.get("source"), str) and bool(r["source"].strip()))
+                   for r in branch.get("off_readbacks", ())]
+    wal_primary = any(source_ok for _, source_ok in wal)
+    return channel, [(r, source_ok, wal_primary) for r, source_ok in wal] + [
+        (r, source_ok, not wal_primary) for r, source_ok in independent
+    ]
+
+
+def _off_readback(row):
+    value = row.get("value")
+    return row.get("quality") == "good" and row.get("unit") == "1" and _finite_number(value) and value == 0
+
+
+def _off_bound(channel, rows, branch, a, b):
+    """A zero export is usable only with independent readback and residual bound."""
+    bound, max_age = branch.get("off_residual_bound_W"), branch.get("off_max_age_s")
+    if not (_nonnegative(bound) and _nonnegative(max_age) and max_age > 0
+            and channel == branch.get("output_channel")):
+        return None
+    usable, contradictions = [], []
+    for row, source_ok, primary in rows:
+        sample, available = row.get("t_s"), row.get("available_at_s")
+        start, end = row.get("aperture_start_s", sample), row.get("aperture_end_s", sample)
+        if not (all(_finite_number(t) for t in (start, sample, end, available))
+                and start <= sample <= end <= available):
+            return None
+        if not source_ok or not _off_readback(row):
+            contradictions.append((start, sample, end))
+        if source_ok and primary and available < b:
+            usable.append((available, sample, row))
+    usable.sort(key=lambda r: r[0])
+    start = int(np.searchsorted([r[0] for r in usable], a, side="right")) - 1
+    if start < 0:
+        return None
+    initial_sample = usable[start][1]
+    # A primary readback establishes coverage by availability. Either source
+    # can refute it by physical time, starting with the readback that covers a.
+    if any(initial_sample <= sample < b or (lo < b and hi > initial_sample)
+           for lo, sample, hi in contradictions):
+        return None
+    if any(sample > initial_sample for _, sample, _ in usable[:start]):
+        return None
+    previous_sample = initial_sample
+    for index in range(start, len(usable)):
+        _, sample, row = usable[index]
+        until = usable[index + 1][0] if index + 1 < len(usable) else b
+        if sample < previous_sample or not _off_readback(row) or sample + max_age < until:
+            return None
+        previous_sample = sample
+    return bound
+
+
+def _iv_samples(journal, name, a, b, data):
+    rows, times = journal["_series_index"][name]
+    lo = max(0, np.searchsorted(times, a, side="right") - 1)
+    hi = np.searchsorted(times, b, side="left")
+    if not data[name].previous:
+        hi += 1
+    return rows[lo:hi]
+
+
+def _stationary_uncertainty(journal, passport, evidence, data, budget, std, t2, a, b):
+    calibration = _section(evidence, "calibration")
+    u_t2, time_t2, time_power = (calibration.get(key) for key in ("u_T2_K", "timing_T2_K", "timing_P_W"))
+    failures, vi, off_bounds = [], {}, {}
+    midpoint = (a + b) / 2
+    length = b - a
+    half_power = np.zeros(2)
+    for branch in passport["branches"]:
+        branch_id, v, i = (branch[key] for key in ("id", "voltage_channel", "current_channel"))
+        declared = _section(_section(evidence, "branches"), branch_id)
+        voltage, current = (_iv_samples(journal, name, a, b, data) for name in (v, i))
+        timing = ("t_s", "aperture_start_s", "aperture_end_s")
+        if len(voltage) != len(current) or not voltage or any(
+            any(ur[key] != ir[key] for key in timing) for ur, ir in zip(voltage, current, strict=True)
+        ):
+            failures.append(f"unpaired_voltage_current:{branch_id}")
+            continue
+        output_channel, output_rows = _output_readbacks(journal, journal["channels"][v], declared)
+        if all(r["value"] == 0 for r in (*voltage, *current)):
+            bound = _off_bound(output_channel, output_rows, declared, a, b)
+            if bound is None:
+                failures.append(f"off_readback_or_residual_unverified:{branch_id}")
+            else:
+                off_bounds[branch_id] = bound
+            continue
+        if any(r["value"] == 0 for r in (*voltage, *current)) or declared.get("iv_measured") is not True:
+            failures.append(f"primary_iv_unverified:{branch_id}")
+            continue
+        if any(source_ok and _off_readback(row) and _finite_number(row.get("t_s")) and a <= row["t_s"] < b
+               for row, source_ok, _ in output_rows):
+            failures.append(f"primary_iv_conflicts_with_off:{branch_id}")
+            continue
+        curve = [data[v], data[i]]
+        k = _knots(curve, a, b)
+        k = np.unique(np.append(k, midpoint))
+        dt = np.diff(k)
+        cells = {trace.name: trace.cell_values(k)[0] for trace in curve}
+        nodes, _, _, _ = _power(cells, [(v, i, branch["current_sign"])])
+        weighted = dt * (nodes @ _GAUSS_W) / (length / 2)
+        half_power += [float(weighted[k[:-1] < midpoint].sum()), float(weighted[k[:-1] >= midpoint].sum())]
+        branch_cal = _section(_section(calibration, "branches"), branch_id)
+        u_v, u_i, cov = (branch_cal.get(key) for key in ("u_U_V", "u_I_A", "VI_cov_VA"))
+        if not (_nonnegative(u_v) and _nonnegative(u_i) and _finite_number(cov) and abs(cov) <= u_v * u_i):
+            failures.append(f"invalid_vi_calibration:{branch_id}")
+            continue
+        mean_v, mean_i = (float(dt @ np.mean(cells[n], axis=0) / length) for n in (v, i))
+        variance = (mean_v * u_i)**2 + (mean_i * u_v)**2 + 2 * mean_v * mean_i * cov
+        vi[branch_id] = {
+            "u_U_V": u_v, "u_I_A": u_i, "VI_cov_VA": cov,
+            "u_P_W": math.sqrt(max(0, variance)),
+        }
+    if not all(_nonnegative(value) for value in (u_t2, time_t2, time_power)):
+        failures.append("missing_temperature_or_timing_uncertainty")
+    if len(budget["delta_H_parts_J"]) != len(passport["parts"]):
+        failures.append("fixture_storage_residual_unverified")
+    if failures:
+        return {}, failures
+    t2_trace = data[passport["temperatures"]["T2"]]
+    temperature_halves = [_temp_stats(t2_trace, lo, hi, include_local_slope=False)["mean_K"]
+                          for lo, hi in ((a, midpoint), (midpoint, b))]
+    temperature_shift = abs(temperature_halves[1] - temperature_halves[0])
+    power_shift = abs(half_power[1] - half_power[0])
+    off_residual = math.fsum(off_bounds.values()) if off_bounds else None
+    # Remove the between-half variance before adding the separate drift term.
+    # Cross-branch VI covariance is assumed zero; signed within-branch covariances above are explicit.
+    return {
+        "uncertainty_budget_kind": "conditional_quadrature_no_coverage_guarantee",
+        "T2_uncertainty_components_K": {
+            "calibration": u_t2, "timing_envelope": time_t2,
+            "within_window": math.sqrt(max(0, t2["std_K"]**2 - temperature_shift**2 / 4)),
+            "drift": temperature_shift / math.sqrt(3),
+            "repeat_envelope": None,
+        },
+        "P_uncertainty_components_W": {
+            "VI_calibration": math.hypot(*(value["u_P_W"] for value in vi.values())),
+            "within_window": math.sqrt(max(0, std**2 - power_shift**2 / 4)),
+            "timing_envelope": time_power,
+            "drift": power_shift / math.sqrt(3),
+            "fixture_storage_envelope": abs(budget["dH_known_parts_dt_W"]),
+            "off_residual_envelope": off_residual,
+            "repeat_envelope": None,
+        },
+        "VI_branch_uncertainty": vi,
+        "off_residual_bound_W": off_residual,
+    }, []
+
+
+def _include_repeatability(rows):
+    qualified = [r for r in rows if r["stationary_evidence_status"] == "qualified"]
+    for row in qualified:
+        repeats = [r for r in qualified if row["nominal_id"] is not None and r["nominal_id"] == row["nominal_id"]
+                   and (r["start_s"] >= row["end_s"] or r["end_s"] <= row["start_s"])]
+        row["repeat_differences"] = [{
+            "plateau_id": repeat["plateau_id"],
+            "delta_P_W": repeat["P_heater_mean_W"] - row["P_heater_mean_W"],
+            "delta_T2_K": repeat["T2_mean_K"] - row["T2_mean_K"],
+        } for repeat in repeats]
+        for observed, components, combined in (
+            ("T2_mean_K", "T2_uncertainty_components_K", "T2_u_combined_K"),
+            ("P_heater_mean_W", "P_uncertainty_components_W", "P_heater_u_combined_W"),
+        ):
+            if repeats:
+                values = [row[observed], *(r[observed] for r in repeats)]
+                row[components]["repeat_envelope"] = (max(values) - min(values)) / 2
+            row[combined] = math.hypot(*(v for v in row[components].values() if v is not None))
 
 
 def _budget(passport, origin, data, power_mean, a, b):
@@ -1581,13 +1838,23 @@ def detect_stationary_plateaus(journal, passport, *, min_duration_s=300., slope_
 
     Automatic rows are nonoverlapping observational candidates. Supplying a
     list of (a_s,b_s) pairs bypasses selection but not validation; rejected
-    candidates are returned with reasons. ``status=accepted`` refers only to the
-    observable cuts. ``delta_T_cu_K`` is the hot-minus-tail mean difference;
+    candidates are returned with reasons. The same intervals can be declared
+    objects with start_s, end_s and nominal_id in an envelope containing
+    windows and independent stationary_evidence. Without evidence, legacy
+    ``status=accepted`` refers only to the observable cuts.
+    ``delta_T_cu_K`` is the hot-minus-tail mean difference;
     ``dH_residual_mW`` is the magnitude of the signed complete or known-parts
     storage rate. Ranges are closed for temperatures and right-open for power,
     so an electrical step at b starts the next window.
     """
     oracle = _oracle()
+    journal = normalize_aperture_assumption(journal)
+    evidence = {} if "cryodaq2_import" in journal["snapshot"] else None
+    if isinstance(plateaus, dict):
+        if "windows" not in plateaus or not isinstance(plateaus["windows"], list):
+            raise ValueError("stationary evidence envelope requires a windows list")
+        evidence = _section(plateaus, "stationary_evidence")
+        plateaus = plateaus["windows"]
     # The canonical schema also allows an explicitly unvalidated correction.
     # Its physical meaning is unknown; normalize only the copy sent to validate.
     if passport["field_correction"]["status"] == "unvalidated":
@@ -1613,19 +1880,28 @@ def detect_stationary_plateaus(journal, passport, *, min_duration_s=300., slope_
     auto_temp = list(dict.fromkeys([*core, tmap["T1"]])) if t1_slope_limit_k_min is not None else list(core)
     bg_names = [n for n, _, _ in _background_terms(passport)]
     branches = [(b["voltage_channel"], b["current_channel"], b["current_sign"]) for b in passport["branches"]]
-    sources = list(dict.fromkeys([*core, tmap["Tf"], tmap["T1"], *tmap["screens"], *bg_names]))
+    screens = [*tmap["screens"], *(("T_screen",) if evidence is not None else ())]
+    sources = list(dict.fromkeys([*core, tmap["Tf"], tmap["T1"], *screens, *bg_names]))
     units = {n: "K" for n in sources}
     required = set(core)
-    if t1_slope_limit_k_min is not None:
+    if t1_slope_limit_k_min is not None or evidence is not None:
         required.add(tmap["T1"])
+    if evidence is not None:
+        required.update(screens)
     if passport["background"]["status"] == "known":
         required.update(bg_names)
     for v, i, _ in branches:
         location = journal["channels"].get(v, {}).get("location", "")
         if any("force" in n.lower().replace("-", "_").split("_") or n.lower() == "uforce" for n in (v, location)):
             raise ValueError(f"force voltage cannot be a heater-sense input:{v}")
+        if location.lower() == "heater_source":
+            raise ValueError(f"source voltage cannot be a heater-sense input:{v}")
         units.update({v: "V", i: "A"})
         required.update((v, i))
+    wiring_reasons = (
+        _wiring_reasons(journal, passport, required, _section(evidence, "wiring"))
+        if evidence is not None else ()
+    )
     grouped = {n: [] for n in units}
     for row in journal["records"]:
         if row["channel"] in grouped:
@@ -1650,16 +1926,23 @@ def detect_stationary_plateaus(journal, passport, *, min_duration_s=300., slope_
                                passport["start_s"], passport["end_s"], min_duration_s,
                                slope_limits, range_limits, forward_jumps=forward_jumps)
         source = "automatic"
+        bounds = [(a, b, None) for a, b in bounds]
     else:
         bounds = []
         for pair in plateaus:
+            nominal_id = None
+            if isinstance(pair, dict):
+                nominal_id = pair.get("nominal_id")
+                if nominal_id is not None and (not isinstance(nominal_id, str) or not nominal_id.strip()):
+                    raise ValueError("nominal_id must be a nonempty string")
+                pair = (pair.get("start_s"), pair.get("end_s"))
             if not isinstance(pair, (list, tuple)) or len(pair) != 2:
                 raise ValueError("each manual plateau must be an (a_s, b_s) pair")
             a, b = (oracle.finite(value, "manual_plateau_time_s") for value in pair)
             if b <= a:
                 raise ValueError("manual plateau requires a_s < b_s")
-            bounds.append((a, b))
-        bounds.sort()
+            bounds.append((a, b, nominal_id))
+        bounds.sort(key=lambda pair: pair[:2])
         source = "manual"
     vac_name = ("P_vac" if journal["channels"].get("P_vac", {}).get("unit") == "Pa"
                 else next((n for n, meta in journal["channels"].items() if meta.get("unit") == "Pa"), None))
@@ -1667,7 +1950,8 @@ def detect_stationary_plateaus(journal, passport, *, min_duration_s=300., slope_
     rows = [_summarize(indexed, passport, traces, sources, required, objects, branches, a, b,
                        min_duration_s, slope_limit_k_min, range_limit_k, source,
                        t1_slope_limit=t1_slope_limit_k_min, t2_range_limit=t2_range_limit_k,
-                       vacuum_trace=vacuum_trace, forward_jumps=forward_jumps) for a, b in bounds]
+                       vacuum_trace=vacuum_trace, forward_jumps=forward_jumps, evidence=evidence,
+                       wiring_reasons=wiring_reasons, nominal_id=nominal_id) for a, b, nominal_id in bounds]
     if source != "manual":
         if not include_rejected:
             rows = [row for row in rows if row["is_stationary_candidate"]]
@@ -1699,7 +1983,8 @@ def detect_stationary_plateaus(journal, passport, *, min_duration_s=300., slope_
                     indexed, passport, traces, sources, required, objects, branches, ca, cb,
                     min_duration_s, slope_limit_k_min, range_limit_k, source,
                     t1_slope_limit=t1_slope_limit_k_min, t2_range_limit=t2_range_limit_k,
-                    vacuum_trace=vacuum_trace, forward_jumps=forward_jumps,
+                    vacuum_trace=vacuum_trace, forward_jumps=forward_jumps, evidence=evidence,
+                    wiring_reasons=wiring_reasons,
                 ))
             rows.extend(extra_rows)
             rows.sort(key=lambda row: (row["start_s"], row["end_s"]))
@@ -1715,6 +2000,7 @@ def detect_stationary_plateaus(journal, passport, *, min_duration_s=300., slope_
             else:
                 row["direction"] = "up" if power > prev_power else "down"
             prev_power = power
+    _include_repeatability(rows)
     return rows
 
 
@@ -1726,6 +2012,7 @@ def sensor_window_balance(journal, passport, windows, *, allow_unvalidated_apert
     ``{window_id: value_W}`` only when all parts have confirmed masses and models.
     """
     oracle = _oracle()
+    journal = normalize_aperture_assumption(journal)
     parts = passport["parts"]
     if not parts or any(p.get("mass_kg") is None or p.get("model") is None or p["temperature_channel"] == "Tf_check"
                         for p in parts):
