@@ -24,7 +24,7 @@ Implements:
     * Exact physical boundary conservation: internal contact flux q_c cancels identically
       in the joint fixture + Stage-2 sum; contact uncertainty is NEVER double-counted as an
       independent flux error on net cooling N.
-- Strict causality (`available_time_s <= state.now_s`) and strict `(channel, conversion_id)`
+- Strict causality (`available_time_s <= state.now_s`) and strict `(source_id, channel, conversion_id)`
   deduplication: duplicate polls leave posterior mean & covariance bit-for-bit unchanged.
 - Honest ZOH power integration (`integrate_power_zoh`) with ZERO backward extrapolation
   before the first sample, separate A/B channels, and exact `w^T Sigma w` variance.
@@ -67,6 +67,7 @@ from .contracts import (
     ObservationLedger,
     PlantConfig,
     PlantState,
+    _conversion_key,
 )
 from .physics import (
     _GL8_W,
@@ -8306,7 +8307,7 @@ def batch_map_laplace(
             t_now = max(t_now, ticks[-1]) if now_s is None else t_now
         ev_sorted = sorted(
             events,
-            key=lambda e: (e.available_time_s, e.sample_time_s, e.channel, e.conversion_id),
+            key=lambda e: (e.available_time_s, e.sample_time_s, e.channel, e.conversion_id, e.source_id),
         )
         bad_sorted = sorted(bad_records, key=lambda rec: (rec[2], rec[1], rec[0]))
         ev_idx = 0
@@ -8325,7 +8326,7 @@ def batch_map_laplace(
                 ev_idx += 1
             if tick_ev:
                 tick_ev.sort(
-                    key=lambda e: (e.sample_time_s, e.available_time_s, e.channel, e.conversion_id)
+                    key=lambda e: (e.sample_time_s, e.available_time_s, e.channel, e.conversion_id, e.source_id)
                 )
                 for ev in tick_ev:
                     builder.ingest_event(ev)
@@ -8465,7 +8466,7 @@ class SequentialBayesianEstimator:
             else NoiseModelConfig(target_window_span_k=self._config.target_resolution_k)
         )
         dim = self._prior.dim
-        self._seen_keys: set[tuple[str, int]] = set()
+        self._seen_keys: set[tuple[str, str, int]] = set()
         self._unique_count: int = 0
         self._builder = _CausalWindowBuilder(
             self._config,
@@ -9477,7 +9478,7 @@ class SequentialBayesianEstimator:
         fresh: list[InputEvent] = []
         inline_bad: list[tuple[str, float]] = []
         for ev in new_events:
-            key = (ev.channel, ev.conversion_id)
+            key = _conversion_key(ev)
             if key in self._seen_keys:
                 continue
             if ev.quality != "good" or not math.isfinite(ev.value):
@@ -9497,7 +9498,7 @@ class SequentialBayesianEstimator:
         self._now_s = float(state.now_s)
         self._builder.push_state_context(state)
         if fresh:
-            fresh.sort(key=lambda e: (e.sample_time_s, e.available_time_s, e.channel, e.conversion_id))
+            fresh.sort(key=lambda e: (e.sample_time_s, e.available_time_s, e.channel, e.conversion_id, e.source_id))
             for ev in fresh:
                 self._builder.ingest_event(ev)
             self._unique_count += len(fresh)

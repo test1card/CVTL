@@ -52,6 +52,7 @@ from .clock_witness import (
 from .contracts import (
     DEFAULT_OFF_READBACK_TOL_W,
     DEFAULT_SETTLE_COLD_MAX_K,
+    OFF_READBACK_CHANNELS,
     REPLAY_CONFLICT_CHANNELS,
     AssemblyPriorSpec,
     BeliefSnapshot,
@@ -68,6 +69,7 @@ from .contracts import (
     SettlementWitness,
     StoppingStatus,
     TruthReference,
+    _conversion_key,
     check_claim_eligibility,
     normalize_branch_power_channel,
     validate_external_actuator_permission,
@@ -3923,9 +3925,11 @@ def validate_settlement_witness(
             )
             if not off_w.confirmed:
                 return False, f"dual_branch_off_unconfirmed:{off_w.reason}", None
+            off_intervals = ((t_off_check, off_end_s),)
             off_eligibility = check_claim_eligibility(
-                True, {"channels": ("P_a", "P_b"), "intervals": ((t_off_check, off_end_s),)},
+                True, {"channels": OFF_READBACK_CHANNELS, "intervals": off_intervals},
                 off_end_s, max(off_end_s, ledger.latest_ingest_s), ledger,
+                off_intervals=off_intervals,
             )
             if off_eligibility != "ELIGIBLE":
                 return False, off_eligibility, None
@@ -4518,7 +4522,7 @@ def run_terminal_stationary_shelves_post_freeze(
         tf_top_ring: list[tuple[float, float]] = []
         tf_mid_ring: list[tuple[float, float]] = []
         tf_bot_ring: list[tuple[float, float]] = []
-        seen_conv_ids: set[tuple[str, int]] = set()
+        seen_conv_ids: set[tuple[str, str, int]] = set()
 
         power_arrived = False
         stable_accum = 0.0
@@ -4583,7 +4587,7 @@ def run_terminal_stationary_shelves_post_freeze(
                 for ev in new_ev:
                     if ev.quality != "good" or not math.isfinite(ev.value) or not math.isfinite(ev.sample_time_s):
                         continue
-                    key = (str(ev.channel), int(ev.conversion_id))
+                    key = _conversion_key(ev)
                     if key in seen_conv_ids:
                         continue
                     if ev.channel == "T1":
@@ -4615,14 +4619,14 @@ def run_terminal_stationary_shelves_post_freeze(
                     and ev.quality == "good"
                     and math.isfinite(ev.value)
                     and math.isfinite(ev.sample_time_s)
-                    and ("T2", int(ev.conversion_id)) not in seen_conv_ids
+                    and _conversion_key(ev) not in seen_conv_ids
                 ),
                 key=lambda e: float(e.sample_time_s),
             )
 
             if new_t2_evs:
                 for ev in new_t2_evs:
-                    seen_conv_ids.add(("T2", int(ev.conversion_id)))
+                    seen_conv_ids.add(_conversion_key(ev))
                     t_samp = float(ev.sample_time_s)
                     t2_val = float(ev.value)
                     if not power_arrived:
@@ -4933,9 +4937,7 @@ def run_terminal_stationary_shelves_post_freeze(
                 break
 
     initial_settlement_revoked = False
-    if initial_witness_valid and ledger.relevant_conflicts(
-        REPLAY_CONFLICT_CHANNELS, ((0.0, float(entry_state.now_s)),), cutoff_s=ledger.latest_ingest_s,
-    ):
+    if initial_witness_valid:
         initial_witness_valid, initial_witness_block_reason, _ = _review_initial_witness()
         if not initial_witness_valid:
             initial_settlement_revoked = True
@@ -4971,7 +4973,7 @@ def run_terminal_stationary_shelves_post_freeze(
         review_s = max(post_m["end_s"], ledger.latest_ingest_s)
         intervals = tuple((shelf["start_s"], shelf["end_s"]) for shelf in shelf_meta)
         power_support = {
-            "channels": ("P_a", "P_b"),
+            "channels": OFF_READBACK_CHANNELS,
             "intervals": tuple(
                 (max(start, end - dwell_req) if meta["label"] in ("0_pre", "0_post") else start, end)
                 for meta, (start, end) in zip(shelf_meta, intervals)
@@ -4987,6 +4989,22 @@ def run_terminal_stationary_shelves_post_freeze(
         thermal_eligibility = check_claim_eligibility(
             True, thermal_support, post_m["end_s"], review_s, ledger,
         )
+        # A first-seen bad readback can arrive after its shelf closed but
+        # before the combined A–B–A assessment freezes.
+        for meta, power_interval, thermal_interval in zip(shelf_meta, power_support["intervals"], intervals):
+            end = meta["end_s"]
+            if power_eligibility == "ELIGIBLE":
+                power_window = (power_interval,)
+                power_eligibility = check_claim_eligibility(
+                    True, {"channels": OFF_READBACK_CHANNELS, "intervals": power_window},
+                    end, review_s, ledger,
+                    off_intervals=power_window if meta["label"] in ("0_pre", "0_post") else (),
+                )
+            if thermal_eligibility == "ELIGIBLE":
+                thermal_eligibility = check_claim_eligibility(
+                    True, {"channels": thermal_support["channels"], "intervals": (thermal_interval,)},
+                    end, review_s, ledger,
+                )
         power_valid = (
             both_settled and pre_off and post_off and heated_power_confirmed
             and power_eligibility == "ELIGIBLE"

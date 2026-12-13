@@ -25,6 +25,7 @@ from formal.adaptive_oed.contracts import (
     REPLAY_CONFLICT_CHANNELS,
     InputEvent,
     ObservationLedger,
+    PlantConfig,
     check_claim_eligibility,
     verify_dual_branch_off,
 )
@@ -646,6 +647,56 @@ def _conflict_opener(channel="T2"):
     return readings, target
 
 
+@pytest.mark.parametrize(
+    ("reading", "review_s", "expected"),
+    [
+        (InputEvent("P_a", 999, 5.25, 5.25, 0.0, 0.7, "W"), 12.0, "POST_FREEZE_CONFLICT"),
+        (InputEvent("P_a", 999, 5.25, 12.0, 0.0, 0.7, "W"), 12.0, "POST_FREEZE_CONFLICT"),
+        (InputEvent("P_b", 999, 5.25, 5.25, 0.0, -0.0001, "W"), 12.0, "POST_FREEZE_CONFLICT"),
+        (InputEvent("p_h", 999, 5.25, 5.25, 0.0, 0.7, "W"), 12.0, "POST_FREEZE_CONFLICT"),
+        (InputEvent("P_a", 999, 5.25, 5.25, 0.0, 0.0, "mW"), 12.0, "POST_FREEZE_CONFLICT"),
+        (InputEvent("P_b", 999, 5.25, 5.25, 0.1, 0.0, "W"), 12.0, "POST_FREEZE_CONFLICT"),
+        (InputEvent("T2", 999, 5.25, 5.25, 0.0, math.nan, "K", "bad"), 12.0, "POST_FREEZE_CONFLICT"),
+        (InputEvent("P_a", 999, 10.95, 11.05, 0.0, 0.0, "W"), 11.2, "ELIGIBLE"),
+        (InputEvent("T2", 999, 10.99, 11.035, 0.05, 4.2, "K"), 11.2, "ELIGIBLE"),
+        (InputEvent("P_a", 999, 11.01, 11.05, 0.0, 0.7, "W"), 11.2, "ELIGIBLE"),
+    ],
+)
+def test_stage4_review_checks_new_readbacks_without_rewriting_off(reading, review_s, expected):
+    readings, _ = _conflict_opener("P_a")
+    ledger = ObservationLedger()
+    ledger.ingest(readings, now_s=11.0)
+    intervals = ((0.0, 11.0),)
+    support = {"channels": REPLAY_CONFLICT_CHANNELS, "intervals": intervals}
+    bounds = {"t_off_s": 0.0, "t_end_s": 11.0, "max_gap_s": 2.0}
+    historical = verify_dual_branch_off(ledger, **bounds)
+    assert historical.confirmed
+    digest = ledger.canonical_prefix_digest(11.0)
+
+    ledger.ingest([reading], now_s=review_s)
+    assert ledger.conflict_count == 0
+    assert ledger.canonical_prefix_digest(11.0) == digest
+    assert verify_dual_branch_off(ledger, **bounds) == historical
+    assert check_claim_eligibility(True, support, 11.0, review_s, ledger, off_intervals=intervals) == expected
+
+
+def test_stage4_estimator_preserves_distinct_source_local_conversion_ids():
+    config = PlantConfig()
+    plant = CoupledCryoPlant(make_benchmark_scenarios()[0], config)
+    ledger = ObservationLedger()
+    estimator = evaluator.SequentialBayesianEstimator(config)
+    events = [
+        InputEvent("T2", 1, 0.0, 0.0, 0.0, 4.22, "K", source_id="LS1_B"),
+        InputEvent("T2", 1, 0.0, 0.0, 0.0, 4.21, "K", source_id="LS1_A"),
+    ]
+
+    fresh = ledger.ingest(events, now_s=0.0)
+    belief = estimator.update(plant.state(), fresh, ledger)
+    assert len(fresh) == ledger.unique_count == belief.unique_conversions == 2
+    assert estimator._builder.all_t2_values == [4.21, 4.22]
+    assert estimator.update(plant.state(), events, ledger).unique_conversions == 2
+
+
 @pytest.mark.parametrize("channel", ["P_a", "P_b", "T2", "T1", "T_screen", "Tf_top"])
 @pytest.mark.parametrize("alternative_first", [False, True])
 def test_stage4_seam_conflicts_bind_prefix_and_eligibility_in_both_arrival_orders(channel, alternative_first):
@@ -884,7 +935,8 @@ def test_stage4_seam_evaluator_strict_trace_requires_review_rows():
     assert missing_review["claim_eligibility"] == "UNVERIFIED"
 
 
-def test_stage4_seam_aba_revokes_heated_readback_conflict_delivered_after_shelf(_stage4_aba_bundle):
+@pytest.mark.parametrize("first_seen_bad", [False, True])
+def test_stage4_seam_aba_revokes_heated_readback_conflict_delivered_after_shelf(_stage4_aba_bundle, first_seen_bad):
     cfg, pcfg, plant, ledger, est, witness, _, applied, branches, lifecycle, _ = _clone_bundle(_stage4_aba_bundle)
 
     class LateHeatedPowerConflict(_AbaPlantProxy):
@@ -900,7 +952,10 @@ def test_stage4_seam_aba_revokes_heated_readback_conflict_delivered_after_shelf(
                 )
             if self._post_start_s is not None and not self.delivered:
                 assert self.original is not None
-                events.append(replace(self.original, value=self.original.value + 0.7))
+                if first_seen_bad:
+                    events.append(replace(self.original, conversion_id=1_000_000, quality="bad", value=math.nan))
+                else:
+                    events.append(replace(self.original, value=self.original.value + 0.7))
                 self.delivered = True
             return events
 
@@ -915,7 +970,8 @@ def test_stage4_seam_aba_revokes_heated_readback_conflict_delivered_after_shelf(
     assert proxy.delivered
     assert controls["initial_settlement_certified"] is True
     assert controls["power_return_check"]["post_off_confirmed"] is True
-    assert controls["power_return_check"]["claim_eligibility"] == "CONFLICTING_CONVERSION"
+    expected = "POST_FREEZE_CONFLICT" if first_seen_bad else "CONFLICTING_CONVERSION"
+    assert controls["power_return_check"]["claim_eligibility"] == expected
     assert controls["aba_return_check"]["status"] == "unresolved"
 
 
@@ -989,7 +1045,8 @@ def test_plant_holds_a_conversion_until_its_exact_availability():
     assert any(ev.channel == "P_a" and ev.available_time_s == available_s for ev in events)
 
 
-def test_stage4_seam_settlement_off_is_revoked_at_review(_stage4_aba_bundle):
+@pytest.mark.parametrize("first_seen", [False, True])
+def test_stage4_seam_settlement_off_is_revoked_at_review(_stage4_aba_bundle, first_seen):
     cfg, pcfg, _, ledger, est, witness, belief, applied, branches, lifecycle, total = _clone_bundle(_stage4_aba_bundle)
 
     def verify():
@@ -1004,13 +1061,20 @@ def test_stage4_seam_settlement_off_is_revoked_at_review(_stage4_aba_bundle):
         event for event in ledger.channel_series("P_a")
         if lifecycle["zero_confirmed_s"] < event.sample_time_s <= total
     )
+    if first_seen:
+        reading = replace(reading, conversion_id=max(event.conversion_id for event in ledger.events) + 1)
     frozen = ledger.canonical_prefix_digest(total)
+    historical = verify_dual_branch_off(ledger, t_off_s=lifecycle["zero_confirmed_s"], t_end_s=total, max_gap_s=2.0)
     ledger.ingest([replace(reading, value=0.7)], now_s=total + 1.0)
     assert ledger.canonical_prefix_digest(total) == frozen
+    assert verify_dual_branch_off(
+        ledger, t_off_s=lifecycle["zero_confirmed_s"], t_end_s=total, max_gap_s=2.0,
+    ) == historical
     assert verify() == (False, "POST_FREEZE_CONFLICT", None)
 
 
-def test_stage4_seam_aba_revokes_initial_settlement_if_conflict_arrives_on_heated_shelf(_stage4_aba_bundle):
+@pytest.mark.parametrize("support", ["initial_conflict", "initial_first_seen", "pre_first_seen", "pre_bad_temperature"])
+def test_stage4_seam_aba_revokes_off_if_conflict_arrives_on_heated_shelf(_stage4_aba_bundle, support):
     cfg, pcfg, plant, ledger, est, witness, _, applied, branches, lifecycle, total = _clone_bundle(_stage4_aba_bundle)
     original = next(
         event for event in ledger.channel_series("P_a")
@@ -1023,7 +1087,17 @@ def test_stage4_seam_aba_revokes_initial_settlement_if_conflict_arrives_on_heate
         def observe(self):
             events = super().observe()
             if self._heated and not self.delivered:
-                events.append(replace(original, value=0.7))
+                reading = original
+                if support in ("pre_first_seen", "pre_bad_temperature"):
+                    channel = "T2" if support == "pre_bad_temperature" else "P_a"
+                    reading = ledger.channel_series(channel)[-4]
+                    assert reading.sample_time_s > total
+                if support != "initial_conflict":
+                    reading = replace(reading, conversion_id=1_000_000)
+                if support == "pre_bad_temperature":
+                    events.append(replace(reading, quality="bad", value=math.nan))
+                else:
+                    events.append(replace(reading, value=0.7))
                 self.delivered = True
             return events
 
@@ -1038,10 +1112,17 @@ def test_stage4_seam_aba_revokes_initial_settlement_if_conflict_arrives_on_heate
 
     assert proxy.delivered
     assert controls["control_heating_allowed"] is True
-    assert result["initial_settlement_certified"] is False
-    assert result["t_min_initial_k"] is None
-    assert controls["initial_settlement_failure_reason"] == "POST_FREEZE_CONFLICT"
-    assert controls["power_return_check"]["claim_eligibility"] == "ELIGIBLE"
+    if support == "pre_bad_temperature":
+        assert result["initial_settlement_certified"] is True
+        assert controls["temp_return_check"]["claim_eligibility"] == "POST_FREEZE_CONFLICT"
+    elif support == "pre_first_seen":
+        assert result["initial_settlement_certified"] is True
+        assert controls["power_return_check"]["claim_eligibility"] == "POST_FREEZE_CONFLICT"
+    else:
+        assert result["initial_settlement_certified"] is False
+        assert result["t_min_initial_k"] is None
+        assert controls["initial_settlement_failure_reason"] == "POST_FREEZE_CONFLICT"
+        assert controls["power_return_check"]["claim_eligibility"] == "ELIGIBLE"
     assert controls["aba_return_check"]["status"] == "unresolved"
 
 

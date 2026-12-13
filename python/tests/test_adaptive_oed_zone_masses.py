@@ -661,11 +661,10 @@ def test_audit_p1_p2_seam_rebind_stress14_int_float_digest_and_nonfinite_cf_diff
             cid += 6
             ledger14.ingest(evs, tk)
 
-    # Set plant clock cleanly to t_stop = 240.2 s without mutating ledger
-    plant14._now_s = t_stop
-    plant14._last_applied_power_w = 0.0
-    plant14._power_a_w = 0.0
-    plant14._power_b_w = 0.0
+    # Advance the plant and its ADC clocks together. The synthetic tail owns
+    # the journal up to t_stop, so drain the simulator's earlier deliveries.
+    assert plant14.advance(0.0, dt_s=t_stop, actuator_mode="TRACK").now_s == t_stop
+    plant14.observe()
 
     # Sync estimator snapshot to simulate 1-tick seam: settlement_belief (at t_B, convs=N-1) vs frozen_descent (at t_stop, convs=N)
     raw_bel = est14.snapshot()
@@ -737,19 +736,22 @@ def test_audit_p1_p2_seam_rebind_stress14_int_float_digest_and_nonfinite_cf_diff
         t_min_initial_sd_k=se_mean_2b,
         block_drift_upper_95_k=1.6448536269514722 * se_diff,
     )
-    ok_v, reason_v, _ = validate_settlement_witness(
-        sw_exact,
-        config=cfg14,
-        planner_config=p_cfg14,
-        noise_config=noise14,
-        ledger=ledger14,
-        applied_powers=applied_p,
-        branch_powers=branch_p,
-        lifecycle_events=lc_ev,
-        belief=settle_bel,
-        total_time_s=t_stop,
-        require_tail_binding=True,
-    )
+    completion_check = {
+        "config": cfg14,
+        "planner_config": p_cfg14,
+        "noise_config": noise14,
+        "ledger": ledger14,
+        "applied_powers": applied_p,
+        "branch_powers": branch_p,
+        "lifecycle_events": lc_ev,
+        "belief": settle_bel,
+        "total_time_s": t_stop,
+        "require_tail_binding": True,
+    }
+    assert validate_settlement_witness(sw_exact, **completion_check) == (False, "UNVERIFIED", None)
+    # At t_stop the 1 Hz ADCs still report the last conversions from t_B.
+    ledger14.ingest(list(ledger14.latest_by_channel().values()), now_s=t_stop)
+    ok_v, reason_v, _ = validate_settlement_witness(sw_exact, **completion_check)
     assert ok_v is True, f"Expected valid stress_14 witness, got {reason_v}"
 
     # Force estimator.snapshot() to return frozen_bel at t_stop so the 1-tick seam re-bind executes!

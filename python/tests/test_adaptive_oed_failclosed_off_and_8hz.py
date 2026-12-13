@@ -145,6 +145,9 @@ def test_planner_and_evaluator_require_cold_domain_fixture_and_off():
         },
         "require_tail_binding": True,
     }
+    assert validate_settlement_witness(healthy, ledger=ledger, **tail) == (False, "UNVERIFIED", None)
+    # The final controller tick polls the same conversions on the 1 Hz ADC grid.
+    ledger.ingest(list(ledger.latest_by_channel().values()), now_s=clock[-1])
     assert validate_settlement_witness(healthy, ledger=ledger, **tail)[0]
 
     for t2, has_off, has_fixture, planner_reason, evaluator_reason in (
@@ -157,6 +160,7 @@ def test_planner_and_evaluator_require_cold_domain_fixture_and_off():
         observed = bad_controller._evaluate_zero_load_settlement(bad_state, belief, bad_ledger)
         assert not observed.settled and planner_reason in observed.reason
         claim = replace(healthy, t_min_initial_k=t2, t_raw_min_k=t2)
+        bad_ledger.ingest(list(bad_ledger.latest_by_channel().values()), now_s=clock[-1])
         accepted, reason, _ = validate_settlement_witness(claim, ledger=bad_ledger, **tail)
         assert not accepted and evaluator_reason in reason
 

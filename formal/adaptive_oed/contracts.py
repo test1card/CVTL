@@ -296,6 +296,14 @@ class ObservationLedger:
             if key[1] != "Tf_check" and event.available_time_s <= cutoff and arrived <= arrival_cutoff:
                 yield arrived, event
 
+    def _new_scientific_records(self, freeze_s: float, review_s: float) -> Iterator[tuple[str, InputEvent]]:
+        """Yield first-seen observations received since freeze, newest arrivals first."""
+        for (_, channel, _), (event, arrived) in reversed(self._seen.items()):
+            if arrived <= freeze_s:
+                break
+            if channel != "Tf_check" and arrived <= review_s and event.available_time_s <= review_s:
+                yield channel, event
+
     def _prefix_conflicts(
         self, cutoff_s: float, arrival_cutoff_s: float | None,
     ) -> Iterator[tuple[tuple[str, str, int], InputEvent, InputEvent]]:
@@ -839,7 +847,28 @@ def normalize_branch_power_channel(channel: str) -> Literal["P_a", "P_b"] | None
 
 
 
-REPLAY_CONFLICT_CHANNELS = ("P_a", "P_b", "P_total", "T2", "T1", "T_screen", "Tf_top", "Tf_mid", "Tf_bot")
+OFF_READBACK_CHANNELS = ("P_a", "P_b", "P_total")
+_TEMPERATURE_CHANNELS = ("T2", "T1", "T_screen", "Tf_top", "Tf_mid", "Tf_bot")
+REPLAY_CONFLICT_CHANNELS = (*OFF_READBACK_CHANNELS, *_TEMPERATURE_CHANNELS)
+
+
+def _readback_is_valid(event: InputEvent, expected_unit: str) -> bool:
+    return (
+        event.quality == "good"
+        and math.isfinite(event.value)
+        and event.sample_time_s + 0.5 * event.aperture_s <= event.available_time_s + 1e-9
+        and event.unit == expected_unit
+        and isinstance(event.unit, str)
+        and bool(event.unit.strip())
+        and isinstance(event.source_id, str)
+        and bool(event.source_id.strip())
+        and isinstance(event.calibration_id, str)
+        and bool(event.calibration_id.strip())
+    )
+
+
+def _off_readback_exceeds_tol(event: InputEvent) -> bool:
+    return abs(event.value) > DEFAULT_OFF_READBACK_TOL_W + 1e-12
 
 
 def check_claim_eligibility(
@@ -848,8 +877,10 @@ def check_claim_eligibility(
     freeze_s: float,
     review_s: float,
     ledger: ObservationLedger | None,
+    *,
+    off_intervals: Iterable[tuple[float, float]] = (),
 ) -> Literal["ELIGIBLE", "UNVERIFIED", "CONFLICTING_CONVERSION", "POST_FREEZE_CONFLICT"]:
-    """Check current eligibility without modifying the historical freeze prefix."""
+    """Recheck frozen support; apply the OFF bound only on declared zero-load intervals."""
     if (
         verified_at_freeze is not True
         or ledger is None
@@ -866,6 +897,22 @@ def check_claim_eligibility(
         return "CONFLICTING_CONVERSION"
     if ledger.relevant_conflicts(channels, intervals, used_conv_ids=used, cutoff_s=review_s):
         return "POST_FREEZE_CONFLICT"
+    if review_s > freeze_s:
+        names = {_observation_channel(channel) for channel in channels}
+        off_support = tuple(off_intervals)
+        for channel, event in ledger._new_scientific_records(freeze_s, review_s):
+            ts = event.sample_time_s
+            if channel not in names or not any(start <= ts <= end for start, end in intervals):
+                continue
+            is_power = channel in OFF_READBACK_CHANNELS
+            is_temperature = channel in _TEMPERATURE_CHANNELS
+            unit = "W" if is_power else "K" if is_temperature else event.unit
+            if not _readback_is_valid(event, unit) or (is_temperature and event.value <= 0.0):
+                return "POST_FREEZE_CONFLICT"
+            if is_power and any(start <= ts <= end for start, end in off_support) and (
+                event.value < 0.0 or _off_readback_exceeds_tol(event)
+            ):
+                return "POST_FREEZE_CONFLICT"
     return "ELIGIBLE"
 
 
@@ -941,12 +988,7 @@ def verify_dual_branch_off(
             historical_cutoff and ledger._seen[(event.source_id, channel, event.conversion_id)][1] > t_end_s
         ):
             continue
-        if (
-            ts + 0.5 * aperture > ta + eps
-            or event.unit != "W"
-            or not event.source_id.strip()
-            or not event.calibration_id.strip()
-        ):
+        if not _readback_is_valid(event, "W"):
             bad_channels.add(channel)
         else:
             branches[channel].append(event)
@@ -958,7 +1000,7 @@ def verify_dual_branch_off(
             return f"bad_branch_power_event_in_zero_load:{channel}"
         if not events:
             return f"missing_branch_off_measurements:{channel}"
-        if any(abs(event.value) > DEFAULT_OFF_READBACK_TOL_W + 1e-12 for event in events):
+        if any(_off_readback_exceeds_tol(event) for event in events):
             return f"branch_off_readback_exceeds_tol:{channel}"
         if not require_continuous:
             if t_end_s - events[-1].sample_time_s > max_gap_s + eps:
