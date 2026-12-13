@@ -13,6 +13,7 @@ if _REPO_ROOT not in sys.path:
 
 import numpy as np
 import pytest
+
 from formal.adaptive_oed.baselines import (
     B0StationaryController,
     B1FreeCooldownController,
@@ -803,11 +804,11 @@ def test_observation_ledger_tf_check_quarantine_and_bad_events() -> None:
     assert all(ev.channel.lower() != "tf_check" for ev in ledger.events)
     assert ledger.bad_events == (("Tf_mid", 1.2), ("Tf_bot", 1.8))
 
-    # Re-ingesting same Tf_check conversion counts as duplicate without inflating quarantined count
+    # Re-ingesting Tf_check leaves both quarantine and scientific duplicate counts unchanged.
     dup = ledger.ingest([evs[1]], now_s=3.0)
     assert dup == []
     assert ledger.quarantined_holdout_count == 3
-    assert ledger.duplicate_count == 1
+    assert ledger.duplicate_count == 0
 
 
 def test_snodgrass_deriv_controller_smooth_continuous_heating_on_dev01() -> None:

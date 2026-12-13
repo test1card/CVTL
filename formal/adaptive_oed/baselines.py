@@ -527,6 +527,7 @@ def audit_continuous_heating(
     max_consecutive_sign_flips: int = 8,
     max_sign_flip_density: float = 0.25,
     max_curvature_w_per_s2: float | None = None,
+    max_step_curvature_w_per_s2: float | None = None,
 ) -> dict[str, Any]:
     """Audit a closed-loop `(time_s, power_w)` trace for smooth strictly-positive heating.
 
@@ -546,10 +547,20 @@ def audit_continuous_heating(
       or truncated branch telemetry fails closed with `verdict = "insufficient_evidence"`.
     - The waveform checks include repeated short shelves and sustained, near-equal
       alternation above trace resolution even when each jump is below `osc_deadband_w`.
+    - `max_step_curvature_w_per_s2` checks isolated one-tick jumps. Both adjacent
+      changes in secant slope must exceed the curvature limit in opposite directions,
+      and the outer slopes must be consistent with the limit over their midpoint span.
+      `max_curvature_w_per_s2` independently bounds every change in slope.
     """
     branch_sum_tol = float(branch_sum_tol_w)
     if isinstance(branch_sum_tol_w, (bool, np.bool_)) or not math.isfinite(branch_sum_tol) or branch_sum_tol < 0:
         raise ValueError("branch_sum_tol_w must be finite and nonnegative")
+    if max_step_curvature_w_per_s2 is not None and (
+        isinstance(max_step_curvature_w_per_s2, (bool, np.bool_))
+        or not math.isfinite(max_step_curvature_w_per_s2)
+        or max_step_curvature_w_per_s2 < 0
+    ):
+        raise ValueError("max_step_curvature_w_per_s2 must be finite and nonnegative")
 
     nonfinite_power_count = 0
     pts: list[tuple[float, float]] = []
@@ -836,6 +847,7 @@ def audit_continuous_heating(
     abrupt_step_count = 0
     max_abs_slew = 0.0
     max_abs_curvature = 0.0
+    step_curvature_violation = False
     total_variation_w = 0.0
     step_limit = max(0.0, float(max_step_w))
     deadband = max(0.0, float(osc_deadband_w))
@@ -863,8 +875,23 @@ def audit_continuous_heating(
             if slopes:
                 prev_dt, prev_slope = slopes[-1]
                 dt_mid = 0.5 * (prev_dt + dt)
-                if dt_mid > 1e-12:
-                    max_abs_curvature = max(max_abs_curvature, abs(slope - prev_slope) / dt_mid)
+                curvature = (slope - prev_slope) / dt_mid
+                max_abs_curvature = max(max_abs_curvature, abs(curvature))
+                if (
+                    max_step_curvature_w_per_s2 is not None
+                    and not step_curvature_violation
+                    and len(slopes) >= 2
+                ):
+                    left_dt, left_slope = slopes[-2]
+                    left_span = 0.5 * (left_dt + prev_dt)
+                    left_curvature = (prev_slope - left_slope) / left_span
+                    outer_curvature = (slope - left_slope) / (left_span + dt_mid)
+                    limit = max_step_curvature_w_per_s2 + 1e-12
+                    step_curvature_violation = bool(
+                        left_curvature * curvature < 0.0
+                        and min(abs(left_curvature), abs(curvature)) > limit
+                        and abs(outer_curvature) <= limit
+                    )
             slopes.append((dt, slope))
         if dp > deadband + 1e-15:
             nontrivial_signs.append(1 if dp_signed > 0.0 else -1)
@@ -906,7 +933,7 @@ def audit_continuous_heating(
             or (n_sign_pairs >= 8 and sign_flip_count >= 6 and sign_flip_density > density_limit + 1e-12)
         )
     )
-    curvature_violation = bool(
+    curvature_violation = step_curvature_violation or bool(
         max_curvature_w_per_s2 is not None
         and max_abs_curvature > float(max_curvature_w_per_s2) + 1e-12
     )

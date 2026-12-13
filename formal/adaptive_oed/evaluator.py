@@ -27,10 +27,10 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import inspect
 import json
 import math
 import time
+from bisect import bisect_right
 from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from typing import Any
@@ -50,7 +50,9 @@ from .clock_witness import (
     validate_clock_witnesses,
 )
 from .contracts import (
+    DEFAULT_OFF_READBACK_TOL_W,
     DEFAULT_SETTLE_COLD_MAX_K,
+    REPLAY_CONFLICT_CHANNELS,
     AssemblyPriorSpec,
     BeliefSnapshot,
     BenchmarkOutcome,
@@ -66,6 +68,8 @@ from .contracts import (
     SettlementWitness,
     StoppingStatus,
     TruthReference,
+    check_claim_eligibility,
+    normalize_branch_power_channel,
     validate_external_actuator_permission,
     verify_dual_branch_off,
 )
@@ -231,14 +235,16 @@ def serialize_plant_state(state: PlantState) -> dict[str, Any]:
 
 
 def serialize_input_event(ev: InputEvent) -> dict[str, Any]:
-    """Serialize `InputEvent` into a JSON-safe dict (preserving NaN bad samples as None)."""
+    """Serialize an input event with its original nonfinite value preserved."""
+    value = _json_float(ev.value)
     return {
         "channel": str(ev.channel),
         "conversion_id": int(ev.conversion_id),
         "sample_time_s": float(ev.sample_time_s),
         "available_time_s": float(ev.available_time_s),
         "aperture_s": float(ev.aperture_s),
-        "value": _json_float(ev.value),
+        "value": value,
+        **({"value_hex": float(ev.value).hex()} if value is None else {}),
         "unit": str(ev.unit),
         "quality": str(ev.quality),
         "calibration_id": str(ev.calibration_id),
@@ -830,6 +836,17 @@ def compute_prior_spec_digest(prior: PriorSpec) -> str:
     return _sha256_json(payload)
 
 
+def _journal_prefix_binding(ledger: ObservationLedger, freeze_s: float) -> dict[str, Any]:
+    digest, accepted, bad, conflicts = ledger.canonical_prefix_digest(freeze_s)
+    return {
+        "ledger_digest": digest,
+        "journal_prefix_schema_version": 2,
+        "journal_prefix_count": accepted,
+        "journal_prefix_bad_count": bad,
+        "journal_prefix_conflict_count": conflicts,
+    }
+
+
 def compute_provenance_digests(
     *,
     ledger: ObservationLedger,
@@ -843,24 +860,15 @@ def compute_provenance_digests(
     reorder_hold_s: float = 0.0,
     edge_period_s: float = 1.0,
     symmetric_tf_edge: bool = True,
-) -> dict[str, str]:
-    """Compute canonical SHA-256 provenance digests binding inputs, config, grid/basis, and belief."""
-    ledger_payload = [
-        (
-            ev.channel,
-            int(ev.conversion_id),
-            round(float(ev.sample_time_s), 9),
-            round(float(ev.available_time_s), 9),
-            _json_float(ev.value),
-            ev.quality,
-        )
-        for ev in ledger.events
-    ]
+) -> dict[str, Any]:
+    """Bind the belief to its causal journal prefix, replay configuration and powers."""
+    freeze_s = float(belief.now_s)
+    journal_binding = _journal_prefix_binding(ledger, freeze_s)
     powers_payload = [
         (round(float(t), 9), _json_float(p))
         for t, p in (applied_powers or [])
+        if float(t) <= freeze_s
     ]
-    ledger_digest = _sha256_json(ledger_payload)
     powers_digest = _sha256_json(powers_payload)
     config_digest = _sha256_json(asdict(config))
     eff_noise = (
@@ -893,7 +901,7 @@ def compute_provenance_digests(
     }
     provenance_digest = _sha256_json(
         {
-            "ledger_digest": ledger_digest,
+            **journal_binding,
             "applied_powers_digest": powers_digest,
             "config_digest": config_digest,
             "noise_digest": noise_digest,
@@ -903,7 +911,7 @@ def compute_provenance_digests(
         }
     )
     return {
-        "ledger_digest": ledger_digest,
+        **journal_binding,
         "applied_powers_digest": powers_digest,
         "config_digest": config_digest,
         "noise_digest": noise_digest,
@@ -932,6 +940,7 @@ def verify_release_by_replay(
     tol_w: float = 1e-4,
     sd_rel_tol: float = 1e-3,
     grid_tol_k: float = 1e-9,
+    review_s: float | None = None,
 ) -> dict[str, Any]:
     """Independently replay `SequentialBayesianEstimator` from immutable `(ledger, applied_powers)`
     BEFORE exposing hidden truth, and verify strict numerical and grid/basis parity of `claimed_belief`.
@@ -957,6 +966,12 @@ def verify_release_by_replay(
     ):
         if isinstance(tol_val, bool) or not math.isfinite(float(tol_val)) or float(tol_val) < 0.0:
             raise ValueError(f"invalid_{tol_name}: expected finite non-negative float, got {tol_val!r}")
+    freeze_s = float(claimed_belief.now_s)
+    if not math.isfinite(freeze_s) or freeze_s < 0.0:
+        raise ValueError("invalid belief freeze time")
+    review_time_s = max(freeze_s, ledger.latest_ingest_s) if review_s is None else review_s
+    if not _is_strict_finite_number(review_time_s) or review_time_s < freeze_s:
+        raise ValueError("review_s must be finite and at least the belief freeze time")
     release_mode = _resolve_release_mode(
         terminal_relinearize=bool(terminal_relinearize),
         retrospective_grid_profile=retrospective_grid_profile,
@@ -992,12 +1007,10 @@ def verify_release_by_replay(
         est_kwargs["online_grid_profile"] = online_grid_profile
     est = SequentialBayesianEstimator(config, **est_kwargs)
     replay_ledger = ObservationLedger()
-    events = sorted(
-        ledger.events,
-        key=lambda e: (e.available_time_s, e.sample_time_s, e.channel, e.conversion_id),
-    )
-    powers = sorted((float(t), float(p)) for t, p in (applied_powers or []))
-    cur_p = 0.0
+    records = sorted(ledger._scientific_prefix_records(freeze_s), key=lambda record: record[0])
+    powers = {float(t): float(p) for t, p in (applied_powers or []) if float(t) <= freeze_s}
+    tick_times = sorted(powers.keys() | {arrival_s for arrival_s, _ in records})
+    cur_p = 0.0 if powers else None
 
     win_sched = sorted(
         (
@@ -1011,15 +1024,15 @@ def verify_release_by_replay(
 
     latest_vals: dict[str, float] = {}
     idx = 0
-    n_ev = len(events)
+    n_ev = len(records)
     last_step_t: float | None = None
 
     def _step_at(t_now: float, p_val: float | None) -> None:
         nonlocal idx, w_idx, cur_win_s, last_step_t
         last_step_t = float(t_now)
         batch: list[InputEvent] = []
-        while idx < n_ev and float(events[idx].available_time_s) <= t_now + 1e-12:
-            ev = events[idx]
+        while idx < n_ev and records[idx][0] <= t_now:
+            _, ev = records[idx]
             batch.append(ev)
             if ev.quality == "good" and math.isfinite(ev.value):
                 latest_vals[ev.channel] = float(ev.value)
@@ -1047,18 +1060,9 @@ def verify_release_by_replay(
         accepted = replay_ledger.ingest(batch, t_now)
         est.update(st, accepted, replay_ledger, target_window_s=cur_win_s)
 
-    if powers:
-        for t_tick, p_tick in powers:
-            cur_p = p_tick
-            _step_at(t_tick, p_tick)
-        # Flush any events stamped strictly after the last applied_powers tick
-        while idx < n_ev:
-            t_avail = float(events[idx].available_time_s)
-            _step_at(t_avail, cur_p)
-    else:
-        while idx < n_ev:
-            t_avail = float(events[idx].available_time_s)
-            _step_at(t_avail, None)
+    for t_tick in tick_times:
+        cur_p = powers.get(t_tick, cur_p)
+        _step_at(t_tick, cur_p)
 
     if retrospective_grid_profile is not None:
         replayed = est.retrospective_map(
@@ -1108,55 +1112,23 @@ def verify_release_by_replay(
     r_mean = np.asarray(replayed.q2_mean_w, dtype=np.float64)
     r_sd = np.asarray(replayed.q2_sd_w, dtype=np.float64)
 
+    invalid_reason = None
     if c_mean is None or c_sd is None:
+        invalid_reason = "nonfinite_or_nonpositive_claimed_belief"
+    elif c_mean.shape != r_mean.shape or c_sd.shape != r_sd.shape:
+        invalid_reason = "shape_mismatch"
+    elif not (np.all(np.isfinite(c_mean)) and np.all(np.isfinite(c_sd)) and np.all(c_sd > 0.0)):
+        invalid_reason = "nonfinite_or_nonpositive_claimed_belief"
+    if invalid_reason is not None:
         return {
             "passed": False,
-            "reasons": ["nonfinite_or_nonpositive_claimed_belief", *reasons],
-            "max_mean_diff_w": None,
-            "min_sd_ratio": None,
-            "max_sd_ratio": None,
-            "min_sd_ratio_vs_replay": None,
-            "max_sd_ratio_vs_replay": None,
-            "visited_mask_match": False,
-            "t_grid_k_match": t_grid_k_match,
-            "max_t_grid_diff_k": max_t_grid_diff_k,
-            "basis_kind": str(expected_basis_kind),
-            "basis_kind_match": basis_kind_match,
-            "unique_conversions_match": False,
-            "background_match": False,
-            "net_match": False,
-            "contact_flux_match": False,
-            "assembly_params_match": False,
-            "release_mode": release_mode,
-            "replayed_windows": len(est.windows),
-        }
-
-    if c_mean.shape != r_mean.shape or c_sd.shape != r_sd.shape:
-        return {
-            "passed": False,
-            "reasons": ["shape_mismatch", *reasons],
-            "max_mean_diff_w": None,
-            "min_sd_ratio": None,
-            "max_sd_ratio": None,
-            "min_sd_ratio_vs_replay": None,
-            "max_sd_ratio_vs_replay": None,
-            "visited_mask_match": False,
-            "t_grid_k_match": t_grid_k_match,
-            "max_t_grid_diff_k": max_t_grid_diff_k,
-            "basis_kind": str(expected_basis_kind),
-            "basis_kind_match": basis_kind_match,
-            "unique_conversions_match": False,
-            "background_match": False,
-            "net_match": False,
-            "contact_flux_match": False,
-            "assembly_params_match": False,
-            "release_mode": release_mode,
-            "replayed_windows": len(est.windows),
-        }
-    if not (np.all(np.isfinite(c_mean)) and np.all(np.isfinite(c_sd)) and np.all(c_sd > 0.0)):
-        return {
-            "passed": False,
-            "reasons": ["nonfinite_or_nonpositive_claimed_belief", *reasons],
+            "reasons": [invalid_reason, *reasons],
+            "numeric_match": False,
+            "verified_at_freeze": False,
+            "claim_eligibility": "UNVERIFIED",
+            "freeze_s": freeze_s,
+            "review_s": review_time_s,
+            **_journal_prefix_binding(ledger, freeze_s),
             "max_mean_diff_w": None,
             "min_sd_ratio": None,
             "max_sd_ratio": None,
@@ -1382,9 +1354,23 @@ def verify_release_by_replay(
                 if not ok_sc:
                     assembly_params_match = False
 
+    numeric_match = not reasons
+    support = {"channels": REPLAY_CONFLICT_CHANNELS, "intervals": ((0.0, freeze_s),)}
+    freeze_status = check_claim_eligibility(True, support, freeze_s, freeze_s, ledger)
+    review_status = check_claim_eligibility(True, support, freeze_s, review_time_s, ledger)
+    if review_status == "ELIGIBLE" and not numeric_match:
+        review_status = "UNVERIFIED"
+    if review_status != "ELIGIBLE" and (numeric_match or review_status != "UNVERIFIED"):
+        reasons.append(review_status)
     return {
-        "passed": len(reasons) == 0,
+        "passed": review_status == "ELIGIBLE",
         "reasons": reasons,
+        "numeric_match": numeric_match,
+        "verified_at_freeze": numeric_match and freeze_status == "ELIGIBLE",
+        "claim_eligibility": review_status,
+        "freeze_s": freeze_s,
+        "review_s": review_time_s,
+        **_journal_prefix_binding(ledger, freeze_s),
         "max_mean_diff_w": max_mean_diff,
         "min_sd_ratio": min_sd_ratio,
         "max_sd_ratio": max_sd_ratio,
@@ -1426,6 +1412,7 @@ def verify_belief_provenance(
     tol_w: float = 1e-4,
     sd_rel_tol: float = 1e-3,
     grid_tol_k: float = 1e-9,
+    review_s: float | None = None,
 ) -> dict[str, Any]:
     """Alias wrapper verifying strict numerical belief parity against immutable ledger via replay."""
     return verify_release_by_replay(
@@ -1448,6 +1435,7 @@ def verify_belief_provenance(
         tol_w=tol_w,
         sd_rel_tol=sd_rel_tol,
         grid_tol_k=grid_tol_k,
+        review_s=review_s,
     )
 
 
@@ -1499,7 +1487,13 @@ def _coerce_input_event_for_replay(raw: InputEvent | dict[str, Any]) -> InputEve
     if isinstance(raw, InputEvent):
         return raw
     val_raw = raw.get("value")
-    val = float("nan") if val_raw is None else float(val_raw)
+    if "value_hex" in raw:
+        value_hex = raw["value_hex"]
+        if val_raw is not None or value_hex not in ("nan", "inf", "-inf"):
+            raise ValueError("invalid input event value_hex")
+        val = float.fromhex(value_hex)
+    else:
+        val = float("nan") if val_raw is None else float(val_raw)
     q_raw = str(raw.get("quality", "good"))
     quality: QualityFlag = (
         q_raw if q_raw in ("good", "suspect", "bad") else "bad"  # type: ignore[assignment]
@@ -1574,6 +1568,8 @@ def verify_closed_loop_decisions_by_replay(
     power_tol_w: float = 1e-6,
     cost_tol: float = 1e-6,
     window_tol_s: float = 1e-6,
+    freeze_s: float | None = None,
+    review_s: float | None = None,
 ) -> dict[str, Any]:
     """Independently replay EVERY SINGLE TICK of a closed-loop trace from raw `(state, raw_events)`.
 
@@ -1589,11 +1585,20 @@ def verify_closed_loop_decisions_by_replay(
     """
     mismatches: list[dict[str, Any]] = []
     previous_now = None
+    tick_times: list[float] = []
     if not trace:
         mismatches.append({"tick_index": None, "field": "trace", "reason": "empty_trace"})
+    if review_s is not None and not _is_strict_finite_number(review_s):
+        raise ValueError("invalid review time for decision replay")
     for index, row in enumerate(trace):
         try:
             previous_now = _trace_tick_time(row, previous_now)
+            tick_times.append(previous_now)
+            if (review_s is None or previous_now <= review_s) and not isinstance(row.get("raw_events"), list):
+                mismatches.append(
+                    {"tick_index": index, "field": "trace.raw_events", "reason": "missing_or_invalid_raw_events"}
+                )
+                break
         except (ValueError, KeyError, TypeError, OverflowError) as exc:
             mismatches.append({"tick_index": index, "field": "trace.clock", "reason": str(exc)})
             break
@@ -1603,12 +1608,33 @@ def verify_closed_loop_decisions_by_replay(
             "passed": False,
             "actions_matched": False,
             "decision_records_verified": False,
+            "verified_at_freeze": False,
+            "claim_eligibility": "UNVERIFIED",
             "ticks_replayed": 0,
             "mismatches": mismatches,
             "clock_replay_used": False,
             "clock_witness_audit": None,
             "external_wall_clock_authenticity": EXTERNAL_WALL_CLOCK_AUTHENTICITY_OFFLINE,
         }
+
+    last_trace_s = tick_times[-1]
+    freeze_time_s = last_trace_s if freeze_s is None else freeze_s
+    review_time_s = last_trace_s if review_s is None else review_s
+    if not (
+        _is_strict_finite_number(freeze_time_s)
+        and _is_strict_finite_number(review_time_s)
+        and tick_times[0] <= freeze_time_s <= last_trace_s
+        and review_time_s >= freeze_time_s
+    ):
+        raise ValueError("invalid freeze or review time for decision replay")
+    prefix_count = bisect_right(tick_times, freeze_time_s)
+    review_count = bisect_right(tick_times, review_time_s)
+    review_rows = trace[prefix_count:review_count]
+    if decision_records is not None and len(decision_records) == len(trace):
+        decision_records = decision_records[:prefix_count]
+    if clock_witnesses is not None and len(clock_witnesses) == len(trace):
+        clock_witnesses = clock_witnesses[:prefix_count]
+    trace = trace[:prefix_count]
 
     if decision_records is not None and len(decision_records) != len(trace):
         mismatches.append(
@@ -1683,7 +1709,7 @@ def verify_closed_loop_decisions_by_replay(
         for pre_idx, pre_row in enumerate(trace):
             pre_state = _coerce_plant_state_for_replay(pre_row["state"])
             pre_evs = [
-                _coerce_input_event_for_replay(ev) for ev in pre_row.get("raw_events", ())
+                _coerce_input_event_for_replay(ev) for ev in pre_row["raw_events"]
             ]
             pre_new = pre_ledger.ingest(pre_evs, pre_state.now_s)
             exp_now_seq.append(float(pre_state.now_s))
@@ -1784,7 +1810,7 @@ def verify_closed_loop_decisions_by_replay(
 
     for idx, row in enumerate(trace):
         state = _coerce_plant_state_for_replay(row["state"])
-        raw_events = [_coerce_input_event_for_replay(ev) for ev in row.get("raw_events", ())]
+        raw_events = [_coerce_input_event_for_replay(ev) for ev in row["raw_events"]]
         new_events = ledger.ingest(raw_events, state.now_s)
         tick_idx = int(row.get("tick_index", idx))
         now_s = float(state.now_s)
@@ -2343,19 +2369,48 @@ def verify_closed_loop_decisions_by_replay(
                 }
             )
 
-    no_mismatches = len(mismatches) == 0
-    if not no_mismatches:
+    journal_binding = _journal_prefix_binding(ledger, freeze_time_s)
+    if journal_binding["journal_prefix_count"] != ledger.unique_count:
+        mismatches.append(
+            {"tick_index": None, "field": "trace.raw_events", "reason": "causal_journal_prefix_mismatch"},
+        )
+    no_mismatches = not mismatches
+    support = {"channels": REPLAY_CONFLICT_CHANNELS, "intervals": ((0.0, freeze_time_s),)}
+    freeze_status = check_claim_eligibility(True, support, freeze_time_s, freeze_time_s, ledger)
+    for row in review_rows:
+        state = _coerce_plant_state_for_replay(row["state"])
+        ledger.ingest(
+            [_coerce_input_event_for_replay(ev) for ev in row["raw_events"]],
+            state.now_s,
+        )
+
+    review_status = check_claim_eligibility(True, support, freeze_time_s, review_time_s, ledger)
+    if review_status in ("CONFLICTING_CONVERSION", "POST_FREEZE_CONFLICT"):
+        mismatches.append({"tick_index": None, "field": "journal.correspondence", "reason": review_status})
+    if review_status == "ELIGIBLE" and (
+        freeze_status != "ELIGIBLE" or not no_mismatches or decision_records is None
+    ):
+        review_status = "UNVERIFIED"
+
+    if mismatches:
         status = "mismatch"
     elif decision_records is None:
         status = "actions_only_unverified"
+    elif review_status != "ELIGIBLE":
+        status = "unverified"
     else:
         status = "verified"
-    decision_records_verified = bool(no_mismatches and decision_records is not None)
+    decision_records_verified = review_status == "ELIGIBLE"
     return {
         "decision_provenance_status": status,
         "passed": decision_records_verified,
         "actions_matched": no_mismatches,
         "decision_records_verified": decision_records_verified,
+        "verified_at_freeze": bool(no_mismatches and freeze_status == "ELIGIBLE" and decision_records is not None),
+        "claim_eligibility": review_status,
+        "freeze_s": freeze_time_s,
+        "review_s": review_time_s,
+        **journal_binding,
         "ticks_replayed": ticks_replayed,
         "mismatches": mismatches,
         "clock_replay_used": clock_replay_used,
@@ -2524,34 +2579,15 @@ def _invoke_audit_continuous_heating(
     require_branch_powers: bool = False,
     enforce_no_flat_plateau: bool = False,
 ) -> dict[str, Any]:
-    """Call `audit_continuous_heating` cleanly across concurrent `baselines.py` signatures."""
-    sig = inspect.signature(audit_continuous_heating)
-    kwargs: dict[str, Any] = {}
-    if "branch_powers" in sig.parameters:
-        kwargs["branch_powers"] = branch_powers
-    if "require_branch_powers" in sig.parameters:
-        kwargs["require_branch_powers"] = bool(require_branch_powers)
-    if "enforce_no_flat_plateau" in sig.parameters:
-        kwargs["enforce_no_flat_plateau"] = bool(enforce_no_flat_plateau)
-    if "lifecycle_events" in sig.parameters and lifecycle_events is not None:
-        lc_tuples = _lifecycle_events_to_tuples(lifecycle_events)
-        if lc_tuples:
-            kwargs["lifecycle_events"] = lc_tuples
-
-    if kwargs or "lifecycle_events" in sig.parameters:
-        return audit_continuous_heating(applied_powers, **kwargs)
-
-    # Legacy fallback when baselines.audit_continuous_heating lacks lifecycle_events kwarg
-    ramp_begin_s = (
-        lifecycle_events.get("ramp_begin_s")
-        if isinstance(lifecycle_events, dict)
-        else None
+    """Check the applied trace for isolated jumps using the cold-end curvature ceiling."""
+    return audit_continuous_heating(
+        applied_powers,
+        branch_powers=branch_powers,
+        lifecycle_events=_lifecycle_events_to_tuples(lifecycle_events),
+        require_branch_powers=require_branch_powers,
+        enforce_no_flat_plateau=enforce_no_flat_plateau,
+        max_step_curvature_w_per_s2=0.15,
     )
-    if ramp_begin_s is not None:
-        active_pts = [(t, p) for t, p in applied_powers if float(t) <= float(ramp_begin_s) + 1e-9]
-        if active_pts:
-            return audit_continuous_heating(active_pts, stop_tail_s=0.0)
-    return audit_continuous_heating(applied_powers)
 
 
 ACHIEVABILITY_BANDS_K: tuple[tuple[str, float, float, bool], ...] = (
@@ -3000,14 +3036,14 @@ def _predict_frozen_contrast_and_sd(
     )
 
 
-def _check_fresh_dwell_window(
-    samples: Sequence[tuple[float, float, float, float]],
+def _check_fresh_dwell_window[Sample: tuple[float, ...]](
+    samples: Sequence[Sample],
     *,
     now_s: float,
     dwell_req_s: float,
     max_gap_s: float,
     min_samples: int = 6,
-) -> tuple[bool, list[tuple[float, float, float, float]]]:
+) -> tuple[bool, list[Sample]]:
     """Validate full dwell window `[now_s - dwell_req_s, now_s]` for freshness & gap-freedom."""
     if not samples:
         return False, []
@@ -3311,26 +3347,24 @@ def _extract_causal_channel_samples(
     enforce_available_cutoff: bool = False,
 ) -> list[tuple[float, float]]:
     """Extract unique good finite `(sample_time_s, value)` pairs sorted by sample time."""
-    seen: set[int] = set()
+    seen: set[tuple[str, int]] = set()
     pts: list[tuple[float, float]] = []
-    for ev in ledger.channel_series(channel):
+    events = (
+        (ev for _, ev in ledger._scientific_prefix_records(t_end) if ev.channel == channel)
+        if enforce_available_cutoff and t_end is not None
+        else ledger.channel_series(channel)
+    )
+    for ev in events:
         if ev.quality != "good":
             continue
         if not (_is_strict_finite_number(ev.sample_time_s) and _is_strict_finite_number(ev.value)):
             continue
-        cid = int(ev.conversion_id)
+        cid = (ev.source_id, int(ev.conversion_id))
         if cid in seen:
             continue
         t_samp = float(ev.sample_time_s)
-        if t_end is not None:
-            if t_samp > t_end + 1e-9:
-                continue
-            if (
-                enforce_available_cutoff
-                and _is_strict_finite_number(ev.available_time_s)
-                and float(ev.available_time_s) > t_end + 1e-9
-            ):
-                continue
+        if t_end is not None and t_samp > t_end + 1e-9:
+            continue
         if t_start is not None and t_samp < t_start - 1e-9:
             continue
         seen.add(cid)
@@ -3780,6 +3814,13 @@ def validate_settlement_witness(
         if not t2_thru_end:
             return False, "missing_ledger_t2_for_settlement", None
 
+        review_s = max(t_end, ledger.latest_ingest_s)
+        t2_eligibility = check_claim_eligibility(
+            True, {"channels": ("T2",), "intervals": ((t2_thru_end[0][0], t_end),)},
+            t_end, review_s, ledger,
+        )
+        if t2_eligibility != "ELIGIBLE":
+            return False, t2_eligibility, None
         min_ledger_t2 = min(v for _, v in t2_thru_end)
         ledger_t2_span = t2_thru_end[-1][0] - t2_thru_end[0][0]
         if t_end < effective_zl_dur - 1.0:
@@ -3827,16 +3868,23 @@ def validate_settlement_witness(
                 else max(0.0, t_end - effective_zl_dur)
             )
             max_p_gap_s = max(2.0, 4.0 * float(config.keithley_poll_interval_s))
+            off_end_s = t_run_end if t_run_end is not None else t_end
             off_w = verify_dual_branch_off(
                 ledger,
                 t_off_s=t_off_check,
-                t_end_s=t_run_end if t_run_end is not None else t_end,
+                t_end_s=off_end_s,
                 max_gap_s=max_p_gap_s,
                 block_s=b_eff,
                 block_end_s=t_end,
             )
             if not off_w.confirmed:
                 return False, f"dual_branch_off_unconfirmed:{off_w.reason}", None
+            off_eligibility = check_claim_eligibility(
+                True, {"channels": ("P_a", "P_b"), "intervals": ((t_off_check, off_end_s),)},
+                off_end_s, max(off_end_s, ledger.latest_ingest_s), ledger,
+            )
+            if off_eligibility != "ELIGIBLE":
+                return False, off_eligibility, None
 
             m1 = float(np.mean([v for _, v in b1_s]))
             m2 = float(np.mean([v for _, v in b2_s]))
@@ -3863,6 +3911,15 @@ def validate_settlement_witness(
             ):
                 return False, "witness_t2_stats_mismatch_ledger_recomputation", None
 
+            # Temperature environment is rechecked at review on its own support.
+            env_start = min(t_end - env_stale_limit_s, lc_t0) if lc_t0 is not None else t2_thru_end[0][0]
+            env_eligibility = check_claim_eligibility(
+                True,
+                {"channels": ("T1", "T_screen", "Tf_top"), "intervals": ((env_start, t_end),)},
+                t_end, review_s, ledger,
+            )
+            if env_eligibility != "ELIGIBLE":
+                return False, env_eligibility, None
             # Fresh T1 & T_screen evidence in trailing 60 s window
             scr_recent = _extract_causal_channel_samples(
                 ledger,
@@ -3965,6 +4022,42 @@ def validate_settlement_witness(
     return True, None, (canonical_witness if canonical_witness is not None else settlement_witness)
 
 
+def _heated_branch_power_evidence_failure(
+    ledger: ObservationLedger, *, start_s: float, end_s: float, max_gap_s: float,
+) -> str | None:
+    """Require causal, continuous readback on both branches of a heated shelf."""
+    eps = 1e-9
+    branches: dict[str, list[tuple[float, float]]] = {"P_a": [], "P_b": []}
+    for _, ev in ledger._scientific_prefix_records(end_s):
+        ts, ta = ev.sample_time_s, ev.available_time_s
+        if ts - 0.5 * ev.aperture_s < start_s - eps:
+            continue
+        branch = normalize_branch_power_channel(ev.channel)
+        if branch is None:
+            continue
+        if (
+            ts + 0.5 * ev.aperture_s > ta + eps
+            or ev.quality != "good"
+            or ev.unit != "W"
+            or not ev.source_id.strip()
+            or not ev.calibration_id.strip()
+            or not _is_strict_finite_number(ev.value)
+        ):
+            return f"invalid_heated_branch_power_measurement:{branch}"
+        branches[branch].append((ts, ev.value))
+
+    for branch, samples in branches.items():
+        fresh, _ = _check_fresh_dwell_window(
+            sorted(samples), now_s=end_s, dwell_req_s=end_s - start_s,
+            max_gap_s=max_gap_s, min_samples=1,
+        )
+        if not fresh:
+            return f"missing_continuous_heated_branch_power_evidence:{branch}"
+        if not any(power > DEFAULT_OFF_READBACK_TOL_W for _, power in samples):
+            return f"heated_branch_power_not_observed:{branch}"
+    return None
+
+
 def _blocked_aba_return_checks(
     blocked_reason: str,
     *,
@@ -3981,6 +4074,7 @@ def _blocked_aba_return_checks(
         "both_settled": False,
         "pre_off_confirmed": bool(pre_off_confirmed),
         "post_off_confirmed": False,
+        "heated_power_confirmed": False,
         "intervening_heating_occurred": False,
         "delta_n_stationary_w": None,
         "power_return_ok": False,
@@ -4069,7 +4163,7 @@ def run_terminal_stationary_shelves_post_freeze(
       3. `terminal_stationary_controls`:
          - `shelves`: matched-temperature contrasts using full joint frozen covariance
            (`Q2` spline + `B0` + signed 3-zone `ln_rad_eps_a` + shared `ln_power_gain`).
-         - `power_return_check`: confirmed A/B OFF at endpoints + intervening heating + power balance.
+         - `power_return_check`: confirmed A/B OFF at endpoints, continuous readbacks during heating, and power balance.
          - `temp_return_check`: correlated unique-timestamp paired `T2` difference + co-temporal
            `T1`/`T_screen` environmental comparability bound + 3-way verdict (`equivalent` |
            `shift_detected` | `unresolved`).
@@ -4179,17 +4273,11 @@ def run_terminal_stationary_shelves_post_freeze(
             if not params_ok:
                 precheck_block_reason = "settlement_belief_inconsistent_with_frozen_descent"
 
-    if precheck_block_reason is not None:
-        initial_witness_valid = False
-        initial_witness_block_reason: str | None = precheck_block_reason
-        validated_initial_witness: SettlementWitness | None = None
-    else:
-        witness_belief = settlement_belief if settlement_belief is not None else frozen_descent
-        (
-            initial_witness_valid,
-            initial_witness_block_reason,
-            validated_initial_witness,
-        ) = validate_settlement_witness(
+    witness_belief = settlement_belief if settlement_belief is not None else frozen_descent
+    entry_time_s = float(entry_state.now_s) if entry_clock_ok else None
+
+    def _review_initial_witness() -> tuple[bool, str | None, SettlementWitness | None]:
+        return validate_settlement_witness(
             settlement_witness,
             config=config,
             planner_config=planner_config,
@@ -4199,9 +4287,16 @@ def run_terminal_stationary_shelves_post_freeze(
             branch_powers=branch_powers,
             lifecycle_events=lifecycle_events,
             belief=witness_belief,
-            total_time_s=float(entry_state.now_s) if entry_clock_ok else None,
+            total_time_s=entry_time_s,
             require_tail_binding=True,
         )
+
+    if precheck_block_reason is not None:
+        initial_witness_valid = False
+        initial_witness_block_reason: str | None = precheck_block_reason
+        validated_initial_witness: SettlementWitness | None = None
+    else:
+        initial_witness_valid, initial_witness_block_reason, validated_initial_witness = _review_initial_witness()
         # Re-bind env_u against trusted live `frozen_descent` on a 1-tick seam so external
         # `settlement_belief` can never shrink env_u past `env_tol_k` or diverge from live estimator.
         if (
@@ -4353,6 +4448,7 @@ def run_terminal_stationary_shelves_post_freeze(
     shelf_records: list[dict[str, Any]] = []
     shelf_meta: list[dict[str, Any]] = []
     intervening_heating_occurred = False
+    heated_power_reason: str | None = None
     last_heat_end_s: float | None = None
     control_heating_allowed = True
     control_heating_blocked_reason: str | None = None
@@ -4548,9 +4644,14 @@ def run_terminal_stationary_shelves_post_freeze(
             if _is_strict_finite_number(getattr(st, "now_s", None))
             else t_enter
         )
-        if p_cmd > 1e-6 and max_p_applied_on_shelf > 1e-6:
-            intervening_heating_occurred = True
-            last_heat_end_s = now_end_s
+        if p_cmd > 1e-6:
+            if max_p_applied_on_shelf > 1e-6:
+                intervening_heating_occurred = True
+                last_heat_end_s = now_end_s
+            if aba_return_check and heated_power_reason is None:
+                heated_power_reason = _heated_branch_power_evidence_failure(
+                    ledger, start_s=t_enter, end_s=now_end_s, max_gap_s=max_power_gap_s,
+                )
 
         # Final freshness + gap re-verification over the FULL dwell window (NO min(dwell_req, 45.0)!)
         fresh_final, full_tail = _check_fresh_dwell_window(
@@ -4751,6 +4852,7 @@ def run_terminal_stationary_shelves_post_freeze(
             {
                 "label": label,
                 "commanded_power_w": float(p_cmd),
+                "start_s": t_enter,
                 "end_s": now_end_s,
                 "both_branches_off": bool(both_branches_off),
                 "off_reason": off_evidence.reason if off_evidence is not None and not off_evidence.confirmed else None,
@@ -4785,6 +4887,15 @@ def run_terminal_stationary_shelves_post_freeze(
                 )
                 break
 
+    initial_settlement_revoked = False
+    if initial_witness_valid and ledger.relevant_conflicts(
+        REPLAY_CONFLICT_CHANNELS, ((0.0, float(entry_state.now_s)),), cutoff_s=ledger.latest_ingest_s,
+    ):
+        initial_witness_valid, initial_witness_block_reason, _ = _review_initial_witness()
+        if not initial_witness_valid:
+            initial_settlement_revoked = True
+            t_min_initial_k = t_min_initial_sd_k = None
+
     # 2. Separate `power_return_check`, `temp_return_check`, and `aba_return_check` (Consultation #9 §1)
     power_return_check: dict[str, Any] | None = None
     temp_return_check: dict[str, Any] | None = None
@@ -4811,7 +4922,31 @@ def run_terminal_stationary_shelves_post_freeze(
         pre_off = bool(pre_m["both_branches_off"])
         post_off = bool(post_m["both_branches_off"])
         delta_n = float(post["n_stationary_w"] - pre["n_stationary_w"])
-        power_valid = both_settled and pre_off and post_off and intervening_heating_occurred
+        heated_power_confirmed = intervening_heating_occurred and heated_power_reason is None
+        review_s = max(post_m["end_s"], ledger.latest_ingest_s)
+        intervals = tuple((shelf["start_s"], shelf["end_s"]) for shelf in shelf_meta)
+        power_support = {
+            "channels": ("P_a", "P_b"),
+            "intervals": tuple(
+                (max(start, end - dwell_req) if meta["label"] in ("0_pre", "0_post") else start, end)
+                for meta, (start, end) in zip(shelf_meta, intervals)
+            ),
+        }
+        thermal_support = {
+            "channels": ("T2", "T1", "T_screen", "Tf_top", "Tf_mid", "Tf_bot"),
+            "intervals": intervals,
+        }
+        power_eligibility = check_claim_eligibility(
+            True, power_support, post_m["end_s"], review_s, ledger,
+        )
+        thermal_eligibility = check_claim_eligibility(
+            True, thermal_support, post_m["end_s"], review_s, ledger,
+        )
+        power_valid = (
+            both_settled and pre_off and post_off and heated_power_confirmed
+            and power_eligibility == "ELIGIBLE"
+            and not initial_settlement_revoked
+        )
         power_ok = bool(power_valid and abs(delta_n) <= tol_w)
         power_status = (
             "unresolved"
@@ -4828,6 +4963,9 @@ def run_terminal_stationary_shelves_post_freeze(
             "post_off_confirmed": post_off,
             "pre_off_reason": pre_m["off_reason"],
             "post_off_reason": post_m["off_reason"],
+            "heated_power_confirmed": heated_power_confirmed,
+            "heated_power_reason": heated_power_reason,
+            "claim_eligibility": power_eligibility,
             "intervening_heating_occurred": bool(intervening_heating_occurred),
             "delta_n_stationary_w": delta_n,
             "power_return_ok": power_ok,
@@ -4980,7 +5118,13 @@ def run_terminal_stationary_shelves_post_freeze(
             and (abs(delta_t2_k) - 1.96 * sigma_delta_t2_k) > float(temp_equivalence_margin_k)
         )
 
-        if not both_settled or delta_t2_k is None or sigma_delta_t2_k is None:
+        if initial_settlement_revoked:
+            temp_status = "unresolved"
+            temp_reason = initial_witness_block_reason or "initial_settlement_revoked"
+        elif power_eligibility != "ELIGIBLE" or thermal_eligibility != "ELIGIBLE":
+            temp_status = "unresolved"
+            temp_reason = power_eligibility if power_eligibility != "ELIGIBLE" else thermal_eligibility
+        elif not both_settled or delta_t2_k is None or sigma_delta_t2_k is None:
             temp_status = "unresolved"
             temp_reason = "endpoint_not_settled_or_missing_t2"
         elif not env_comparable:
@@ -4993,6 +5137,9 @@ def run_terminal_stationary_shelves_post_freeze(
         elif not (pre_off and post_off):
             temp_status = "unresolved"
             temp_reason = "missing_continuous_branch_off_evidence"
+        elif not heated_power_confirmed:
+            temp_status = "unresolved"
+            temp_reason = heated_power_reason or "no_intervening_heating"
         elif not raw_shift_detected and u_total_k is not None and (
             abs(delta_t2_k) + u_total_k <= float(temp_equivalence_margin_k)
         ):
@@ -5023,6 +5170,7 @@ def run_terminal_stationary_shelves_post_freeze(
             "env_comparable": env_comparable,
             "u_total_k": _json_float(u_total_k),
             "raw_shift_detected": raw_shift_detected,
+            "claim_eligibility": thermal_eligibility,
             "status": temp_status,
             "reason": temp_reason,
         }
@@ -5165,6 +5313,7 @@ def evaluate_belief_against_truth(
     tol_w: float = 1e-4,
     sd_rel_tol: float = 1e-3,
     grid_tol_k: float = 1e-9,
+    review_s: float | None = None,
     enforce_no_flat_plateau: bool = False,
 ) -> BenchmarkOutcome:
     """Compute standardized `BenchmarkOutcome` with ONE identical external certification rule.
@@ -5468,11 +5617,24 @@ def evaluate_belief_against_truth(
             tol_w=tol_w,
             sd_rel_tol=sd_rel_tol,
             grid_tol_k=grid_tol_k,
+            review_s=review_s,
         )
+        provenance_eligibility = provenance_replay_res["claim_eligibility"]
         if not provenance_replay_res["passed"]:
             cert_failures.append("provenance_replay_mismatch")
-    elif provenance_verified is False:
-        cert_failures.append("provenance_replay_mismatch")
+    else:
+        freeze_s = float(belief.now_s)
+        review_time_s = max(freeze_s, ledger.latest_ingest_s) if review_s is None else review_s
+        provenance_eligibility = check_claim_eligibility(
+            True, {"channels": REPLAY_CONFLICT_CHANNELS, "intervals": ((0.0, freeze_s),)},
+            freeze_s, review_time_s, ledger,
+        )
+        if provenance_eligibility == "ELIGIBLE" and provenance_verified is not True:
+            provenance_eligibility = "UNVERIFIED"
+        if provenance_verified is False or (provenance_verified is True and provenance_eligibility == "UNVERIFIED"):
+            cert_failures.append("provenance_replay_mismatch")
+    if provenance_eligibility in ("CONFLICTING_CONVERSION", "POST_FREEZE_CONFLICT"):
+        cert_failures.append(provenance_eligibility)
 
     # Continuity audit & profile-bound protocol adherence (evaluated BEFORE external_certified!)
     resolved_profile = resolve_controller_protocol_profile(
@@ -6030,6 +6192,7 @@ def evaluate_belief_against_truth(
             edge_period_s=edge_period_s,
             symmetric_tf_edge=symmetric_tf_edge,
         ),
+        "provenance_claim_eligibility": provenance_eligibility,
         "provenance_replay": provenance_replay_res,
         "prior_vs_posterior_assembly": extract_assembly_parameter_summary(
             belief, posterior_cov=posterior_cov
@@ -6107,6 +6270,7 @@ def evaluate_release_against_truth(
     tol_w: float = 1e-4,
     sd_rel_tol: float = 1e-3,
     grid_tol_k: float = 1e-9,
+    review_s: float | None = None,
     required_protocol_profile: str | None = None,
     planner_config: Any | None = None,
     noise_config: NoiseModelConfig | None = None,
@@ -6144,6 +6308,7 @@ def evaluate_release_against_truth(
         tol_w=tol_w,
         sd_rel_tol=sd_rel_tol,
         grid_tol_k=grid_tol_k,
+        review_s=review_s,
     )
     outcome = evaluate_belief_against_truth(
         scenario=scenario,
@@ -6187,6 +6352,7 @@ def evaluate_release_against_truth(
         tol_w=tol_w,
         sd_rel_tol=sd_rel_tol,
         grid_tol_k=grid_tol_k,
+        review_s=review_s,
         enforce_no_flat_plateau=eff_enforce_flat,
     )
     outcome.extra["provenance_replay"] = replay_check
@@ -6360,6 +6526,7 @@ def _execute_closed_loop_core(
                 "new_event_count": len(new_events),
                 "ledger_unique_count": ledger.unique_count,
                 "ledger_duplicate_count": ledger.duplicate_count,
+                "ledger_prefix_schema_version": 2,
                 "action": serialize_control_action(action),
                 "tick_ms": float(tick_ms),
                 "external_deadline_ms": float(effective_deadline_ms),

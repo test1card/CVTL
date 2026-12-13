@@ -1215,8 +1215,8 @@ def clopper_pearson_ci95(k: int, n: int) -> tuple[float, float]:
     return (lo, hi)
 
 
-def _checked_covariance(cov: np.ndarray, dim: int) -> np.ndarray:
-    """Check covariance matrices to a relative 1e-12 rounding tolerance."""
+def _checked_covariance(cov: np.ndarray, dim: int, *, positive_definite: bool = False) -> np.ndarray:
+    """Validate covariance symmetry and require SPD for free density coordinates."""
     cov = np.asarray(cov)
     if (
         cov.ndim < 2 or cov.shape[-2:] != (dim, dim)
@@ -1234,8 +1234,11 @@ def _checked_covariance(cov: np.ndarray, dim: int) -> np.ndarray:
     if np.any(np.abs(cov - transposed) > tolerance):
         raise ValueError("SBC covariance must be symmetric")
     sym = 0.5 * cov + 0.5 * transposed
-    if np.any(np.linalg.eigvalsh(sym)[..., 0] < -tolerance[..., 0, 0]):
+    minimum_eigenvalue = np.linalg.eigvalsh(sym)[..., 0]
+    if np.any(minimum_eigenvalue < -tolerance[..., 0, 0]):
         raise ValueError("SBC covariance must be positive semidefinite")
+    if positive_definite and np.any(minimum_eigenvalue <= 0.0):
+        raise ValueError("SBC covariance of free coordinates must be positive definite")
     return sym
 
 
@@ -1245,25 +1248,12 @@ def _mahalanobis_chi2_rank(
 ) -> tuple[float, float, int]:
     """Compute Mahalanobis d^2 = diff^T cov^{-1} diff and exact chi^2_df CDF rank."""
     df = int(diff.size)
-    sym = _checked_covariance(cov, df)
+    sym = _checked_covariance(cov, df, positive_definite=True)
     if df == 0:
         return (float("nan"), float("nan"), 0)
-    jitter = 0.0
-    for _ in range(6):
-        try:
-            cf = cho_factor(sym + jitter * np.eye(df, dtype=np.float64), lower=True)
-            sol = cho_solve(cf, diff)
-            d2 = float(max(0.0, np.dot(diff, sol)))
-            rank = float(chi2_dist.cdf(d2, df=df))
-            return (d2, rank, df)
-        except np.linalg.LinAlgError:
-            jitter = 1e-12 if jitter == 0.0 else jitter * 10.0
-    # Eigendecomposition fallback if numerically near-singular
-    eigvals, eigvecs = np.linalg.eigh(sym)
-    floor = max(1e-12 * float(np.max(eigvals)), 1e-15)
-    inv_eigs = 1.0 / np.maximum(eigvals, floor)
-    proj = eigvecs.T @ diff
-    d2 = float(np.sum((proj * proj) * inv_eigs))
+    factor, _ = cho_factor(sym, lower=True)
+    whitened = solve_triangular(factor, diff, lower=True)
+    d2 = float(whitened @ whitened)
     return (d2, float(chi2_dist.cdf(d2, df=df)), df)
 
 
@@ -1425,29 +1415,18 @@ def _conditional_gaussian_moments(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Exact Schur-complement conditional Gaussian moments `(mu_{a|b}, cov_{a|b})`."""
     d_b = int(mu_b.size)
-    sym_aa = _checked_covariance(cov_aa, mu_a.size)
+    sym_aa = _checked_covariance(cov_aa, mu_a.size, positive_definite=True)
     if d_b == 0:
         return mu_a.copy(), sym_aa
-    sym_bb = _checked_covariance(cov_bb, d_b)
+    sym_bb = _checked_covariance(cov_bb, d_b, positive_definite=True)
     rhs = np.column_stack((cov_ab.T, x_b - mu_b))
-    identity = np.eye(d_b)
-    jitter = 0.0
-    for _ in range(6):
-        try:
-            factor, _ = cho_factor(sym_bb + jitter * identity, lower=True)
-            whitened = solve_triangular(factor, rhs, lower=True)
-            break
-        except np.linalg.LinAlgError:
-            jitter = 1e-12 if jitter == 0.0 else jitter * 10.0
-    else:
-        eigvals, eigvecs = np.linalg.eigh(sym_bb)
-        floor = max(1e-12 * float(np.max(eigvals)), 1e-15)
-        whitened = (eigvecs.T @ rhs) / np.sqrt(np.maximum(eigvals, floor))[:, None]
+    factor, _ = cho_factor(sym_bb, lower=True)
+    whitened = solve_triangular(factor, rhs, lower=True)
     # Form the Schur term as a Gram matrix. A second triangular solve followed
     # by gain @ cov_ab.T can lose symmetry when the conditioning block is ill-conditioned.
     cross = whitened[:, :-1]
     mu_cond = mu_a + cross.T @ whitened[:, -1]
-    cov_cond = _checked_covariance(sym_aa - cross.T @ cross, mu_a.size)
+    cov_cond = _checked_covariance(sym_aa - cross.T @ cross, mu_a.size, positive_definite=True)
     return mu_cond, cov_cond
 
 
@@ -1597,13 +1576,46 @@ def _f_bg_trapezoidal_cdf(
     return cdf
 
 
+def _hpd_seed_sequence(
+    seed: int,
+    t_grid_k: Sequence[float],
+    *,
+    snapshot: Literal["standalone", "checkpoint", "stop"],
+    block: Literal["q2", "common13", "extra_given_common"],
+) -> np.random.SeedSequence:
+    """Address HPD Monte Carlo independently by trial, grid, snapshot and block.
+
+    Trials with the same address may intentionally share random numbers in paired
+    accuracy comparisons. Workers and evaluation order are outside the address.
+    """
+    snapshot_id = ("standalone", "checkpoint", "stop").index(snapshot)
+    block_id = ("q2", "common13", "extra_given_common").index(block)
+    grid_words = np.ascontiguousarray(t_grid_k, dtype="<f8").view("<u4").tolist()
+    # Purpose tag followed by exact, ordered binary64 grid coordinates.
+    return np.random.SeedSequence(
+        int(seed), spawn_key=(0x485044, snapshot_id, block_id, len(grid_words), *grid_words)
+    )
+
+
+def _hpd_mc_rngs(seed: int | np.random.SeedSequence) -> tuple[np.random.Generator, np.random.Generator]:
+    """Component-selection and Gaussian-noise streams at fixed role coordinates."""
+    root = seed if isinstance(seed, np.random.SeedSequence) else np.random.SeedSequence(seed)
+    selection, noise = (
+        np.random.default_rng(np.random.SeedSequence(
+            root.entropy, spawn_key=(*root.spawn_key, role), pool_size=root.pool_size,
+        ))
+        for role in (0, 1)
+    )
+    return selection, noise
+
+
 def _mixture_hpd_rank_with_se(
     x_true: np.ndarray,
     w_norm: np.ndarray,
     mu_sub: np.ndarray,
     cov_sub_batch: np.ndarray,
     *,
-    seed: int = 0,
+    seed: int | np.random.SeedSequence = 0,
     n_draws: int = 1500,
 ) -> tuple[float, float]:
     """Exact HPD rank `P_{X ~ p_mix}(log p_mix(X) >= log p_mix(x_true))` and MC standard error.
@@ -1617,7 +1629,7 @@ def _mixture_hpd_rank_with_se(
     w_k = w[keep]
     w_k = w_k / max(float(np.sum(w_k)), 1e-30)
     mu_k = mu_sub[:, keep]
-    cov_k = _checked_covariance(cov_sub_batch[keep], d_sub)
+    cov_k = _checked_covariance(cov_sub_batch[keep], d_sub, positive_definite=True)
     k_cnt = int(w_k.size)
     if k_cnt == 0 or d_sub == 0:
         return (float("nan"), float("nan"))
@@ -1626,17 +1638,16 @@ def _mixture_hpd_rank_with_se(
         _d2, rank_exact, _df = _mahalanobis_chi2_rank(x_true - mu_k[:, 0], cov_k[0])
         return (rank_exact, 0.0)
 
-    eye = np.eye(d_sub, dtype=np.float64)
-    L_k = np.linalg.cholesky(cov_k + 1e-12 * eye[None, :, :])
+    L_k = np.linalg.cholesky(cov_k)
     logdet_k = 2.0 * np.sum(
         np.log(np.maximum(np.diagonal(L_k, axis1=1, axis2=2), 1e-30)), axis=1
     )
     log_w_k = np.log(np.maximum(w_k, 1e-300))
     const = -0.5 * d_sub * math.log(2.0 * math.pi)
 
-    rng = np.random.default_rng(int(seed))
-    comp_ids = rng.choice(k_cnt, size=n_draws, p=w_k)
-    z_std = rng.standard_normal((n_draws, d_sub))
+    selection_rng, noise_rng = _hpd_mc_rngs(seed)
+    comp_ids = selection_rng.choice(k_cnt, size=n_draws, p=w_k)
+    z_std = noise_rng.standard_normal((n_draws, d_sub))
     samples = mu_k[:, comp_ids].T + np.einsum("mij,mj->mi", L_k[comp_ids], z_std)
 
     def _log_pmix(pts: np.ndarray) -> np.ndarray:
@@ -1661,7 +1672,7 @@ def _mixture_hpd_rank_subspace(
     mu_sub: np.ndarray,
     cov_sub_batch: np.ndarray,
     *,
-    seed: int = 0,
+    seed: int | np.random.SeedSequence = 0,
     n_draws: int = 1500,
 ) -> float:
     """Exact HPD rank `P_{X ~ p_mix}(log p_mix(X) >= log p_mix(x_true))` in `d_sub` dimensions."""
@@ -1681,7 +1692,7 @@ def _conditional_mixture_hpd_rank_with_se(
     cov_bb_batch: np.ndarray,
     cov_ab_batch: np.ndarray,
     *,
-    seed: int = 0,
+    seed: int | np.random.SeedSequence = 0,
     n_draws: int = 1500,
 ) -> tuple[float, float]:
     """Exact conditional Gaussian-mixture HPD rank for `p(X_a | X_b = x_b)` via Bayesian reweighting.
@@ -1709,30 +1720,11 @@ def _conditional_mixture_hpd_rank_with_se(
         if d_b == 0:
             log_lik_b = 0.0
         else:
-            sym_bb = _checked_covariance(cov_bb_k, d_b)
-            diff_b = x_b - mu_b_k
-            jitter = 0.0
-            logdet_b = 0.0
-            quad_b = 0.0
-            ok_b = False
-            for _ in range(6):
-                try:
-                    cf = cho_factor(sym_bb + jitter * np.eye(d_b, dtype=np.float64), lower=True)
-                    L_b = cf[0]
-                    logdet_b = float(2.0 * np.sum(np.log(np.maximum(np.diag(L_b), 1e-30))))
-                    sol_b = cho_solve(cf, diff_b)
-                    quad_b = float(max(0.0, np.dot(diff_b, sol_b)))
-                    ok_b = True
-                    break
-                except np.linalg.LinAlgError:
-                    jitter = 1e-12 if jitter == 0.0 else jitter * 10.0
-            if not ok_b:
-                eigvals, eigvecs = np.linalg.eigh(sym_bb)
-                floor = max(1e-12 * float(np.max(eigvals)), 1e-15)
-                clamped = np.maximum(eigvals, floor)
-                logdet_b = float(np.sum(np.log(clamped)))
-                proj_b = eigvecs.T @ diff_b
-                quad_b = float(np.sum((proj_b * proj_b) / clamped))
+            sym_bb = _checked_covariance(cov_bb_k, d_b, positive_definite=True)
+            L_b = np.linalg.cholesky(sym_bb)
+            logdet_b = float(2.0 * np.sum(np.log(np.diag(L_b))))
+            whitened_b = solve_triangular(L_b, x_b - mu_b_k, lower=True)
+            quad_b = float(whitened_b @ whitened_b)
             log_lik_b = const_b - 0.5 * logdet_b - 0.5 * quad_b
         log_w_post[out_i] = math.log(float(w_raw[src_i])) + log_lik_b
 
@@ -1780,6 +1772,7 @@ def evaluate_mixture_sbc_diagnostics(
     components: QuadratureMixtureComponents,
     t_grid_k: Sequence[float],
     hpd_seed: int = 0,
+    hpd_snapshot: Literal["standalone", "checkpoint", "stop"] = "standalone",
     hpd_draws: int = 1500,
 ) -> dict[str, Any]:
     """Compute exact 1D-quadrature mixture PITs, all 5 conditional/joint blocks, and HPD MC SE.
@@ -1796,7 +1789,7 @@ def evaluate_mixture_sbc_diagnostics(
     eta_pos = {int(full_i): loc_i for loc_i, full_i in enumerate(eta_idx.tolist())}
     w_n = np.asarray(components.w_norm, dtype=np.float64)
     mu_m = np.asarray(components.mu_mat, dtype=np.float64)
-    cov_b = _checked_covariance(components.cov_eta_batch, eta_idx.size)
+    cov_b = _checked_covariance(components.cov_eta_batch, eta_idx.size, positive_definite=True)
 
     # 1. Exact marginal mixture PITs for all coordinates
     pit_mix = np.empty(dim, dtype=np.float64)
@@ -1863,7 +1856,7 @@ def evaluate_mixture_sbc_diagnostics(
         w_n,
         mu_m[:n, :],
         cov_b[np.ix_(q_arr, q2_locs, q2_locs)],
-        seed=hpd_seed,
+        seed=_hpd_seed_sequence(hpd_seed, t_grid_k, snapshot=hpd_snapshot, block="q2"),
         n_draws=hpd_draws,
     )
     mc_se_at_90 = float(math.sqrt(0.9 * 0.1 / float(hpd_draws))) if hpd_draws > 0 else float("nan")
@@ -1878,7 +1871,7 @@ def evaluate_mixture_sbc_diagnostics(
             w_n,
             mu_m[common13_idx, :],
             cov_b[np.ix_(q_arr, c13_locs, c13_locs)],
-            seed=int(hpd_seed) + 17,
+            seed=_hpd_seed_sequence(hpd_seed, t_grid_k, snapshot=hpd_snapshot, block="common13"),
             n_draws=hpd_draws,
         )
     else:
@@ -1935,7 +1928,7 @@ def evaluate_mixture_sbc_diagnostics(
             cov_b[np.ix_(q_arr, e4_locs, e4_locs)],
             cov_b[np.ix_(q_arr, c13_locs, c13_locs)],
             cov_b[np.ix_(q_arr, e4_locs, c13_locs)],
-            seed=int(hpd_seed) + 31,
+            seed=_hpd_seed_sequence(hpd_seed, t_grid_k, snapshot=hpd_snapshot, block="extra_given_common"),
             n_draws=hpd_draws,
         )
         out.update(
@@ -1962,6 +1955,7 @@ def _evaluate_snapshot_sbc(
     t_grid_k: tuple[float, ...],
     mixture_components: QuadratureMixtureComponents | None = None,
     hpd_seed: int = 0,
+    hpd_snapshot: Literal["standalone", "checkpoint", "stop"] = "standalone",
 ) -> dict[str, Any]:
     """Compute all post-hoc SBC ranks, z-scores, errors, and ellipsoids for one belief snapshot."""
     n = len(t_grid_k)
@@ -1976,7 +1970,7 @@ def _evaluate_snapshot_sbc(
     q2_err = q2_mean - q2_true
     q2_z = (q2_true - q2_mean) / q2_sd
     q2_rank = norm_dist.cdf(q2_z)
-    q2_hit90 = np.abs(q2_err) <= (Z_90 * q2_sd)
+    q2_hit90 = (q2_rank >= 0.05) & (q2_rank <= 0.95)
     visited = tuple(bool(v) for v in belief.visited_mask)
 
     # Net cooling power N(T_k) = Q2(T_k) - B0 - eps_A * SIGMA_SB * (T_scr_ref^4 - T_k^4)
@@ -2008,7 +2002,7 @@ def _evaluate_snapshot_sbc(
         net_sd[i] = math.sqrt(max(float(g_vec @ (post_cov @ g_vec)), 1e-16))
     net_z = (net_true - net_mean) / net_sd
     net_rank = norm_dist.cdf(net_z)
-    net_hit90 = np.abs(net_mean - net_true) <= (Z_90 * net_sd)
+    net_hit90 = (net_rank >= 0.05) & (net_rank <= 0.95)
 
     # Assembly parameters marginal diagnostics (exact posterior_mean & diag(posterior_cov))
     asm_true = theta_true[n:]
@@ -2016,7 +2010,7 @@ def _evaluate_snapshot_sbc(
     asm_sd = np.sqrt(np.maximum(np.diag(post_cov[n:, n:]), 1e-16))
     asm_z = (asm_true - asm_mean) / asm_sd
     asm_rank = norm_dist.cdf(asm_z)
-    asm_hit90 = np.abs(asm_mean - asm_true) <= (Z_90 * asm_sd)
+    asm_hit90 = (asm_rank >= 0.05) & (asm_rank <= 0.95)
 
     # Multivariate Mahalanobis chi^2 ellipsoids (1 trial = 1 independent replicate!)
     d2_q2, rank_q2_maha, df_q2 = _mahalanobis_chi2_rank(
@@ -2141,6 +2135,7 @@ def _evaluate_snapshot_sbc(
             components=mixture_components,
             t_grid_k=t_grid_k,
             hpd_seed=hpd_seed,
+            hpd_snapshot=hpd_snapshot,
         )
         out_snap["mixture_diagnostics"] = mix_diag
         for k_mix, v_mix in mix_diag.items():
@@ -2314,7 +2309,8 @@ def _run_single_trial(spec: TrialSpec) -> dict[str, Any]:
             post_cov=checkpoint_snap[2],
             t_grid_k=prior.t_grid_k,
             mixture_components=checkpoint_snap[3],
-            hpd_seed=int(spec.seed) * 10 + 1,
+            hpd_seed=spec.seed,
+            hpd_snapshot="checkpoint",
         )
         if reached_checkpoint and checkpoint_snap is not None
         else None
@@ -2326,7 +2322,8 @@ def _run_single_trial(spec: TrialSpec) -> dict[str, Any]:
         post_cov=final_cov,
         t_grid_k=prior.t_grid_k,
         mixture_components=stop_mix_comp,
-        hpd_seed=int(spec.seed) * 10 + 2,
+        hpd_seed=spec.seed,
+        hpd_snapshot="stop",
     )
     reached_2400s = (
         reached_checkpoint
@@ -2381,9 +2378,12 @@ def _checked_rank(value: object, key: str) -> float:
     return rank
 
 
-def _checked_hit(value: object, key: str) -> bool:
+def _checked_hit(value: object, key: str, rank: float, *, central_pit: bool = False) -> bool:
     if type(value) is not bool:
         raise TypeError(f"SBC hit {key!r} must be a bool")
+    expected = 0.05 <= rank <= 0.95 if central_pit else rank <= 0.90
+    if value != expected:
+        raise ValueError(f"SBC hit {key!r} disagrees with rank {rank!r}")
     return value
 
 
@@ -2486,7 +2486,10 @@ def _build_q2_marginal_summary(
         errs = [float(tr[stage_key]["q2_err"][i]) for tr in valid_trials]
         sds = [float(tr[stage_key]["q2_sd"][i]) for tr in valid_trials]
         ranks = [_checked_rank(tr[stage_key][rank_key][i], rank_key) for tr in valid_trials]
-        hits = [_checked_hit(tr[stage_key][hit_key][i], hit_key) for tr in valid_trials]
+        hits = [
+            _checked_hit(tr[stage_key][hit_key][i], hit_key, rank, central_pit=True)
+            for tr, rank in zip(valid_trials, ranks, strict=True)
+        ]
         vis = [bool(tr[stage_key]["visited_mask"][i]) for tr in valid_trials]
 
         k_all = sum(hits)
@@ -2564,7 +2567,10 @@ def _build_asm_marginal_summary(
         errs = [float(tr[stage_key]["asm_err"][j]) for tr in valid_trials]
         sds = [float(tr[stage_key]["asm_sd"][j]) for tr in valid_trials]
         ranks = [_checked_rank(tr[stage_key][rank_key][j], rank_key) for tr in valid_trials]
-        hits = [_checked_hit(tr[stage_key][hit_key][j], hit_key) for tr in valid_trials]
+        hits = [
+            _checked_hit(tr[stage_key][hit_key][j], hit_key, rank, central_pit=True)
+            for tr, rank in zip(valid_trials, ranks, strict=True)
+        ]
         k_j = sum(hits)
         ci_j = clopper_pearson_ci95(k_j, n_trials)
         mean_sd = _safe_mean(sds)
@@ -2635,8 +2641,9 @@ def _aggregate_block_strict(
                 f"Missing required SBC block '{block_name}' ({rank_key}/{hit_key}) "
                 f"in stage '{stage_key}' trial index {idx_t}"
             )
-        ranks.append(_checked_rank(st[rank_key], rank_key))
-        hits += _checked_hit(st[hit_key], hit_key)
+        rank = _checked_rank(st[rank_key], rank_key)
+        hits += _checked_hit(st[hit_key], hit_key, rank)
+        ranks.append(rank)
         if hpd_mc_se_key is not None:
             if hpd_mc_se_key in st and math.isfinite(float(st[hpd_mc_se_key])):
                 mc_ses.append(float(st[hpd_mc_se_key]))
@@ -2818,7 +2825,10 @@ def _aggregate_stage(
         errs = [float(tr[stage_key]["net_err"][i]) for tr in valid_trials]
         sds = [float(tr[stage_key]["net_sd"][i]) for tr in valid_trials]
         ranks = [_checked_rank(tr[stage_key]["net_rank"][i], "net_rank") for tr in valid_trials]
-        hits = [_checked_hit(tr[stage_key]["net_hit90"][i], "net_hit90") for tr in valid_trials]
+        hits = [
+            _checked_hit(tr[stage_key]["net_hit90"][i], "net_hit90", rank, central_pit=True)
+            for tr, rank in zip(valid_trials, ranks, strict=True)
+        ]
         vis = [bool(tr[stage_key]["visited_mask"][i]) for tr in valid_trials]
         k_net = sum(hits)
         ci_net = clopper_pearson_ci95(k_net, n_trials)
@@ -2862,7 +2872,8 @@ def _aggregate_stage(
         _checked_rank(tr[stage_key]["maha_q2_vis_rank"], "maha_q2_vis_rank") for tr in maha_vis_valid
     ]
     maha_vis_hits = sum(
-        _checked_hit(tr[stage_key]["maha_q2_vis_hit90"], "maha_q2_vis_hit90") for tr in maha_vis_valid
+        _checked_hit(tr[stage_key]["maha_q2_vis_hit90"], "maha_q2_vis_hit90", rank)
+        for tr, rank in zip(maha_vis_valid, maha_vis_ranks, strict=True)
     )
     maha_vis_ci = clopper_pearson_ci95(maha_vis_hits, len(maha_vis_valid))
 

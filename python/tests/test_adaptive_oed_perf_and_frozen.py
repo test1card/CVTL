@@ -424,15 +424,16 @@ def test_planning_settle_reserve_decoupled_from_max_settle_s_dev02() -> None:
     assert energy_1200 == energy_2400
 
 
+@pytest.mark.parametrize("recorded_reserve", [1200.0, 900.0])
 def test_replay_trace_bundle_roundtrip_and_legacy_default_planning_settle_reserve(
-    tmp_path: Path,
+    tmp_path: Path, recorded_reserve: float,
 ) -> None:
     """`save_trace_bundle` / `load_trace_bundle` / `replay_trace_file` preserve `planning_settle_reserve_s`,
     reject invalid JSON values, and default legacy bundles missing the key to `1200.0`."""
     scenarios = {s.scenario_id: s for s in make_benchmark_scenarios()}
     sc = scenarios["dev_01_nominal"]
     cfg = PlantConfig(dt_control_s=1.0, max_horizon_s=40.0)
-    pcfg = PlannerConfig(planning_settle_reserve_s=900.0, max_settle_s=2400.0)
+    pcfg = PlannerConfig(planning_settle_reserve_s=recorded_reserve, max_settle_s=2400.0)
     planner = Oed2Planner(planner_config=pcfg, clock_fn=lambda: 0.0)
     _, trace = run_closed_loop(sc, cfg, planner, record_trace=True)
 
@@ -446,13 +447,13 @@ def test_replay_trace_bundle_roundtrip_and_legacy_default_planning_settle_reserv
         noise_config=NoiseModelConfig(),
     )
     loaded = load_trace_bundle(bundle_path)
-    assert loaded["planner_config"]["planning_settle_reserve_s"] == 900.0
+    assert loaded["planner_config"]["planning_settle_reserve_s"] == recorded_reserve
     assert loaded["planner_config"]["max_settle_s"] == 2400.0
 
     rep = replay_trace_file(bundle_path)
     assert rep.passed is True
 
-    # Legacy bundle missing `planning_settle_reserve_s` defaults cleanly to 1200.0
+    # The legacy omission defaults to 1200 s, but leaves the recorded digest intact.
     raw_doc = json.loads(bundle_path.read_text(encoding="utf-8"))
     raw_doc["planner_config"].pop("planning_settle_reserve_s", None)
     if raw_doc.get("ticks") and "trace_metadata" in raw_doc["ticks"][0]:
@@ -471,7 +472,12 @@ def test_replay_trace_bundle_roundtrip_and_legacy_default_planning_settle_reserv
     assert deser_legacy.planning_settle_reserve_s == 1200.0
     assert deser_legacy.max_settle_s == 2400.0
     rep_legacy = replay_trace_file(legacy_path)
-    assert rep_legacy.passed is True
+    assert rep_legacy.passed is (recorded_reserve == 1200.0)
+    if recorded_reserve == 900.0:
+        assert any(
+            row["diffs"]["clock_witness"]["reason"] == "witness_config_digest_mismatch"
+            for row in rep_legacy.mismatches
+        ), rep_legacy.mismatches
 
     # Invalid `planning_settle_reserve_s` in JSON fails closed on load
     for bad in (-1.0, True, "bad"):
