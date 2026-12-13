@@ -470,10 +470,10 @@ def test_stage4_root_rejects_omitted_t2_but_accepts_poll_without_new_conversion(
     assert any("missing_t2_observations" in failure for failure in verdict["failures"])
 
 
-@pytest.mark.parametrize("loss", ["all_readback", "readback_gap", "isolated_positive"])
+@pytest.mark.parametrize("loss", ["all_readback", "readback_gap", "isolated_positive", "periodic_positive"])
 def test_stage4_aba_requires_continuous_measured_heating(_stage4_aba_bundle, loss):
     cfg, pcfg, plant, ledger, est, witness, _, applied, branches, lifecycle, _ = _clone_bundle(_stage4_aba_bundle)
-    positive_branches = set()
+    keep_readback: dict[str, dict[int, bool]] = {"P_a": {}, "P_b": {}}
 
     class HeatedPowerLoss(_AbaPlantProxy):
         heat_start_s = None
@@ -486,18 +486,23 @@ def test_stage4_aba_requires_continuous_measured_heating(_stage4_aba_bundle, los
 
         def observe(self):
             events = super().observe()
-            if self.heat_start_s is None or self._post_start_s is not None:
+            if self.heat_start_s is None:
                 return events
-            if loss == "isolated_positive":
+            if loss in ("isolated_positive", "periodic_positive"):
                 remaining = []
                 for ev in events:
-                    if ev.channel in ("P_a", "P_b") and ev.value > 1e-6:
-                        if ev.channel in positive_branches:
+                    if ev.channel in keep_readback and ev.sample_time_s - 0.5 * ev.aperture_s >= self.heat_start_s:
+                        branch = keep_readback[ev.channel]
+                        if self._post_start_s is None and ev.conversion_id not in branch:
+                            keep_next = not branch if loss == "isolated_positive" else len(branch) % 4 == 0
+                            assert not keep_next or ev.value > 1e-6
+                            branch[ev.conversion_id] = keep_next
+                        if branch.get(ev.conversion_id) is False:
                             ev = replace(ev, value=0.0)
                             self.dropped += 1
-                        else:
-                            positive_branches.add(ev.channel)
                     remaining.append(ev)
+            elif self._post_start_s is not None:
+                return events
             elif loss == "readback_gap":
                 remaining = [
                     ev for ev in events
@@ -523,9 +528,14 @@ def test_stage4_aba_requires_continuous_measured_heating(_stage4_aba_bundle, los
     assert powers["pre_off_confirmed"] is True
     assert powers["post_off_confirmed"] is True
     assert powers["intervening_heating_occurred"] is True
+    if loss == "periodic_positive":
+        assert [len(branch) for branch in keep_readback.values()] == [226, 226]
+        assert [sum(branch.values()) for branch in keep_readback.values()] == [57, 57]
+        assert ledger.conflict_count == 0
     assert powers["heated_power_confirmed"] is False
-    if loss == "isolated_positive":
-        assert positive_branches == {"P_a", "P_b"}
+    if loss in ("isolated_positive", "periodic_positive"):
+        if loss == "isolated_positive":
+            assert [sum(branch.values()) for branch in keep_readback.values()] == [1, 1]
         assert powers["heated_power_reason"] == "heated_branch_power_not_sustained:P_a"
     else:
         assert powers["heated_power_reason"] == "missing_continuous_heated_branch_power_evidence:P_a"

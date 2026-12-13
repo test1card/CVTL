@@ -4098,11 +4098,7 @@ def _heated_branch_power_evidence_failure(
         )
         if not fresh:
             return f"missing_continuous_heated_branch_power_evidence:{branch}"
-        positive, _ = _check_fresh_dwell_window(
-            [(ts, power) for ts, power in samples if power > DEFAULT_OFF_READBACK_TOL_W],
-            now_s=end_s, dwell_req_s=end_s - start_s, max_gap_s=max_gap_s, min_samples=2,
-        )
-        if not positive:
+        if len(samples) < 2 or any(power <= DEFAULT_OFF_READBACK_TOL_W for _, power in samples):
             return f"heated_branch_power_not_sustained:{branch}"
     return None
 
