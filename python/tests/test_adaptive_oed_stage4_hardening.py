@@ -56,27 +56,46 @@ from test_adaptive_oed_aba_regressions import (
 from test_adaptive_oed_witness_cert_audit import _run_short_certified_trace
 
 
-def _pr54_primary_power_trace(scale):
+def _pr54_primary_power_trace(scale, *, terminal_menu=None, off_tick=1110, resumed_power=False):
     scenario = next(s for s in make_benchmark_scenarios() if s.scenario_id == "dev_01_nominal")
-    cfg = PlantConfig(t_init_k=300.0, ls218_poll_interval_s=0.125)
+    complete = terminal_menu is not None
+    cfg = PlantConfig(t_init_k=300.0, ls218_poll_interval_s=0.125, dt_control_s=1.0 if complete else 0.2)
     plant = CoupledCryoPlant()
     state = plant.reset(replace(scenario, seed=1001), cfg)
     ledger = ObservationLedger()
     trace = []
-    for tick in range(1201):
+    pulse_start, ramp_tick, pulse_end = (10, 100, 110) if complete else (100, 1000, 1100)
+    stop_tick = off_tick + 10 if complete else 1200
+    linear_ramp = terminal_menu in ("b2_preopt_terminal_ramp", "snodgrass_m2_terminal_ramp")
+    for tick in range(stop_tick + 1):
         events = plant.observe()
         accepted = ledger.ingest(events, state.now_s)
-        command = scale * math.sin(math.pi * (tick - 100) / 1000)**2 if 100 < tick < 1100 else 0.0
-        if tick == 1200:
+        command = 0.0
+        if pulse_start < tick < pulse_end:
+            command = scale * math.sin(math.pi * (tick - pulse_start) / (pulse_end - pulse_start))**2
+            if complete:
+                command += 0.002
+        if linear_ramp and ramp_tick <= tick < pulse_end:
+            if tick == ramp_tick:
+                ramp_start_w = state.last_applied_power_w
+            command = ramp_start_w * (pulse_end - tick) / (pulse_end - ramp_tick)
+        if resumed_power and tick == off_tick - 3:
+            command = 0.1
+        if tick == stop_tick:
             phase = "RUN_COMPLETE"
-        elif tick >= 1110:
+        elif complete and tick == stop_tick - 1:
+            phase = "BASE_SETTLED"
+        elif tick >= off_tick:
             phase = "ZERO_LOAD_COOLDOWN_SETTLE"
-        elif tick >= 1000:
+        elif tick >= ramp_tick:
             phase = "TERMINAL_RAMP_DOWN"
-        elif tick >= 101:
+        elif tick > pulse_start:
             phase = "ACTIVE_CONTINUOUS_HEATING"
         else:
             phase = "PRE_ENGAGE"
+        menu = terminal_menu if complete and phase == "TERMINAL_RAMP_DOWN" else "test_only"
+        if complete and menu.startswith("terminal_ramp_R") and tick > pulse_end:
+            menu = "terminal_ramp_waiting_off"
         trace.append({
             "tick_index": tick, "run_id": "primary-power-control", "now_s": state.now_s,
             "state": evaluator.serialize_plant_state(state),
@@ -85,13 +104,16 @@ def _pr54_primary_power_trace(scale):
             "ledger_duplicate_count": ledger.duplicate_count, "ledger_prefix_schema_version": 2,
             "action": {
                 "power_w": command, "actuator_mode": "TRACK", "lifecycle_phase": phase,
-                "mode": "stop" if tick == 1200 else "virtual_body",
-                "stopping_status": "incomplete" if tick == 1200 else "continue", "menu_id": "test_only",
+                "mode": "stop" if tick == stop_tick else "virtual_body",
+                "stopping_status": ("target_reached" if complete else "incomplete") if tick == stop_tick else "continue",
+                "menu_id": menu,
             },
         })
-        if tick < 1200:
+        if tick < stop_tick:
             state = plant.advance(command, dt_s=cfg.dt_control_s, actuator_mode="TRACK")
-    trace[0]["trace_metadata"] = {"plant_config_sha256": evaluator._sha256_json(asdict(cfg))}
+    trace[0]["trace_metadata"] = {
+        "plant_config_sha256": evaluator._sha256_json(asdict(cfg)), "initial_t2_error_bound_k": 0.1,
+    }
     return trace, ledger, cfg
 
 
@@ -114,6 +136,75 @@ def test_pr54_primary_power_apertures_and_incomplete_stop(scale, energy, status)
             assert branch["energy_zoh_j"] - branch["applied_energy_j"] == pytest.approx(
                 branch["aperture_correction_j"] + branch["residual_j"], abs=1e-13,
             )
+
+
+@pytest.mark.parametrize(("menu", "off_tick"), [
+    ("terminal_ramp_R120", 220), ("terminal_ramp_R240", 340), ("terminal_ramp_R320", 420),
+    ("b2_preopt_terminal_ramp", 111), ("snodgrass_m2_terminal_ramp", 111),
+])
+def test_pr54_primary_off_requires_nominal_hermite_end(menu, off_tick):
+    trace, ledger, cfg = _pr54_primary_power_trace(1.5, terminal_menu=menu, off_tick=off_tick)
+    assert trace[111]["state"]["power_a_w"] == trace[111]["state"]["power_b_w"] == 0.0
+    assert verify_dual_branch_off(ledger, t_off_s=110.0, t_end_s=111.0, max_gap_s=2.0, require_continuous=False).confirmed
+    proof = evaluator.verify_confirmation_trace(trace, ledger, run_id="primary-power-control", config=cfg)
+    assert proof["status"] == "VERIFIED", proof.get("reasons")
+    assert proof["off_tick"] == off_tick
+    assert proof["off_candidate_since_s"] == trace[110]["now_s"]
+
+
+@pytest.mark.parametrize(("mutation", "reason"), [
+    ("one_tick_early", "first_confirmed_off_missing"),
+    ("one_tick_late", "first_confirmed_off_tick_disagrees"),
+    ("missing_b", "power_readback_incomplete:P_b"),
+    ("conflicting_b", "conflicting_applied_power_readback"),
+    ("resumed_power", "nonmonotone_applied_terminal_ramp"),
+    ("empty_menu", "not enough values to unpack"),
+    ("mixed_menu", "too many values to unpack"),
+    ("unknown_menu", "unknown_ramp"),
+    ("longer_r", "first_confirmed_off_missing"),
+    ("shorter_r", "first_confirmed_off_tick_disagrees"),
+    ("hermite_as_linear", "first_confirmed_off_tick_disagrees"),
+])
+def test_pr54_primary_off_rejects_unqualified_terminal_trace(mutation, reason):
+    duration = 240 if mutation == "shorter_r" else 120
+    off_tick = 100 + duration
+    menu = f"terminal_ramp_R{duration}"
+    trace, ledger, cfg = _pr54_primary_power_trace(
+        1.5, terminal_menu=menu, off_tick=off_tick, resumed_power=mutation == "resumed_power",
+    )
+    if mutation == "one_tick_early":
+        trace[off_tick - 1]["action"]["lifecycle_phase"] = "ZERO_LOAD_COOLDOWN_SETTLE"
+    elif mutation == "one_tick_late":
+        trace[off_tick]["action"].update(lifecycle_phase="TERMINAL_RAMP_DOWN", menu_id="terminal_ramp_waiting_off")
+    elif mutation == "mixed_menu":
+        trace[101]["action"]["menu_id"] = "b2_preopt_terminal_ramp"
+    elif mutation in ("empty_menu", "unknown_menu", "longer_r", "shorter_r", "hermite_as_linear"):
+        replacement = {
+            "empty_menu": "terminal_ramp_waiting_off", "unknown_menu": "unknown_ramp",
+            "longer_r": "terminal_ramp_R240", "shorter_r": "terminal_ramp_R120",
+            "hermite_as_linear": "b2_preopt_terminal_ramp",
+        }[mutation]
+        for row in trace[100:off_tick]:
+            if row["action"]["menu_id"] == menu:
+                row["action"]["menu_id"] = replacement
+    elif mutation in ("missing_b", "conflicting_b"):
+        ledger = ObservationLedger()
+        for row in trace:
+            events = [evaluator._confirmation_event(raw) for raw in row["raw_events"]]
+            if mutation == "missing_b":
+                events = [event for event in events if event.channel != "P_b"]
+            elif row["tick_index"] == off_tick:
+                event = next(event for event in events if event.channel == "P_b")
+                events.append(replace(event, value=event.value + 0.7))
+            accepted = ledger.ingest(events, row["now_s"])
+            row.update(
+                raw_events=[evaluator.serialize_input_event(event) for event in events],
+                new_event_count=len(accepted), ledger_unique_count=ledger.unique_count,
+                ledger_duplicate_count=ledger.duplicate_count,
+            )
+    proof = evaluator.verify_confirmation_trace(trace, ledger, run_id="primary-power-control", config=cfg)
+    assert proof["status"] == "UNVERIFIED", proof
+    assert reason in proof["reasons"][0], proof["reasons"]
 
 
 @pytest.fixture(scope="module")

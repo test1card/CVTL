@@ -118,6 +118,7 @@ from .physics import (
 from .planner import (
     PlannerConfig,
     _check_block_density_and_gaps,
+    _hermite_ramp_power_w,
     _ou_block_diff_se_k,
 )
 from .plant import _CHANNEL_SPECS, CoupledCryoPlant
@@ -6922,12 +6923,16 @@ def verify_confirmation_trace(
             raise ValueError("nonmonotone_applied_terminal_ramp")
         gap = max(2.0, 4.0 * config.keithley_poll_interval_s)
         candidate = None
+        menu, = {trace[i]["action"]["menu_id"] for i in range(ramp, zero_tick)} - {"terminal_ramp_waiting_off"}
+        R = None if menu in ("b2_preopt_terminal_ramp", "snodgrass_m2_terminal_ramp") else {f"terminal_ramp_R{int(r)}": r for r in PlannerConfig().terminal_ramp_durations_s}[menu]
         for tick in range(ramp + 1, zero_tick + 1):
             if sum(branches[tick]) > DEFAULT_SIM_ZERO_POWER_TOL_W:
                 candidate = None
                 continue
             if candidate is None:
                 candidate = max(0.0, times[tick] - config.dt_control_s)
+            if R is not None and _hermite_ramp_power_w(sum(branches[ramp]), times[tick] - begin_ramp, R) != 0.0:
+                continue
             if verify_dual_branch_off(
                 replayed, t_off_s=candidate, t_end_s=times[tick], max_gap_s=gap, require_continuous=False,
             ).confirmed:
