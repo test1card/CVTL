@@ -452,6 +452,7 @@ def test_dispatcher_open_cli_runs_only_open_synthetic_telemetry(capsys) -> None:
     assert dispatcher.main(["--panel", "open", "--horizon-s", "2"]) == 0
     run, = json.loads(capsys.readouterr().out)["runs"]
     assert (run["seed"], run["origin"], run["run_complete"]) == (1001, "test_only", False)
+    assert run["t_init_k"] == 300.0
     assert run["run_complete"] is False
     assert all(band["status"] == "RUN_INCOMPLETE" for band in run["temperature_bands"].values())
     assert run["resources_vs_reference"]["status"] in ("UNDEFINED", "PROTOCOL_INCOMPARABLE")
@@ -505,24 +506,43 @@ def _comparison_run(arm, *, completed=True, evaluated=True, group="common_r4", r
     controller = dispatcher.build_dispatcher_controller(arm, config, rmax_mode=rmax_mode)
     common = group == "common_r4"
     scenario, seed, run_id = "dev_01_nominal", 1001, f"open-{arm}"
+    engage, off = 3.375, 26.720
+    scheduled = settlement_v2.SequentialSettlementConfig().look_times_s[0]
+    settled = off + scheduled
     snapshot = dispatcher.capture_descent_snapshot(
         SimpleNamespace(belief=_snap_belief), run_id=run_id, arm=arm, scenario_id=scenario, seed=seed,
-        tick_index=4, t_s=4.0, ledger=ObservationLedger(), configuration={},
+        tick_index=4, t_s=settled, ledger=ObservationLedger(), configuration={},
     )
-    temperatures = [7.0, 6.0, 5.0, 4.5] if evaluated else [7.0, 6.5]
+    temperatures = np.linspace(7.0, 4.5, 25) if evaluated else [7.0, 6.5]
     bands = dispatcher.score_frozen_descent(
         snapshot, temperatures, [1.0] * len(temperatures), tripped_or_inhibited=False, completed=completed,
     )
     snapshot_sha256 = snapshot["snapshot_sha256"]
     return {
         "scenario": scenario, "seed": seed, "run_id": run_id, "arm": arm, "comparison_group": group,
-        "energy_j": 100.0, "elapsed_s": 100.0, "run_complete": completed, "cadence_hz": 8.0,
+        "energy_j": 100.0, "elapsed_s": settled + 0.2, "run_complete": completed, "cadence_hz": 8.0,
         "stopping_rule_id": controller.stopping_rule_id if common else "legacy",
         "common_protocol": controller.protocol if common else None,
         "protocol_digest": controller.protocol_digest if common else None,
-        "rmax": _blackman(31.0, 3.375, 26.720, protocol=rmax_mode),
+        "rmax": _blackman(31.0, engage, off, protocol=rmax_mode),
         "temperature_bands": bands, "band_results_sha256": dispatcher._band_results_sha256(snapshot_sha256, bands),
-        "snapshot": snapshot, "snapshot_sha256": snapshot_sha256, "lifecycle": {"base_settled_s": 4.0},
+        "snapshot": snapshot, "snapshot_sha256": snapshot_sha256,
+        "lifecycle": {
+            "engage_time_s": engage, "zero_confirmed_s": off, "base_settled_s": settled,
+            "phases_seen": ["ACTIVE_CONTINUOUS_HEATING", "ZERO_LOAD_COOLDOWN_SETTLE", "BASE_SETTLED", "RUN_COMPLETE"],
+            "trip_time_s": None,
+        },
+        "tripped_or_inhibited": False, "off_ab_confirmed": completed, "descent_quality_ok": True,
+        "r4_settlement": {
+            "accepted": completed, "run_complete": completed,
+            "accepted_look_after_off_s": scheduled, "bound_a_1200_k": 0.006,
+        },
+        "settlement_looks": [{
+            "settled_accepted": completed, "status": "passed", "scheduled_s_k": scheduled,
+            "eval_time_s": settled, "eval_tick_idx": 4, "look_index": 0,
+            "actual_elapsed_s": scheduled, "schedule_ok": True,
+            "eq_bounds": {"r_eq_upper_t2_1200_k": 0.006},
+        }],
     }
 
 
@@ -534,11 +554,11 @@ def test_dispatcher_separates_pair_denominators_and_legacy_group() -> None:
     ]
     counts = dispatcher.compare_dispatcher_runs(runs, reference_arm="B3_oed2")
     assert counts["common_r4"] == {
-        "launched": 3, "completed": 2, "evaluated": 1,
+        "launched": 3, "completed_qualified": 2, "matched_resources": 2, "evaluated_valid": 1,
         "evaluated_by_band": {"3_6K": 1, "6_20K": 0, "20_80K": 0, "80_280K": 0},
     }
     assert counts["legacy_diagnostic"]["launched"] == 1
-    assert counts["legacy_diagnostic"]["evaluated"] == 0
+    assert counts["legacy_diagnostic"]["evaluated_valid"] == 0
     assert runs[-1]["resources_vs_reference"]["status"] == "PROTOCOL_INCOMPARABLE"
 
 
@@ -553,7 +573,7 @@ def test_dispatcher_rmax_e1_and_e2_preclude_matching_equal_resources() -> None:
     counts = dispatcher.compare_dispatcher_runs([reference, run], reference_arm="B3_oed2")
     assert run["resources_vs_reference"]["status"] == "PROTOCOL_INCOMPARABLE"
     assert run["resources_vs_reference"]["reason"] == "protocol_digest_mismatch"
-    assert counts["common_r4"]["evaluated"] == 0
+    assert counts["common_r4"]["evaluated_valid"] == 0
 
     reference["rmax"]["protocol"] = "E2"
     dispatcher.compare_dispatcher_runs([reference, run], reference_arm="B3_oed2")
@@ -570,7 +590,7 @@ def test_dispatcher_rejects_actual_blackman_with_out_of_passport_tolerance() -> 
     assert run["rmax"]["reason"] == "operator_parameters_outside_calibrated_passport"
     counts = dispatcher.compare_dispatcher_runs([reference, run], reference_arm="B3_oed2")
     assert run["resources_vs_reference"]["status"] == "PROTOCOL_INCOMPARABLE"
-    assert counts["common_r4"]["evaluated"] == 0
+    assert counts["common_r4"]["evaluated_valid"] == 0
 
 
 def test_dispatcher_rejects_blackman_with_a_different_gap_limit() -> None:
@@ -594,7 +614,7 @@ def test_dispatcher_rejects_conflicting_blackman_audit(section, key, value):
     run["rmax"][section][key] = value
     counts = dispatcher.compare_dispatcher_runs([reference, run], reference_arm="B3_oed2")
     assert run["resources_vs_reference"]["status"] == "PROTOCOL_INCOMPARABLE"
-    assert counts["common_r4"]["evaluated"] == 0
+    assert counts["common_r4"]["evaluated_valid"] == 0
 
 
 def test_dispatcher_rejects_missing_blackman_audit_after_evaluation() -> None:
@@ -619,7 +639,7 @@ def test_dispatcher_excludes_rehashed_invalid_band_metrics(field, value):
     bands["3_6K"][field] = value
     run["band_results_sha256"] = dispatcher._band_results_sha256(run["snapshot_sha256"], bands)
     counts = dispatcher.compare_dispatcher_runs([reference, run], reference_arm="B3_oed2")
-    assert counts["common_r4"]["evaluated"] == 0
+    assert counts["common_r4"]["evaluated_valid"] == 0
     assert counts["common_r4"]["evaluated_by_band"]["3_6K"] == 0
     assert run["band_results_integrity"] == {"status": "INVALID", "reason": "invalid_band_metrics:3_6K"}
 
@@ -630,7 +650,7 @@ def test_dispatcher_excludes_band_record_with_transplanted_snapshot() -> None:
     run["snapshot"], run["snapshot_sha256"] = reference["snapshot"], reference["snapshot_sha256"]
     run["band_results_sha256"] = dispatcher._band_results_sha256(run["snapshot_sha256"], run["temperature_bands"])
     counts = dispatcher.compare_dispatcher_runs([reference, run], reference_arm="B3_oed2")
-    assert counts["common_r4"]["evaluated"] == 0
+    assert counts["common_r4"]["evaluated_valid"] == 0
     assert run["band_results_integrity"]["status"] == "INVALID"
 
 
@@ -644,7 +664,7 @@ def test_dispatcher_excludes_rehashed_snapshot_with_missing_estimate() -> None:
     run["snapshot_sha256"] = run["snapshot"]["snapshot_sha256"] = snapshot_sha256
     run["band_results_sha256"] = dispatcher._band_results_sha256(snapshot_sha256, run["temperature_bands"])
     counts = dispatcher.compare_dispatcher_runs([reference, run], reference_arm="B3_oed2")
-    assert counts["common_r4"]["evaluated"] == 0
+    assert counts["common_r4"]["evaluated_valid"] == 0
     assert run["band_results_integrity"] == {"status": "INVALID", "reason": "band_snapshot_estimate_nonfinite"}
 
 
@@ -673,7 +693,7 @@ def test_dispatcher_reports_localized_feature_loss() -> None:
     assert response["response_at_center"] == pytest.approx(0.2189675, abs=1e-6)
 
 
-_OBSERVED_DESCENT = (300.0, 80.0, 20.0, 6.0, 4.5)
+_OBSERVED_DESCENT = tuple(np.linspace(300.0, 4.5, 1200))
 
 
 def _snap_belief(*, supported: bool = True):
@@ -711,35 +731,40 @@ def test_dispatcher_freezes_first_base_settled_across_mutation_shelves_and_json(
     ledger = ObservationLedger()
     for i, t2 in enumerate(_OBSERVED_DESCENT):
         events = ledger.ingest([InputEvent("T2", i, float(i), float(i), 0.0, t2, "K")], float(i))
-        if i == 4:
+        if i == len(_OBSERVED_DESCENT) - 1:
             controller.phase = "BASE_SETTLED"
         recorder.step(SimpleNamespace(now_s=float(i), energy_delivered_j=float(i)), events, ledger)
     snap = recorder.snapshot
-    assert snap == _snapshot_probe(controller, ledger)
+    freeze = len(_OBSERVED_DESCENT) - 1
+    assert snap == dispatcher.capture_descent_snapshot(
+        controller, **recorder.identity, tick_index=freeze, t_s=float(freeze),
+        ledger=ledger, configuration=recorder.configuration,
+    )
     expected = dispatcher.descent_snapshot_bindings(
-        **recorder.identity, tick_index=4, t_s=4.0, ledger=ledger, configuration=recorder.configuration,
+        **recorder.identity, tick_index=freeze, t_s=float(freeze), ledger=ledger, configuration=recorder.configuration,
     )
     original_digest = snap["snapshot_sha256"]
     before = dispatcher.score_frozen_descent(
-        snap, _OBSERVED_DESCENT, [1.0] * 5, tripped_or_inhibited=False, completed=True,
-        expected_bindings=expected, time_s=np.arange(5.0),
+        snap, _OBSERVED_DESCENT, np.ones(freeze + 1), tripped_or_inhibited=False, completed=True,
+        expected_bindings=expected, time_s=np.arange(freeze + 1, dtype=float),
     )
     controller.live.q2_sensitivity_by_param["original"] = -100.0
     controller.live = replace(controller.live, q2_mean_w=(10.0,) * len(controller.live.t_grid_k))
-    for i, phase in enumerate(("BASE_SETTLED", "RUN_COMPLETE", "POST_HEAT"), start=5):
+    for i, phase in enumerate(("BASE_SETTLED", "RUN_COMPLETE", "POST_HEAT"), start=freeze + 1):
         events = ledger.ingest([InputEvent("T2", i, float(i), float(i), 0.0, 9.0, "K")], float(i))
         controller.phase = phase
         recorder.step(SimpleNamespace(now_s=float(i), energy_delivered_j=1000.0), events, ledger)
-    assert recorder.freeze_tick_index == 4
+    assert recorder.freeze_tick_index == freeze
     assert recorder.snapshot["snapshot_sha256"] == original_digest
     assert recorder.snapshot["payload"]["belief"]["q2_sensitivity_by_param"] == {"original": 10.0}
     round_trip = json.loads(json.dumps(recorder.snapshot, allow_nan=False))
     assert dispatcher.descent_snapshot_bindings(
-        **recorder.identity, tick_index=4, t_s=4.0, ledger=ledger, configuration=recorder.configuration,
+        **recorder.identity, tick_index=freeze, t_s=float(freeze), ledger=ledger, configuration=recorder.configuration,
     ) == expected
     after = dispatcher.score_frozen_descent(
-        round_trip, [*_OBSERVED_DESCENT, 9.0, 8.0, 7.0], [1.0] * 5 + [99.0] * 3,
-        tripped_or_inhibited=False, completed=True, expected_bindings=expected, time_s=np.arange(8.0),
+        round_trip, [*_OBSERVED_DESCENT, 9.0, 8.0, 7.0], [1.0] * (freeze + 1) + [99.0] * 3,
+        tripped_or_inhibited=False, completed=True, expected_bindings=expected,
+        time_s=np.arange(freeze + 4, dtype=float),
     )
     assert before == after
     assert {band["status"] for band in after.values()} == {"EVALUATED"}
@@ -759,9 +784,9 @@ def test_dispatcher_band_statuses_preserve_measured_coverage(problem: str, expec
         snapshot = None
     elif problem == "tampered":
         snapshot["payload"]["belief"]["q2_mean_w"][0] = 100.0
-    observed = [*_OBSERVED_DESCENT[:-1], 4.75] if problem == "coverage" else _OBSERVED_DESCENT
+    observed = [t for t in _OBSERVED_DESCENT if t >= 4.75] if problem == "coverage" else _OBSERVED_DESCENT
     bands = dispatcher.score_frozen_descent(
-        snapshot, _OBSERVED_DESCENT, [4.0 if problem == "above_target" else 1.0] * 5,
+        snapshot, _OBSERVED_DESCENT, np.full(len(_OBSERVED_DESCENT), 4.0 if problem == "above_target" else 1.0),
         tripped_or_inhibited=problem == "tripped", completed=problem not in ("tripped", "incomplete"),
         expected_bindings={"arm": "ClassicFeedback"} if problem == "foreign" else None,
         observed_temperature_k=observed,
@@ -779,28 +804,33 @@ def test_dispatcher_band_statuses_preserve_measured_coverage(problem: str, expec
 
 def test_dispatcher_coverage_excludes_conversions_unavailable_at_freeze() -> None:
     snapshot = _snapshot_probe(SimpleNamespace(belief=_snap_belief), ObservationLedger())
+    temperatures = np.geomspace(6.0, 4.5, 9)
+    times = np.linspace(0.0, 4.0, 9)
+    arrival = times.copy()
+    arrival[-1] += 0.1
     band = dispatcher.score_frozen_descent(
-        snapshot, _OBSERVED_DESCENT, [1.0] * 5, tripped_or_inhibited=False, completed=True,
-        observed_temperature_k=_OBSERVED_DESCENT, time_s=np.arange(5.0),
-        observed_times_s=np.arange(5.0), observed_available_s=[0.0, 1.0, 2.0, 3.0, 4.1],
+        snapshot, temperatures, np.ones(9), tripped_or_inhibited=False, completed=True,
+        observed_temperature_k=temperatures, time_s=times,
+        observed_times_s=times, observed_available_s=arrival,
     )["3_6K"]
     assert band["status"] == "NO_TEMPERATURE_SUPPORT"
-    assert band["observed_temperature_coverage_k"] == [6.0, 6.0]
+    assert band["observed_temperature_coverage_k"] == [temperatures[-2], 6.0]
 
 
-def test_dispatcher_does_not_count_an_adjacent_knot_as_estimate_support() -> None:
+@pytest.mark.parametrize("visited_knot", [70.0, 110.0])
+def test_dispatcher_requires_multiple_visited_knots_inside_band(visited_knot: float) -> None:
     belief = _snap_belief()
-    belief = replace(belief, visited_mask=tuple(t == 70.0 for t in belief.t_grid_k))
+    belief = replace(belief, visited_mask=tuple(t == visited_knot for t in belief.t_grid_k))
     snapshot = _snapshot_probe(SimpleNamespace(belief=lambda: belief), ObservationLedger())
     band = dispatcher.score_frozen_descent(
-        snapshot, _OBSERVED_DESCENT, [1.0] * 5, tripped_or_inhibited=False, completed=True,
+        snapshot, _OBSERVED_DESCENT, np.ones(len(_OBSERVED_DESCENT)), tripped_or_inhibited=False, completed=True,
     )["80_280K"]
     assert band["status"] == "NO_ESTIMATE_SUPPORT"
     assert band["observed_temperature_band_fully_covered"] is True
-    assert band["window_supported_knots_k"] == []
+    assert band["window_supported_knots_k"] == ([110.0] if visited_knot == 110.0 else [])
 
 
-def test_dispatcher_real_open_comparison_freezes_and_scores_all_five_arms() -> None:
+def test_dispatcher_real_cold_open_runs_freeze_without_qualifying_pairs() -> None:
     # Use a cold start to keep qualification quick. The simulator still runs
     # the complete native descent and the full, unshortened 8 Hz R4 protocol.
     code = """
@@ -837,7 +867,10 @@ print(json.dumps(_json_safe({"runs": runs, "counts": counts}), allow_nan=False))
         assert run["r4_settlement"]["accepted"] is True
         assert run["legacy_evaluator_settlement_check"]["witness_source"] == "R4_seq1500"
         assert run["legacy_evaluator_settlement_check"]["env_displacement_upper_k"] is None
-        assert run["band_results_integrity"]["status"] == "VALID"
+        assert run["descent_quality_ok"] is False
+        assert run["band_results_integrity"] == {
+            "status": "INVALID", "reason": "evaluated_bands_without_qualified_descent",
+        }
         accepted = run["settlement_looks"][-1]
         assert accepted["settled_accepted"] is True
         assert accepted["scheduled_s_k"] in (2000.0, 2200.0, 2400.0)
@@ -851,15 +884,16 @@ print(json.dumps(_json_safe({"runs": runs, "counts": counts}), allow_nan=False))
         assert payload["journal_prefix_count"] > 0
         assert any(payload["belief"]["visited_mask"])
         bands = run["temperature_bands"]
-        for name in ("3_6K", "6_20K"):
-            assert bands[name]["status"] == "EVALUATED", (arm, bands[name])
-            assert bands[name]["n_scored"] == 2049
-            assert math.isfinite(bands[name]["rmse_w"])
+        assert bands["3_6K"]["status"] == "NO_ESTIMATE_SUPPORT"
+        assert bands["3_6K"]["window_supported_knots_k"] == [6.0]
+        assert bands["6_20K"]["status"] == "EVALUATED", (arm, bands["6_20K"])
+        assert bands["6_20K"]["n_scored"] == 2049
+        assert math.isfinite(bands["6_20K"]["rmse_w"])
         for name in ("20_80K", "80_280K"):
             assert bands[name]["status"] == "NO_TEMPERATURE_SUPPORT", (arm, bands[name])
     assert result["counts"]["common_r4"] == {
-        "launched": 4, "completed": 4, "evaluated": 4,
-        "evaluated_by_band": {"3_6K": 4, "6_20K": 4, "20_80K": 0, "80_280K": 0},
+        "launched": 4, "completed_qualified": 0, "matched_resources": 0, "evaluated_valid": 0,
+        "evaluated_by_band": dict.fromkeys(dispatcher.TEMPERATURE_BANDS, 0),
     }
     # Replay the audit's status-only edit on two real cold-run JSON records.
     tampered_runs = deepcopy([runs[0], runs[1]])
@@ -874,7 +908,7 @@ print(json.dumps(_json_safe({"runs": runs, "counts": counts}), allow_nan=False))
 
     for run in tampered_runs:
         bands = run["temperature_bands"]
-        bands["80_280K"] = bands["3_6K"] | {
+        bands["80_280K"] = bands["6_20K"] | {
             "observed_temperature_coverage_k": [80.0, 280.0],
             "window_supported_knots_k": [110.0],
         }
@@ -883,3 +917,168 @@ print(json.dumps(_json_safe({"runs": runs, "counts": counts}), allow_nan=False))
     assert counts["common_r4"]["evaluated_by_band"]["80_280K"] == 0
     for run in tampered_runs:
         assert run["band_results_integrity"] == {"status": "INVALID", "reason": "invalid_band_metrics:80_280K"}
+
+
+@pytest.mark.parametrize("observed", [[300.0, 3.0], [250.0, 6.0], [300.0, 277.0, 278.0, 279.0, 3.0]])
+def test_dispatcher_requires_interior_temperature_observations_without_large_gaps(observed) -> None:
+    snapshot = _snapshot_probe(SimpleNamespace(belief=_snap_belief), ObservationLedger())
+    bands = dispatcher.score_frozen_descent(
+        snapshot, _OBSERVED_DESCENT, np.ones(len(_OBSERVED_DESCENT)),
+        tripped_or_inhibited=False, completed=True, observed_temperature_k=observed,
+    )
+    assert bands["80_280K"]["status"] == "NO_TEMPERATURE_SUPPORT"
+    if observed == [300.0, 3.0]:
+        assert {band["status"] for band in bands.values()} == {"NO_TEMPERATURE_SUPPORT"}
+
+
+@pytest.mark.parametrize("band", dispatcher.TEMPERATURE_BANDS)
+def test_dispatcher_accepts_exact_temperature_gap_boundary(band) -> None:
+    lo, hi = dispatcher.TEMPERATURE_BANDS[band]
+    snapshot = _snapshot_probe(SimpleNamespace(belief=_snap_belief), ObservationLedger())
+    result = dispatcher.score_frozen_descent(
+        snapshot, _OBSERVED_DESCENT, np.ones(len(_OBSERVED_DESCENT)),
+        tripped_or_inhibited=False, completed=True, observed_temperature_k=np.geomspace(hi, lo, 5),
+    )[band]
+    assert result["status"] == "EVALUATED"
+    assert result["observed_interior_count"] == 3
+
+
+@pytest.mark.parametrize("sd", ["missing", None, float("nan"), 0.0, -0.5, True])
+def test_dispatcher_rejects_rehashed_snapshot_without_positive_finite_sd(sd) -> None:
+    reference = _comparison_run("B3_oed2")
+    run = _comparison_run("ClassicFeedback")
+    payload = run["snapshot"]["payload"]
+    if sd == "missing":
+        del payload["belief"]["q2_sd_w"]
+    else:
+        payload["belief"]["q2_sd_w"][0] = sd
+    # A permissive sender can hash NaN, but the canonical snapshot format rejects it.
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=True)
+    run["snapshot_sha256"] = run["snapshot"]["snapshot_sha256"] = hashlib.sha256(encoded.encode()).hexdigest()
+    run["band_results_sha256"] = dispatcher._band_results_sha256(run["snapshot_sha256"], run["temperature_bands"])
+    bands = dispatcher.score_frozen_descent(
+        run["snapshot"], _OBSERVED_DESCENT, np.ones(len(_OBSERVED_DESCENT)),
+        tripped_or_inhibited=False, completed=True,
+    )
+    assert {band["status"] for band in bands.values()} == {"SNAPSHOT_INVALID"}
+    counts = dispatcher.compare_dispatcher_runs([reference, run], reference_arm="B3_oed2")["common_r4"]
+    assert counts["evaluated_valid"] == 0
+    assert run["band_results_integrity"]["status"] == "INVALID"
+
+
+@pytest.mark.parametrize("failure", [
+    "r4", "looks", "last_look", "off", "blackman", "descent",
+    "trip", "inhibit", "off_time", "schedule", "bound_a", "blackman_end", "blackman_upper", "blackman_interior",
+])
+@pytest.mark.parametrize("on_reference", [False, True])
+def test_dispatcher_does_not_admit_unqualified_descent_pairs(failure, on_reference) -> None:
+    reference = _comparison_run("B3_oed2")
+    run = _comparison_run("ClassicFeedback")
+    changed = reference if on_reference else run
+    if failure == "r4":
+        changed["r4_settlement"]["accepted"] = False
+    elif failure == "looks":
+        changed["settlement_looks"] = []
+    elif failure == "last_look":
+        changed["settlement_looks"][-1]["settled_accepted"] = False
+    elif failure == "off":
+        changed["off_ab_confirmed"] = False
+    elif failure == "blackman":
+        changed["rmax"]["verdict_full"] = "FAIL"
+    elif failure == "descent":
+        changed["descent_quality_ok"] = False
+    elif failure == "trip":
+        changed["lifecycle"]["trip_time_s"] = 10.0
+    elif failure == "inhibit":
+        changed["lifecycle"]["external_inhibit_count"] = 1
+    elif failure == "off_time":
+        changed["lifecycle"]["zero_confirmed_s"] += 1.0
+    elif failure == "schedule":
+        changed["settlement_looks"][-1]["schedule_ok"] = False
+    elif failure == "bound_a":
+        changed["r4_settlement"]["bound_a_1200_k"] = 0.020
+    elif failure == "blackman_end":
+        changed["rmax"]["eval_window_s"][-1] -= 2.0
+    elif failure == "blackman_upper":
+        changed["rmax"]["u_full_k"] = 0.110
+    elif failure == "blackman_interior":
+        changed["rmax"]["interior_qualified"] = False
+    assert changed["run_complete"] is True
+    counts = dispatcher.compare_dispatcher_runs([reference, run], reference_arm="B3_oed2")["common_r4"]
+    assert counts["launched"] == 1
+    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
+    assert run["resources_vs_reference"]["status"] == "UNDEFINED"
+    assert changed["band_results_integrity"]["status"] == "INVALID"
+
+
+def test_dispatcher_constant_curve_error_stays_at_the_e_inf_boundary() -> None:
+    grid = dispatcher.log_temperature_grid(4.5, 6.0)
+    error = np.full_like(grid, 0.0001105209851505233)
+    e_inf, e_2 = dispatcher._log_band_errors(error, np.zeros_like(grid))
+    assert e_2 == e_inf == error[0]
+
+
+@pytest.mark.parametrize("edit", [
+    {"e_inf_w": 0.0, "e_2_w": 1.0, "rmse_w": 1.0, "targets_met": True},
+    {"e_inf_w": 0.5, "e_2_w": 0.4, "rmse_w": 0.4, "targets_met": True},
+    {"targets_met": False},
+    {"target_e_inf_w": 99.0},
+])
+def test_dispatcher_rejects_rehashed_inconsistent_curve_metrics(edit) -> None:
+    reference, run = _comparison_run("B3_oed2"), _comparison_run("ClassicFeedback")
+    run["temperature_bands"]["3_6K"].update(edit)
+    run["band_results_sha256"] = dispatcher._band_results_sha256(run["snapshot_sha256"], run["temperature_bands"])
+    counts = dispatcher.compare_dispatcher_runs([reference, run], reference_arm="B3_oed2")["common_r4"]
+    assert counts["evaluated_valid"] == 0
+    assert run["band_results_integrity"] == {"status": "INVALID", "reason": "invalid_band_metrics:3_6K"}
+
+
+def test_dispatcher_preserves_predeclared_denominators_and_separates_resources() -> None:
+    reference, run = _comparison_run("B3_oed2"), _comparison_run("ClassicFeedback")
+    plan = {(arm, "dev_01_nominal", 1001): "common_r4" for arm in ("B3_oed2", "ClassicFeedback")}
+    with pytest.raises(ValueError, match="duplicate dispatcher job"):
+        dispatcher.compare_dispatcher_runs([reference, run, deepcopy(run)], reference_arm="B3_oed2", planned_jobs=plan)
+    for received in ([run], [reference], []):
+        counts = dispatcher.compare_dispatcher_runs(received, reference_arm="B3_oed2", planned_jobs=plan)["common_r4"]
+        assert counts["launched"] == 1
+        assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
+    assert run["resources_vs_reference"]["reason"] == "reference_result_missing"
+    run["energy_j"] = 1.5 * reference["energy_j"]
+    counts = dispatcher.compare_dispatcher_runs([reference, run], reference_arm="B3_oed2", planned_jobs=plan)["common_r4"]
+    assert run["resources_vs_reference"]["status"] == "RESOURCE_UNMATCHED"
+    assert counts["launched"] == counts["completed_qualified"] == counts["evaluated_valid"] == 1
+    assert counts["matched_resources"] == 0
+
+
+def test_dispatcher_implicit_300_k_has_the_explicit_run_identity(monkeypatch) -> None:
+    from formal.adaptive_oed import evaluator
+
+    def stop_before_run(scenario, config, recorder):
+        raise RuntimeError(f"{config.t_init_k}:{recorder.identity['run_id']}")
+
+    monkeypatch.setattr(evaluator, "_execute_closed_loop_core", stop_before_run)
+    scenario = replace(next(s for s in make_benchmark_scenarios() if s.scenario_id == "dev_01_nominal"), seed=1001)
+    args = (scenario, "B3_oed2", 7200.0)
+    with pytest.raises(RuntimeError, match=r"^300\.0:") as default:
+        dispatcher._run_descent(*args)
+    with pytest.raises(RuntimeError) as explicit:
+        dispatcher._run_descent(*args, t_init_k=300.0)
+    assert default.value.args == explicit.value.args
+
+
+def test_blackman_conformal_rank_fails_closed_and_keeps_passport_rank(monkeypatch) -> None:
+    calls = []
+
+    def synthetic_noise(times, **kwargs):
+        calls.append(1)
+        return np.zeros_like(times)
+
+    monkeypatch.setattr(rmax_blackman, "_simulate_irregular_ou_white", synthetic_noise)
+    times = np.arange(0.0, 12.0, 0.125)
+    operator = rmax_blackman.build_blackman_operator(times)
+    with pytest.raises(ValueError, match=r"insufficient n_cal=20.*21"):
+        rmax_blackman.calibrate_full_range_q(operator, n_cal=20, delta_mc=0.001)
+    assert not calls
+    result = rmax_blackman.calibrate_full_range_q(operator, n_cal=16384, multiplicity=3)
+    assert result["rank_1based"] == 15675
+    assert len(calls) == 16384

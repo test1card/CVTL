@@ -14,7 +14,7 @@ import math
 import re
 import stat
 import subprocess
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, replace
 from numbers import Real
 from pathlib import Path
@@ -31,6 +31,10 @@ from formal.adaptive_oed.rmax_blackman import (
 )
 
 LOG_T_POINTS = 2049
+DEFAULT_T_INIT_K = 300.0
+_MIN_INTERIOR_OBSERVATIONS = 3
+_MAX_LOG_GAP_FRACTION = 0.25
+_MIN_SUPPORTED_KNOTS = 2
 TEMPERATURE_BANDS = {
     "3_6K": (4.5, 6.0),
     "6_20K": (6.0, 20.0),
@@ -267,10 +271,11 @@ def _interpolate_first_crossings(
 
 def _log_band_errors(estimate: np.ndarray, reference: np.ndarray) -> tuple[float, float]:
     error = estimate - reference
-    return (
-        float(np.max(np.abs(error))),
-        float(np.sqrt(np.trapezoid(error**2, dx=1 / (error.size - 1)))),
-    )
+    e_inf = float(np.max(np.abs(error)))
+    if e_inf == 0.0 or not math.isfinite(e_inf):
+        return e_inf, e_inf
+    # Normalize first so the weighted RMS stays bounded by the maximum.
+    return e_inf, e_inf * float(np.sqrt(np.trapezoid((error / e_inf)**2, dx=1 / (error.size - 1))))
 
 
 def evaluate_temperature_bands(
@@ -453,7 +458,7 @@ def validate_descent_snapshot(
             if key not in payload or _sha256_json(payload[key]) != _sha256_json(value):
                 raise ValueError(f"descent snapshot binding mismatch: {key}")
     belief = payload.get("belief")
-    if not isinstance(belief, dict) or not {"t_grid_k", "q2_mean_w", "visited_mask"} <= belief.keys():
+    if not isinstance(belief, dict) or not {"t_grid_k", "q2_mean_w", "q2_sd_w", "visited_mask"} <= belief.keys():
         raise ValueError("invalid descent snapshot belief")
     try:
         knots = validate_t_grid_k(belief["t_grid_k"])
@@ -467,7 +472,20 @@ def validate_descent_snapshot(
         or any(type(value) is not bool for value in visited)
     ):
         raise ValueError("invalid descent snapshot belief dimensions")
+    sds = belief["q2_sd_w"]
+    if not isinstance(sds, list) or len(sds) != len(knots) or any(
+        not _is_finite_snapshot_number(value) or value <= 0 for value in sds
+    ):
+        raise ValueError("invalid descent snapshot q2_sd_w")
     return payload
+
+
+def _observation_support(n_interior: Any, max_log_gap: Any, lo: float, hi: float) -> bool:
+    return (
+        type(n_interior) is int and n_interior >= _MIN_INTERIOR_OBSERVATIONS
+        and _is_finite_snapshot_number(max_log_gap)
+        and 0 < max_log_gap <= _MAX_LOG_GAP_FRACTION * math.log(hi / lo) + 1e-12
+    )
 
 
 def _descent_timing_mask(
@@ -539,6 +557,8 @@ def score_frozen_descent(
     observed = observed[obs_mask & np.isfinite(observed) & (observed > 0)]
     obs_start = float(observed[0]) if observed.size else None
     obs_min = float(np.min(observed)) if observed.size else None
+    # Later rebounds must not fill gaps in the first descent.
+    observed_minima = np.unique(np.minimum.accumulate(observed))
 
     if payload is not None and run_status is None:
         belief = payload["belief"]
@@ -560,15 +580,21 @@ def score_frozen_descent(
     ):
         coverage = None
         covered = False
+        n_interior = 0
+        max_log_gap = None
         if obs_min is not None and obs_start is not None:
             lower, upper = max(lo, obs_min), min(hi, obs_start)
             coverage = [lower, upper] if lower <= upper else None
-            covered = bool(observed.size >= 2 and obs_min <= lo and obs_start >= hi)
+            interior = observed_minima[(lo < observed_minima) & (observed_minima < hi)]
+            n_interior = int(interior.size)
+            max_log_gap = float(np.max(np.diff(np.log(np.r_[lo, interior, hi]))))
+            covered = obs_min <= lo and obs_start >= hi and _observation_support(n_interior, max_log_gap, lo, hi)
         score = {
             "status": run_status, "support_k": [lo, hi], "n_points": LOG_T_POINTS,
             "e_inf_w": None, "e_2_w": None, "rmse_w": None, "targets_met": None, "n_scored": 0,
             "target_e_inf_w": target_inf, "target_e_2_w": target_2,
             "observed_temperature_coverage_k": coverage, "observed_temperature_band_fully_covered": covered,
+            "observed_interior_count": n_interior, "observed_max_log_gap": max_log_gap,
         }
         results[band] = score
         if band == "3_6K":
@@ -583,8 +609,8 @@ def score_frozen_descent(
         elif means is None or lo < knots[0] or hi > knots[-1]:
             score["status"] = "NO_ESTIMATE_SUPPORT"
         else:
-            if not score["window_supported_knots_k"]:
-                score.update(status="NO_ESTIMATE_SUPPORT", reason="no_window_supported_knot_in_band")
+            if len(score["window_supported_knots_k"]) < _MIN_SUPPORTED_KNOTS:
+                score.update(status="NO_ESTIMATE_SUPPORT", reason="too_few_window_supported_knots_in_band")
                 continue
             grid = log_temperature_grid(lo, hi)
             q_est = np.asarray([q2_basis_weights(t, knots) @ means for t in grid], dtype=float)
@@ -839,6 +865,14 @@ def build_dispatcher_controller(arm: str, config: Any, *, rmax_mode: Literal["E1
     return wrap_r4_controller(controller, config, rmax_mode=rmax_mode)
 
 
+def _comparison_group(arm: str, horizon_s: float) -> str:
+    from formal.adaptive_oed.settlement_v2 import R4_HORIZON_S
+
+    if arm not in COMPARISON_ARMS:
+        return "legacy_diagnostic"
+    return "common_r4" if horizon_s == R4_HORIZON_S else "open_diagnostic_r4"
+
+
 class _RecordDescent:
     """Observe the evaluator's actions and freeze one posterior at BASE_SETTLED."""
 
@@ -880,9 +914,27 @@ class _RecordDescent:
         return action
 
 
+def _tripped_or_inhibited(lifecycle: dict[str, Any]) -> bool:
+    return lifecycle.get("trip_time_s") is not None or bool(
+        lifecycle.get("trip_count") or lifecycle.get("external_inhibit_count")
+    )
+
+
+def _completed_lifecycle(lifecycle: dict[str, Any], elapsed_s: Any) -> bool:
+    phases = lifecycle.get("phases_seen")
+    engage, off, settled = (
+        lifecycle.get(key) for key in ("engage_time_s", "zero_confirmed_s", "base_settled_s")
+    )
+    return (
+        isinstance(phases, (list, tuple)) and "RUN_COMPLETE" in phases and not _tripped_or_inhibited(lifecycle)
+        and all(_is_finite_snapshot_number(t) for t in (engage, off, settled, elapsed_s))
+        and 0 <= engage < off < settled < elapsed_s
+    )
+
+
 def _run_descent(
     scenario: Any, arm: str, horizon_s: float, *,
-    t_init_k: float | None = None, rmax_mode: Literal["E1", "E2"] = DEFAULT_PROTOCOL,
+    t_init_k: float = DEFAULT_T_INIT_K, rmax_mode: Literal["E1", "E2"] = DEFAULT_PROTOCOL,
 ) -> dict[str, Any]:
     from formal.adaptive_oed.certify_trace import (
         RationalEvent,
@@ -893,19 +945,14 @@ def _run_descent(
     from formal.adaptive_oed.evaluator import _execute_closed_loop_core
     from formal.adaptive_oed.planner import PlannerConfig
     from formal.adaptive_oed.rmax_blackman import evaluate_rmax_blackman_v2
-    from formal.adaptive_oed.settlement_v2 import (
-        R4_HORIZON_S,
-        R4_SAMPLE_INTERVAL_S,
-    )
+    from formal.adaptive_oed.settlement_v2 import R4_SAMPLE_INTERVAL_S
 
-    config = PlantConfig(max_horizon_s=horizon_s, ls218_poll_interval_s=R4_SAMPLE_INTERVAL_S)
-    if t_init_k is not None:
-        config = replace(config, t_init_k=t_init_k)
+    config = PlantConfig(
+        t_init_k=t_init_k, max_horizon_s=horizon_s, ls218_poll_interval_s=R4_SAMPLE_INTERVAL_S,
+    )
     controller = build_dispatcher_controller(arm, config, rmax_mode=rmax_mode)
     common = arm in COMPARISON_ARMS
-    group = "common_r4" if common and horizon_s == R4_HORIZON_S else (
-        "open_diagnostic_r4" if common else "legacy_diagnostic"
-    )
+    group = _comparison_group(arm, horizon_s)
     protocol = controller.protocol if common else {
         "stopping_rule_id": f"legacy:{arm}", "simulator": asdict(config),
     }
@@ -935,22 +982,21 @@ def _run_descent(
     settled_s = lifecycle["base_settled_s"]
     looks = getattr(controller, "sequential_looks", ())
     legacy_settlement_status = outcome.extra["settlement_status"]
-    tripped_or_inhibited = lifecycle["trip_time_s"] is not None or bool(lifecycle.get("external_inhibit_count"))
-    nominal_completion = (
-        "RUN_COMPLETE" in lifecycle["phases_seen"] and not tripped_or_inhibited
-        and start_s is not None and end_s is not None and settled_s is not None
-        and start_s < end_s < settled_s < outcome.total_time_s
-    )
+    tripped_or_inhibited = _tripped_or_inhibited(lifecycle)
+    nominal_completion = _completed_lifecycle(lifecycle, outcome.total_time_s)
     run_complete = nominal_completion and legacy_settlement_status == "settled"
     witness = getattr(controller, "settlement_witness", None)
     r4_accepted = common and bool(looks) and looks[-1].settled_accepted
+    off_ab_confirmed = (
+        witness is not None and witness.branch_a_off_confirmed is True and witness.branch_b_off_confirmed is True
+    )
     if common:
         # The base evaluator retains its legacy window witness. Its distinct
         # certification result cannot substitute for or veto the R4 verdict.
         run_complete = (
             nominal_completion and controller.r4_completed and r4_accepted
             and witness is not None and witness.settled
-            and witness.branch_a_off_confirmed and witness.branch_b_off_confirmed
+            and off_ab_confirmed
         )
     observations = ledger.channel_series("T2")
     times = np.asarray([event.sample_time_s for event in observations])
@@ -1003,7 +1049,8 @@ def _run_descent(
     snapshot_sha256 = recorder.snapshot.get("snapshot_sha256") if recorder.snapshot else None
     return {
         "run_id": run_id, "scenario": scenario.scenario_id, "seed": scenario.seed, "arm": arm, "origin": "test_only",
-        "elapsed_s": outcome.total_time_s, "energy_j": recorder.energy_j,
+        "elapsed_s": outcome.total_time_s, "energy_j": recorder.energy_j, "t_init_k": config.t_init_k,
+        "off_ab_confirmed": off_ab_confirmed,
         "run_complete": run_complete, "legacy_settlement_status": legacy_settlement_status,
         "legacy_settlement_failure_reason": adherence["settlement_failure_reason"],
         "legacy_evaluator_settlement_check": {
@@ -1053,7 +1100,7 @@ def _band_results_sha256(snapshot_sha256: Any, bands: Any) -> str:
     return _sha256_json({"snapshot_sha256": snapshot_sha256, "temperature_bands": bands})
 
 
-def _verified_evaluated_bands(run: dict[str, Any]) -> set[str]:
+def _verified_evaluated_bands(run: dict[str, Any], *, qualified: bool) -> set[str]:
     bands = run.get("temperature_bands")
     snapshot_sha256 = run.get("snapshot_sha256")
     if not isinstance(bands, dict) or bands.keys() != TEMPERATURE_BANDS.keys():
@@ -1066,21 +1113,26 @@ def _verified_evaluated_bands(run: dict[str, Any]) -> set[str]:
         raise ValueError("band_results_digest_mismatch")
 
     evaluated = set()
-    for band, result in bands.items():
+    for (band, (lo, hi)), (target_inf, target_2) in zip(
+        TEMPERATURE_BANDS.items(), _BAND_TARGETS_W["path"], strict=True,
+    ):
+        result = bands[band]
         if not isinstance(result, dict):
             raise TypeError(f"invalid_band_metrics:{band}")
         status, n_scored = result.get("status"), result.get("n_scored")
         metrics = (result.get("rmse_w"), result.get("e_inf_w"), result.get("e_2_w"))
         targets_met = result.get("targets_met")
         if status == "EVALUATED":
-            lo, hi = TEMPERATURE_BANDS[band]
             valid = (
                 type(n_scored) is int and n_scored == LOG_T_POINTS
                 and type(result.get("n_points")) is int and result["n_points"] == LOG_T_POINTS
                 and result.get("support_k") == [lo, hi]
                 and type(targets_met) is bool
                 and all(_is_finite_snapshot_number(value) and value >= 0.0 for value in metrics)
-                and metrics[0] == metrics[2]
+                and metrics[0] == metrics[2] <= metrics[1]
+                and result.get("target_e_inf_w") == target_inf and result.get("target_e_2_w") == target_2
+                and targets_met == (metrics[1] <= target_inf and metrics[2] <= target_2)
+                and _observation_support(result.get("observed_interior_count"), result.get("observed_max_log_gap"), lo, hi)
                 and result.get("observed_temperature_band_fully_covered") is True
                 and result.get("observed_temperature_coverage_k") == [lo, hi]
             )
@@ -1098,8 +1150,8 @@ def _verified_evaluated_bands(run: dict[str, Any]) -> set[str]:
             raise ValueError(f"invalid_band_metrics:{band}")
 
     if evaluated:
-        if run.get("run_complete") is not True or run.get("tripped_or_inhibited"):
-            raise ValueError("evaluated_bands_without_completed_descent")
+        if not qualified:
+            raise ValueError("evaluated_bands_without_qualified_descent")
         snapshot = run.get("snapshot")
         lifecycle = run.get("lifecycle")
         if (
@@ -1110,6 +1162,7 @@ def _verified_evaluated_bands(run: dict[str, Any]) -> set[str]:
         payload = validate_descent_snapshot(snapshot, expected_bindings={
             "run_id": run.get("run_id"), "arm": run.get("arm"), "scenario_id": run.get("scenario"),
             "seed": run.get("seed"), "t_s": lifecycle.get("base_settled_s"),
+            "tick_index": run["settlement_looks"][-1].get("eval_tick_idx"),
         })
         belief = payload["belief"]
         if not all(map(_is_finite_snapshot_number, belief["q2_mean_w"])):
@@ -1118,7 +1171,7 @@ def _verified_evaluated_bands(run: dict[str, Any]) -> set[str]:
         for band in sorted(evaluated):
             lo, hi = TEMPERATURE_BANDS[band]
             knots = [k for k in supported_knots if lo <= k <= hi]
-            if not knots or bands[band].get("window_supported_knots_k") != knots:
+            if len(knots) < _MIN_SUPPORTED_KNOTS or bands[band].get("window_supported_knots_k") != knots:
                 raise ValueError(f"invalid_band_metrics:{band}")
     return evaluated
 
@@ -1192,53 +1245,137 @@ def _rmax_audits_match_rule(report: dict[str, Any], rule: dict[str, Any]) -> boo
     return True
 
 
-def compare_dispatcher_runs(runs: list[dict[str, Any]], *, reference_arm: str) -> dict[str, Any]:
-    """Compare within a scenario and seed against the declared reference arm."""
-    references = {
-        (run["scenario"], run["seed"]): run for run in runs if run["arm"] == reference_arm
-    }
+def _qualified_descent(run: dict[str, Any]) -> bool:
+    from formal.adaptive_oed.rmax_blackman import PASSPORT_TOL_K
+    from formal.adaptive_oed.settlement_v2 import SequentialSettlementConfig
+
+    if (
+        run.get("run_complete") is not True or run.get("tripped_or_inhibited") is not False
+        or run.get("off_ab_confirmed") is not True or run.get("descent_quality_ok") is not True
+    ):
+        return False
+    r4, looks, rmax, lifecycle, protocol = (
+        run.get(key) for key in ("r4_settlement", "settlement_looks", "rmax", "lifecycle", "common_protocol")
+    )
+    if not (
+        isinstance(lifecycle, dict) and _completed_lifecycle(lifecycle, run.get("elapsed_s"))
+        and isinstance(r4, dict) and r4.get("accepted") is True and r4.get("run_complete") is True
+        and isinstance(looks, list) and looks and isinstance(looks[-1], dict)
+        and isinstance(protocol, dict) and isinstance(protocol.get("settlement"), dict)
+        and isinstance(protocol.get("decision"), dict)
+        and isinstance(rmax, dict) and rmax.get("full_qualified") is True
+        and rmax.get("interior_qualified") is True
+        and all(rmax.get(field) == "PASS" for field in ("verdict", "verdict_full", "verdict_interior"))
+    ):
+        return False
+
+    engage, off, settled = (lifecycle[key] for key in ("engage_time_s", "zero_confirmed_s", "base_settled_s"))
+    look = looks[-1]
+    passport = SequentialSettlementConfig()
+    schedule = passport.look_times_s
+    index, scheduled, actual = (look.get(key) for key in ("look_index", "scheduled_s_k", "actual_elapsed_s"))
+    if not (
+        look.get("settled_accepted") is True and look.get("status") == "passed" and look.get("schedule_ok") is True
+        and look.get("eval_time_s") == settled
+        and protocol["settlement"].get("look_times_s") in (schedule, list(schedule))
+        and type(index) is int and 0 <= index < len(schedule)
+        and _is_finite_snapshot_number(scheduled) and scheduled == schedule[index] == r4.get("accepted_look_after_off_s")
+        and _is_finite_snapshot_number(actual)
+        and abs(actual - scheduled) <= 1e-5 and abs(actual - (settled - off)) <= 1e-5
+    ):
+        return False
+
+    eq_bounds = look.get("eq_bounds")
+    bound_a, decision, rmax_upper = r4.get("bound_a_1200_k"), protocol["decision"], rmax.get("u_full_k")
+    return (
+        isinstance(eq_bounds, dict)
+        and decision.get("equilibrium_bound") == "A" and decision.get("equilibrium_max_k") == passport.eq_tol_primary_k
+        and _is_finite_snapshot_number(bound_a) and 0 <= bound_a <= passport.eq_tol_primary_k
+        and bound_a == eq_bounds.get("r_eq_upper_t2_1200_k")
+        and rmax.get("eval_window_s") == [engage, off]
+        and rmax.get("tol_k") == PASSPORT_TOL_K
+        and _is_finite_snapshot_number(rmax_upper) and 0 <= rmax_upper <= PASSPORT_TOL_K
+    )
+
+
+def compare_dispatcher_runs(
+    runs: list[dict[str, Any]], *, reference_arm: str,
+    planned_jobs: Mapping[tuple[str, str, int], str] | None = None,
+) -> dict[str, Any]:
+    """Count by the predeclared (arm, scenario, seed) jobs and their comparison groups.
+
+    Without a plan, rows define the denominator for ad hoc open analyses.
+    """
     denominators = {
-        group: {"launched": 0, "completed": 0, "evaluated": 0, "evaluated_by_band": dict.fromkeys(TEMPERATURE_BANDS, 0)}
+        group: {
+            "launched": 0, "completed_qualified": 0, "matched_resources": 0, "evaluated_valid": 0,
+            "evaluated_by_band": dict.fromkeys(TEMPERATURE_BANDS, 0),
+        }
         for group in ("common_r4", "open_diagnostic_r4", "legacy_diagnostic")
     }
+    by_job = {}
+    for run in runs:
+        job = (run["arm"], run["scenario"], run["seed"])
+        if job in by_job:
+            raise ValueError(f"duplicate dispatcher job: {job!r}")
+        by_job[job] = run
+    if planned_jobs is None:
+        planned_jobs = {job: run["comparison_group"] for job, run in by_job.items()}
+    if any(group not in denominators for group in planned_jobs.values()):
+        raise ValueError("unknown dispatcher comparison group")
+    for job, run in by_job.items():
+        if planned_jobs.get(job) != run["comparison_group"]:
+            raise ValueError(f"unplanned dispatcher job or comparison group mismatch: {job!r}")
+
     evaluated_bands = {}
     protocol_digests = {}
-    for run in runs:
+    qualified = {}
+    for job, run in by_job.items():
+        qualified[job] = _qualified_descent(run)
         try:
-            evaluated_bands[id(run)] = _verified_evaluated_bands(run)
+            evaluated_bands[job] = _verified_evaluated_bands(run, qualified=qualified[job])
         except (TypeError, ValueError) as exc:
-            evaluated_bands[id(run)] = set()
+            evaluated_bands[job] = set()
             run["band_results_integrity"] = {"status": "INVALID", "reason": str(exc)}
         else:
             run["band_results_integrity"] = {"status": "VALID", "reason": None}
-        protocol_digests[id(run)] = _verified_protocol_digest(run)
-    for run in runs:
-        ref = references.get((run["scenario"], run["seed"]))
-        run["resources_vs_reference"] = {
-            "status": "PROTOCOL_INCOMPARABLE", "reason": "reference_arm_not_launched", "r_E": None, "r_t": None,
-        }
-        if ref is None:
+        protocol_digests[job] = _verified_protocol_digest(run)
+
+    for job, group in planned_jobs.items():
+        arm, scenario, seed = job
+        if arm != reference_arm:
+            denominators[group]["launched"] += 1
+        run = by_job.get(job)
+        if run is None:
+            continue
+        ref_job = (reference_arm, scenario, seed)
+        ref = by_job.get(ref_job)
+        if ref is None or group != ref["comparison_group"]:
+            run["resources_vs_reference"] = {
+                "status": "PROTOCOL_INCOMPARABLE", "r_E": None, "r_t": None,
+                "reason": (
+                    "reference_group_mismatch" if ref is not None else
+                    "reference_result_missing" if ref_job in planned_jobs else "reference_arm_not_launched"
+                ),
+            }
             continue
         comparison = classify_resources(
             run["energy_j"], run["elapsed_s"], ref["energy_j"], ref["elapsed_s"],
             stopping_rule_id=run["stopping_rule_id"], reference_stopping_rule_id=ref["stopping_rule_id"],
             cadence_hz=run["cadence_hz"], reference_cadence_hz=ref["cadence_hz"],
-            protocol_digest=protocol_digests[id(run)], reference_protocol_digest=protocol_digests[id(ref)],
-            completed=run["run_complete"], reference_completed=ref["run_complete"],
+            protocol_digest=protocol_digests[job], reference_protocol_digest=protocol_digests[ref_job],
+            completed=qualified[job], reference_completed=qualified[ref_job],
         )
         run["resources_vs_reference"] = comparison
-        if run is ref:
+        if job == ref_job or not (qualified[job] and qualified[ref_job]):
             continue
-        group = run["comparison_group"]
         counts = denominators[group]
-        counts["launched"] += 1
-        if not (run["run_complete"] and ref["run_complete"]):
+        counts["completed_qualified"] += 1
+        counts["matched_resources"] += comparison["status"] == "MATCHED_RESOURCES"
+        if comparison["status"] in ("PROTOCOL_INCOMPARABLE", "UNDEFINED"):
             continue
-        counts["completed"] += 1
-        if comparison["status"] in ("PROTOCOL_INCOMPARABLE", "UNDEFINED") or group != ref["comparison_group"]:
-            continue
-        evaluated = evaluated_bands[id(run)] & evaluated_bands[id(ref)]
-        counts["evaluated"] += bool(evaluated)
+        evaluated = evaluated_bands[job] & evaluated_bands[ref_job]
+        counts["evaluated_valid"] += bool(evaluated)
         for band in evaluated:
             counts["evaluated_by_band"][band] += 1
     return denominators
@@ -1307,10 +1444,17 @@ def main(argv: list[str] | None = None) -> int:
                 output_dir=args.output_dir, max_horizon_s=args.horizon_s, mode=args.sbc_mode,
             )
         else:
+            planned_jobs = {
+                (arm, args.scenario, seed): _comparison_group(arm, args.horizon_s)
+                for seed in seeds for arm in arms
+            }
             runs = [
-                _run_descent(replace(scenario, seed=seed), arm, args.horizon_s) for seed in seeds for arm in arms
+                _run_descent(replace(scenario, seed=seed), arm, args.horizon_s)
+                for arm, _, seed in planned_jobs
             ]
-            denominators = compare_dispatcher_runs(runs, reference_arm=args.reference_arm)
+            denominators = compare_dispatcher_runs(
+                runs, reference_arm=args.reference_arm, planned_jobs=planned_jobs,
+            )
             result = {"panel": panel, **request, "runs": runs, "pair_denominators": denominators}
     except (ConfirmationLockError, ValueError) as exc:
         parser.exit(2, f"{exc}\n")
