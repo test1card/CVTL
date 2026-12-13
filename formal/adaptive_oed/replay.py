@@ -73,11 +73,13 @@ from .evaluator import (
 )
 from .inference import (
     IDX_LN_HEATER_G,
+    CartridgeWindowInput,
     FastNode0EnthalpyTable,
     NoiseModelConfig,
     PriorSpec,
     SequentialBayesianEstimator,
     WindowSummary,
+    _cartridge_window_input,
     _CausalWindowBuilder,
     _interval_overlaps_exclusion,
     _normalize_channel,
@@ -2904,9 +2906,18 @@ class JournalSupportValidator:
             if isinstance(ch, str) and ch:
                 _add_req(ch)
 
-        for br in passport.get("branches", []) or []:
-            for sense_ch in (str(br["voltage_channel"]), str(br["current_channel"])):
-                _add_req(sense_ch)
+        sense_channels = [
+            str(br[key]) for br in (passport.get("branches", []) or [])
+            for key in ("voltage_channel", "current_channel")
+        ]
+        for sense_ch in sense_channels:
+            _add_req(sense_ch)
+        top_channels = [name for name, role in channel_map.items() if role == "Tf_top" and name in seen_req]
+        self._cartridge_channels = (
+            (*top_channels, *sense_channels)
+            if len(top_channels) == 1 and sense_channels and all(ch in seen_req for ch in sense_channels)
+            else ()
+        )
 
         self._required_channels: tuple[str, ...] = tuple(required_channels)
         tracked_channels: list[str] = list(required_channels)
@@ -3008,15 +3019,19 @@ class JournalSupportValidator:
             self._channel_bads[ch] = bads_ch
             self._channel_first_good[ch] = first_good
 
-        if not self._required_channels:
-            global_segs: list[tuple[float, float]] = []
-        else:
-            global_segs = list(self._channel_segments[self._required_channels[0]])
-            for ch in self._required_channels[1:]:
-                global_segs = _intersect_interval_lists(global_segs, self._channel_segments[ch])
-            global_segs = _subtract_exclusions(global_segs, self._exclude_intervals)
+        self._supported_segments = self._intersect_channel_support(self._required_channels)
 
-        self._supported_segments: tuple[tuple[float, float], ...] = tuple(global_segs)
+    def _intersect_channel_support(self, channels: Sequence[str]) -> tuple[tuple[float, float], ...]:
+        if not channels:
+            return ()
+        segments = list(self._channel_segments[channels[0]])
+        for channel in channels[1:]:
+            segments = _intersect_interval_lists(segments, self._channel_segments[channel])
+        return tuple(_subtract_exclusions(segments, self._exclude_intervals))
+
+    def cartridge_segments(self) -> tuple[tuple[float, float], ...]:
+        """Recorded top-fixture temperature and power sense support for Node 0."""
+        return self._intersect_channel_support(self._cartridge_channels)
 
     @property
     def required_channels(self) -> tuple[str, ...]:
@@ -3288,18 +3303,116 @@ def _rebuild_retrospective_from_supported_segments(
     return retro_sealed, retro_all, retro_t2_vals
 
 
+def _retrospective_cartridge_history(
+    fit_windows: Sequence[WindowSummary],
+    *,
+    validator: JournalSupportValidator,
+    temp_events: Sequence[InputEvent],
+    power_events: Sequence[InputEvent],
+    config: PlantConfig,
+    noise: NoiseModelConfig,
+    prior: PriorSpec,
+    declared_power_channels: Sequence[str],
+    power_max_gap_s: float,
+    power_max_gap_by_channel: Mapping[str, float] | None,
+) -> list[CartridgeWindowInput] | None:
+    """Bridge rejected likelihood windows with independently supported state inputs."""
+    windows = [window for window in fit_windows if window.has_fixture_sensor]
+    segments = validator.cartridge_segments()
+    if not windows or not segments:
+        return None
+
+    builder = _CausalWindowBuilder(
+        config, noise, prior.t_grid_k,
+        declared_power_channels=declared_power_channels,
+        exclude_intervals=validator.exclude_intervals,
+        power_max_gap_s=power_max_gap_s,
+        power_max_gap_by_channel=power_max_gap_by_channel,
+    )
+    top_events = sorted(
+        (ev for ev in temp_events if ev.channel == "Tf_top" and ev.quality == "good" and math.isfinite(ev.value)),
+        key=lambda ev: ev.sample_time_s,
+    )
+    if not top_events:
+        return None
+    bad_power_times = [
+        ev.sample_time_s for ev in power_events if ev.quality != "good" or not math.isfinite(ev.value)
+    ]
+    for ev in top_events:
+        builder.ingest_event(ev)
+    for ev in power_events:
+        if ev.quality == "good" and math.isfinite(ev.value):
+            builder.ingest_event(ev)
+
+    initial_sample = min(ev.sample_time_s for events in (temp_events, power_events) for ev in events)
+    top_t = [ev.sample_time_s for ev in top_events]
+    top_v = [ev.value for ev in top_events]
+    history: list[CartridgeWindowInput] = []
+    state_segment = -1
+    previous_support = None
+    for window in windows:
+        start, end = window.t_start_s, window.t_end_s
+        support = next(((a, b) for a, b in segments if a <= start + _SUPPORT_TOL_S and end <= b + _SUPPORT_TOL_S), None)
+        same_support = support is not None and support == previous_support
+        begin = history[-1].t_end_s if same_support else (support[0] if support else start)
+        gap = start - begin
+        bridge = None
+        keep_gap_profile = False
+        if gap > _SUPPORT_TOL_S:
+            power = builder._window_power(begin, start)
+            if (
+                top_t[0] <= begin and start <= top_t[-1]
+                and power.covered_frac >= 1.0 - 1e-9 and power.unknown_duration_s <= _SUPPORT_TOL_S
+                and not any(begin <= stamp <= start for stamp in bad_power_times)
+            ):
+                keep_gap_profile = (
+                    same_support and bool(window.gap_profile)
+                    and abs(sum(row[0] for row in window.gap_profile) - gap) <= _SUPPORT_TOL_S
+                )
+                if not keep_gap_profile:
+                    # Reconstruct the drive on the same heater and top-temperature streams.
+                    top_a, top_b = np.interp([begin, start], top_t, top_v)
+                    max_step_s = 0.5 if min(top_a, top_b) < 40.0 else 2.0
+                    profile, _, _ = builder._build_cartridge_profile(begin, start, max_step_s, top_a, top_b)
+                    bridge = CartridgeWindowInput(begin, start, top_a, top_b, power.power_avg_w, substep_profile=profile)
+            else:
+                same_support = False
+
+        if not same_support:
+            state_segment += 1
+            if state_segment == 0:
+                first_start = bridge.t_start_s if bridge is not None else start
+                first_end = bridge.t_end_s if bridge is not None else end
+                lead = builder._window_power(first_start, min(first_end, first_start + config.keithley_poll_interval_s))
+                if (
+                    support is None or support[0] > initial_sample + _SUPPORT_TOL_S
+                    or any(lo < first_start - _SUPPORT_TOL_S for lo, _ in validator.exclude_intervals)
+                    or (bridge is None and gap > _SUPPORT_TOL_S)
+                    or lead.covered_frac < 1.0 - 1e-9 or abs(lead.power_avg_w) > noise.power_noise_w
+                ):
+                    # An already powered or unobserved start has no cold-start evidence.
+                    state_segment = 1
+        if bridge is not None:
+            history.append(replace(bridge, segment_id=state_segment))
+        drive = _cartridge_window_input(window, clear_gap=not keep_gap_profile)
+        history.append(replace(drive, segment_id=state_segment))
+        previous_support = support
+
+    return history
+
+
 def _interp_linear_channel_with_gap(
     times: list[float],
     vals: list[float],
     t_target: float,
     max_gap_s: float,
-) -> float | None:
-    """Linearly interpolate a sorted good temperature series at `t_target` enforcing `max_gap_s`."""
+) -> tuple[float, tuple[int, ...]] | None:
+    """Interpolate and identify the samples used for that exact result."""
     if not times or t_target < times[0] - 1e-9 or t_target > times[-1] + 1e-9:
         return None
     idx = bisect_left(times, t_target)
     if idx < len(times) and abs(times[idx] - t_target) <= 1e-9:
-        return float(vals[idx])
+        return float(vals[idx]), (idx,)
     if idx == 0 or idx >= len(times):
         return None
     t0, t1 = times[idx - 1], times[idx]
@@ -3307,7 +3420,60 @@ def _interp_linear_channel_with_gap(
     if dt <= 0.0 or dt > max_gap_s + 1e-9:
         return None
     frac = (t_target - t0) / dt
-    return float(vals[idx - 1] + frac * (vals[idx] - vals[idx - 1]))
+    return float(vals[idx - 1] + frac * (vals[idx] - vals[idx - 1])), (idx - 1, idx)
+
+
+def _record_arrivals(
+    records: Sequence[dict[str, Any]], record_arrival_times_s: Sequence[float] | None,
+) -> dict[tuple[str, float], float]:
+    # Journal v1 has no independent arrival clock. A caller can supply the recorded
+    # arrivals, aligned with the validated journal rows, without changing that schema.
+    if record_arrival_times_s is None:
+        return {}
+    if len(record_arrival_times_s) != len(records):
+        raise ValueError("record_arrival_times_s must have one entry per journal record")
+    arrivals = {}
+    for row, arrival in zip(records, record_arrival_times_s, strict=True):
+        if not _is_strict_real_number(arrival) or arrival < row["aperture_end_s"]:
+            raise ValueError("record_arrival_times_s must be finite and at or after the aperture")
+        arrivals[row["channel"], float(row["t_s"])] = float(arrival)
+    return arrivals
+
+
+def _calorimetry_digest(
+    *,
+    journal: dict[str, Any],
+    passport: dict[str, Any],
+    records: Sequence[dict[str, Any]],
+    channel_names: set[str],
+    arrivals: Mapping[tuple[str, float], float],
+    cutoff_s: float | None,
+    exclude_intervals: Sequence[tuple[float, float]],
+    window_inputs: Sequence[dict[str, Any]],
+    enthalpy_model: dict[str, Any],
+) -> str:
+    """Bind the raw projected inputs and realized inputs of the replay-side balance."""
+    header = {
+        "schema_version": "oed2_calorimetry_inputs_v1",
+        "snapshot": journal["snapshot"],
+        "origin_kind": journal["origin"]["kind"],
+        "channels": {n: journal["channels"][n] for n in channel_names if n in journal["channels"]},
+        "passport": passport,
+        "cutoff_s": cutoff_s,
+        "exclude_intervals": exclude_intervals,
+        "enthalpy_model": enthalpy_model,
+        "windows": window_inputs,
+    }
+
+    def line(value: Any) -> bytes:
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8") + b"\n"
+
+    digest = hashlib.sha256(line(header))
+    for row in sorted(records, key=lambda row: (row["channel"], float(row["t_s"]))):
+        digest.update(line(
+            {**row, "arrived_at_s": arrivals.get((row["channel"], float(row["t_s"])))},
+        ))
+    return digest.hexdigest()
 
 
 def _render_shadow_markdown(summary: dict[str, Any]) -> str:
@@ -3331,6 +3497,8 @@ def _render_shadow_markdown(summary: dict[str, Any]) -> str:
             f"- **Background Status:** `{summary['background_status']}` | **Field Correction:** `{summary['field_correction_status']}`",
             f"- **Q2 / q_c Qualification:** `{summary['q2_qualification']}` / `{summary['qc_qualification']}`",
             f"- **Unvalidated Aperture:** `{summary['unvalidated_aperture']}`",
+            f"- **Calorimetry Inputs SHA-256:** `{summary['calorimetry_inputs_digest']}`",
+            f"- **Calorimetry Arrival Basis:** `{summary['calorimetry_arrival_basis']}`",
             f"- **Hardware Enabled:** `False` | **OFF A/B Status:** `{summary['off_ab_status']}`",
             "",
             "## 1. Anti-Leakage, Holdout Isolation & Real Denominators",
@@ -3564,6 +3732,7 @@ def run_journal_shadow_replay_objects(
     output_dir: str | Path,
     *,
     cooldown_end_s: float | None = None,
+    record_arrival_times_s: Sequence[float] | None = None,
     exclude_intervals: str | list[list[float]] | list[tuple[float, float]] | None = None,
     target_window_s: float = 12.0,
     provisional_prior_masses: bool = False,
@@ -3573,7 +3742,7 @@ def run_journal_shadow_replay_objects(
     input_hashes: dict[str, str] | None = None,
     cli_command: str = "",
 ) -> dict[str, Any]:
-    """Run strictly offline, write-once OED2 shadow-mode replay on validated `journal v1` + `passport v1`."""
+    """Run offline replay, optionally bounding its prefix by independent journal arrival timestamps."""
     if (
         isinstance(contact_flow_agreement_tol_w, (bool, np.bool_))
         or not isinstance(contact_flow_agreement_tol_w, (int, float, np.number))
@@ -3587,15 +3756,15 @@ def run_journal_shadow_replay_objects(
     cf_tol_w = float(contact_flow_agreement_tol_w)
     grid_eff = None if t_grid_k is None else validate_t_grid_k(t_grid_k)
     _ensure_cvtl_import_paths()
+    from tools.contact_flow.analyze import InputError as CfInputError
+    from tools.contact_flow.analyze import analyze as cf_analyze
+
     from cvtl_v2.contracts import (
         _check_json,
         validate_journal,
         validate_pair,
         validate_passport,
     )
-
-    from tools.contact_flow.analyze import InputError as CfInputError
-    from tools.contact_flow.analyze import analyze as cf_analyze
 
     out = Path(output_dir)
     if out.exists() and any(out.iterdir()):
@@ -3605,6 +3774,9 @@ def run_journal_shadow_replay_objects(
 
     # 1. Canonical contract & recursive anti-leakage validation
     validate_journal(journal)
+    if cooldown_end_s is not None and not _is_strict_real_number(cooldown_end_s):
+        raise ValueError("cooldown_end_s must be finite")
+    arrivals = _record_arrivals(journal["records"], record_arrival_times_s)
     _check_json(passport, public=True)
     canonical_passport = _project_canonical_passport_v1(passport)
     validate_passport(canonical_passport)
@@ -3643,12 +3815,12 @@ def run_journal_shadow_replay_objects(
             continue
         t_s = float(rec["t_s"])
         avail_s = float(rec["available_at_s"])
+        arrived_s = arrivals.get((ch, t_s))
         ap_lo = min(float(rec["aperture_start_s"]), float(rec["aperture_end_s"]))
         ap_hi = max(float(rec["aperture_start_s"]), float(rec["aperture_end_s"]))
         if cooldown_end_s is not None and (
-            t_s > float(cooldown_end_s) + 1e-12
-            or avail_s > float(cooldown_end_s) + 1e-12
-            or ap_hi > float(cooldown_end_s) + 1e-12
+            avail_s > cooldown_end_s
+            or (arrived_s is not None and arrived_s > cooldown_end_s)
         ):
             excluded_cooldown += 1
             continue
@@ -3685,11 +3857,20 @@ def run_journal_shadow_replay_objects(
         quarantined_channels=quarantined_channels,
     )
 
+    # Keep the declared and observed clocks in the digest. Online reconstruction
+    # sees each retained record only once both clocks say it could have arrived.
+    delivered_records = filtered_records
+    if arrivals:
+        delivered_records = [
+            {**rec, "available_at_s": max(float(rec["available_at_s"]), arrivals[(rec["channel"], float(rec["t_s"]))])}
+            for rec in filtered_records
+        ]
+
     # 4. Passport-driven electrical power reconstruction & canonical channel mapping
     power_events, _power_bad_times = _reconstruct_branch_power_events(
         journal=journal,
         passport=passport,
-        filtered_records=filtered_records,
+        filtered_records=delivered_records,
         exclude_intervals=excl_intervals,
     )
 
@@ -3697,7 +3878,7 @@ def run_journal_shadow_replay_objects(
     t1_ch_name = str(passport["temperatures"]["T1"])
     t1_vals: list[float] = []
     pvac_vals: list[float] = []
-    t_heater_good_pairs: list[tuple[float, float]] = []
+    t_heater_good_records: list[dict[str, Any]] = []
     heater_channel = next((name for name, role in channel_map.items() if role == "T_heater"), None)
     t_heater_max_gap_s: float = _DEFAULT_POWER_MAX_GAP_S
     channels_meta = journal["channels"]
@@ -3741,7 +3922,7 @@ def run_journal_shadow_replay_objects(
     for rec in sorted(filtered_records, key=lambda r: (float(r["t_s"]), str(r["channel"]))):
         orig_ch = str(rec["channel"])
         t_s = float(rec["t_s"])
-        avail_s = max(t_s, float(rec["available_at_s"]))
+        avail_s = max(t_s, float(rec["available_at_s"]), arrivals.get((orig_ch, t_s), -math.inf))
         ap_s = max(0.0, float(rec["aperture_end_s"]) - float(rec["aperture_start_s"]))
         qual: QualityFlag = "good" if rec.get("quality") == "good" else "bad"
         raw_val = rec.get("value")
@@ -3756,7 +3937,7 @@ def run_journal_shadow_replay_objects(
             if ch_info is not None and ch_info.get("max_gap_s") is not None:
                 t_heater_max_gap_s = float(ch_info["max_gap_s"])
             if qual == "good" and math.isfinite(val):
-                t_heater_good_pairs.append((t_s, val))
+                t_heater_good_records.append(rec)
 
         if canon_ch is None or canon_ch == "T_heater":
             continue
@@ -3814,9 +3995,8 @@ def run_journal_shadow_replay_objects(
         else:
             had_bad_temp_since_good[orig_ch] = True
 
-    t_heater_good_pairs.sort(key=lambda kv: kv[0])
-    t_heater_times = [kv[0] for kv in t_heater_good_pairs]
-    t_heater_vals = [kv[1] for kv in t_heater_good_pairs]
+    t_heater_times = [float(rec["t_s"]) for rec in t_heater_good_records]
+    t_heater_vals = [float(rec["value"]) for rec in t_heater_good_records]
 
     # 5. Causal streaming through ObservationLedger + SequentialBayesianEstimator + retrospective_map
     bg_status = str(passport["background"]["status"])
@@ -3987,8 +4167,8 @@ def run_journal_shadow_replay_objects(
                 }
             )
 
-    # Rebuild retrospective estimate STRICTLY from validated supported segments (resetting Node-0
-    # cartridge & OU whiteners cleanly across every unknown/excluded segment boundary).
+    # Keep the existing fit support and OU segments. Heater dynamics have a smaller
+    # set of required observations and can cross a gap in T2 or another fit input.
     retro_sealed_wins, retro_all_wins, retro_t2_vals = _rebuild_retrospective_from_supported_segments(
         validator=validator,
         temp_events=temp_events,
@@ -4001,8 +4181,14 @@ def run_journal_shadow_replay_objects(
         power_max_gap_s=power_max_gap_s,
         power_max_gap_by_channel=power_max_gap_by_channel,
     )
+    state_history_windows = _retrospective_cartridge_history(
+        retro_all_wins, validator=validator, temp_events=temp_events, power_events=power_events,
+        config=config, noise=noise, prior=prior, declared_power_channels=declared_p_chs,
+        power_max_gap_s=power_max_gap_s, power_max_gap_by_channel=power_max_gap_by_channel,
+    )
     retro_res = solve_map_laplace(
         windows=retro_all_wins,
+        state_history_windows=state_history_windows,
         prior=prior,
         noise=noise,
         t2_samples_k=retro_t2_vals,
@@ -4015,7 +4201,19 @@ def run_journal_shadow_replay_objects(
     retro_belief = retro_res.snapshot
     asm_summary = extract_assembly_parameter_summary(retro_belief, posterior_cov=retro_res.cov)
     seg_ids = {int(w.segment_id) for w in retro_all_wins}
-    cartridge_resets = max(0, len(seg_ids) - (1 if 0 in seg_ids else 0)) if seg_ids else 0
+    if state_history_windows is None:
+        cartridge_resets = len(seg_ids - {0})
+    else:
+        state_segments = {w.segment_id for w in state_history_windows}
+        first_drive = state_history_windows[0]
+        missing_prehistory = (
+            any(
+                ev.sample_time_s < first_drive.t_start_s - _SUPPORT_TOL_S
+                for events in (temp_events, power_events) for ev in events
+            )
+            or any(lo < first_drive.t_start_s - _SUPPORT_TOL_S for lo, _ in validator.exclude_intervals)
+        )
+        cartridge_resets = len(state_segments) - 1 + int(first_drive.segment_id != 0 and missing_prehistory)
 
     # 6. Side-by-side read-only `tools.contact_flow.analyze` on filtered journal
     cf_journal = {**journal, "records": filtered_records}
@@ -4055,17 +4253,16 @@ def run_journal_shadow_replay_objects(
         if retro_res.theta_map.size > prior.n_knots + IDX_LN_HEATER_G
         else math.log(max(float(ap_spec.heater_contact_w_per_k_mean), 1e-3))
     )
-    cart_outputs = (
-        propagate_cartridge_trajectory(
-            retro_sealed_wins,
-            s_cp=1.0,
-            ln_gh=ln_gh_post,
-            ln_pg=0.0,
-            table=node0_table,
-        )
-        if retro_sealed_wins
-        else []
+    cart_outputs = propagate_cartridge_trajectory(
+        retro_sealed_wins if state_history_windows is None else state_history_windows,
+        s_cp=1.0, ln_gh=ln_gh_post, ln_pg=0.0, table=node0_table,
     )
+    if state_history_windows is not None:
+        outputs_by_window = {
+            (w.t_start_s, w.t_end_s): output
+            for w, output in zip(state_history_windows, cart_outputs, strict=True)
+        }
+        cart_outputs = [outputs_by_window.get((w.t_start_s, w.t_end_s)) for w in retro_sealed_wins]
     inventory_unsupported_or_unconfirmed = provisional_stamp is not None
 
     win_csv_rows: list[dict[str, Any]] = []
@@ -4077,6 +4274,8 @@ def run_journal_shadow_replay_objects(
     n_unresolved = 0
     direct_measured_node0_windows = 0
     model_assisted_node0_windows = 0
+    calorimetry_windows: list[dict[str, Any]] = []
+    heater_endpoint_indices: set[int] = set()
 
     for w_idx, w in enumerate(retro_sealed_wins):
         verdict = validator.check_window(w.t_start_s, w.t_end_s)
@@ -4090,6 +4289,7 @@ def run_journal_shadow_replay_objects(
         # Compute Node-0 enthalpy rate dH_0 / L for full 4-node boundary parity (E_abs - dH_0 - dH_123)/L
         dh_node0_inferred_w: float | None = None
         dh_node0_measured_w: float | None = None
+        measured_heater_times: list[float] = []
         if not w.has_fixture_sensor:
             # Single-node fallback already integrates all 4 nodes lumped at T2 inside w.dh_fixture_rate_w
             dh_node0_used_w = 0.0
@@ -4102,26 +4302,43 @@ def run_journal_shadow_replay_objects(
                 and validator.channel_segment_containing(heater_channel, w.t_start_s, w.t_end_s) is not None
             )
             if heater_supported and w.duration_s > 0.0:
-                th_a = _interp_linear_channel_with_gap(
+                start = _interp_linear_channel_with_gap(
                     t_heater_times, t_heater_vals, float(w.t_start_s), t_heater_max_gap_s
                 )
-                th_b = _interp_linear_channel_with_gap(
+                end = _interp_linear_channel_with_gap(
                     t_heater_times, t_heater_vals, float(w.t_end_s), t_heater_max_gap_s
                 )
-                if th_a is not None and th_b is not None:
-                    dh0_j = m_cu_node0 * (
-                        specific_enthalpy_j_kg("copper_ofhc", th_b)
-                        - specific_enthalpy_j_kg("copper_ofhc", th_a)
-                    ) + (
-                        m_ss_node0
-                        * (
-                            specific_enthalpy_j_kg("ss304", th_b)
-                            - specific_enthalpy_j_kg("ss304", th_a)
-                        )
-                        if m_ss_node0 > 0.0
-                        else 0.0
+                if start is not None and end is not None:
+                    # Apply the same aperture qualification as the calorimetry cross-check.
+                    assert heater_channel is not None
+                    aperture_mode = channels_meta[heater_channel]["aperture_model"]
+                    th_a, a_indices = start
+                    th_b, b_indices = end
+                    endpoint_indices = a_indices + b_indices
+                    point_apertures = aperture_mode == "point" and all(
+                        t_heater_good_records[i]["aperture_start_s"] == t_heater_times[i]
+                        == t_heater_good_records[i]["aperture_end_s"] for i in endpoint_indices
                     )
-                    dh_node0_measured_w = float(dh0_j / float(w.duration_s))
+                    test_midpoint = (
+                        aperture_mode == "effective_midpoint" and origin_kind == "test_only"
+                        and bool(journal["snapshot"]["calibration"].get("aperture_assumption"))
+                    )
+                    if point_apertures or test_midpoint:
+                        dh0_j = m_cu_node0 * (
+                            specific_enthalpy_j_kg("copper_ofhc", th_b)
+                            - specific_enthalpy_j_kg("copper_ofhc", th_a)
+                        ) + (
+                            m_ss_node0
+                            * (
+                                specific_enthalpy_j_kg("ss304", th_b)
+                                - specific_enthalpy_j_kg("ss304", th_a)
+                            )
+                            if m_ss_node0 > 0.0
+                            else 0.0
+                        )
+                        dh_node0_measured_w = float(dh0_j / float(w.duration_s))
+                        heater_endpoint_indices.update(endpoint_indices)
+                        measured_heater_times = [t_heater_times[i] for i in endpoint_indices]
 
             if dh_node0_measured_w is not None:
                 dh_node0_used_w = dh_node0_measured_w
@@ -4133,6 +4350,19 @@ def run_journal_shadow_replay_objects(
                 node0_source = "inferred_unified_cartridge"
 
         oed2_meas_comb = float(w.power_avg_w - dh_node0_used_w - w.dh_fixture_rate_w)
+        calorimetry_windows.append({
+            "window_idx": int(w.window_idx),
+            "segment_id": int(w.segment_id),
+            "start_s": float(w.t_start_s),
+            "end_s": float(w.t_end_s),
+            "duration_s": float(w.duration_s),
+            "node0_source": node0_source,
+            "measured_node0_sample_times_s": measured_heater_times,
+            "power_avg_w": float(w.power_avg_w),
+            "dh_node0_rate_w": float(dh_node0_used_w),
+            "dh_fixture_rate_w": float(w.dh_fixture_rate_w),
+            "dh_stage2_rate_w": float(w.dh_stage2_rate_w),
+        })
 
         # Strict identical-window cross-check: use exact-endpoint grid row if present, else evaluate
         # contact_flow directly on the exact OED2 endpoints [w.t_start_s, w.t_end_s]. Never subtract
@@ -4270,6 +4500,39 @@ def run_journal_shadow_replay_objects(
         "max_abs_diff_w": max_diff,
     }
 
+    # Bind the actual replay-side balance. Independent contact_flow outputs remain
+    # a cross-check; optional direct Node-0 evidence enters only if used here.
+    calorimetry_names = set(validator.required_channels)
+    calorimetry_records = [rec for rec in filtered_records if rec["channel"] in calorimetry_names]
+    if heater_endpoint_indices:
+        assert heater_channel is not None
+        calorimetry_names.add(heater_channel)
+        calorimetry_records.extend(t_heater_good_records[i] for i in sorted(heater_endpoint_indices))
+    calorimetry_arrival_basis = (
+        "caller_arrival_timestamps" if record_arrival_times_s is not None
+        else "journal_v1_declared_availability_only"
+    )
+    calorimetry_digest = _calorimetry_digest(
+        journal=journal,
+        passport=passport,
+        records=calorimetry_records,
+        channel_names=calorimetry_names,
+        arrivals=arrivals,
+        cutoff_s=cooldown_end_s,
+        exclude_intervals=excl_intervals,
+        window_inputs=calorimetry_windows,
+        enthalpy_model={
+            "physics_sha256": _sha256_file(Path(__file__).with_name("physics.py")),
+            "cu_node0_kg": m_cu_node0,
+            "ss304_node0_kg": m_ss_node0,
+            "fixture_cu_zone_kg": [eff_cu_top, eff_cu_mid, eff_cu_bot],
+            "fixture_ss304_zone_kg": ss304_zone_cfg,
+            "stage2_cu_kg": config.nominal_stage2_mass_cu_kg,
+            "stage2_ss304_kg": noise.ss304_stage2_kg,
+            "cartridge_ln_gh": ln_gh_post,
+        },
+    )
+
     summary: dict[str, Any] = {
         "schema_version": "oed2_shadow_replay_v1",
         "run_id": str(journal["run_id"]),
@@ -4326,6 +4589,9 @@ def run_journal_shadow_replay_objects(
         "ledger_unique_conversions": ledger.unique_count,
         "ledger_duplicate_polls_ignored": ledger.duplicate_count,
         "ledger_rejected_bad": ledger.rejected_bad_count,
+        "journal_prefix_sha256": ledger.canonical_prefix_digest(last_avail_s)[0],
+        "calorimetry_inputs_digest": calorimetry_digest,
+        "calorimetry_arrival_basis": calorimetry_arrival_basis,
         "acquisition_sealing": {
             "late_after_seal_count": estimator.late_after_seal_count,
             "late_after_seal_t2_count": estimator.late_after_seal_t2_count,
@@ -4432,6 +4698,9 @@ def run_journal_shadow_replay_objects(
         "hardware_enabled": False,
         "off_ab_status": _OFF_AB_STATUS,
         "input_sha256": input_hashes or {},
+        "journal_prefix_sha256": summary["journal_prefix_sha256"],
+        "calorimetry_inputs_digest": calorimetry_digest,
+        "calorimetry_arrival_basis": calorimetry_arrival_basis,
         "output_sha256": {
             "shadow_summary.json": _sha256_file(summary_path),
             "shadow_report.md": _sha256_file(report_path),
@@ -4451,6 +4720,7 @@ def run_journal_shadow_replay(
     input_format: str = "journal",
     mapping_path: str | Path | None = None,
     cooldown_end_s: float | None = None,
+    record_arrival_times_s: Sequence[float] | None = None,
     exclude_intervals: str | list[list[float]] | list[tuple[float, float]] | None = None,
     target_window_s: float = 12.0,
     provisional_prior_masses: bool = False,
@@ -4481,6 +4751,7 @@ def run_journal_shadow_replay(
         passport,
         output_dir,
         cooldown_end_s=cooldown_end_s,
+        record_arrival_times_s=record_arrival_times_s,
         exclude_intervals=exclude_intervals,
         target_window_s=target_window_s,
         provisional_prior_masses=provisional_prior_masses,

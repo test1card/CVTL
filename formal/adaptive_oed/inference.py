@@ -1316,6 +1316,22 @@ def propagate_cartridge_window(
     )
 
 
+def _cartridge_window_input(window: WindowSummary, *, clear_gap: bool = False) -> CartridgeWindowInput:
+    return CartridgeWindowInput(
+        t_start_s=window.t_start_s,
+        t_end_s=window.t_end_s,
+        tf_top_start_k=window.tf_top_start_k,
+        tf_top_end_k=window.tf_top_end_k,
+        power_avg_w=window.power_avg_w,
+        gap_power_w=None if clear_gap else window.gap_power_w,
+        power_first_half_w=window.power_first_half_w,
+        power_second_half_w=window.power_second_half_w,
+        substep_profile=window.substep_profile,
+        gap_profile=None if clear_gap else window.gap_profile,
+        segment_id=window.segment_id,
+    )
+
+
 def propagate_cartridge_trajectory(
     windows: Sequence[CartridgeWindowInput],
     s_cp: float,
@@ -7259,6 +7275,7 @@ def solve_map_laplace(
     prior: PriorSpec,
     noise: NoiseModelConfig,
     *,
+    state_history_windows: Sequence[CartridgeWindowInput] | None = None,
     t2_samples_k: Sequence[float] = (),
     target_resolution_k: float = 5.0,
     now_s: float = 0.0,
@@ -7290,6 +7307,8 @@ def solve_map_laplace(
     - Full multi-channel `NIS_full` including `fix`, Watts-only `nis_r_blocks` (`tot`/`fix`/`s2`),
       and separate `R_lin_factor` (pure Laplace) vs marginalized `R_factor`.
     """
+    # windows defines the likelihood. Optional cartridge drives include both the
+    # fixture fit windows and state-only intervals of the same causal prefix.
     n_knots = prior.n_knots
     theta = (
         prior.mean.copy()
@@ -7409,39 +7428,66 @@ def solve_map_laplace(
     sigma_th0_k = max(float(prior.assembly_prior.initial_heater_temp_sd_k), 0.0)
     gh_prior = max(float(prior.assembly_prior.heater_contact_w_per_k_mean), 0.1)
     seg_arr = np.array([int(w.segment_id) for w in windows], dtype=np.int64)
-    is_restart_seg_arr = seg_arr != 0
+    cart_seg_arr = seg_arr.copy()
+    cart_inputs: list[tuple[int | None, CartridgeWindowInput]] = []
+    if state_history_windows is None:
+        # Keep the existing online/relinearization path for unfiltered windows.
+        for i in idx_fix.tolist():
+            window = windows[i]
+            clear_gap = i > 0 and seg_arr[i] != seg_arr[i - 1]
+            cart_inputs.append((i, _cartridge_window_input(window, clear_gap=clear_gap)))
+    else:
+        fit_indices = {(windows[i].t_start_s, windows[i].t_end_s): i for i in idx_fix.tolist()}
+        if len(fit_indices) != len(idx_fix):
+            raise ValueError("duplicate cartridge fit window")
+        previous = None
+        for drive in state_history_windows:
+            if (
+                not math.isfinite(drive.t_start_s) or not math.isfinite(drive.t_end_s)
+                or not math.isfinite(drive.power_avg_w) or drive.power_avg_w < 0.0
+                or not all(math.isfinite(temp) and temp > 0.0 for temp in (drive.tf_top_start_k, drive.tf_top_end_k))
+                or drive.t_end_s <= drive.t_start_s or drive.t_end_s > windows[-1].t_end_s
+                or (previous is not None and (
+                    drive.t_start_s < previous.t_end_s - 1e-9 or drive.segment_id < previous.segment_id
+                ))
+            ):
+                raise ValueError("invalid cartridge state history order or bounds")
+            if previous is not None and drive.segment_id == previous.segment_id:
+                gap = drive.t_start_s - previous.t_end_s
+                if gap > 1e-9 and (
+                    not drive.gap_profile or abs(sum(row[0] for row in drive.gap_profile) - gap) > 1e-4 * max(gap, 1.0)
+                ):
+                    raise ValueError("unbridged cartridge state history gap")
+            index = fit_indices.pop((drive.t_start_s, drive.t_end_s), None)
+            if index is not None:
+                fitted = _cartridge_window_input(windows[index], clear_gap=True)
+                if replace(
+                    drive, segment_id=fitted.segment_id, gap_profile=None, gap_power_w=None,
+                ) != fitted:
+                    raise ValueError("cartridge state input disagrees with fixture fit window")
+                cart_seg_arr[index] = drive.segment_id
+            cart_inputs.append((index, drive))
+            previous = drive
+        if fit_indices:
+            raise ValueError("cartridge state history missing a fixture fit window")
+
+    # Thermal history can be continuous across a likelihood segment break. Whitening
+    # still uses seg_arr; only cartridge initialization and its uncertainty use this map.
+    is_restart_seg_arr = cart_seg_arr != 0
     seg_first_power: dict[int, float] = {}
-    for w, sid in zip(windows, seg_arr.tolist()):
-        if sid not in seg_first_power:
-            seg_first_power[sid] = float(w.power_avg_w)
+    if state_history_windows is None:
+        for w in windows:
+            seg_first_power.setdefault(w.segment_id, float(w.power_avg_w))
+    else:
+        for _, drive in cart_inputs:
+            seg_first_power.setdefault(drive.segment_id, float(drive.power_avg_w))
     sigma_th0_arr = np.array(
         [
-            sigma_th0_k
-            if sid == 0
-            else _restart_sigma_th0(sigma_th0_k, seg_first_power[sid], gh_prior)
-            for sid in seg_arr.tolist()
+            sigma_th0_k if sid == 0 else _restart_sigma_th0(sigma_th0_k, seg_first_power.get(sid, 0.0), gh_prior)
+            for sid in cart_seg_arr.tolist()
         ],
         dtype=np.float64,
     )
-    cart_inputs: list[CartridgeWindowInput] = []
-    prev_sid_ci: int | None = None
-    for w, sid in zip(windows, seg_arr.tolist()):
-        is_break = prev_sid_ci is not None and sid != prev_sid_ci
-        cart_inputs.append(
-            CartridgeWindowInput(
-                t_start_s=w.t_start_s,
-                t_end_s=w.t_end_s,
-                tf_top_start_k=w.tf_top_start_k,
-                tf_top_end_k=w.tf_top_end_k,
-                power_avg_w=w.power_avg_w,
-                gap_power_w=None if is_break else w.gap_power_w,
-                power_first_half_w=w.power_first_half_w,
-                power_second_half_w=w.power_second_half_w,
-                substep_profile=w.substep_profile,
-                gap_profile=None if is_break else w.gap_profile,
-            )
-        )
-        prev_sid_ci = sid
 
     aux = (
         _aux_cache.get_or_update(windows, prior, noise, seg_arr)
@@ -7546,20 +7592,17 @@ def solve_map_laplace(
         dq01_dth0_all = np.zeros(m_win, dtype=np.float64)
         cart_st = UnifiedCartridgeState()
         prev_fix_seg: int | None = None
-        for k in idx_fix:
-            k_int = int(k)
-            cur_seg = int(seg_arr[k_int])
-            if prev_fix_seg is not None and cur_seg != prev_fix_seg:
+        for index, drive in cart_inputs:
+            if prev_fix_seg is not None and drive.segment_id != prev_fix_seg:
                 cart_st = UnifiedCartridgeState()
-            co = propagate_cartridge_window(
-                cart_st, cart_inputs[k_int], s_cp, ln_gh, ln_pg, table=node0_table
-            )
-            q01_all[k_int] = co.q01_bar_w
-            dq01_dcp_all[k_int] = co.dq01_ds_cp
-            dq01_dgh_all[k_int] = co.dq01_dln_gh
-            dq01_dpg_all[k_int] = co.dq01_dln_pg
-            dq01_dth0_all[k_int] = co.dq01_dth0
-            prev_fix_seg = cur_seg
+            co = propagate_cartridge_window(cart_st, drive, s_cp, ln_gh, ln_pg, table=node0_table)
+            if index is not None:
+                q01_all[index] = co.q01_bar_w
+                dq01_dcp_all[index] = co.dq01_ds_cp
+                dq01_dgh_all[index] = co.dq01_dln_gh
+                dq01_dpg_all[index] = co.dq01_dln_pg
+                dq01_dth0_all[index] = co.dq01_dth0
+            prev_fix_seg = drive.segment_id
         out_tuple = (
             q01_all,
             dq01_dcp_all,
