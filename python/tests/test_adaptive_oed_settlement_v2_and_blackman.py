@@ -11,7 +11,7 @@ import struct
 import subprocess
 import sys
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -592,7 +592,7 @@ def test_dispatcher_resource_protocol_precedes_energy_and_time(override, status,
 
 def _comparison_run(
     arm, *, completed=True, evaluated=True, group="common_r4", rmax_mode="E1",
-    warm=False, settlement_cfg=None, time_offset=1700.0, thinned=False, ledger=None,
+    warm=False, settlement_cfg=None, time_offset=1700.0, thinned=False, ledger=None, r4_look=None,
 ):
     config = PlantConfig(
         t_init_k=300.0, ls218_poll_interval_s=settlement_v2.R4_SAMPLE_INTERVAL_S,
@@ -607,6 +607,8 @@ def _comparison_run(
     settled = off + scheduled
     off_tick = round(off / config.dt_control_s)
     eval_tick = off_tick + round(scheduled / config.dt_control_s)
+    if r4_look is not None:
+        scheduled, settled, eval_tick = r4_look.scheduled_s_k, r4_look.eval_time_s, r4_look.eval_tick_idx
     drift_terms = {"d_hat_full_k": 0.0003, "se_full_k": 0.0002, "b_gm_k": 0.0001, "b_init_k": 1e-8, "b_shape_k": 0.0}
     drift_base, drift = settlement_v2.r4_drift_budget_k(passport, **drift_terms)
     times = off + np.arange(round(scheduled / 0.125) + 1) * 0.125
@@ -619,9 +621,15 @@ def _comparison_run(
     n_samples_ols = int(np.count_nonzero(times >= settled - passport.ols_window_s - 1e-9))
     b_d, b_end, b_mean = passport.tail_remainder_bounds_k
     bound_a = settlement_v2.r4_bound_k(rho, drift, b_d, b_end)
+    if r4_look is not None:
+        bound_a = r4_look.eq_bounds.r_eq_upper_t2_1200_k
     snapshot = dispatcher.capture_descent_snapshot(
         SimpleNamespace(belief=_snap_belief), run_id=run_id, arm=arm, scenario_id=scenario, seed=seed,
-        tick_index=eval_tick, t_s=settled, ledger=ObservationLedger() if ledger is None else ledger, configuration={},
+        tick_index=eval_tick, t_s=settled, ledger=ObservationLedger() if ledger is None else ledger,
+        configuration={
+            "protocol": controller.protocol,
+            "r4_origin": {"off_time_s": off, "off_tick_idx": off_tick, "off_candidate_since_s": off},
+        } if common else {},
     )
     temperatures = np.geomspace(300.0, 4.5, 128) if warm else (
         np.linspace(7.0, 4.5, 25) if evaluated else [7.0, 6.5]
@@ -652,7 +660,7 @@ def _comparison_run(
             "accepted": completed, "run_complete": completed,
             "accepted_look_after_off_s": scheduled, "bound_a_1200_k": bound_a,
         },
-        "settlement_looks": [{
+        "settlement_looks": [asdict(r4_look)] if r4_look is not None else [{
             "settled_accepted": completed, "status": "passed", "scheduled_s_k": scheduled,
             "eval_time_s": settled, "eval_tick_idx": eval_tick, "look_index": 0,
             "off_time_s": off, "off_tick_idx": off_tick,
@@ -894,17 +902,95 @@ def test_dispatcher_conflicts_change_or_revoke_the_appropriate_snapshot(channel,
         assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
 
 
+_REVIEW_OFF_S = 28.0
+_REVIEW_DT_S = 0.2
+_REVIEW_OFF_TICK = round(_REVIEW_OFF_S / _REVIEW_DT_S)
+
+
+def _r4_review_journal(case: str = "flat", look_index: int = 0) -> tuple[ObservationLedger, list[float]]:
+    ledger = ObservationLedger()
+    off = _REVIEW_OFF_S
+    off_readings = [InputEvent(channel, 0, off, off, 0.0, 0.0, "W") for channel in ("P_a", "P_b")]
+    ledger.ingest(off_readings[:1] if case == "late_off" else off_readings, off)
+    channels = [("T2_primary", 3.2)]
+    if case != "missing_aux":
+        channels += [("T1", 48.0), ("T_screen_1", 1e110 if case == "overflow" else 82.0), ("Tf_hot", 3.3)]
+
+    def t2_excess_k(elapsed_s: float) -> float:
+        if case == "drift":
+            return 0.050 * (1.0 - elapsed_s / _FIRST_LOOK_S)
+        if case == "settling":
+            return 0.060 * math.exp(-elapsed_s / 1200.0)
+        return 0.0
+
+    look_s = previous_s = off
+    previous_ticks = 0
+    look_times = []
+    for scheduled_s in _EXACT_SINGLE_TAIL.look_times_s[:look_index + 1]:
+        ticks = round(scheduled_s / _REVIEW_DT_S)
+        for _ in range(ticks - previous_ticks):
+            look_s += _REVIEW_DT_S
+        powers = [
+            InputEvent(channel, i, off + i, off + i, 0.0, 0.0, "W")
+            for i in range(1, int(scheduled_s) + 1)
+            if previous_s < off + i <= look_s
+            for channel in ("P_a", "P_b")
+        ]
+        if case == "late_off" and not look_times:
+            powers.append(off_readings[1])
+        temperatures = [
+            InputEvent(
+                channel, i, off + i / 8, off + i / 8, 0.0,
+                value + (t2_excess_k(i / 8) if channel == "T2_primary" else 0.0), "K",
+            )
+            for i in range(round(scheduled_s * 8) + 1)
+            if off + i / 8 <= look_s and (not look_times or off + i / 8 > previous_s)
+            for channel, value in channels
+        ]
+        if case == "aperture" and not look_times:
+            sample = next(event for event in temperatures if event.channel == "T2_primary" and event.conversion_id == 12000)
+            temperatures.append(replace(sample, conversion_id=1000001, aperture_s=0.01))
+        ledger.ingest(powers + temperatures, look_s)
+        look_times.append(look_s)
+        previous_s, previous_ticks = look_s, ticks
+    return ledger, look_times
+
+
+def _r4_review_look(
+    ledger: ObservationLedger, look_s: float, look_index: int = 0,
+) -> settlement_v2.SequentialLookResult:
+    cfg = _EXACT_SINGLE_TAIL
+    look, _ = settlement_v2.evaluate_r4_ledger_look(
+        ledger, cfg=cfg, off_s=_REVIEW_OFF_S, off_tick_idx=_REVIEW_OFF_TICK, look_s=look_s,
+        look_index=look_index, eval_tick_idx=_REVIEW_OFF_TICK + round(cfg.look_times_s[look_index] / _REVIEW_DT_S),
+        max_off_gap_s=2.0,
+    )
+    return look
+
+
+def _r4_review_pair(ledger, look):
+    pair = [
+        _comparison_run(arm, time_offset=1.28, ledger=ledger, r4_look=look)
+        for arm in ("B3_oed2", "ClassicFeedback")
+    ]
+    return json.loads(json.dumps(pair))
+
+
+def _r4_review_journals(pair, reference_ledger, competitor_ledger):
+    return {
+        (row["arm"], row["scenario"], row["seed"]): ledger
+        for row, ledger in zip(pair, (reference_ledger, competitor_ledger), strict=True)
+    }
+
+
 def test_dispatcher_rechecks_exported_pair_against_the_current_journal() -> None:
-    reference_ledger, competitor_ledger = ObservationLedger(), ObservationLedger()
-    event = InputEvent("T2_primary", 6, 1800.0, 1800.0, 0.0, 4.2, "K")
-    competitor_ledger.ingest([event], 1800.0)
-    pair = json.loads(json.dumps([
-        _comparison_run("B3_oed2", ledger=reference_ledger),
-        _comparison_run("ClassicFeedback", ledger=competitor_ledger),
-    ]))
-    ledgers = {("B3_oed2", "dev_01_nominal", 1001): reference_ledger, ("ClassicFeedback", "dev_01_nominal", 1001): competitor_ledger}
-    for row, ledger in zip(pair, (reference_ledger, competitor_ledger), strict=True):
-        ledger.ingest([], row["lifecycle"]["base_settled_s"])
+    reference_ledger, (freeze_s,) = _r4_review_journal()
+    competitor_ledger = deepcopy(reference_ledger)
+    look = _r4_review_look(reference_ledger, freeze_s)
+    assert look.settled_accepted
+    event = competitor_ledger.channel_series("T2")[6]
+    pair = _r4_review_pair(reference_ledger, look)
+    ledgers = _r4_review_journals(pair, reference_ledger, competitor_ledger)
     counts = dispatcher.compare_dispatcher_runs(pair, reference_arm="B3_oed2", review_ledgers=ledgers)["common_r4"]
     assert counts["launched"] == 1
     assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
@@ -922,6 +1008,108 @@ def test_dispatcher_rechecks_exported_pair_against_the_current_journal() -> None
     assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
     assert pair[1]["descent_claim_eligibility"] == "POST_FREEZE_CONFLICT"
     assert pair[1]["snapshot"] == frozen
+
+
+@pytest.mark.parametrize("case", ["missing_aux", "drift", "aperture", "overflow"])
+def test_dispatcher_rejects_r4_report_that_contradicts_the_journal(case) -> None:
+    valid_ledger, (freeze_s,) = _r4_review_journal()
+    valid_look = _r4_review_look(valid_ledger, freeze_s)
+    assert valid_look.settled_accepted
+    contradiction, (other_freeze_s,) = _r4_review_journal(case)
+    assert other_freeze_s == freeze_s
+    if case == "drift":
+        replayed = _r4_review_look(contradiction, freeze_s)
+        assert not replayed.settled_accepted
+        assert replayed.u_seq_guarded_k * 1000 == pytest.approx(5.518, abs=0.001)
+        assert not replayed.drift_verified_5mK
+    elif case == "missing_aux":
+        replayed = _r4_review_look(contradiction, freeze_s)
+        assert not replayed.settled_accepted
+        assert "T1" in replayed.reason
+        assert not replayed.channels_complete
+    elif case == "aperture":
+        replayed = _r4_review_look(contradiction, freeze_s)
+        assert not replayed.settled_accepted
+        assert replayed.reason == "CONFLICTING_CONVERSION"
+
+    for journal in (valid_ledger, contradiction):
+        journal.ingest([], freeze_s + _REVIEW_DT_S)
+    for challenged in (0, 1):
+        journals = [valid_ledger, valid_ledger]
+        journals[challenged] = contradiction
+        pair = json.loads(json.dumps([
+            _comparison_run(arm, time_offset=1.28, warm=True, ledger=journal, r4_look=valid_look)
+            for arm, journal in zip(("B3_oed2", "ClassicFeedback"), journals, strict=True)
+        ]))
+        counts = dispatcher.compare_dispatcher_runs(deepcopy(pair), reference_arm="B3_oed2")["common_r4"]
+        assert counts["matched_resources"] == counts["evaluated_valid"] == 1
+        counts = dispatcher.compare_dispatcher_runs(
+            pair, reference_arm="B3_oed2", review_ledgers=_r4_review_journals(pair, *journals),
+        )["common_r4"]
+        assert counts["launched"] == 1
+        assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
+
+
+@pytest.mark.parametrize("suppression", ["omit", "claim_failed"])
+def test_dispatcher_rejects_suppression_of_an_earlier_acceptable_r4_look(suppression) -> None:
+    ledger, (earlier_s, later_s) = _r4_review_journal(look_index=1)
+    first = _r4_review_look(ledger, earlier_s)
+    later = _r4_review_look(ledger, later_s, look_index=1)
+    assert first.settled_accepted and later.settled_accepted
+    ledger.ingest([], later_s + _REVIEW_DT_S)
+    pair = _r4_review_pair(ledger, later)
+    if suppression == "claim_failed":
+        hidden = asdict(replace(first, settled_accepted=False, proximity_verified=False, status="failed"))
+        for row in pair:
+            row["settlement_looks"].insert(0, deepcopy(hidden))
+
+    counts = dispatcher.compare_dispatcher_runs(deepcopy(pair), reference_arm="B3_oed2")["common_r4"]
+    assert counts["matched_resources"] == counts["evaluated_valid"] == 1
+    counts = dispatcher.compare_dispatcher_runs(
+        pair, reference_arm="B3_oed2", review_ledgers=_r4_review_journals(pair, ledger, ledger),
+    )["common_r4"]
+    assert counts["launched"] == 1
+    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
+
+
+def test_dispatcher_replays_the_first_acceptable_look_after_a_rejected_look() -> None:
+    ledger, (earlier_s, later_s) = _r4_review_journal("settling", look_index=1)
+    first = _r4_review_look(ledger, earlier_s)
+    later = _r4_review_look(ledger, later_s, look_index=1)
+    assert not first.settled_accepted and first.drift_verified_5mK
+    assert later.settled_accepted
+    ledger.ingest([], later_s + _REVIEW_DT_S)
+    pair = _r4_review_pair(ledger, later)
+    for row in pair:
+        row["settlement_looks"].insert(0, json.loads(json.dumps(asdict(first))))
+    counts = dispatcher.compare_dispatcher_runs(
+        pair, reference_arm="B3_oed2", review_ledgers=_r4_review_journals(pair, ledger, ledger),
+    )["common_r4"]
+    assert counts["launched"] == 1
+    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 1
+
+
+@pytest.mark.parametrize("tamper", ["statistics", "release_tick", "late_off"])
+def test_dispatcher_rejects_r4_claim_without_matching_statistics_off_and_release(tamper) -> None:
+    ledger, (freeze_s,) = _r4_review_journal("late_off" if tamper == "late_off" else "flat")
+    look = _r4_review_look(ledger, freeze_s)
+    assert look.settled_accepted
+    pair = _r4_review_pair(ledger, look)
+    if tamper == "statistics":
+        claimed = _set_r4_reported_bound(pair[1], _EXACT_SINGLE_TAIL, 0.004)
+        assert claimed == pytest.approx(0.004)
+        assert not math.isclose(claimed, look.eq_bounds.r_eq_upper_t2_1200_k)
+    elif tamper == "release_tick":
+        pair[1]["elapsed_s"] = math.nextafter(pair[1]["elapsed_s"], math.inf)
+    ledger.ingest([], max(row["elapsed_s"] for row in pair))
+
+    counts = dispatcher.compare_dispatcher_runs(deepcopy(pair), reference_arm="B3_oed2")["common_r4"]
+    assert counts["matched_resources"] == counts["evaluated_valid"] == 1
+    counts = dispatcher.compare_dispatcher_runs(
+        pair, reference_arm="B3_oed2", review_ledgers=_r4_review_journals(pair, ledger, ledger),
+    )["common_r4"]
+    assert counts["launched"] == 1
+    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
 
 
 def test_v26_uses_ledger_roles_for_snapshot_settlement_and_blackman() -> None:
@@ -1559,8 +1747,81 @@ def test_dispatcher_rejects_rehashed_tampered_v26_manifest(section, key, value) 
     assert competitor["resources_vs_reference"]["status"] == "PROTOCOL_INCOMPARABLE"
 
 
+def _set_r4_reported_bound(row, passport, unbudgeted_bound_k) -> float:
+    look = row["settlement_looks"][-1]
+    eq = look["eq_bounds"]
+    rho, rho_mean = eq["rho_disc_t2_1200"], eq["rho_mean600_t2_1200"]
+    terms = {key: look[key] for key in ("d_hat_full_k", "se_full_k", "b_gm_k", "b_init_k", "b_shape_k")}
+    terms["d_hat_full_k"] = 0.0
+    _, additive = settlement_v2.r4_drift_budget_k(passport, **terms)
+    terms["d_hat_full_k"] = unbudgeted_bound_k / rho - additive
+    base, drift = settlement_v2.r4_drift_budget_k(passport, **terms)
+    b_d, b_end, b_mean = passport.tail_remainder_bounds_k
+    end = settlement_v2.r4_bound_k(rho, drift, b_d, b_end)
+    look.update(terms, u_seq_base_k=base, u_seq_guarded_k=drift, proximity_verified=end <= passport.eq_tol_primary_k)
+    eq.update(
+        r_eq_upper_t2_1200_k=end,
+        r_eq_upper_t2_mean600_1200_k=settlement_v2.r4_bound_k(rho_mean, drift, b_d, b_mean),
+        tail_remainder_bounds_k=list(passport.tail_remainder_bounds_k),
+        eq_verified_by_tol={f"{tol * 1000:g}mK": {"t2_1200": end <= tol} for tol in (0.005, 0.010)},
+    )
+    row["r4_settlement"]["bound_a_1200_k"] = end
+    return end
+
+
+@pytest.mark.parametrize("case", ["threshold", "remainder"])
+def test_dispatcher_rejects_bilateral_r4_passport_substitution_with_frozen_snapshots(case) -> None:
+    if case == "threshold":
+        original = _EXACT_SINGLE_TAIL
+        substituted = replace(original, eq_tol_primary_k=0.010)
+        raw_bound = 0.006
+    else:
+        original = replace(_EXACT_SINGLE_TAIL, tail_remainder_bounds_k=(0.0, 0.002, 0.003))
+        substituted = _EXACT_SINGLE_TAIL
+        raw_bound = 0.004
+
+    pair = json.loads(json.dumps([
+        _comparison_run(arm, warm=True, settlement_cfg=original) for arm in ("B3_oed2", "ClassicFeedback")
+    ]))
+    frozen = [deepcopy(row["snapshot"]) for row in pair]
+    for row in pair:
+        assert _set_r4_reported_bound(row, original, raw_bound) == pytest.approx(0.006)
+    counts = dispatcher.compare_dispatcher_runs(pair, reference_arm="B3_oed2")["common_r4"]
+    assert counts["matched_resources"] == counts["evaluated_valid"] == 0
+
+    for row in pair:
+        protocol = row["common_protocol"]
+        protocol["settlement"]["eq_tol_primary_k"] = substituted.eq_tol_primary_k
+        protocol["decision"]["equilibrium_max_k"] = substituted.eq_tol_primary_k
+        protocol["settlement"]["tail_remainder_bounds_k"] = list(substituted.tail_remainder_bounds_k)
+        encoded = json.dumps(protocol, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        row["protocol_digest"] = hashlib.sha256(encoded.encode()).hexdigest()
+        assert _set_r4_reported_bound(row, substituted, raw_bound) == pytest.approx(raw_bound)
+        assert raw_bound <= substituted.eq_tol_primary_k
+    assert [row["snapshot"] for row in pair] == frozen
+    counts = dispatcher.compare_dispatcher_runs(pair, reference_arm="B3_oed2")["common_r4"]
+    assert counts["launched"] == 1
+    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
+
+
+def test_dispatcher_compares_the_snapshot_passport_with_the_approved_manifest() -> None:
+    alt = replace(_EXACT_SINGLE_TAIL, eq_tol_primary_k=0.010)
+    pair = [_comparison_run(arm, settlement_cfg=alt) for arm in ("B3_oed2", "ClassicFeedback")]
+    counts = dispatcher.compare_dispatcher_runs(
+        pair, reference_arm="B3_oed2", expected_protocol=pair[0]["common_protocol"],
+    )["common_r4"]
+    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 1
+    approved_other = _comparison_run("B3_oed2")["common_protocol"]
+    counts = dispatcher.compare_dispatcher_runs(
+        pair, reference_arm="B3_oed2", expected_protocol=approved_other,
+    )["common_r4"]
+    assert counts["launched"] == 1
+    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
+
+
 @pytest.mark.parametrize(("field", "value"), [
     ("ls218_poll_interval_s", 0.2), ("max_horizon_s", 10000.0), ("dt_control_s", 0.21),
+    ("dt_control_s", 1e-9), ("dt_control_s", 1e20),
 ])
 def test_dispatcher_requires_the_same_clock_and_horizon_as_the_r4_controller(field, value) -> None:
     runs = [_comparison_run("B3_oed2"), _comparison_run("ClassicFeedback")]

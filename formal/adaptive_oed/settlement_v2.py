@@ -30,6 +30,7 @@ from formal.adaptive_oed.contracts import (
     PlantState,
     SettlementWitness,
     StoppingDecision,
+    _observation_channel,
     check_claim_eligibility,
     validate_external_actuator_permission,
     verify_dual_branch_off,
@@ -40,6 +41,8 @@ SIGMA_SB = 5.670374419e-8
 R4_SAMPLE_INTERVAL_S = 0.125
 R4_HORIZON_S = 7200.0
 _R4_LOOK_TIME_TOL_S = 1e-5
+# Keep exact clock replay bounded even for a supplied, nonstandard simulator step.
+_R4_MAX_REPLAY_TICKS = 1_000_000
 _R4_SAMPLE_GRID_TOL_S = 1e-8
 _R4_TEMPERATURE_MAX_GAP_S = 2.0
 _R4_TEMPERATURE_MIN_COVERAGE = 0.80
@@ -50,7 +53,7 @@ Z_SEQ_R4_3LOOKS = 2.1361563963421863
 
 # Causal event sample: either (sample_time_s, value) for synthetic tests with zero delay,
 # or (sample_time_s, available_time_s, value[, conversion_id[, aperture_s]]) for exact causal replay.
-CausalSample = tuple[float, ...]
+CausalSample = tuple[float | None, ...]
 TailEnvelopeClass = Literal["single_exp", "cascade_monotone", "cascade_cone"]
 TAIL_ENVELOPE_CLASSES = ("single_exp", "cascade_monotone", "cascade_cone")
 DEFAULT_TAIL_ENVELOPE_CLASS: TailEnvelopeClass = "cascade_cone"
@@ -1463,6 +1466,122 @@ _R4_CHANNELS = ("T2", "T_screen", "T1", "Tf_top")
 _R4_SUPPORT_CHANNELS = (*_R4_CHANNELS, "P_a", "P_b")
 
 
+def evaluate_r4_ledger_look(
+    ledger: ObservationLedger, *, cfg: SequentialSettlementConfig,
+    off_s: float, off_tick_idx: int, look_index: int, look_s: float, eval_tick_idx: int,
+    max_off_gap_s: float, **diagnostic_options: Any,
+) -> tuple[SequentialLookResult, DualBranchOffWitness]:
+    """Evaluate the same causal journal prefix for live and historical looks."""
+    off = verify_dual_branch_off(ledger, t_off_s=off_s, t_end_s=look_s, max_gap_s=max_off_gap_s)
+    samples: dict[str, list[CausalSample]] = {channel: [] for channel in _R4_CHANNELS}
+    for _, event in ledger._scientific_prefix_records(look_s):
+        channel = _observation_channel(event.channel)
+        if (
+            channel in samples and event.unit == "K" and event.quality == "good"
+            and math.isfinite(event.value) and off_s <= event.sample_time_s <= event.available_time_s
+        ):
+            # The ledger has already resolved conversion identity, including source.
+            samples[channel].append((event.sample_time_s, event.available_time_s, event.value, None, event.aperture_s))
+    look = evaluate_r4_seq1500_look(
+        look_index=look_index, scheduled_s_k=cfg.look_times_s[look_index], t_off_s=off_s, t_now_s=look_s,
+        t2_samples=samples["T2"], t_scr_samples=samples["T_screen"],
+        t1_samples=samples["T1"], tf_top_samples=samples["Tf_top"],
+        branch_a_off_confirmed=off.branch_a_confirmed, branch_b_off_confirmed=off.branch_b_confirmed,
+        eval_tick_idx=eval_tick_idx, off_tick_idx=off_tick_idx, cfg=cfg, **diagnostic_options,
+    )
+    if not off.confirmed:
+        look = replace(look, reason="dual_branch_off_unconfirmed:" + off.reason)
+    return look, off
+
+
+def _r4_replay_matches(look: SequentialLookResult, reported: dict[str, Any]) -> bool:
+    def matches(actual: Any, claimed: Any) -> bool:
+        if type(actual) is float:
+            if not math.isfinite(actual):
+                return claimed is None or claimed == actual
+            try:
+                return type(claimed) in (float, int) and math.isclose(actual, claimed, rel_tol=1e-12, abs_tol=1e-15)
+            except OverflowError:
+                return False
+        return type(actual) is type(claimed) and actual == claimed
+
+    values = asdict(look)
+    bounds = values.pop("eq_bounds")
+    times = values.pop("t2_post_off_sample_times_s")
+    reported_times = reported.get("t2_post_off_sample_times_s")
+    if not isinstance(reported_times, (list, tuple)) or tuple(reported_times) != times:
+        return False
+    # Bound B's combined flags depend on the fit at each look, not on the
+    # observations alone. They do not enter the R4 stopping decision.
+    for field in ("combined_max_ab_verified_10mK", "combined_max_ab_verified_15mK"):
+        del values[field]
+    if not all(key in reported and matches(value, reported[key]) for key, value in values.items()):
+        return False
+    reported_bounds = reported.get("eq_bounds")
+    if bounds is None:
+        return "eq_bounds" in reported and reported_bounds is None
+    if not isinstance(reported_bounds, dict):
+        return False
+    if not all(
+        key in reported_bounds and matches(bounds[key], reported_bounds[key]) for key in (
+            "channels_complete", "tail_envelope_class", "tail_origin_s", "off_tick_idx",
+            "rho_disc_t2_1200", "rho_disc_t2_1500", "rho_mean600_t2_1200",
+            "r_eq_upper_t2_1200_k", "r_eq_upper_t2_1500_k", "r_eq_upper_t2_mean600_1200_k",
+            "scr_slope_upper_k_per_s", "t1_slope_upper_k_per_s", "tf_top_tail_k",
+            "dt_scr_rem_upper_k", "dt_t1_rem_upper_k",
+        )
+    ):
+        return False
+    return all(
+        isinstance(reported_bounds.get(key), (tuple, list)) and tuple(reported_bounds[key]) == bounds[key]
+        for key in ("missing_channels", "tail_remainder_bounds_k")
+    )
+
+
+def verify_r4_ledger_claim(
+    ledger: ObservationLedger, *, cfg: SequentialSettlementConfig,
+    dt_control_s: float, horizon_s: float, max_off_gap_s: float,
+    off_s: float, off_tick_idx: int, off_candidate_since_s: float, release_s: float, looks: list[dict[str, Any]],
+) -> bool:
+    """Verify OFF readbacks and the first admissible look on the frozen simulator clock."""
+    look_ticks = _r4_look_ticks(cfg, dt_control_s)
+    if (
+        look_ticks is None or not _valid_tail_origin(off_candidate_since_s) or off_candidate_since_s > off_s
+        or not 1 <= len(looks) <= len(cfg.look_times_s)
+        or ledger.latest_ingest_s < release_s or release_s > horizon_s
+        or not verify_dual_branch_off(
+            ledger, t_off_s=off_candidate_since_s, t_end_s=off_s,
+            max_gap_s=max_off_gap_s, require_continuous=False,
+        ).confirmed
+        or not verify_dual_branch_off(ledger, t_off_s=off_s, t_end_s=release_s, max_gap_s=max_off_gap_s).confirmed
+    ):
+        return False
+    look_s, tick = off_s, off_tick_idx
+    for index, reported in enumerate(looks):
+        scheduled_tick = off_tick_idx + look_ticks[index]
+        while tick < scheduled_tick:
+            look_s += dt_control_s
+            tick += 1
+        if (
+            not isinstance(reported, dict) or reported.get("eval_time_s") != look_s
+            or look_s >= release_s
+            or ledger.relevant_conflicts(_R4_SUPPORT_CHANNELS, ((0.0, look_s),), cutoff_s=look_s)
+        ):
+            return False
+        try:
+            look, _ = evaluate_r4_ledger_look(
+                ledger, cfg=cfg, off_s=off_s, off_tick_idx=off_tick_idx, look_index=index,
+                look_s=look_s, eval_tick_idx=tick, max_off_gap_s=max_off_gap_s,
+            )
+        except (ArithmeticError, ValueError):
+            return False
+        if not _r4_replay_matches(look, reported):
+            return False
+        if look.settled_accepted:
+            return index == len(looks) - 1 and look_s + dt_control_s == release_s
+    return False
+
+
 def _r4_passport_windows(cfg: SequentialSettlementConfig, *, allow_historical: bool = False) -> bool:
     defaults = SequentialSettlementConfig()
     if allow_historical and cfg.look_times_s == (2000.0, 2200.0, 2400.0):
@@ -1472,6 +1591,18 @@ def _r4_passport_windows(cfg: SequentialSettlementConfig, *, allow_historical: b
         cfg, tail_envelope_class=defaults.tail_envelope_class, tail_remainder_bounds_k=None,
         tail_origin_s=None, eq_tol_primary_k=defaults.eq_tol_primary_k,
     ) == defaults
+
+
+def _r4_look_ticks(cfg: SequentialSettlementConfig, dt_control_s: float) -> tuple[int, ...] | None:
+    if not _valid_tail_origin(dt_control_s) or dt_control_s <= 0.0:
+        return None
+    ticks = tuple(look / dt_control_s for look in cfg.look_times_s)
+    if any(
+        not 1 <= count <= _R4_MAX_REPLAY_TICKS or not math.isclose(count, round(count), rel_tol=0.0, abs_tol=1e-8)
+        for count in ticks
+    ):
+        return None
+    return tuple(map(round, ticks))
 
 
 def r4_protocol_manifest(
@@ -1487,17 +1618,12 @@ def r4_protocol_manifest(
         )
     ):
         raise ValueError("invalid R4 v2.6 passport")
-    dt = config.dt_control_s
     if (
         config.ls218_poll_interval_s != R4_SAMPLE_INTERVAL_S
-        or not _valid_tail_origin(dt) or dt <= 0.0
+        or _r4_look_ticks(passport, config.dt_control_s) is None
         or not _valid_tail_origin(config.max_horizon_s) or not 0.0 < config.max_horizon_s <= R4_HORIZON_S
-        or any(
-            not math.isfinite(ticks) or not math.isclose(ticks, round(ticks), rel_tol=0.0, abs_tol=1e-8)
-            for ticks in (look / dt for look in passport.look_times_s)
-        )
     ):
-        raise ValueError("R4 requires an 8 Hz tract, exact look ticks, and a horizon no greater than 7200 s")
+        raise ValueError("R4 requires an 8 Hz tract, exact replayable look ticks, and a horizon no greater than 7200 s")
     settlement = asdict(passport)
     del settlement["tail_origin_s"]
     settlement.update(
@@ -1562,7 +1688,9 @@ class R4SettlementController:
         self.protocol = r4_protocol_manifest(config, rmax_mode=self._rmax_mode, settlement_cfg=self._settlement)
         self._look_times = self._settlement.look_times_s
         self.config = config
-        self._look_ticks = tuple(round(look / config.dt_control_s) for look in self._look_times)
+        look_ticks = _r4_look_ticks(self._settlement, config.dt_control_s)
+        assert look_ticks is not None  # The manifest validated the same clock.
+        self._look_ticks = look_ticks
         self._off_max_gap_s = self.protocol["dual_branch_off"]["max_gap_s"]
         encoded = json.dumps(self.protocol, sort_keys=True, separators=(",", ":"), allow_nan=False)
         self.protocol_digest = hashlib.sha256(encoded.encode()).hexdigest()
@@ -1724,27 +1852,11 @@ class R4SettlementController:
         if ledger.relevant_conflicts(_R4_SUPPORT_CHANNELS, ((0.0, state.now_s),), cutoff_s=state.now_s):
             return self._settlement_result(state, "CONFLICTING_CONVERSION")
         index = self._look_ticks.index(elapsed_ticks)
-        off = self._off_measurement(ledger, self.off_time_s, state.now_s, continuous=True)
-        samples: dict[str, list[CausalSample]] = {channel: [] for channel in _R4_CHANNELS}
-        for event in ledger.events:
-            if (
-                event.channel in samples and event.unit == "K" and event.quality == "good"
-                and self.off_time_s <= event.sample_time_s <= event.available_time_s <= state.now_s
-            ):
-                samples[event.channel].append((
-                    event.sample_time_s, event.available_time_s, event.value,
-                    event.conversion_id, event.aperture_s,
-                ))
         mean, sd = _interp_q2_and_sd(4.5, belief)
-        look = evaluate_r4_seq1500_look(
-            look_index=index, scheduled_s_k=self._look_times[index],
-            t_off_s=self.off_time_s, t_now_s=float(state.now_s),
-            t2_samples=samples["T2"], t_scr_samples=samples["T_screen"],
-            t1_samples=samples["T1"], tf_top_samples=samples["Tf_top"],
-            branch_a_off_confirmed=off.branch_a_confirmed, branch_b_off_confirmed=off.branch_b_confirmed,
-            ls218_poll_interval_s=self.config.ls218_poll_interval_s,
+        look, off = evaluate_r4_ledger_look(
+            ledger, cfg=self._settlement, off_s=self.off_time_s, off_tick_idx=self.off_tick_idx,
+            look_index=index, look_s=float(state.now_s), max_off_gap_s=self._off_max_gap_s,
             eval_tick_idx=self.tick_index,
-            off_tick_idx=self.off_tick_idx,
             descent_qualified=self._active_seen and self._terminal_started,
             q2_4p5_mean_w=mean, q2_4p5_sd_w=sd,
             bg_mean_w=belief.background_mean_w, bg_sd_w=belief.background_sd_w,
@@ -1757,10 +1869,7 @@ class R4SettlementController:
             c_fix_cold_upper_j_per_k=1.5 * _TerminalZeroLoadSettleFSM._local_updated_capacity_j_per_k(
                 3.0, belief, self.config,
             ),
-            cfg=self._settlement,
         )
-        if not off.confirmed:
-            look = replace(look, reason="dual_branch_off_unconfirmed:" + off.reason)
         self._looks.append(look)
         return self._settlement_result(
             state, f"{R4_STOPPING_RULE_ID}_{R4_TAIL_ENVELOPE_RULE_ID}_look{index}:{look.reason}",

@@ -15,6 +15,7 @@ import re
 import stat
 import subprocess
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import asdict, replace
 from numbers import Real
 from pathlib import Path
@@ -390,11 +391,13 @@ def descent_snapshot_bindings(
     """Compute the freeze coordinates and hashes of the configuration and causal ledger slice."""
     from formal.adaptive_oed.evaluator import _sha256_json
 
+    frozen_configuration = _snapshot_json(configuration)
     return {
         "run_id": run_id, "arm": arm, "scenario_id": scenario_id, "seed": seed,
         "tick_index": tick_index, "t_s": t_s,
         **_descent_journal_binding(ledger, t_s),
-        "configuration_sha256": _sha256_json(_snapshot_json(configuration)),
+        "configuration": frozen_configuration,
+        "configuration_sha256": _sha256_json(frozen_configuration),
     }
 
 
@@ -422,7 +425,6 @@ def capture_descent_snapshot(
     configuration: Any,
 ) -> dict[str, Any]:
     """Freeze the live estimator belief as a JSON receipt on the first BASE_SETTLED tick."""
-    from copy import deepcopy
     from dataclasses import is_dataclass
 
     from formal.adaptive_oed.evaluator import _sha256_json
@@ -431,7 +433,7 @@ def capture_descent_snapshot(
     if not is_dataclass(belief) and not isinstance(belief, dict):
         belief = vars(belief)
     payload = {
-        "schema_version": 2,
+        "schema_version": 3,
         **descent_snapshot_bindings(
             run_id=run_id, arm=arm, scenario_id=scenario_id, seed=seed, tick_index=tick_index,
             t_s=t_s, ledger=ledger, configuration=configuration,
@@ -463,7 +465,8 @@ def validate_descent_snapshot(
         raise ValueError("invalid descent snapshot envelope")
     payload = snapshot["payload"]
     if not isinstance(payload, dict) or any(
-        type(payload.get(key)) is not int or payload[key] != 2 for key in ("schema_version", "journal_prefix_schema_version")
+        type(payload.get(key)) is not int or payload[key] != version
+        for key, version in (("schema_version", 3), ("journal_prefix_schema_version", 2))
     ):
         raise ValueError("invalid descent snapshot schema")
     try:
@@ -484,6 +487,8 @@ def validate_descent_snapshot(
     for key in ("journal_prefix_sha256", "configuration_sha256"):
         if not isinstance(payload.get(key), str) or not re.fullmatch(r"[a-f0-9]{64}", payload[key]):
             raise ValueError(f"invalid descent snapshot {key}")
+    if "configuration" not in payload or _sha256_json(payload["configuration"]) != payload["configuration_sha256"]:
+        raise ValueError("descent snapshot configuration digest mismatch")
     if expected_bindings is not None:
         for key, value in expected_bindings.items():
             if key not in payload or _sha256_json(payload[key]) != _sha256_json(value):
@@ -940,6 +945,7 @@ class _RecordDescent:
         self.energy_j = 0.0
         self.tick_index = -1
         self.freeze_tick_index: int | None = None
+        self.freeze_configuration: dict[str, Any] | None = None
         self.snapshot: dict[str, Any] | None = None
         self.frozen_t2: list[InputEvent] = []
 
@@ -958,9 +964,16 @@ class _RecordDescent:
             self.freeze_tick_index = self.tick_index
             self.frozen_t2 = ledger.channel_series("T2")
             try:
+                self.freeze_configuration = deepcopy(self.configuration)
+                if getattr(self.controller, "stopping_rule_id", None) == R4_STOPPING_RULE_ID:
+                    self.freeze_configuration["r4_origin"] = {
+                        "off_time_s": self.controller.off_time_s,
+                        "off_tick_idx": self.controller.off_tick_idx,
+                        "off_candidate_since_s": self.controller._zero_candidate_since_s,
+                    }
                 self.snapshot = capture_descent_snapshot(
                     self.controller, **self.identity, tick_index=self.tick_index,
-                    t_s=state.now_s, ledger=ledger, configuration=self.configuration,
+                    t_s=state.now_s, ledger=ledger, configuration=self.freeze_configuration,
                 )
             except (TypeError, ValueError) as exc:
                 self.snapshot = {"capture_error": str(exc)}
@@ -1027,7 +1040,7 @@ def _run_descent(
         has_cooling_direction,
         to_rational,
     )
-    from formal.adaptive_oed.evaluator import _execute_closed_loop_core
+    from formal.adaptive_oed.evaluator import _execute_closed_loop_core, _sha256_json
     from formal.adaptive_oed.planner import PlannerConfig
     from formal.adaptive_oed.rmax_blackman import evaluate_rmax_blackman_v2
     from formal.adaptive_oed.settlement_v2 import R4_SAMPLE_INTERVAL_S
@@ -1046,7 +1059,8 @@ def _run_descent(
     planner_config = getattr(controller, "_planner_cfg", getattr(controller, "planner_cfg", None))
     configuration = {
         "protocol": protocol,
-        "scenario": asdict(scenario),
+        # Commit to generator settings without publishing the simulation truth.
+        "scenario_sha256": _sha256_json(_snapshot_json(scenario)),
         "planner": asdict(planner_config) if planner_config is not None else None,
     }
     if arm == "ClassicFeedback":
@@ -1123,7 +1137,7 @@ def _run_descent(
     if settled_s is not None and recorder.freeze_tick_index is not None:
         expected_bindings = descent_snapshot_bindings(
             **recorder.identity, tick_index=recorder.freeze_tick_index, t_s=settled_s,
-            ledger=ledger, configuration=configuration,
+            ledger=ledger, configuration=recorder.freeze_configuration,
         )
         if end_s is not None:
             descent_claim = _descent_claim_status(ledger, settled_s, end_s, outcome.total_time_s)
@@ -1280,18 +1294,10 @@ def _verified_evaluated_bands(run: dict[str, Any], *, qualified: bool) -> set[st
     if evaluated:
         if not qualified:
             raise ValueError("evaluated_bands_without_qualified_descent")
-        snapshot = run.get("snapshot")
-        lifecycle = run.get("lifecycle")
-        if (
-            not isinstance(snapshot, dict) or snapshot.get("snapshot_sha256") != snapshot_sha256
-            or not isinstance(lifecycle, dict)
-        ):
-            raise ValueError("band_snapshot_binding_mismatch")
-        payload = validate_descent_snapshot(snapshot, expected_bindings={
-            "run_id": run.get("run_id"), "arm": run.get("arm"), "scenario_id": run.get("scenario"),
-            "seed": run.get("seed"), "t_s": lifecycle.get("base_settled_s"),
-            "tick_index": run["settlement_looks"][-1].get("eval_tick_idx"),
-        })
+        payload = _validated_run_snapshot(
+            run, settled=run["lifecycle"]["base_settled_s"],
+            eval_tick=run["settlement_looks"][-1].get("eval_tick_idx"),
+        )
         belief = payload["belief"]
         if not all(map(_is_finite_snapshot_number, belief["q2_mean_w"])):
             raise ValueError("band_snapshot_estimate_nonfinite")
@@ -1316,6 +1322,16 @@ def _verified_evaluated_bands(run: dict[str, Any], *, qualified: bool) -> set[st
             if (e_inf, e_2) != (record["e_inf_w"], record["e_2_w"]):
                 raise ValueError(f"band_snapshot_score_mismatch:{band}")
     return evaluated
+
+
+def _validated_run_snapshot(run: dict[str, Any], *, settled: float, eval_tick: int) -> dict[str, Any]:
+    snapshot = run.get("snapshot")
+    if not isinstance(snapshot, dict) or snapshot.get("snapshot_sha256") != run.get("snapshot_sha256"):
+        raise ValueError("band_snapshot_binding_mismatch")
+    return validate_descent_snapshot(snapshot, expected_bindings={
+        "run_id": run.get("run_id"), "arm": run.get("arm"), "scenario_id": run.get("scenario"),
+        "seed": run.get("seed"), "t_s": settled, "tick_index": eval_tick,
+    })
 
 
 def _verified_protocol_digest(run: dict[str, Any]) -> str | None:
@@ -1443,9 +1459,13 @@ def _verified_r4_passport(protocol: dict[str, Any]) -> SequentialSettlementConfi
         return None
 
 
-def _qualified_descent(run: dict[str, Any]) -> bool:
+def _qualified_descent(run: dict[str, Any], *, ledger: ObservationLedger | None = None) -> bool:
+    from formal.adaptive_oed.evaluator import _sha256_json
     from formal.adaptive_oed.rmax_blackman import PASSPORT_TOL_K
-    from formal.adaptive_oed.settlement_v2 import R4_SAMPLE_INTERVAL_S
+    from formal.adaptive_oed.settlement_v2 import (
+        R4_SAMPLE_INTERVAL_S,
+        verify_r4_ledger_claim,
+    )
 
     if (
         run.get("run_complete") is not True or run.get("tripped_or_inhibited") is not False
@@ -1497,6 +1517,21 @@ def _qualified_descent(run: dict[str, Any]) -> bool:
     ):
         return False
 
+    try:
+        configuration = _validated_run_snapshot(run, settled=settled, eval_tick=eval_tick)["configuration"]
+    except ValueError:
+        return False
+    origin = configuration.get("r4_origin") if isinstance(configuration, dict) else None
+    if not (
+        isinstance(origin, dict)
+        and _is_finite_snapshot_number(origin.get("off_time_s")) and origin["off_time_s"] == off
+        and type(origin.get("off_tick_idx")) is int and origin["off_tick_idx"] == off_tick
+        and _is_finite_snapshot_number(origin.get("off_candidate_since_s"))
+        and engage <= origin["off_candidate_since_s"] <= off
+        and _sha256_json(configuration.get("protocol")) == _sha256_json(protocol)
+    ):
+        return False
+
     terms = {key: look.get(key) for key in ("d_hat_full_k", "se_full_k", "b_gm_k", "b_init_k", "b_shape_k")}
     two_block_diff, two_block_abs = look.get("two_block_diff_k"), look.get("two_block_abs_k")
     if (
@@ -1533,7 +1568,7 @@ def _qualified_descent(run: dict[str, Any]) -> bool:
     )
     rho_mean = eq_bounds.get("rho_mean600_t2_1200")
     b_d, b_end, b_mean = budgets
-    return (
+    publication_valid = (
         eq_bounds.get("channels_complete") is True
         and isinstance(primary, dict) and primary.get("t2_1200") is True
         and all(look.get(key) is True for key in (
@@ -1553,6 +1588,14 @@ def _qualified_descent(run: dict[str, Any]) -> bool:
         and rmax.get("eval_window_s") == [engage, off]
         and rmax.get("tol_k") == PASSPORT_TOL_K
         and _is_finite_snapshot_number(rmax_upper) and 0 <= rmax_upper <= PASSPORT_TOL_K
+    )
+    if not publication_valid or ledger is None:
+        return publication_valid
+    return verify_r4_ledger_claim(
+        ledger, cfg=passport, dt_control_s=dt, horizon_s=horizon_s,
+        max_off_gap_s=protocol["dual_branch_off"]["max_gap_s"],
+        off_s=off, off_tick_idx=off_tick, off_candidate_since_s=origin["off_candidate_since_s"],
+        release_s=run["elapsed_s"], looks=looks,
     )
 
 
@@ -1585,12 +1628,17 @@ def compare_dispatcher_runs(
     runs: list[dict[str, Any]], *, reference_arm: str,
     planned_jobs: Mapping[tuple[str, str, int], str] | None = None,
     review_ledgers: Mapping[tuple[str, str, int], ObservationLedger] | None = None,
+    expected_protocol: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Count by the predeclared (arm, scenario, seed) jobs and their comparison groups.
 
     Without a plan, rows define the denominator for ad hoc open analyses.
     Without review journals, the claim statuses apply at publication time.
+    An expected protocol must be supplied independently of the reports.
     """
+    from formal.adaptive_oed.evaluator import _sha256_json
+
+    expected_digest = _sha256_json(dict(expected_protocol)) if expected_protocol is not None else None
     denominators = {
         group: {
             "launched": 0, "completed_qualified": 0, "matched_resources": 0, "evaluated_valid": 0,
@@ -1616,10 +1664,15 @@ def compare_dispatcher_runs(
     protocol_digests = {}
     qualified = {}
     for job, run in by_job.items():
+        ledger = None
         if review_ledgers is not None:
-            _review_dispatcher_claims(run, review_ledgers.get(job))
-        protocol_digests[job] = _verified_protocol_digest(run)
-        qualified[job] = protocol_digests[job] is not None and _qualified_descent(run)
+            ledger = review_ledgers.get(job)
+            if not isinstance(ledger, ObservationLedger):
+                ledger = None
+            _review_dispatcher_claims(run, ledger)
+        digest = _verified_protocol_digest(run)
+        protocol_digests[job] = digest if expected_digest is None or digest == expected_digest else None
+        qualified[job] = protocol_digests[job] is not None and _qualified_descent(run, ledger=ledger)
         try:
             evaluated_bands[job] = _verified_evaluated_bands(run, qualified=qualified[job])
         except (TypeError, ValueError) as exc:
