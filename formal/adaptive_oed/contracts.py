@@ -17,7 +17,7 @@ import math
 import numbers
 from bisect import bisect_left
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from typing import Any, Literal, Protocol
 
@@ -110,30 +110,45 @@ class InputEvent:
 
 
 
-# Canonical streams for the temperature and power inputs used by the
-# estimator. Keep the original label in the payload bound to the journal.
+_TEMPERATURE_ALIASES = {
+    "T2": ("t2", "t2_primary", "stage2", "stage2_k", "t_stage2", "t2_k"),
+    "T1": ("t1", "stage1", "stage1_k", "t_stage1", "t1_k"),
+    "Tf_top": ("tf_top", "tf_hot", "tf1"),
+    "Tf_mid": ("tf_mid", "tf2", "tf", "t_fixture", "tf_k"),
+    "Tf_bot": ("tf_bot", "tf_tail", "tf3"),
+    "T_screen": ("t_screen", "t_screen_1", "screen", "screen_k", "t_shield"),
+}
+_DIAGNOSTIC_ALIASES = {
+    "T2_opp": ("t2_opp",),
+    "T2_60": ("t2_60",),
+    "T_heater": ("t_heater", "t_htr"),
+    "T_screen_flange": ("t_screen_flange",),
+    "T_tank_plate": ("t_tank_plate",),
+}
+ACTIVE_TEMPERATURE_CHANNELS = frozenset(_TEMPERATURE_ALIASES)
+DIAGNOSTIC_TEMPERATURE_CHANNELS = frozenset(_DIAGNOSTIC_ALIASES)
+TEMPERATURE_ROLES = ACTIVE_TEMPERATURE_CHANNELS | DIAGNOSTIC_TEMPERATURE_CHANNELS | {"Tf_check"}
+OFF_READBACK_CHANNELS = ("P_a", "P_b", "P_total")
+REPLAY_CONFLICT_CHANNELS = (*OFF_READBACK_CHANNELS, *_TEMPERATURE_ALIASES)
+SCIENTIFIC_CHANNELS = frozenset(REPLAY_CONFLICT_CHANNELS)
+
 _OBSERVATION_ALIASES = {
     alias: canonical
-    for canonical, aliases in (
-        ("T1", ("t1", "stage1", "stage1_k", "t_stage1", "t1_k")),
-        ("T2", ("t2", "stage2", "stage2_k", "t_stage2", "t2_k")),
-        ("T_screen", ("t_screen", "screen", "screen_k", "t_shield")),
-        ("Tf_top", ("tf_top", "tf_hot", "tf1")),
-        ("Tf_mid", ("tf_mid", "tf2", "tf", "t_fixture", "tf_k")),
-        ("Tf_bot", ("tf_bot", "tf_tail", "tf3")),
-        ("Tf_check", ("tf_check",)),
-        ("P_total", ("p_h", "p_total", "power_total", "power", "power_w", "p_heater", "heater_w")),
-    )
+    for canonical, aliases in {
+        **_TEMPERATURE_ALIASES,
+        **_DIAGNOSTIC_ALIASES,
+        "Tf_check": ("tf_check",),
+        "P_total": ("p_h", "p_total", "power_total", "power", "power_w", "p_heater", "heater_w"),
+    }.items()
     for alias in aliases
 }
 
 
 def _observation_channel(channel: str) -> str:
+    """Resolve an exact semantic token. Unknown names remain archive-only."""
     label = channel.strip()
     lower = label.lower()
-    if lower.startswith("t_screen_"):
-        return "T_screen"
-    return normalize_branch_power_channel(label) or _OBSERVATION_ALIASES.get(lower, label)
+    return _OBSERVATION_ALIASES.get(lower) or normalize_branch_power_channel(label) or label
 
 
 def _conversion_key(event: InputEvent) -> tuple[str, str, int]:
@@ -159,10 +174,15 @@ class ObservationLedger:
     """Append-only causal ledger retaining conflicting copies of a conversion."""
 
     def __init__(self, *, pinned_sources: Mapping[str, str] | None = None) -> None:
+        pins: dict[str, str] = {}
+        for channel, source in (pinned_sources or {}).items():
+            canonical = _observation_channel(channel)
+            if pins.setdefault(canonical, source) != source:
+                raise ValueError(f"conflicting pinned sources for channel {canonical}: {pins[canonical]!r} vs {source!r}")
         self._events: list[InputEvent] = []
         self._seen: dict[tuple[str, str, int], tuple[InputEvent, float]] = {}
         self._conflicts: dict[tuple[str, str, int], list[tuple[InputEvent, float]]] = {}
-        self._pinned_sources = {_observation_channel(ch): src for ch, src in (pinned_sources or {}).items()}
+        self._pinned_sources = pins
         self._latest_ingest_s = -math.inf
         self._last_available_s: float = -math.inf
         self._availability_sorted = True
@@ -207,7 +227,8 @@ class ObservationLedger:
         accepted: list[InputEvent] = []
         for ev in ordered:
             key = _conversion_key(ev)
-            holdout = key[1] == "Tf_check"
+            channel = key[1]
+            scientific = channel in SCIENTIFIC_CHANNELS
             first_record = self._seen.get(key)
             if first_record is not None:
                 first, _ = first_record
@@ -215,19 +236,20 @@ class ObservationLedger:
                     (payload := _conversion_payload(ev)) == _conversion_payload(first)
                     or any(payload == _conversion_payload(other) for other, _ in self._conflicts.get(key, ()))
                 ):
-                    if not holdout:
+                    if scientific:
                         self._duplicate_count += 1
                 else:
                     self._conflicts.setdefault(key, []).append((ev, arrival_s))
                 continue
             self._seen[key] = (ev, arrival_s)
-            if holdout:
+            if channel == "Tf_check":
                 self._quarantined_holdout_count += 1
+            if not scientific:
                 continue
             if ev.quality != "good" or not math.isfinite(ev.value):
                 self._rejected_bad_count += 1
                 self._bad_event_records.append(
-                    (ev.channel, float(ev.sample_time_s), float(ev.available_time_s), arrival_s)
+                    (channel, float(ev.sample_time_s), float(ev.available_time_s), arrival_s)
                 )
                 continue
             if ev.available_time_s + 1e-12 < self._last_available_s:
@@ -236,8 +258,9 @@ class ObservationLedger:
                 self._last_available_s = ev.available_time_s
             if self._events and ev.available_time_s < self._events[-1].available_time_s:
                 self._availability_sorted = False
-            self._events.append(ev)
-            accepted.append(ev)
+            projected = ev if ev.channel == channel else replace(ev, channel=channel)
+            self._events.append(projected)
+            accepted.append(projected)
         return accepted
 
     @property
@@ -293,7 +316,7 @@ class ObservationLedger:
     ) -> Iterator[tuple[float, InputEvent]]:
         cutoff, arrival_cutoff = self._prefix_cutoffs(cutoff_s, arrival_cutoff_s)
         for key, (event, arrived) in self._seen.items():
-            if key[1] != "Tf_check" and event.available_time_s <= cutoff and arrived <= arrival_cutoff:
+            if key[1] in SCIENTIFIC_CHANNELS and event.available_time_s <= cutoff and arrived <= arrival_cutoff:
                 yield arrived, event
 
     def _new_scientific_records(self, freeze_s: float, review_s: float) -> Iterator[tuple[str, InputEvent]]:
@@ -301,7 +324,7 @@ class ObservationLedger:
         for (_, channel, _), (event, arrived) in reversed(self._seen.items()):
             if arrived <= freeze_s:
                 break
-            if channel != "Tf_check" and arrived <= review_s and event.available_time_s <= review_s:
+            if channel in SCIENTIFIC_CHANNELS and arrived <= review_s and event.available_time_s <= review_s:
                 yield channel, event
 
     def _prefix_conflicts(
@@ -310,7 +333,7 @@ class ObservationLedger:
         cutoff, arrival_cutoff = self._prefix_cutoffs(cutoff_s, arrival_cutoff_s)
         for key, alternatives in self._conflicts.items():
             first, first_arrival = self._seen[key]
-            if key[1] == "Tf_check" or first.available_time_s > cutoff or first_arrival > arrival_cutoff:
+            if key[1] not in SCIENTIFIC_CHANNELS or first.available_time_s > cutoff or first_arrival > arrival_cutoff:
                 continue
             for event, arrived in alternatives:
                 if event.available_time_s <= cutoff and arrived <= arrival_cutoff:
@@ -414,6 +437,7 @@ class ObservationLedger:
 
     def channel_series(self, channel: str) -> list[InputEvent]:
         """Return good unique events for `channel` strictly ordered by sample_time_s."""
+        channel = _observation_channel(channel)
         return sorted(
             (ev for ev in self._events if ev.channel == channel),
             key=lambda e: (e.sample_time_s, e.available_time_s, e.conversion_id),
@@ -847,11 +871,6 @@ def normalize_branch_power_channel(channel: str) -> Literal["P_a", "P_b"] | None
 
 
 
-OFF_READBACK_CHANNELS = ("P_a", "P_b", "P_total")
-_TEMPERATURE_CHANNELS = ("T2", "T1", "T_screen", "Tf_top", "Tf_mid", "Tf_bot")
-REPLAY_CONFLICT_CHANNELS = (*OFF_READBACK_CHANNELS, *_TEMPERATURE_CHANNELS)
-
-
 def _readback_is_valid(event: InputEvent, expected_unit: str) -> bool:
     return (
         event.quality == "good"
@@ -905,7 +924,7 @@ def check_claim_eligibility(
             if channel not in names or not any(start <= ts <= end for start, end in intervals):
                 continue
             is_power = channel in OFF_READBACK_CHANNELS
-            is_temperature = channel in _TEMPERATURE_CHANNELS
+            is_temperature = channel in ACTIVE_TEMPERATURE_CHANNELS
             unit = "W" if is_power else "K" if is_temperature else event.unit
             if not _readback_is_valid(event, unit) or (is_temperature and event.value <= 0.0):
                 return "POST_FREEZE_CONFLICT"

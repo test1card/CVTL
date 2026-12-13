@@ -71,6 +71,7 @@ from .contracts import (
     SettlementWitness,
     StoppingDecision,
     WindowDecision,
+    _observation_channel,
     validate_external_actuator_permission,
     verify_dual_branch_off,
 )
@@ -880,7 +881,7 @@ class Oed2Planner(ControllerProtocol):
         self._t2_raw_min_k: float = math.inf
         self._pre_engage_t2: list[tuple[float, float]] = []
         self._last_t2_conv_id: int = -1
-        self._seen_t2_conv_ids: set[int] = set()
+        self._seen_t2_conv_ids: set[tuple[str, int]] = set()
         self._engaged: bool = False
         self._engage_time_s: float = math.inf
         self._emitted_active_tick: bool = False
@@ -1298,12 +1299,13 @@ class Oed2Planner(ControllerProtocol):
                 continue
             if float(ev.available_time_s) > now_s + 1e-12:
                 continue
-            ch = ev.channel.strip().lower()
+            ch = _observation_channel(ev.channel)
             ts = float(ev.sample_time_s)
             val = float(ev.value)
-            if ch in ("t2", "stage2", "stage2_k", "t_stage2", "t2_k"):
-                if ev.conversion_id not in self._seen_t2_conv_ids:
-                    self._seen_t2_conv_ids.add(ev.conversion_id)
+            if ch == "T2":
+                key = (ev.source_id, ev.conversion_id)
+                if key not in self._seen_t2_conv_ids:
+                    self._seen_t2_conv_ids.add(key)
                     self._last_t2_conv_id = max(self._last_t2_conv_id, ev.conversion_id)
                     fresh_t2 = True
                     self._t2_raw_min_k = min(self._t2_raw_min_k, val)
@@ -1312,15 +1314,11 @@ class Oed2Planner(ControllerProtocol):
                     elif collect_zl:
                         self._zl_t2.append((ts, val))
             elif collect_zl:
-                if ch in ("t1", "stage1", "stage1_k", "t_stage1", "t1_k"):
+                if ch == "T1":
                     self._zl_t1.append((ts, val))
-                elif (
-                    ch == "t_screen"
-                    or ch.startswith("t_screen_")
-                    or ch in ("screen", "screen_k", "t_shield")
-                ):
+                elif ch == "T_screen":
                     self._zl_tscr.append((ts, val))
-                elif ch in ("tf_top", "tf_hot", "tf1"):
+                elif ch == "Tf_top":
                     self._zl_tf_top.append((ts, val))
 
         return fresh_t2
