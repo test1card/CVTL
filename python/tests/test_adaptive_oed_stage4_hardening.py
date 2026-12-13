@@ -17,13 +17,6 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from test_adaptive_oed_aba_regressions import (
-    _AbaPlantProxy,
-    _build_producer_settled_matched_env_bundle,
-    _clone_bundle,
-)
-from test_adaptive_oed_witness_cert_audit import _run_short_certified_trace
-
 from formal.adaptive_oed import certify_trace, evaluator
 from formal.adaptive_oed import confirmation_dispatcher as dispatcher
 from formal.adaptive_oed import sbc_coupled as sbc
@@ -50,6 +43,12 @@ from formal.adaptive_oed.replay import (
     replay_trace_file,
     save_trace_bundle,
 )
+from test_adaptive_oed_aba_regressions import (
+    _AbaPlantProxy,
+    _build_producer_settled_matched_env_bundle,
+    _clone_bundle,
+)
+from test_adaptive_oed_witness_cert_audit import _run_short_certified_trace
 
 
 def _stage4_branch_reading(branch, second):

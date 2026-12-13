@@ -13,7 +13,6 @@ if _REPO_ROOT not in sys.path:
 
 import numpy as np
 import pytest
-
 from formal.adaptive_oed.baselines import (
     B0StationaryController,
     B1FreeCooldownController,
