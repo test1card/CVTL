@@ -36,8 +36,14 @@ from typing import Any
 
 import numpy as np
 
-from .clock_witness import validate_clock_witnesses
+from .clock_witness import (
+    DEFAULT_DEFER_BUDGET_FRAC,
+    compute_clock_config_digest,
+    compute_tick_publication_digest,
+    validate_clock_witnesses,
+)
 from .contracts import (
+    REPLAY_CONFLICT_CHANNELS,
     AssemblyPriorSpec,
     ControllerProtocol,
     InputEvent,
@@ -45,13 +51,18 @@ from .contracts import (
     PlantConfig,
     PlantState,
     QualityFlag,
+    check_claim_eligibility,
 )
 from .evaluator import (
     DEFAULT_BASIS_KIND,
     _trace_tick_time,
+    _validate_trace_tick_index,
     compute_prior_spec_digest,
     extract_assembly_parameter_summary,
     serialize_control_action,
+)
+from .evaluator import (
+    _coerce_input_event_for_replay as _deserialize_input_event,
 )
 from .evaluator import (
     _coerce_plant_state_for_replay as _deserialize_plant_state,
@@ -185,27 +196,12 @@ class ReplayResult:
     unique_conversions: int
     duplicate_polls_ignored: int
     controller_name: str
-
-
-def _deserialize_input_event(raw: dict[str, Any]) -> InputEvent:
-    val_raw = raw.get("value")
-    val = float("nan") if val_raw is None else float(val_raw)
-    quality_raw = str(raw.get("quality", "good"))
-    quality: QualityFlag = (
-        quality_raw if quality_raw in ("good", "suspect", "bad") else "bad"  # type: ignore[assignment]
-    )
-    return InputEvent(
-        channel=str(raw["channel"]),
-        conversion_id=int(raw["conversion_id"]),
-        sample_time_s=float(raw["sample_time_s"]),
-        available_time_s=float(raw["available_time_s"]),
-        aperture_s=float(raw["aperture_s"]),
-        value=val,
-        unit=str(raw["unit"]),
-        quality=quality,
-        calibration_id=str(raw.get("calibration_id", "nominal_dt670")),
-        source_id=str(raw.get("source_id", "sim_plant")),
-    )
+    journal_prefix_schema_version: int | None = None
+    journal_prefix_cutoff_s: float | None = None
+    journal_prefix_sha256: str | None = None
+    journal_prefix_count: int = 0
+    journal_prefix_bad_count: int = 0
+    journal_prefix_conflict_count: int = 0
 
 
 def _deserialize_plant_config(raw: dict[str, Any] | None) -> PlantConfig:
@@ -678,7 +674,12 @@ def replay_trace(
 
     Asserts exact equality of `power_w`, `menu_id`, `stopping_status`, and
     `window_duration_s` on every tick (wall-clock `tick_ms` is excluded).
+    Any recorded clock witnesses must match the replay configuration and publications.
+    A conflicting conversion in the scientific prefix disqualifies the replay even
+    when the decisions match. `max_mismatches` caps the returned diagnostics.
     """
+    if type(max_mismatches) is not int or max_mismatches < 0:
+        raise ValueError("max_mismatches must be a non-negative integer")
     validated_grid = None if t_grid_k is None else validate_t_grid_k(t_grid_k)
     if basis_kind is not None:
         _validate_basis_kind(basis_kind)
@@ -768,23 +769,37 @@ def replay_trace(
                     "now_s": None,
                     "diffs": {"ticks": {"reason": "empty_trace"}},
                 },
-            ),
+            )[:max_mismatches],
             unique_conversions=0,
             duplicate_polls_ignored=0,
             controller_name=str(getattr(controller, "name", controller.__class__.__name__)),
         )
 
     previous_now = None
+    latest_ingest_s = None
     now_sequence: list[float] = []
+    has_clock_witness = any("clock_witness" in row for row in trace)
+    publication_digests: list[str] = []
     for idx, row in enumerate(trace):
         diffs: dict[str, dict[str, Any]] = {}
         try:
+            _validate_trace_tick_index(row.get("tick_index", idx), idx)
             now_s = _trace_tick_time(row, previous_now)
             previous_now = now_s
             now_sequence.append(now_s)
             state = _deserialize_plant_state(row["state"])
-            raw_events = [_deserialize_input_event(ev) for ev in row.get("raw_events", [])]
+            raw_events = [_deserialize_input_event(ev) for ev in row["raw_events"]]
             new_events = ledger.ingest(raw_events, now_s)
+            latest_ingest_s = now_s
+            if has_clock_witness:
+                publication_digests.append(
+                    compute_tick_publication_digest(
+                        tick_index=idx,
+                        state=state,
+                        new_events=new_events,
+                        ledger_unique_count=ledger.unique_count,
+                    )
+                )
         except (ValueError, KeyError, TypeError, OverflowError) as exc:
             mismatches.append(
                 {"tick_index": idx, "now_s": previous_now, "diffs": {"input": {"reason": str(exc)}}}
@@ -921,7 +936,13 @@ def replay_trace(
                 "replayed": ledger.unique_count,
             }
         rec_dup = row.get("ledger_duplicate_count")
-        if rec_dup is not None and int(rec_dup) != ledger.duplicate_count:
+        prefix_version = row.get("ledger_prefix_schema_version")
+        # A legacy aggregate includes quarantined polls when any Tf_check is present.
+        if (
+            rec_dup is not None
+            and (prefix_version == 2 or not ledger.quarantined_holdout_count)
+            and int(rec_dup) != ledger.duplicate_count
+        ):
             diffs["ledger_duplicate_count"] = {
                 "recorded": int(rec_dup),
                 "replayed": ledger.duplicate_count,
@@ -938,26 +959,68 @@ def replay_trace(
             if len(mismatches) >= max_mismatches:
                 break
 
-    if not mismatches and any("clock_witness" in row for row in trace):
-        planner_cfg = getattr(controller, "_planner_cfg", PlannerConfig())
+    if not mismatches and has_clock_witness:
+        planner_cfg = getattr(controller, "_planner_cfg", getattr(controller, "planner_cfg", None))
+        deadline_ms = getattr(planner_cfg, "deadline_ms", PlannerConfig().deadline_ms)
         audit = validate_clock_witnesses(
             [row.get("clock_witness") for row in trace],
-            expected_deadline_budget_ms=planner_cfg.deadline_ms,
+            expected_deadline_budget_ms=deadline_ms,
+            expected_defer_budget_frac=DEFAULT_DEFER_BUDGET_FRAC,
             expected_tick_count=len(trace),
             expected_now_s_seq=now_sequence,
+            expected_config_digest=compute_clock_config_digest(config, planner_cfg),
+            expected_publication_digests=publication_digests,
         )
-        for failure in audit["structural_failures"][:max_mismatches]:
+        for failure in audit["structural_failures"][:max(1, max_mismatches)]:
             mismatches.append(
                 {"tick_index": failure.get("tick_index"), "now_s": None, "diffs": {"clock_witness": failure}}
             )
 
+    prefix = {}
+    if latest_ingest_s is not None:
+        digest, n_accepted, n_bad, n_conflicts = ledger.canonical_prefix_digest(latest_ingest_s)
+        prefix = {
+            "journal_prefix_schema_version": 2,
+            "journal_prefix_cutoff_s": latest_ingest_s,
+            "journal_prefix_sha256": digest,
+            "journal_prefix_count": n_accepted,
+            "journal_prefix_bad_count": n_bad,
+            "journal_prefix_conflict_count": n_conflicts,
+        }
+        if not mismatches and n_accepted != ledger.unique_count:
+            mismatches.append({
+                "tick_index": None,
+                "now_s": latest_ingest_s,
+                "diffs": {"journal_prefix": {"reason": "accepted_records_outside_causal_prefix"}},
+            })
+        if not mismatches and n_conflicts:
+            start_s = min(
+                now_sequence[0],
+                min((event.sample_time_s for event in ledger.events), default=now_sequence[0]),
+                min((sample_s for _, sample_s, _ in ledger.bad_event_records), default=now_sequence[0]),
+            )
+            eligibility = check_claim_eligibility(
+                True,
+                {"channels": REPLAY_CONFLICT_CHANNELS, "intervals": ((start_s, latest_ingest_s),)},
+                latest_ingest_s,
+                latest_ingest_s,
+                ledger,
+            )
+            if eligibility != "ELIGIBLE":
+                mismatches.append({
+                    "tick_index": None,
+                    "now_s": latest_ingest_s,
+                    "diffs": {"journal_conflict": {"reason": eligibility}},
+                })
+
     return ReplayResult(
-        passed=len(mismatches) == 0,
+        passed=not mismatches,
         total_ticks=len(trace),
-        mismatches=tuple(mismatches),
+        mismatches=tuple(mismatches[:max_mismatches]),
         unique_conversions=ledger.unique_count,
         duplicate_polls_ignored=ledger.duplicate_count,
         controller_name=str(getattr(controller, "name", controller.__class__.__name__)),
+        **prefix,
     )
 
 

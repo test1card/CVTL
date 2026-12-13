@@ -4393,24 +4393,30 @@ def test_clock104_two_sided_clock_seam_live_entry_off_and_diag_noab_separation()
     run_p1 = _build_producer_settled_six_phase_run()
     dt_p1 = float(run_p1["config"].dt_control_s)
     t_b = float(run_p1["lifecycle_events"]["base_settled_s"])
-    t_e_plus1 = t_b + dt_p1
+    st_p1 = run_p1["plant"].advance(0.0, dt_s=dt_p1, actuator_mode="TRACK")
+    t_e_plus1 = float(st_p1.now_s)
+    assert t_e_plus1 == t_b + dt_p1
     lc_plus1 = dict(run_p1["lifecycle_events"], stop_time_s=t_e_plus1)
-    applied_plus1 = list(run_p1["applied_powers"]) + [(t_e_plus1, 0.0)]
-    branch_plus1 = list(run_p1["branch_powers"]) + [(t_e_plus1, 0.0, 0.0)]
+    applied_plus1 = list(run_p1["applied_powers"]) + [(t_e_plus1, st_p1.last_applied_power_w)]
+    branch_plus1 = list(run_p1["branch_powers"]) + [(t_e_plus1, st_p1.power_a_w, st_p1.power_b_w)]
 
-    ok_p1, reason_p1, _ = validate_settlement_witness(
-        run_p1["witness"],
-        config=run_p1["config"],
-        planner_config=run_p1["planner_cfg"],
-        noise_config=run_p1["estimator"].noise,
-        ledger=run_p1["ledger"],
-        applied_powers=applied_plus1,
-        branch_powers=branch_plus1,
-        lifecycle_events=lc_plus1,
-        belief=run_p1["settle_belief"],
-        total_time_s=t_e_plus1,
-        require_tail_binding=True,
-    )
+    completion_check = {
+        "config": run_p1["config"],
+        "planner_config": run_p1["planner_cfg"],
+        "noise_config": run_p1["estimator"].noise,
+        "ledger": run_p1["ledger"],
+        "applied_powers": applied_plus1,
+        "branch_powers": branch_plus1,
+        "lifecycle_events": lc_plus1,
+        "belief": run_p1["settle_belief"],
+        "total_time_s": t_e_plus1,
+        "require_tail_binding": True,
+    }
+    ok_no_observation, reason_no_observation, _ = validate_settlement_witness(run_p1["witness"], **completion_check)
+    assert ok_no_observation is False and reason_no_observation == "UNVERIFIED"
+
+    run_p1["ledger"].ingest(run_p1["plant"].observe(), t_e_plus1)
+    ok_p1, reason_p1, _ = validate_settlement_witness(run_p1["witness"], **completion_check)
     assert ok_p1 is True and reason_p1 is None
 
     # Deleting the final completion tick from applied_powers (or branch_powers) MUST fail!

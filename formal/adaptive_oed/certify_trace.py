@@ -5121,6 +5121,12 @@ def build_preseal_generator_manifest(
     return replace(provisional, manifest_sha256=manifest_sha)
 
 
+def _replay_snapshot_values_match(a: float | None, b: float | None, tolerance: float) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    return math.isfinite(a) and math.isfinite(b) and math.isclose(a, b, rel_tol=0.0, abs_tol=tolerance)
+
+
 def verify_thermal_provenance_against_root(
     certs: Sequence[StepCertificate],
     *,
@@ -5148,9 +5154,25 @@ def verify_thermal_provenance_against_root(
     `independent_replay_plant` re-executed step-by-step on the certified applied powers and dt).
     Any supplied manifest or explicit code pin must match the local certifier code digest.
     Replay energy and temperature tolerances may be tightened down to zero independently.
-    Explicitly separates all verification scopes in the returned verdict dictionary.
+    The optional plant replay checks each newly available good T2 conversion against the
+    certificate for that step. An empty poll is valid between conversions.
+    Complete observation provenance and posterior parity require the verified journal,
+    `verify_closed_loop_decisions_by_replay`, and `verify_release_by_replay` in the evaluator.
+    The bundled replay claim is metadata and cannot provide that evidence to this thermal verifier.
     """
     failures: list[str] = []
+    # Keep the publication's binding check independent of its unverified result claim.
+    posterior_replay_status = "requires_verified_observations_and_recompute"
+    if require_replay_verified or (
+        isinstance(publication, dict) and publication.get("replay_verified") is True
+    ):
+        failures.append(f"publication.posterior_replay_{posterior_replay_status}")
+    posterior_receipt = {
+        "posterior_replay_verified": False if publication is not None or require_replay_verified else None,
+        "posterior_replay_status": (
+            posterior_replay_status if publication is not None or require_replay_verified else "not_requested"
+        ),
+    }
     code_digest_failure = "root_provenance.code_digest_mismatch"
     power_gain_failure = "root_provenance.expected_power_gain_mismatch"
     if expected_code_digest is not None and (
@@ -5187,6 +5209,7 @@ def verify_thermal_provenance_against_root(
                 else None
             ),
             "plant_physics_validation": "unverified",
+            **posterior_receipt,
             **tolerance_receipt,
             "failures": failures,
         }
@@ -5372,18 +5395,17 @@ def verify_thermal_provenance_against_root(
                 ("e_bg_signed_j", r_snap0.e_bg_signed_j, c_snap0.e_bg_signed_j, energy_tol_j),
                 ("e_cool_j", r_snap0.e_cool_j, c_snap0.e_cool_j, energy_tol_j),
                 ("t2_model_k", r_snap0.t2_model_k, c_snap0.t2_model_k, temp_tol_k),
+                ("t2_latest_k", r_snap0.t2_latest_k, c_snap0.t2_latest_k, temp_tol_k),
             ):
-                if not (
-                    math.isfinite(r_val)
-                    and math.isfinite(c_val)
-                    and math.isclose(r_val, c_val, rel_tol=0.0, abs_tol=tol)
-                ):
+                if not _replay_snapshot_values_match(r_val, c_val, tol):
                     replay_fails.append(
                         f"independent_replay.initial_{fname}_mismatch:"
-                        f"replay={r_val:.17g},cert={c_val:.17g},tol={tol:.3e}"
+                        f"replay={r_val!r},cert={c_val!r},tol={tol:.3e}"
                     )
 
             if not replay_fails:
+                replay_t2: dict[tuple[str, int], RationalEvent] = {}
+                good_t2_verified = False
                 for idx, c in enumerate(certs):
                     if c.thermal_after is None:
                         replay_fails.append(f"independent_replay.step_{idx}:missing_thermal_after")
@@ -5435,19 +5457,58 @@ def verify_thermal_provenance_against_root(
                         ),
                         ("e_cool_j", r_after.e_cool_j, c_after.e_cool_j, energy_tol_j),
                         ("t2_model_k", r_after.t2_model_k, c_after.t2_model_k, temp_tol_k),
+                        ("t2_latest_k", r_after.t2_latest_k, c_after.t2_latest_k, temp_tol_k),
                     ):
-                        if not (
-                            math.isfinite(r_val)
-                            and math.isfinite(c_val)
-                            and math.isclose(r_val, c_val, rel_tol=0.0, abs_tol=tol)
-                        ):
+                        if not _replay_snapshot_values_match(r_val, c_val, tol):
                             replay_fails.append(
                                 f"independent_replay.step_{idx}:{fname}_mismatch:"
-                                f"replay={r_val:.17g},cert={c_val:.17g},tol={tol:.3e}"
+                                f"replay={r_val!r},cert={c_val!r},tol={tol:.3e}"
                             )
                             break
                     if replay_fails:
                         break
+
+                    certified_t2 = [e for e in (*c.events, *c.bad_events) if e.channel == "T2"]
+                    try:
+                        observed_t2 = {
+                            (ev.source_id, ev.conversion_id): RationalEvent.from_input_event(ev)
+                            for ev in independent_replay_plant.observe()
+                            if ev.channel == "T2"
+                        }
+                    except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+                        replay_fails.append(f"independent_replay.step_{idx}:t2_observations_unavailable:{exc}")
+                        break
+                    certified_good_t2 = {
+                        (event.source_id, event.conversion_id) for event in c.events
+                        if event.channel == "T2" and event.is_good
+                    }
+                    missing_t2 = {
+                        key for key, event in observed_t2.items()
+                        if event.is_good and key not in replay_t2
+                        and event.available_time_s >= c.interval_start
+                    } - certified_good_t2
+                    if missing_t2:
+                        replay_fails.append(
+                            f"independent_replay.step_{idx}:missing_t2_observations:{sorted(missing_t2)!r}"
+                        )
+                        break
+                    replay_t2.update(observed_t2)
+                    for event in certified_t2:
+                        replay_event = replay_t2.get((event.source_id, event.conversion_id))
+                        if (
+                            replay_event is None
+                            or abs(replay_event.value - event.value) > temp_tol_k
+                            or replace(replay_event, value=event.value) != event
+                        ):
+                            replay_fails.append(
+                                f"independent_replay.step_{idx}:t2_event_mismatch:conversion_id={event.conversion_id}"
+                            )
+                            break
+                    if replay_fails:
+                        break
+                    good_t2_verified |= bool(certified_good_t2)
+                if not replay_fails and not good_t2_verified:
+                    replay_fails.append("independent_replay.no_verified_t2_observations")
         replay_ok = len(replay_fails) == 0
         failures.extend(failure for failure in replay_fails if failure not in failures)
 
@@ -5476,6 +5537,7 @@ def verify_thermal_provenance_against_root(
         "root_provenance_verified": root_ok,
         "independent_plant_replay_verified": replay_ok,
         "plant_physics_validation": physics_scope,
+        **posterior_receipt,
         **tolerance_receipt,
         "failures": failures,
     }

@@ -904,7 +904,7 @@ class CoupledCryoPlant:
                 continue
             still_in_flight: list[InputEvent] = []
             for ev in q:
-                if ev.available_time_s <= t_now_s + 1e-12:
+                if ev.available_time_s <= t_now_s:
                     self._latest_event[ch] = ev
                     self._pending_events[ch].append(ev)
                     if ev.quality == "good" and math.isfinite(ev.value):
