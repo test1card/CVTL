@@ -35,6 +35,7 @@ from formal.adaptive_oed.settlement_v2 import (
     TAIL_ENVELOPE_CLASSES,
     TailEnvelopeClass,
     r4_drift_budget_k,
+    replay_r4_ols_tail_ratios,
 )
 
 LOG_T_POINTS = 2049
@@ -1313,6 +1314,9 @@ def _rmax_audits_match_rule(report: dict[str, Any], rule: dict[str, Any]) -> boo
                     for edge, side, endpoint in zip(("start", "end"), ("left", "right"), window, strict=True)
                 )
                 or audit.get("explicit_right_endpoint_evaluated") is not True
+                or type(report.get("n_truncated_edge_rows")) is not int or report["n_truncated_edge_rows"] != 0
+                or not _is_finite_snapshot_number(report.get("max_qualified_support_gap_s"))
+                or not 0 < report["max_qualified_support_gap_s"] <= rule["max_qualified_gap_s"]
             ):
                 return False
         if section == "harmonic_bound_meta":
@@ -1326,11 +1330,15 @@ def _rmax_audits_match_rule(report: dict[str, Any], rule: dict[str, Any]) -> boo
 
 def _qualified_descent(run: dict[str, Any]) -> bool:
     from formal.adaptive_oed.rmax_blackman import PASSPORT_TOL_K
-    from formal.adaptive_oed.settlement_v2 import SequentialSettlementConfig
+    from formal.adaptive_oed.settlement_v2 import (
+        R4_SAMPLE_INTERVAL_S,
+        SequentialSettlementConfig,
+    )
 
     if (
         run.get("run_complete") is not True or run.get("tripped_or_inhibited") is not False
         or run.get("off_ab_confirmed") is not True or run.get("descent_quality_ok") is not True
+        or run.get("cadence_hz") != 1 / R4_SAMPLE_INTERVAL_S
     ):
         return False
     r4, looks, rmax, lifecycle, protocol = (
@@ -1384,6 +1392,19 @@ def _qualified_descent(run: dict[str, Any]) -> bool:
     primary = checks.get("10mK") if isinstance(checks, dict) else None
     bound_a, decision, rmax_upper = r4.get("bound_a_1200_k"), protocol["decision"], rmax.get("u_full_k")
     tail_class, tail_origin = (protocol["settlement"].get(key) for key in ("tail_envelope_class", "tail_origin_s"))
+    times = look.get("ols_sample_times_s")
+    if not (
+        tail_class in TAIL_ENVELOPE_CLASSES
+        and _is_finite_snapshot_number(tail_origin) and 0 <= tail_origin < settled - passport.ols_window_s
+        and isinstance(times, (list, tuple)) and type(look.get("n_samples_ols")) is int
+        and len(times) == look["n_samples_ols"] and all(map(_is_finite_snapshot_number, times))
+    ):
+        return False
+    tail_cfg = replace(passport, tail_envelope_class=tail_class, tail_origin_s=tail_origin)
+    expected_rho, expected_mean = replay_r4_ols_tail_ratios(
+        np.asarray(times, dtype=float), off_s=off, look_s=settled, scheduled_s=scheduled, cfg=tail_cfg,
+    )
+    rho_mean = eq_bounds.get("rho_mean600_t2_1200")
     return (
         eq_bounds.get("channels_complete") is True
         and isinstance(primary, dict) and primary.get("t2_1200") is True
@@ -1391,14 +1412,16 @@ def _qualified_descent(run: dict[str, Any]) -> bool:
             "channels_complete", "cold_domain_ok", "shape_sign_ok", "two_block_ok",
             "drift_verified_5mK", "equilibrium_proximity_verified_10mK",
         ))
-        and tail_class in TAIL_ENVELOPE_CLASSES and eq_bounds.get("tail_envelope_class") == tail_class
-        and _is_finite_snapshot_number(tail_origin) and 0 <= tail_origin < settled - passport.ols_window_s
+        and eq_bounds.get("tail_envelope_class") == tail_class
         and _is_finite_snapshot_number(eq_bounds.get("tail_origin_s")) and eq_bounds["tail_origin_s"] == tail_origin
         and decision.get("tail_envelope_rule_id") == R4_TAIL_ENVELOPE_RULE_ID
         and decision.get("equilibrium_bound") == "A" and decision.get("equilibrium_max_k") == passport.eq_tol_primary_k
         and _is_finite_snapshot_number(bound_a) and 0 <= bound_a <= passport.eq_tol_primary_k
-        and _is_finite_snapshot_number(rho) and rho > 0
+        and _is_finite_snapshot_number(rho) and rho > 0 and math.isclose(rho, expected_rho, rel_tol=1e-11)
+        and _is_finite_snapshot_number(rho_mean) and rho_mean > 0
+        and math.isclose(rho_mean, expected_mean, rel_tol=1e-11)
         and bound_a == eq_bounds.get("r_eq_upper_t2_1200_k") == rho * drift
+        and eq_bounds.get("r_eq_upper_t2_mean600_1200_k") == rho_mean * drift
         and rmax.get("eval_window_s") == [engage, off]
         and rmax.get("tol_k") == PASSPORT_TOL_K
         and _is_finite_snapshot_number(rmax_upper) and 0 <= rmax_upper <= PASSPORT_TOL_K

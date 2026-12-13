@@ -507,7 +507,7 @@ def test_dispatcher_resource_protocol_precedes_energy_and_time(override, status,
 
 def _comparison_run(
     arm, *, completed=True, evaluated=True, group="common_r4", rmax_mode="E1",
-    warm=False, tail_envelope_class="single_exp", tail_origin_s=0.0,
+    warm=False, tail_envelope_class="single_exp", tail_origin_s=0.0, thinned=False,
 ):
     config = PlantConfig(
         t_init_k=300.0, ls218_poll_interval_s=settlement_v2.R4_SAMPLE_INTERVAL_S,
@@ -527,9 +527,11 @@ def _comparison_run(
     drift_terms = {"d_hat_full_k": 0.001, "se_full_k": 0.0007, "b_gm_k": 0.0001, "b_init_k": 1e-8, "b_shape_k": 0.0}
     drift_base, drift = settlement_v2.r4_drift_budget_k(passport, **drift_terms)
     times = np.arange(settled - passport.ols_window_s, settled + 0.001, 0.125)
-    rho = settlement_v2.rho_discrete_ols(
-        times, settlement_v2.compute_ols_drift_weights(times), passport.tau_max_t2_s,
-        t_end_s=settled, tail_envelope_class=tail_envelope_class, tail_origin_s=tail_origin_s,
+    if thinned:
+        times = times[np.arange(times.size) % 11 != 1]
+    rho, rho_mean = settlement_v2.replay_r4_ols_tail_ratios(
+        times, off_s=off, look_s=settled, scheduled_s=scheduled,
+        cfg=replace(passport, tail_envelope_class=tail_envelope_class, tail_origin_s=tail_origin_s),
     )
     bound_a = rho * drift
     snapshot = dispatcher.capture_descent_snapshot(
@@ -567,6 +569,7 @@ def _comparison_run(
             "settled_accepted": completed, "status": "passed", "scheduled_s_k": scheduled,
             "eval_time_s": settled, "eval_tick_idx": 4, "look_index": 0,
             "actual_elapsed_s": scheduled, "schedule_ok": True,
+            "n_samples_ols": times.size, "ols_sample_times_s": times.tolist(),
             "channels_complete": True, "cold_domain_ok": True, "shape_sign_ok": True,
             "two_block_ok": True, "drift_verified_5mK": True,
             **drift_terms, "u_seq_base_k": drift_base, "u_seq_guarded_k": drift,
@@ -574,6 +577,7 @@ def _comparison_run(
             "equilibrium_proximity_verified_10mK": True,
             "eq_bounds": {
                 "channels_complete": True, "r_eq_upper_t2_1200_k": bound_a, "rho_disc_t2_1200": rho,
+                "rho_mean600_t2_1200": rho_mean, "r_eq_upper_t2_mean600_1200_k": rho_mean * drift,
                 "eq_verified_by_tol": {"10mK": {"t2_1200": True}},
                 "tail_envelope_class": tail_envelope_class, "tail_origin_s": tail_origin_s,
             },
@@ -1175,7 +1179,7 @@ def test_phase2_cone_rejects_phase1_cascade_counterexamples(d, excess, seed, exp
     assert fixed.eq_bounds.r_eq_upper_t2_1200_k == pytest.approx(expected, abs=2e-6)
 
 
-@pytest.mark.parametrize("origin", [None, float("nan"), -1.0, 500.0, 501.0])
+@pytest.mark.parametrize("origin", [None, float("nan"), -1.0, 500.0, 501.0, 10**400])
 def test_settlement_without_a_valid_prior_origin_preserves_drift_only(settlement_samples, origin) -> None:
     result = _settlement_look(settlement_samples, cfg=settlement_v2.SequentialSettlementConfig(tail_origin_s=origin))
     assert result.drift_verified_5mK
@@ -1259,3 +1263,125 @@ def test_dispatcher_tail_envelope_is_bound_to_protocol_and_accepted_look(tail) -
     competitor["settlement_looks"][-1]["eq_bounds"]["tail_origin_s"] = 2.0
     counts = dispatcher.compare_dispatcher_runs([reference, competitor], reference_arm="B3_oed2")["common_r4"]
     assert counts["completed_qualified"] == 0
+
+
+@pytest.mark.parametrize("reference_side", [False, True])
+@pytest.mark.parametrize(("field", "value"), [("max_qualified_support_gap_s", 0.500), ("n_truncated_edge_rows", 1)])
+def test_dispatcher_rejects_e1_contradictory_support(reference_side, field, value) -> None:
+    reference, competitor = _comparison_run("B3_oed2"), _comparison_run("ClassicFeedback")
+    changed = reference if reference_side else competitor
+    changed["rmax"][field] = value
+    counts = dispatcher.compare_dispatcher_runs([reference, competitor], reference_arm="B3_oed2")["common_r4"]
+    assert counts["launched"] == 1
+    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
+    assert competitor["resources_vs_reference"]["status"] == "PROTOCOL_INCOMPARABLE"
+
+
+@pytest.mark.parametrize("reference_side", [False, True])
+@pytest.mark.parametrize("target", [
+    "point", "mean", "missing_grid", "broken_grid", "sparse_mean_tail", "sparse_environment_tail", "sparse_post_off",
+])
+def test_dispatcher_replays_both_r4_ratios_on_reported_grid(reference_side, target) -> None:
+    reference, competitor = _comparison_run("B3_oed2"), _comparison_run("ClassicFeedback", thinned=True)
+    records = json.loads(json.dumps([reference, competitor]))
+    reference, competitor = records
+    counts = dispatcher.compare_dispatcher_runs(records, reference_arm="B3_oed2")["common_r4"]
+    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 1
+    changed = reference if reference_side else competitor
+    look = changed["settlement_looks"][-1]
+    bounds = look["eq_bounds"]
+    forged_bound = 0.01 * look["u_seq_guarded_k"]
+    if target == "point":
+        bounds["rho_disc_t2_1200"] = 0.01
+        bounds["r_eq_upper_t2_1200_k"] = changed["r4_settlement"]["bound_a_1200_k"] = forged_bound
+    elif target == "mean":
+        bounds["rho_mean600_t2_1200"] = 0.01
+        bounds["r_eq_upper_t2_mean600_1200_k"] = forged_bound
+    elif target == "missing_grid":
+        del look["ols_sample_times_s"]
+    elif target == "broken_grid":
+        look["ols_sample_times_s"][100] += 0.010
+    else:
+        # Keep a typically 8 Hz OLS record with high total coverage, but
+        # alternate samples in one of the late windows required by R4.
+        look_s = look["eval_time_s"]
+        if target == "sparse_post_off":
+            off = changed["lifecycle"]["zero_confirmed_s"]
+            start, end = off + 600, off + 900
+        else:
+            duration = 300 if target == "sparse_mean_tail" else 60
+            start, end = look_s - duration, look_s
+        times = np.asarray(look["ols_sample_times_s"])
+        times = times[(times < start) | (times > end) | (np.arange(times.size) % 2 == 0)]
+        look.update(ols_sample_times_s=times.tolist(), n_samples_ols=times.size)
+        weights = settlement_v2.compute_ols_drift_weights(times)
+        options = {
+            "t_end_s": look_s, "tail_envelope_class": bounds["tail_envelope_class"],
+            "tail_origin_s": bounds["tail_origin_s"],
+        }
+        rho = settlement_v2.rho_discrete_ols(times, weights, 1200.0, **options)
+        rho_mean = settlement_v2.rho_mean600_discrete_ols(times, weights, 1200.0, **options)
+        assert math.isfinite(rho) and math.isfinite(rho_mean)
+        bound_a = rho * look["u_seq_guarded_k"]
+        bounds.update(
+            rho_disc_t2_1200=rho, r_eq_upper_t2_1200_k=bound_a,
+            rho_mean600_t2_1200=rho_mean, r_eq_upper_t2_mean600_1200_k=rho_mean * look["u_seq_guarded_k"],
+        )
+        changed["r4_settlement"]["bound_a_1200_k"] = bound_a
+    counts = dispatcher.compare_dispatcher_runs(records, reference_arm="B3_oed2")["common_r4"]
+    assert counts["launched"] == 1
+    assert counts["completed_qualified"] == counts["matched_resources"] == counts["evaluated_valid"] == 0
+    assert changed["band_results_integrity"]["status"] == "INVALID"
+
+
+@pytest.mark.parametrize("channel", ["t2", "t1", "t_scr", "tf_top"])
+@pytest.mark.parametrize("kind", ["legacy", "conversion", "same_time"])
+def test_direct_r4_conflict_is_invariant_to_order(settlement_samples, channel, kind) -> None:
+    samples = settlement_samples.copy()
+    rows = samples[channel]
+    index = 8000
+    ts, ta, value, cid, aperture = rows[index]
+    if kind == "legacy":
+        first, alternative = (ts, value), (ts, value + 1)
+    else:
+        first = rows[index]
+        alt_id = cid if kind == "conversion" else len(rows) + cid
+        alternative = (ts, ta, value + 1, alt_id, aperture)
+    for pair in ((first, alternative), (alternative, first)):
+        samples[channel] = [*rows[:index], *pair, *rows[index + 1:]]
+        result = _settlement_look(samples)
+        assert not result.settled_accepted
+        assert result.reason == "CONFLICTING_CONVERSION"
+
+
+@pytest.mark.parametrize("changed", ["availability", "aperture", "sample_time", "nonfinite_value", "overflow_value", "overflow_aperture"])
+def test_direct_r4_conflict_compares_conversion_payload(settlement_samples, changed) -> None:
+    samples = settlement_samples.copy()
+    rows = samples["t2"]
+    index = 8000
+    first = rows[index]
+    ts, ta, value, cid, aperture = first
+    alternative = {
+        "availability": (ts, ta + 0.1, value, cid, aperture),
+        "aperture": (ts, ta, value, cid, aperture + 0.1),
+        "sample_time": (-0.125, ta, value, cid, aperture),
+        "nonfinite_value": (ts, ta, math.nan, cid, aperture),
+        "overflow_value": (ts, ta, 10**400, cid, aperture),
+        "overflow_aperture": (ts, ta, value, cid, 10**400),
+    }[changed]
+    for pair in ((first, alternative), (alternative, first)):
+        samples["t2"] = [*rows[:index], *pair, *rows[index + 1:]]
+        result = _settlement_look(samples)
+        assert not result.settled_accepted
+        assert result.reason == "CONFLICTING_CONVERSION"
+
+
+def test_direct_r4_exact_repeat_and_future_conflict_preserve_causal_look(settlement_samples) -> None:
+    samples = settlement_samples.copy()
+    row = samples["t2"][-1]
+    ts, ta, _, cid, aperture = row
+    future = (ts, math.nextafter(ta, math.inf), 10**400, cid, aperture)
+    samples["t2"] = [future, *samples["t2"], row, future]
+    original = _settlement_look(settlement_samples)
+    assert original.settled_accepted
+    assert _settlement_look(samples) == original

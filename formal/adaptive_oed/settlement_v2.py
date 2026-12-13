@@ -227,6 +227,11 @@ class SequentialLookResult:
     settled_accepted: bool
     eq_bounds: EquilibriumBoundResult | None
     reason: str
+    ols_sample_times_s: tuple[float, ...] = ()
+
+
+class _ConflictingConversion(ValueError):
+    """Two causally visible versions of a relevant conversion disagree."""
 
 
 def _extract_causal_dedup_sorted(
@@ -241,42 +246,56 @@ def _extract_causal_dedup_sorted(
       - 2-tuples `(sample_time_s, value)` (treated as `available_time_s = sample_time_s`), and
       - 3/4/5-tuples `(sample_time_s, available_time_s, value[, conversion_id[, aperture_s]])`.
     """
-    seen_ids: set[int] = set()
-    rows: list[tuple[float, float]] = []
+    seen_ids: dict[int, tuple[bool, tuple[str, ...] | None]] = {}
+    rows: list[tuple[float, float, tuple[str, str, str] | None]] = []
     t_lim = float(t_now_s)
     t_lo = float(t_min_sample_s) - 1e-9
     for rec in samples:
         n_el = len(rec)
-        if n_el == 2:
-            ts, v = float(rec[0]), float(rec[1])
-            ta = ts
-            cid: int | None = None
-        elif n_el >= 3:
-            ts, ta, v = float(rec[0]), float(rec[1]), float(rec[2])
-            cid = None
-            if n_el >= 4 and rec[3] is not None:
-                try:
-                    cid = int(rec[3])
-                except (OverflowError, ValueError):
-                    continue
-        else:
+        if n_el < 2:
             continue
-        if not (math.isfinite(ts) and math.isfinite(ta) and math.isfinite(v)):
+        try:
+            ts = float(rec[0])
+            ta = ts if n_el == 2 else float(rec[1])
+            cid = int(rec[3]) if n_el >= 4 and rec[3] is not None else None
+        except (TypeError, ValueError, OverflowError):
             continue
-        if ta > t_lim or ts > t_lim or ts < t_lo:
+        # A future version cannot invalidate the historical look.
+        if not math.isfinite(ta) or ta > t_lim:
             continue
+        in_window = t_lo <= ts <= t_lim and math.isfinite(ts)
+        try:
+            v = float(rec[1 if n_el == 2 else 2])
+            aperture = float(rec[4]) if n_el >= 5 else 0.0
+            payload = (ta.hex(), v.hex(), aperture.hex())
+        except (TypeError, ValueError, OverflowError):
+            # Keep the malformed version in the identity check, but not as a sample.
+            v, payload = math.nan, None
         if cid is not None:
-            if cid in seen_ids:
-                continue
-            seen_ids.add(cid)
-        rows.append((ts, v))
-    if not rows:
-        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
-    rows.sort(key=lambda p: p[0])
-    ts_out: list[float] = [rows[0][0]]
-    vs_out: list[float] = [rows[0][1]]
-    for ts, v in rows[1:]:
-        if ts > ts_out[-1] + 1e-12:
+            current = (in_window, (ts.hex(), *payload) if payload is not None else None)
+            previous = seen_ids.get(cid)
+            if previous is not None and (in_window or previous[0]) and (
+                previous != current or payload is None
+            ):
+                raise _ConflictingConversion("CONFLICTING_CONVERSION")
+            seen_ids.setdefault(cid, current)
+        if in_window:
+            rows.append((ts, v, payload))
+
+    # An ambiguous physical sample time also blocks qualification when legacy
+    # callers provide no conversion ID. Exact repetitions stay idempotent.
+    rows.sort(key=lambda row: row[0])
+    ts_out: list[float] = []
+    vs_out: list[float] = []
+    previous_time = -math.inf
+    previous_payload = None
+    for ts, v, payload in rows:
+        if ts <= previous_time + 1e-12:
+            if payload is None or payload != previous_payload:
+                raise _ConflictingConversion("CONFLICTING_CONVERSION")
+            continue
+        previous_time, previous_payload = ts, payload
+        if math.isfinite(v):
             ts_out.append(ts)
             vs_out.append(v)
     return np.asarray(ts_out, dtype=np.float64), np.asarray(vs_out, dtype=np.float64)
@@ -362,7 +381,12 @@ def compute_b_init_k(
 
 
 def _valid_tail_origin(value: float | None) -> bool:
-    return type(value) in (float, int) and math.isfinite(value) and value >= 0
+    if type(value) not in (float, int):
+        return False
+    try:
+        return math.isfinite(float(value)) and value >= 0
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def _tail_ratios(
@@ -704,6 +728,62 @@ def _r4_temperature_coverage_failure(
     return None
 
 
+def _r4_ols_windows(look_s: float, cfg: SequentialSettlementConfig) -> tuple[tuple[str, float, float], ...]:
+    late_block_start_s = look_s - cfg.two_block_s
+    return (
+        ("ols_window_gap_or_short", look_s - cfg.ols_window_s, look_s),
+        ("shape", look_s - cfg.shape_sub_window_s, look_s),
+        ("base_mean_first", look_s - 2.0 * cfg.two_block_s, late_block_start_s),
+        ("base_mean_last", late_block_start_s, look_s),
+    )
+
+
+def _r4_post_off_windows(
+    off_s: float, look_s: float, scheduled_s: float, cfg: SequentialSettlementConfig,
+) -> tuple[tuple[str, float, float], ...]:
+    return tuple(
+        (f"post_off_block_{i + 1}", off_s + i * cfg.two_block_s, min(look_s, off_s + (i + 1) * cfg.two_block_s))
+        for i in range(math.ceil(scheduled_s / cfg.two_block_s))
+    )
+
+
+def _r4_environment_tail_failure(times: np.ndarray) -> str | None:
+    tail_end_s = float(times[-1])
+    return _r4_temperature_coverage_failure(
+        times, start_s=tail_end_s - _R4_ENV_AVERAGE_WINDOW_S, end_s=tail_end_s,
+    )
+
+
+def replay_r4_ols_tail_ratios(
+    times: np.ndarray, *, off_s: float, look_s: float, scheduled_s: float, cfg: SequentialSettlementConfig,
+) -> tuple[float, float]:
+    """Recompute both ratios after checking the windows recoverable from the OLS grid."""
+    if not all(map(math.isfinite, (off_s, look_s, scheduled_s))) or scheduled_s not in cfg.look_times_s:
+        return math.inf, math.inf
+    start = look_s - cfg.ols_window_s
+    windows = (*_r4_ols_windows(look_s, cfg), *(
+        window for window in _r4_post_off_windows(off_s, look_s, scheduled_s, cfg)
+        if window[1] >= start - 1e-9
+    ))
+    max_samples = round(cfg.ols_window_s / R4_SAMPLE_INTERVAL_S) + 1
+    if (
+        times.ndim != 1 or not 3 <= times.size <= max_samples or not np.all(np.isfinite(times))
+        or times[0] < start - 1e-9 or times[-1] > look_s or np.any(np.diff(times) <= 0)
+        or _r4_measured_cadence_hz(times) is None
+        or any(
+            _r4_temperature_coverage_failure(times, start_s=lo, end_s=hi) is not None
+            for _, lo, hi in windows
+        )
+        or _r4_environment_tail_failure(times) is not None
+    ):
+        return math.inf, math.inf
+    return _tail_ratios(
+        times, compute_ols_drift_weights(times, drift_unit_s=cfg.drift_unit_s), cfg.tau_max_t2_s,
+        t_end_s=look_s, tail_envelope_class=cfg.tail_envelope_class, tail_origin_s=cfg.tail_origin_s,
+        mean_window_s=2.0 * cfg.two_block_s,
+    )
+
+
 def evaluate_equilibrium_proximity(
     *,
     t_now_s: float,
@@ -768,11 +848,17 @@ def evaluate_equilibrium_proximity(
         eps_a_upper = float(cfg.rad_eps_a_fallback_upper_m2)
 
     win_start = max(float(t_off_s), float(t_now_s) - float(cfg.ols_window_s))
+    conflicting_conversion = False
 
     def _causal_channel_ols(
         samples: Sequence[CausalSample],
     ) -> tuple[bool, np.ndarray, np.ndarray, float | None, float | None, float | None]:
-        ts, vs = _extract_causal_dedup_sorted(samples, t_now_s=float(t_now_s), t_min_sample_s=win_start)
+        nonlocal conflicting_conversion
+        try:
+            ts, vs = _extract_causal_dedup_sorted(samples, t_now_s=float(t_now_s), t_min_sample_s=win_start)
+        except _ConflictingConversion:
+            conflicting_conversion = True
+            return False, np.empty(0), np.empty(0), None, None, None
         if (
             len(ts) < 20
             or (float(ts[-1]) - float(ts[0])) < 0.5 * cfg.ols_window_s
@@ -847,7 +933,10 @@ def evaluate_equilibrium_proximity(
         r_phys_fix = None
         r_phys_tot = None
         r_comb = None
-        reason = f"UNRESOLVED_MISSING_CHANNELS:{','.join(missing_ch)}"
+        reason = (
+            "CONFLICTING_CONVERSION" if conflicting_conversion else
+            f"UNRESOLVED_MISSING_CHANNELS:{','.join(missing_ch)}"
+        )
 
     # Fail-closed across ALL tolerances whenever ANY required channel (T_screen, T1, Tf_top) is missing!
     eq_verified_by_tol: dict[str, dict[str, bool]] = {}
@@ -1010,9 +1099,17 @@ def evaluate_r4_seq1500_look(
     if w_start < float(t_off_s) - 1e-6:
         return _fail("insufficient_data", "ols_window_precedes_t_off")
 
-    t_post_off, y_post_off = _extract_causal_dedup_sorted(
-        t2_samples, t_now_s=float(t_now_s), t_min_sample_s=float(t_off_s),
-    )
+    try:
+        channel_series = {
+            channel: _extract_causal_dedup_sorted(samples, t_now_s=float(t_now_s), t_min_sample_s=float(t_off_s))
+            for channel, samples in (
+                ("T2", t2_samples), ("T1", t1_samples), ("T_screen", t_scr_samples), ("Tf_top", tf_top_samples),
+            )
+        }
+    except _ConflictingConversion as exc:
+        return _fail("failed", str(exc))
+
+    t_post_off, y_post_off = channel_series["T2"]
     in_ols = t_post_off >= w_start - 1e-9
     t_ols, y_ols = t_post_off[in_ols], y_post_off[in_ols]
     if t_ols.size >= 3 and (
@@ -1020,14 +1117,11 @@ def evaluate_r4_seq1500_look(
     ):
         return _fail("failed", "unqualified_t2_cadence_for_r4")
 
-    channel_times = {"T2": t_post_off}
+    channel_times = {channel: times for channel, (times, _) in channel_series.items()}
     missing_channels = []
     degraded_channels = []
-    for channel, samples in (("T1", t1_samples), ("T_screen", t_scr_samples), ("Tf_top", tf_top_samples)):
-        times, _ = _extract_causal_dedup_sorted(
-            samples, t_now_s=float(t_now_s), t_min_sample_s=float(t_off_s),
-        )
-        channel_times[channel] = times
+    for channel in ("T1", "T_screen", "Tf_top"):
+        times = channel_times[channel]
         ols_times = times[times >= w_start - 1e-9]
         if ols_times.size < 3:
             missing_channels.append(channel)
@@ -1042,18 +1136,10 @@ def evaluate_r4_seq1500_look(
     # A typical 8 Hz step over the full record can hide a sparse tail.
     look_s = float(t_now_s)
     off_s = float(t_off_s)
-    late_block_start_s = look_s - c.two_block_s
-    post_off_blocks = tuple(
-        (f"post_off_block_{i + 1}", off_s + i * c.two_block_s, min(look_s, off_s + (i + 1) * c.two_block_s))
-        for i in range(math.ceil(c.look_times_s[look_index] / c.two_block_s))
-    )
+    ols_window, *subwindows = _r4_ols_windows(look_s, c)
+    post_off_blocks = _r4_post_off_windows(off_s, look_s, c.look_times_s[look_index], c)
     windows = (
-        ("ols_window_gap_or_short", w_start, look_s),
-        ("post_off", off_s, look_s),
-        ("shape", look_s - c.shape_sub_window_s, look_s),
-        ("base_mean_first", look_s - 2.0 * c.two_block_s, late_block_start_s),
-        ("base_mean_last", late_block_start_s, look_s),
-        *post_off_blocks,
+        ols_window, ("post_off", off_s, look_s), *subwindows, *post_off_blocks,
     )
     for channel, times in channel_times.items():
         for label, start_s, end_s in windows:
@@ -1061,10 +1147,7 @@ def evaluate_r4_seq1500_look(
             if failure is not None:
                 return _fail("insufficient_data", f"r4_temperature_coverage:{channel}:{label}:{failure}")
         # Match the environment average's trailing window on each staggered clock.
-        tail_end_s = float(times[-1])
-        failure = _r4_temperature_coverage_failure(
-            times, start_s=tail_end_s - _R4_ENV_AVERAGE_WINDOW_S, end_s=tail_end_s,
-        )
+        failure = _r4_environment_tail_failure(times)
         if failure is not None:
             return _fail("insufficient_data", f"r4_temperature_coverage:{channel}:environment_tail:{failure}")
     _, max_obs_gap = _check_window_gaps(
@@ -1330,6 +1413,7 @@ def evaluate_r4_seq1500_look(
         settled_accepted=settled_accepted,
         eq_bounds=eq_bounds,
         reason="ok" if not reasons else ";".join(reasons),
+        ols_sample_times_s=tuple(t_ols.tolist()) if settled_accepted else (),
     )
 
 
