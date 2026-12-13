@@ -62,6 +62,7 @@ def rmax_protocol_manifest(mode: Literal["E1", "E2"] = DEFAULT_PROTOCOL) -> dict
         "mode": mode,
         "fs_hz": DEFAULT_FS_HZ,
         "window_dur_s": DEFAULT_WINDOW_DUR_S,
+        "required_buffer_s": DEFAULT_HALF_WIN_S,
         "f_band_hz": DEFAULT_F_BAND_HZ,
         "f_grid_step_hz": DEFAULT_F_GRID_STEP_HZ,
         "harmonics": DEFAULT_HARMONICS,
@@ -1038,9 +1039,22 @@ def evaluate_rmax_blackman_v2(
     if protocol not in ("E1", "E2"):
         raise ValueError(f"unsupported Blackman protocol: {protocol}")
 
+    half = 0.5 * window_dur_s
+    operator_parameters = rmax_protocol_manifest(protocol) | {
+        "fs_hz": float(fs_hz),
+        "window_dur_s": float(window_dur_s),
+        "required_buffer_s": float(half),
+        "f_band_hz": tuple(f_band_hz),
+        "a_gm_sum_k": float(a_gm_sum_k),
+        "q_k": float(q_k),
+        "tol_k": float(tol_k),
+        "max_qualified_gap_s": float(max_qualified_gap_s),
+        "correct_irregular": correct_irregular,
+    }
     report: dict[str, Any] = {
         "standard": RMAX_RULE_ID,
         "protocol": protocol,
+        "operator_parameters": operator_parameters,
         "uses_oracle_noise": False,
         "tol_k": float(tol_k),
         "alpha": PASSPORT_ALPHA,
@@ -1109,13 +1123,13 @@ def evaluate_rmax_blackman_v2(
 
     good_times = times[mask]
     first_good, last_good = good_times[[0, -1]]
-    half = 0.5 * window_dur_s
     buffered = (centers - half >= first_good) & (centers + half <= last_good)
     interior = centers[buffered]
     report["n_centers_planned"] = int(centers.size)
     report["n_truncated_edge_rows"] = int(centers.size - interior.size)
     report["eval_window_s"] = [start, end]
     endpoint_audit = {
+        "required_buffer_s": half,
         "requested_start_s": start,
         "requested_end_s": end,
         "left_buffer_s": float(start - first_good),

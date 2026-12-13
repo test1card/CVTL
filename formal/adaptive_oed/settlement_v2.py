@@ -39,6 +39,9 @@ SIGMA_SB = 5.670374419e-8
 R4_SAMPLE_INTERVAL_S = 0.125
 R4_HORIZON_S = 7200.0
 _R4_SAMPLE_GRID_TOL_S = 1e-8
+_R4_TEMPERATURE_MAX_GAP_S = 2.0
+_R4_TEMPERATURE_MIN_COVERAGE = 0.80
+_R4_ENV_AVERAGE_WINDOW_S = 60.0
 
 # Phi^{-1}(1 - 0.049 / 3) = 2.1361563963... (reserves alpha_init = 0.001, splits 0.049 over 3 looks)
 Z_SEQ_R4_3LOOKS = 2.1361563963421863
@@ -265,12 +268,14 @@ def _r4_measured_cadence_hz(times: Sequence[float] | np.ndarray) -> float | None
         return None
     offsets = ordered - ordered[0]
     ticks = np.rint(offsets / R4_SAMPLE_INTERVAL_S)
+    tick_steps = np.diff(ticks)
     # Ten nanoseconds accommodates binary64 clock arithmetic over 7200 s.
     # Require the typical observed interval to be one tick. A single adjacent
     # pair does not qualify a stream that otherwise samples on alternate ticks.
     if (
         np.any(np.abs(offsets - ticks * R4_SAMPLE_INTERVAL_S) > _R4_SAMPLE_GRID_TOL_S)
-        or np.median(np.diff(ticks)) != 1
+        or np.any(tick_steps < 1)
+        or np.median(tick_steps) != 1
     ):
         return None
     return 1.0 / R4_SAMPLE_INTERVAL_S
@@ -622,6 +627,25 @@ def _check_window_gaps(
     return bool(max_obs <= max_gap_s + 1e-9), float(max_obs)
 
 
+def _r4_temperature_coverage_failure(
+    times: np.ndarray, *, start_s: float, end_s: float,
+) -> str | None:
+    """Audit the occupied slots and continuity across a causal temperature window."""
+    first = np.searchsorted(times, start_s - 1e-9)
+    last = np.searchsorted(times, end_s + 1e-9, side="right")
+    window = times[first:last]
+    gap_ok, max_gap_s = _check_window_gaps(
+        window, start_s=start_s, end_s=end_s, max_gap_s=_R4_TEMPERATURE_MAX_GAP_S, min_samples=1,
+    )
+    nominal_slots = math.floor((end_s - start_s + _R4_SAMPLE_GRID_TOL_S) / R4_SAMPLE_INTERVAL_S)
+    min_samples = math.ceil(_R4_TEMPERATURE_MIN_COVERAGE * nominal_slots)
+    if not gap_ok:
+        return f"max_gap={max_gap_s:.3f}s>{_R4_TEMPERATURE_MAX_GAP_S:g}s"
+    if window.size < min_samples:
+        return f"n={window.size}<{min_samples}"
+    return None
+
+
 def evaluate_equilibrium_proximity(
     *,
     t_now_s: float,
@@ -707,7 +731,7 @@ def evaluate_equilibrium_proximity(
         )
         d_upper_300 = max(0.0, d_hat_300 + cfg.z_seq * se_300)
         rate_upper_k_s = d_upper_300 / float(cfg.drift_unit_s)
-        m_tail = ts >= float(ts[-1]) - 60.0 - 1e-9
+        m_tail = ts >= float(ts[-1]) - _R4_ENV_AVERAGE_WINDOW_S - 1e-9
         t_tail = float(np.mean(vs[m_tail])) if np.any(m_tail) else float(vs[-1])
         return True, ts, w_300, d_upper_300, rate_upper_k_s, t_tail
 
@@ -916,7 +940,7 @@ def evaluate_r4_seq1500_look(
     if ls218_poll_interval_s != R4_SAMPLE_INTERVAL_S:
         return _fail("failed", "unqualified_t2_cadence_for_r4")
 
-    max_gap_s = max(2.0, 4.0 * float(ls218_poll_interval_s))
+    max_gap_s = _R4_TEMPERATURE_MAX_GAP_S
     w_start = float(t_now_s) - float(c.ols_window_s)
     if w_start < float(t_off_s) - 1e-6:
         return _fail("insufficient_data", "ols_window_precedes_t_off")
@@ -926,36 +950,61 @@ def evaluate_r4_seq1500_look(
     )
     in_ols = t_post_off >= w_start - 1e-9
     t_ols, y_ols = t_post_off[in_ols], y_post_off[in_ols]
-    ok_ols_gaps, max_obs_gap = _check_window_gaps(
-        t_ols,
-        start_s=w_start,
-        end_s=float(t_now_s),
-        max_gap_s=max_gap_s,
-        min_samples=max(60, c.min_samples_per_block * 2),
-    )
-    if not ok_ols_gaps:
-        return _fail(
-            "insufficient_data",
-            f"ols_window_gap_or_short:n={len(t_ols)},max_gap={max_obs_gap:.2f}s>{max_gap_s:.2f}s",
-        )
-    if _r4_measured_cadence_hz(t_post_off) is None or _r4_measured_cadence_hz(t_ols) is None:
+    if t_ols.size >= 3 and (
+        _r4_measured_cadence_hz(t_post_off) is None or _r4_measured_cadence_hz(t_ols) is None
+    ):
         return _fail("failed", "unqualified_t2_cadence_for_r4")
 
+    channel_times = {"T2": t_post_off}
+    missing_channels = []
     degraded_channels = []
     for channel, samples in (("T1", t1_samples), ("T_screen", t_scr_samples), ("Tf_top", tf_top_samples)):
         times, _ = _extract_causal_dedup_sorted(
             samples, t_now_s=float(t_now_s), t_min_sample_s=float(t_off_s),
         )
+        channel_times[channel] = times
         ols_times = times[times >= w_start - 1e-9]
-        # With too few causal conversions, the existing channel-availability
-        # gate reports the missing evidence. A measured slower grid cannot qualify.
-        if (
-            ols_times.size >= 3
-            and (_r4_measured_cadence_hz(times) is None or _r4_measured_cadence_hz(ols_times) is None)
-        ):
+        if ols_times.size < 3:
+            missing_channels.append(channel)
+        elif _r4_measured_cadence_hz(times) is None or _r4_measured_cadence_hz(ols_times) is None:
             degraded_channels.append(channel)
+    if missing_channels:
+        return _fail("unresolved_missing_channels", f"UNRESOLVED_MISSING_CHANNELS:{','.join(missing_channels)}")
     if degraded_channels:
         return _fail("failed", f"unqualified_r4_cadence:{','.join(degraded_channels)}")
+
+    # Check the whole availability interval and each statistical window independently.
+    # A typical 8 Hz step over the full record can hide a sparse tail.
+    look_s = float(t_now_s)
+    off_s = float(t_off_s)
+    late_block_start_s = look_s - c.two_block_s
+    post_off_blocks = tuple(
+        (f"post_off_block_{i + 1}", off_s + i * c.two_block_s, min(look_s, off_s + (i + 1) * c.two_block_s))
+        for i in range(math.ceil(c.look_times_s[look_index] / c.two_block_s))
+    )
+    windows = (
+        ("ols_window_gap_or_short", w_start, look_s),
+        ("post_off", off_s, look_s),
+        ("shape", look_s - c.shape_sub_window_s, look_s),
+        ("base_mean_first", look_s - 2.0 * c.two_block_s, late_block_start_s),
+        ("base_mean_last", late_block_start_s, look_s),
+        *post_off_blocks,
+    )
+    for channel, times in channel_times.items():
+        for label, start_s, end_s in windows:
+            failure = _r4_temperature_coverage_failure(times, start_s=start_s, end_s=end_s)
+            if failure is not None:
+                return _fail("insufficient_data", f"r4_temperature_coverage:{channel}:{label}:{failure}")
+        # Match the environment average's trailing window on each staggered clock.
+        tail_end_s = float(times[-1])
+        failure = _r4_temperature_coverage_failure(
+            times, start_s=tail_end_s - _R4_ENV_AVERAGE_WINDOW_S, end_s=tail_end_s,
+        )
+        if failure is not None:
+            return _fail("insufficient_data", f"r4_temperature_coverage:{channel}:environment_tail:{failure}")
+    _, max_obs_gap = _check_window_gaps(
+        t_ols, start_s=w_start, end_s=look_s, max_gap_s=max_gap_s, min_samples=1,
+    )
 
     # 1. Full 1500 s OLS drift + exact O(n) OU+white SE + b_init + certified frequency-robust b_GM
     w_full = compute_ols_drift_weights(t_ols, drift_unit_s=c.drift_unit_s)
@@ -1239,6 +1288,10 @@ def r4_protocol_manifest(
             "channels": _R4_CHANNELS,
             "interval_s": R4_SAMPLE_INTERVAL_S, "grid_tolerance_s": _R4_SAMPLE_GRID_TOL_S,
             "median_interval_ticks": 1,
+            "max_gap_s": _R4_TEMPERATURE_MAX_GAP_S,
+            "min_sample_coverage": _R4_TEMPERATURE_MIN_COVERAGE,
+            "environment_tail_s": _R4_ENV_AVERAGE_WINDOW_S,
+            "post_off_block_s": passport.two_block_s,
         },
         "dual_branch_off": {
             "readback_tol_w": DEFAULT_OFF_READBACK_TOL_W,

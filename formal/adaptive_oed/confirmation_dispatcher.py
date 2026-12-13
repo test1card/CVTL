@@ -1075,7 +1075,10 @@ def _verified_evaluated_bands(run: dict[str, Any]) -> set[str]:
         if status == "EVALUATED":
             lo, hi = TEMPERATURE_BANDS[band]
             valid = (
-                type(n_scored) is int and n_scored > 0 and type(targets_met) is bool
+                type(n_scored) is int and n_scored == LOG_T_POINTS
+                and type(result.get("n_points")) is int and result["n_points"] == LOG_T_POINTS
+                and result.get("support_k") == [lo, hi]
+                and type(targets_met) is bool
                 and all(_is_finite_snapshot_number(value) and value >= 0.0 for value in metrics)
                 and metrics[0] == metrics[2]
                 and result.get("observed_temperature_band_fully_covered") is True
@@ -1130,17 +1133,63 @@ def _verified_protocol_digest(run: dict[str, Any]) -> str | None:
     rule = protocol.get("rmax")
     if (
         not isinstance(rule, dict) or rule.get("mode") not in ("E1", "E2")
-        or rmax.get("protocol") != rule["mode"]
         or protocol.get("rmax_rule_id") != RMAX_RULE_ID
         or protocol.get("stopping_rule_id") != run.get("stopping_rule_id")
-        or _json_safe(rule) != _json_safe(rmax_protocol_manifest(rule["mode"]))
     ):
         return None
     try:
+        rule_digest = _sha256_json(rule)
+        if (
+            rule_digest != _sha256_json(rmax_protocol_manifest(rule["mode"]))
+            or rule_digest != _sha256_json(rmax.get("operator_parameters"))
+            or not _rmax_audits_match_rule(rmax, rule)
+        ):
+            return None
         expected = _sha256_json(protocol)
     except (TypeError, ValueError, OverflowError):
         return None
     return expected if run.get("protocol_digest") == expected else None
+
+
+def _rmax_audits_match_rule(report: dict[str, Any], rule: dict[str, Any]) -> bool:
+    from formal.adaptive_oed.evaluator import _sha256_json
+
+    rejected = "operator_parameters_outside_calibrated_passport"
+    if report.get("reason") == rejected or report.get("full_unqualified_reason") == rejected:
+        return False
+    expected = {
+        "standard": rule["rmax_rule_id"], "protocol": rule["mode"], "tol_k": rule["tol_k"],
+        "alpha": rule["alpha"], "q_interior_k": rule["q_k"], "uses_oracle_noise": False,
+    }
+    if _sha256_json({key: report.get(key) for key in expected}) != _sha256_json(expected):
+        return False
+    # An early unresolved report has no rows to audit. Any recorded audit must
+    # agree with the invocation. Observed gaps and buffers are measurements.
+    early_unresolved = (
+        isinstance(report.get("reason"), str) and report["reason"] == report.get("full_unqualified_reason")
+        and all(report.get(key) == "UNRESOLVED" for key in ("verdict", "verdict_full", "verdict_interior"))
+    )
+    for section, keys in (
+        ("operator_audit", ("fs_hz", "window_dur_s", "max_qualified_gap_s")),
+        ("harmonic_bound_meta", ("f_band_hz", "harmonics", "a_gm_sum_k")),
+        ("eval_endpoint_audit", ("required_buffer_s",)),
+    ):
+        if section not in report:
+            if early_unresolved:
+                continue
+            return False
+        audit = report[section]
+        if not isinstance(audit, dict):
+            return False
+        if _sha256_json({key: audit.get(key) for key in keys}) != _sha256_json({key: rule[key] for key in keys}):
+            return False
+        if section == "harmonic_bound_meta":
+            step = audit.get("df_hz")
+            if not _is_finite_snapshot_number(step) or not math.isclose(
+                step, rule["f_grid_step_hz"], rel_tol=0.0, abs_tol=1e-12,
+            ):
+                return False
+    return True
 
 
 def compare_dispatcher_runs(runs: list[dict[str, Any]], *, reference_arm: str) -> dict[str, Any]:

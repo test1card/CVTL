@@ -86,7 +86,7 @@ def test_settlement_cascade_equal_reversed_and_thinned_timestamps() -> None:
 
 @pytest.fixture(scope="module")
 def settlement_samples() -> dict[str, list[settlement_v2.CausalSample]]:
-    times = np.arange(500.0, 2000.125, 0.125)
+    times = np.arange(0.0, 2000.125, 0.125)
     return {
         channel: [(float(t), float(t), value, i, 0.0) for i, t in enumerate(times)]
         for channel, value in (("t2", 3.2), ("t_scr", 82.0), ("t1", 48.0), ("tf_top", 3.3))
@@ -133,7 +133,7 @@ def test_settlement_mean_uses_same_irregular_weights_as_its_uncertainty(settleme
     samples["t2"] = [
         (t, at, 3.204 if t < 1700.0 else 3.200, cid, aperture)
         for t, at, _, cid, aperture in samples["t2"]
-        if not (1400.0 <= t < 1700.0 and cid % 8)
+        if not (1400.0 <= t < 1700.0 and cid % 8 == 0)
     ]
     result = _settlement_look(samples)
     tail = [row[2] for row in samples["t2"] if row[0] >= 1400.0]
@@ -243,6 +243,22 @@ def test_settlement_rejects_2hz_on_each_required_auxiliary_channel(settlement_sa
     assert not look.settled_accepted
 
 
+@pytest.mark.parametrize(("channel", "label", "keep"), [
+    ("t1", "T1", lambda t, cid: t < 900.0 or cid % 4 == 0),
+    ("t_scr", "T_screen", lambda t, cid: not 510.0 <= t < 1990.0),
+    ("tf_top", "Tf_top", lambda t, cid: t >= 10.0),
+    ("t_scr", "T_screen", lambda t, cid: t < 1940.0 or cid % 4 == 0),
+    ("t1", "T1", lambda t, cid: t >= 500.0 or cid % 4 == 0),
+])
+def test_settlement_rejects_partial_interval_coverage(settlement_samples, channel, label, keep):
+    samples = settlement_samples | {
+        channel: [row for row in settlement_samples[channel] if keep(row[0], row[3])],
+    }
+    look = _settlement_look(samples)
+    assert not look.settled_accepted
+    assert label in look.reason
+
+
 @pytest.mark.parametrize("arm", dispatcher.COMPARISON_ARMS)
 def test_common_r4_inhibits_live_heating_and_latches_the_abort(arm):
     scenario = next(item for item in make_benchmark_scenarios() if item.scenario_id == "dev_01_nominal")
@@ -292,11 +308,14 @@ def test_common_r4_trips_if_applied_power_resumes_after_confirmed_off():
 
 def _blackman(
     end_s: float, left_s: float, right_s: float, *, rebound_at_s: float = math.inf, protocol: str = "E1",
+    tol_k: float = rmax_blackman.PASSPORT_TOL_K,
+    max_qualified_gap_s: float = rmax_blackman.MAX_QUALIFIED_GAP_S,
 ):
     time_s = np.arange(0.0, end_s + 0.125, 0.125)
     temperatures = np.where(time_s >= rebound_at_s, 20.350, 20.0)
     return rmax_blackman.evaluate_rmax_blackman_v2(
-        time_s, temperatures, t_eval_start_s=left_s, t_eval_end_s=right_s, protocol=protocol,
+        time_s, temperatures, t_eval_start_s=left_s, t_eval_end_s=right_s, protocol=protocol, tol_k=tol_k,
+        max_qualified_gap_s=max_qualified_gap_s,
     )
 
 
@@ -500,7 +519,8 @@ def _comparison_run(arm, *, completed=True, evaluated=True, group="common_r4", r
         "energy_j": 100.0, "elapsed_s": 100.0, "run_complete": completed, "cadence_hz": 8.0,
         "stopping_rule_id": controller.stopping_rule_id if common else "legacy",
         "common_protocol": controller.protocol if common else None,
-        "protocol_digest": controller.protocol_digest if common else None, "rmax": {"protocol": rmax_mode},
+        "protocol_digest": controller.protocol_digest if common else None,
+        "rmax": _blackman(31.0, 3.375, 26.720, protocol=rmax_mode),
         "temperature_bands": bands, "band_results_sha256": dispatcher._band_results_sha256(snapshot_sha256, bands),
         "snapshot": snapshot, "snapshot_sha256": snapshot_sha256, "lifecycle": {"base_settled_s": 4.0},
     }
@@ -540,8 +560,55 @@ def test_dispatcher_rmax_e1_and_e2_preclude_matching_equal_resources() -> None:
     assert run["resources_vs_reference"]["reason"] == "reference_protocol_digest_missing_or_invalid"
 
 
+def test_dispatcher_rejects_actual_blackman_with_out_of_passport_tolerance() -> None:
+    reference = _comparison_run("B3_oed2")
+    run = _comparison_run("B3_frozen")
+    dispatcher.compare_dispatcher_runs([reference, run], reference_arm="B3_oed2")
+    assert run["resources_vs_reference"]["status"] == "MATCHED_RESOURCES"
+    run["rmax"] = _blackman(31.0, 3.375, 26.720, tol_k=0.20)
+    assert run["rmax"]["tol_k"] == 0.20
+    assert run["rmax"]["reason"] == "operator_parameters_outside_calibrated_passport"
+    counts = dispatcher.compare_dispatcher_runs([reference, run], reference_arm="B3_oed2")
+    assert run["resources_vs_reference"]["status"] == "PROTOCOL_INCOMPARABLE"
+    assert counts["common_r4"]["evaluated"] == 0
+
+
+def test_dispatcher_rejects_blackman_with_a_different_gap_limit() -> None:
+    reference = _comparison_run("B3_oed2")
+    run = _comparison_run("B3_frozen")
+    run["rmax"] = _blackman(31.0, 3.375, 26.720, max_qualified_gap_s=0.25)
+    assert run["rmax"]["verdict_full"] == "PASS"
+    dispatcher.compare_dispatcher_runs([reference, run], reference_arm="B3_oed2")
+    assert run["resources_vs_reference"]["status"] == "PROTOCOL_INCOMPARABLE"
+
+
+@pytest.mark.parametrize(("section", "key", "value"), [
+    ("operator_audit", "window_dur_s", 8.0),
+    ("harmonic_bound_meta", "f_band_hz", [0.95, 1.30]),
+    ("harmonic_bound_meta", "harmonics", [True, 2, 3]),
+    ("eval_endpoint_audit", "required_buffer_s", 3.0),
+])
+def test_dispatcher_rejects_conflicting_blackman_audit(section, key, value):
+    reference = _comparison_run("B3_oed2")
+    run = _comparison_run("B3_frozen")
+    run["rmax"][section][key] = value
+    counts = dispatcher.compare_dispatcher_runs([reference, run], reference_arm="B3_oed2")
+    assert run["resources_vs_reference"]["status"] == "PROTOCOL_INCOMPARABLE"
+    assert counts["common_r4"]["evaluated"] == 0
+
+
+def test_dispatcher_rejects_missing_blackman_audit_after_evaluation() -> None:
+    reference = _comparison_run("B3_oed2")
+    run = _comparison_run("B3_frozen")
+    assert run["rmax"]["verdict_full"] == "PASS"
+    del run["rmax"]["harmonic_bound_meta"]
+    dispatcher.compare_dispatcher_runs([reference, run], reference_arm="B3_oed2")
+    assert run["resources_vs_reference"]["status"] == "PROTOCOL_INCOMPARABLE"
+
+
 @pytest.mark.parametrize(("field", "value"), [
-    ("n_scored", 0), ("n_scored", True), ("rmse_w", None), ("rmse_w", False),
+    ("n_scored", 0), ("n_scored", True), ("n_scored", 10), ("n_points", 10),
+    ("support_k", [4.6, 6.0]), ("rmse_w", None), ("rmse_w", False),
     ("e_inf_w", True), ("e_2_w", None), ("observed_temperature_band_fully_covered", False),
     ("window_supported_knots_k", []),
 ])
@@ -553,6 +620,7 @@ def test_dispatcher_excludes_rehashed_invalid_band_metrics(field, value):
     run["band_results_sha256"] = dispatcher._band_results_sha256(run["snapshot_sha256"], bands)
     counts = dispatcher.compare_dispatcher_runs([reference, run], reference_arm="B3_oed2")
     assert counts["common_r4"]["evaluated"] == 0
+    assert counts["common_r4"]["evaluated_by_band"]["3_6K"] == 0
     assert run["band_results_integrity"] == {"status": "INVALID", "reason": "invalid_band_metrics:3_6K"}
 
 
