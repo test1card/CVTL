@@ -6,8 +6,10 @@ Uses fixed open regression seeds below 810000 and synthetic unit checks.
 from __future__ import annotations
 
 import copy
+import json
 import math
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from formal.adaptive_oed import sbc_coupled as sbc
 from formal.adaptive_oed.contracts import (
     AssemblyPriorSpec,
     BeliefSnapshot,
@@ -51,16 +54,20 @@ from formal.adaptive_oed.sbc_coupled import (
     MatchedPriorPredictivePlant,
     PriorDrawRecord,
     PriorPredictivePlant,
+    TrialSpec,
     _aggregate_stage,
     _conditional_mixture_hpd_rank_with_se,
     _evaluate_snapshot_sbc,
     _f_bg_trapezoidal_cdf,
     _f_bg_trapezoidal_cdf_and_z,
     _neg_b0_fixture_taper,
+    _run_single_trial,
     build_matched_sbc_configs,
     draw_prior_theta_matched,
     evaluate_mixture_sbc_diagnostics,
+    main,
     relinearize_matched_estimator,
+    run_sbc_campaign,
 )
 
 
@@ -478,8 +485,8 @@ def test_return_mixture_components_exact_parity_and_backward_compat(
     assert 0.0 <= diag["q2_mix_hpd_rank"] <= 1.0
 
 
-def test_unconstrained_bg_fix_frac_not_flagged_and_matched_rejection() -> None:
-    """bg_fix_frac outside [0.05, 0.95] is accepted (TV=0 with forward clip) and not flagged."""
+def test_matched_background_fraction_rejects_out_of_support_draws() -> None:
+    """The matched generator does not replace a rejected latent fraction with a boundary value."""
     prior13 = build_prior_from_assembly(AssemblyPriorSpec(), t_grid_k=DEFAULT_T_GRID_K)
     prior17 = build_prior_from_assembly(AssemblyPriorSpec(), t_grid_k=B2A_NAT17_MID_T_GRID_K)
     f_idx13 = prior13.n_knots + IDX_BG_FIX_FRAC
@@ -490,20 +497,21 @@ def test_unconstrained_bg_fix_frac_not_flagged_and_matched_rejection() -> None:
     assert obs13 == obs17
     assert np.array_equal(d13.theta_true[13:], d17.theta_true[17:])
 
-    # Search small synthetic prior with wide bg_fix_frac SD so raw draw exits [0.05, 0.95] deterministically
     wide_ap = AssemblyPriorSpec(bg_fix_frac_sd=0.40)
     wide_prior = build_prior_from_assembly(wide_ap, t_grid_k=DEFAULT_T_GRID_K)
-    found_out_of_box = False
+    found_rejection = False
     for s in range(60801, 60840):
-        rec, _ = draw_prior_theta_matched(wide_prior, s)
-        raw_f = float(rec.theta_true[f_idx13])
-        if raw_f < 0.05 or raw_f > 0.95:
-            found_out_of_box = True
-            assert "bg_fix_frac" not in rec.clipped_fields
-            assert rec.any_physical_clipped is False
-            assert rec.bg_fix_frac == pytest.approx(float(np.clip(raw_f, 0.05, 0.95)))
+        rng = np.random.default_rng(np.random.SeedSequence(s).spawn(4)[0])
+        first = rng.multivariate_normal(wide_prior.mean[13:], wide_prior.cov[13:, 13:])
+        if not 0.05 <= first[IDX_BG_FIX_FRAC] <= 0.95:
+            found_rejection = True
+            rec, _ = draw_prior_theta_matched(wide_prior, s)
+            assert rec.n_rejected_draws > 0
+            assert 0.05 <= rec.bg_fix_frac <= 0.95
+            assert rec.bg_fix_frac == rec.theta_true[f_idx13]
+            assert not rec.bg_fix_frac_saturated
             break
-    assert found_out_of_box
+    assert found_rejection
 
     # Verify MatchedPriorPredictivePlant does NOT hard-clamp negative spline values inside [4.5, 280] K
     # while PriorPredictivePlant clamps them to 0.0
@@ -749,6 +757,11 @@ def _make_analytic_trial_record(
         "heater_energy_j": 0.0,
         "checkpoint_s": 2400.0,
         "reached_checkpoint": reached_checkpoint,
+        "checkpoint_evidence": {
+            "tick_index": 12000, "t_s": 2400.0, "dt_s": 0.2, "belief_time_s": 2400.0,
+            "journal_prefix_sha256": "a" * 64,
+            "accepted_count": 1200, "bad_count": 0, "conflict_count": 0,
+        } if reached_checkpoint else None,
         "reached_2400s": reached_checkpoint,
         "energy_ledger_max_uW": 0.05,
         "n_windows": 120,
@@ -1111,3 +1124,145 @@ def test_conditional_mixture_pruning_occurs_after_bayesian_reweighting() -> None
     )
     assert se_ext == 0.0
     assert rank_ext == pytest.approx(0.682689492137, abs=1e-9)
+
+
+@pytest.mark.parametrize("grid", [DEFAULT_T_GRID_K, B2A_NAT17_MID_T_GRID_K])
+@pytest.mark.parametrize("gain_status,assembly_dim", [("known", 10), ("unknown", 11)])
+@pytest.mark.parametrize(("mode", "policy"), [
+    ("matched/free", "free"), ("matched/heated", "continuous_vb"), ("production", "b3_oed2"),
+])
+def test_panel_d_missing_qualified_product_preserves_both_assignments(
+    grid, gain_status, assembly_dim, mode, policy, tmp_path, monkeypatch,
+) -> None:
+    def forbidden(*args, **kwargs):
+        pytest.fail("A held Panel D assignment attempted a trial or applied a fallback")
+
+    monkeypatch.setattr(sbc, "_run_single_trial", forbidden)
+    monkeypatch.setattr(sbc, "_aggregate_stage", forbidden)
+    summary = run_sbc_campaign(
+        n_trials=2, workers=1, policy=policy, output_dir=tmp_path, seed_base=1001,
+        mode=mode, t_grid_k=grid, qualify_panel_d=True, gain_status=gain_status,
+    )
+    assert summary["status"] == "HOLD"
+    assert summary["reason"] == "QUALIFIED_POSTERIOR_UNAVAILABLE"
+    assert summary["posterior_version"] is None
+    assert summary["mode"] == mode
+    assert summary["gain_status"] == gain_status
+    assert summary["t_grid_k"] == list(grid)
+    assert summary["free_dimension"] == len(grid) + assembly_dim
+    assert summary["assigned_seeds"] == [1001, 1002]
+    assert set(summary["slices"]) == {"2400s", "terminal"}
+    for row in summary["slices"].values():
+        assert row["status"] == "HOLD"
+        assert row["conditional_coverage"] is None
+        assert row["released_and_covered_rate"] == 0.0
+        assert row["denominators"] == {
+            "assigned": 2, "launched": 0, "reached": 0, "completed": 0,
+            "calculated": 0, "numerically_valid": 0, "released": 0, "covered": 0,
+        }
+    assert json.loads((tmp_path / "sbc_summary.json").read_text()) == summary
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["sbc_summary.json"]
+
+
+def test_panel_d_cli_uses_same_hold_path(tmp_path, capsys, monkeypatch) -> None:
+    def forbidden(*args, **kwargs):
+        pytest.fail("A held Panel D CLI request attempted a trial")
+
+    monkeypatch.setattr(sbc, "_run_single_trial", forbidden)
+    assert main([
+        "--output", str(tmp_path), "--n-trials", "1", "--grid", "17", "--gain-status", "known",
+        "--mode", "matched", "--policy", "free", "--qualify-panel-d", "--workers", "1",
+    ]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert (result["status"], result["mode"], result["free_dimension"]) == ("HOLD", "matched/free", 27)
+
+
+@pytest.mark.parametrize("grid", [DEFAULT_T_GRID_K, B2A_NAT17_MID_T_GRID_K])
+def test_panel_d_checkpoint_evidence_and_grid_blocks(grid) -> None:
+    prior = build_prior_from_assembly(AssemblyPriorSpec(), t_grid_k=grid)
+    n = prior.n_knots
+    components, _, _ = _build_analytic_28d_mixture_components(
+        prior.cov, prior.mean, n_knots=n, f_idx=n + IDX_BG_FIX_FRAC, b0_idx=n + IDX_B0, bimodal=False,
+    )
+    trial = _make_analytic_trial_record(
+        trial_idx=0, theta_true=prior.mean, prior=prior,
+        post_mean=prior.mean, post_cov=prior.cov, components=components,
+    )
+    agg = _aggregate_stage([trial], "checkpoint", prior, require_mixture=True)
+    assert agg["n_trials"] == agg["denominators"]["reached_checkpoint"] == 1
+    keys = {"full", "assembly11", "q_given_assembly", "q2_hpd"}
+    if n == 17:
+        keys |= {"common13", "extra4_given_13"}
+    assert set(agg["blocks"]) == keys
+    assert agg["blocks"]["q2_hpd"]["df"] == n
+    cached = copy.deepcopy(trial)
+    cached["checkpoint_evidence"]["belief_time_s"] = cached["checkpoint"]["now_s"] = 2399.8
+    assert _aggregate_stage([cached], "checkpoint", prior, require_mixture=True)["n_trials"] == 1
+    rejects = [
+        {"reached_checkpoint": 1}, {"reached_checkpoint": "False"}, {"checkpoint_evidence": None},
+        {"total_time_s": 2399.8},
+        {"checkpoint_evidence": dict(trial["checkpoint_evidence"], tick_index=11999)},
+        {"checkpoint_evidence": dict(trial["checkpoint_evidence"], t_s=2399.8)},
+        {
+            "checkpoint_evidence": dict(trial["checkpoint_evidence"], belief_time_s=math.nextafter(2400.0, math.inf)),
+            "checkpoint": dict(trial["checkpoint"], now_s=math.nextafter(2400.0, math.inf)),
+        },
+    ]
+    for invalid in rejects:
+        agg = _aggregate_stage([{**trial, **invalid}], "checkpoint", prior, require_mixture=True)
+        assert agg["n_trials"] == agg["denominators"]["reached_checkpoint"] == 0
+        assert agg["denominators"]["assigned"] == agg["denominators"]["missing"] == 1
+
+    bad_cov = components.cov_eta_batch.copy()
+    bad_cov[0, 0, 0] = -1
+    with pytest.raises(ValueError, match="positive semidefinite"):
+        _make_analytic_trial_record(
+            trial_idx=0, theta_true=prior.mean, prior=prior,
+            post_mean=prior.mean, post_cov=prior.cov, components=replace(components, cov_eta_batch=bad_cov),
+        )
+
+
+@pytest.mark.parametrize("grid", [DEFAULT_T_GRID_K, B2A_NAT17_MID_T_GRID_K])
+def test_panel_d_early_stop_and_empty_windows_do_not_create_exact_ranks(grid) -> None:
+    spec = TrialSpec(
+        trial_idx=0, seed=1001, policy="free", checkpoint_s=0.2, max_horizon_s=0.4,
+        dt_control_s=0.2, target_sd_w=0.15, with_ripple=False, t_grid_k=grid,
+    )
+    diagnostic = _run_single_trial(spec)
+    assert diagnostic["role"] == "legacy_diagnostic"
+    assert diagnostic["qualification_status"] == "HOLD"
+    assert diagnostic["reached_checkpoint"] is True
+    assert diagnostic["checkpoint_evidence"]["tick_index"] == 1
+    assert diagnostic["terminal"] is None
+    assert diagnostic["stop"]["visited_count"] == 0
+
+    requested_exact = _run_single_trial(replace(spec, mode="matched"))
+    assert requested_exact["reached_checkpoint"] is True
+    assert requested_exact["n_windows"] == 0
+    assert requested_exact["checkpoint_status"] == "MISSING_MIXTURE"
+    assert requested_exact["checkpoint"] is requested_exact["terminal"] is requested_exact["stop"] is None
+
+    early = _run_single_trial(replace(spec, mode="matched", checkpoint_s=2400.0))
+    assert early["reached_checkpoint"] is early["reached_2400s"] is False
+    assert early["checkpoint_evidence"] is early["checkpoint"] is early["terminal"] is None
+
+
+def test_sbc_worker_forwards_trip_to_plant(monkeypatch) -> None:
+    make_controller = sbc._make_controller
+    advance = PriorPredictivePlant.advance
+    modes = []
+
+    def controller_with_trip(*args, **kwargs):
+        controller = make_controller(*args, **kwargs)
+        step = controller.step
+        controller.step = lambda *args: replace(step(*args), actuator_mode="TRIP")
+        return controller
+
+    def record_mode(self, power_cmd_w, dt_s=None, actuator_mode="TRACK"):
+        modes.append(actuator_mode)
+        return advance(self, power_cmd_w, dt_s, actuator_mode=actuator_mode)
+
+    monkeypatch.setattr(sbc, "_make_controller", controller_with_trip)
+    monkeypatch.setattr(PriorPredictivePlant, "advance", record_mode)
+    _run_single_trial(TrialSpec(0, 1001, "free", 2400.0, 0.4, 0.2, 0.15, False))
+    assert modes == ["TRIP", "TRIP"]

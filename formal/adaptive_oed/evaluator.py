@@ -30,8 +30,8 @@ import hashlib
 import json
 import math
 import time
-from bisect import bisect_right
-from collections.abc import Callable, Sequence
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from typing import Any
 
@@ -52,6 +52,7 @@ from .clock_witness import (
 from .contracts import (
     DEFAULT_OFF_READBACK_TOL_W,
     DEFAULT_SETTLE_COLD_MAX_K,
+    DEFAULT_SIM_ZERO_POWER_TOL_W,
     OFF_READBACK_CHANNELS,
     REPLAY_CONFLICT_CHANNELS,
     AssemblyPriorSpec,
@@ -70,6 +71,7 @@ from .contracts import (
     StoppingStatus,
     TruthReference,
     _conversion_key,
+    _conversion_payload,
     _observation_channel,
     check_claim_eligibility,
     normalize_branch_power_channel,
@@ -84,24 +86,31 @@ from .inference import (
     IDX_LN_RAD,
     N_ASSEMBLY_PARAMS,
     NUISANCE_NAMES,
+    MapLaplaceResult,
     NoiseModelConfig,
     PriorSpec,
     QuadratureGridProfile,
     SequentialBayesianEstimator,
+    WindowSummary,
+    _CausalWindowBuilder,
+    _compute_visited_mask,
     _weighted_temp_noise_var,
     batch_map_laplace,
     build_default_prior,
     build_prior_from_assembly,
     copper_cp_j_per_kg_k,
     estimate_local_cold_tail,
+    integrate_power_zoh,
     q2_basis_weights,
     resolve_fixture_cu_masses,
+    solve_map_laplace,
     ss304_cp_j_per_kg_k,
 )
 from .physics import (
     DEFAULT_T_GRID_K,
     SIGMA_SB,
     T_MIN_K,
+    allocate_ab_equal_current,
     specific_enthalpy_j_kg,
     true_q2_curve_w,
     validate_t_grid_k,
@@ -111,7 +120,7 @@ from .planner import (
     _check_block_density_and_gaps,
     _ou_block_diff_se_k,
 )
-from .plant import CoupledCryoPlant
+from .plant import _CHANNEL_SPECS, CoupledCryoPlant
 
 # Standard normal z-scores for pointwise 68.27% (1-sigma) and 90% central credible intervals
 Z_68: float = 1.0
@@ -6424,12 +6433,536 @@ def evaluate_release_against_truth(
     return outcome
 
 
+def _confirmation_window_model(estimator: SequentialBayesianEstimator) -> dict[str, Any]:
+    return {
+        "config": asdict(estimator._config),
+        "noise": asdict(estimator.noise),
+        "t_grid_k": list(estimator.prior.t_grid_k),
+        "prior_sha256": compute_prior_spec_digest(estimator.prior),
+        "builder": {
+            "declared_power_channels": list(estimator._declared_power_channels),
+            "exclude_intervals": list(estimator._exclude_intervals),
+            "power_max_gap_s": estimator._power_max_gap_s,
+            "power_max_gap_by_channel": estimator._power_max_gap_by_channel,
+            "reorder_hold_s": estimator._reorder_hold_s,
+            "edge_period_s": estimator._edge_period_s,
+            "symmetric_tf_edge": estimator._symmetric_tf_edge,
+        },
+        "grid_profile": estimator._freeze_grid_profile,
+        "use_q2_eiv": estimator._use_q2_eiv,
+    }
+
+
+def _confirmation_window_support(
+    windows: Sequence[WindowSummary],
+    builder: _CausalWindowBuilder,
+    model: dict[str, Any],
+) -> dict[str, Any]:
+    """Commit to the exact sufficient statistics and expose compact scoring support."""
+    digest = hashlib.sha256()
+    rows = []
+    for window, boundary in zip(windows, builder.sealed_boundaries, strict=True):
+        record = asdict(window)
+        record["phi_bar"] = window.phi_bar.tolist()
+        encoded = json.dumps(
+            [record, asdict(boundary)], sort_keys=True, separators=(",", ":"), allow_nan=False, default=_array_json,
+        )
+        digest.update(encoded.encode())
+        digest.update(b"\n")
+        rows.append({
+            **asdict(boundary),
+            **{name: record[name] for name in (
+                "t_start_s", "t_end_s", "t2_start_k", "t2_end_k", "t2_mid_k",
+                "phi_bar", "in_q2_domain", "power_covered_frac", "var_tot_w2",
+            )},
+        })
+    visited = _compute_visited_mask(
+        model["t_grid_k"], windows, builder.all_t2_values, model["config"]["target_resolution_k"],
+    )
+    return {
+        "t_grid_k": model["t_grid_k"],
+        "visited_mask": list(visited),
+        "window_inputs_sha256": digest.hexdigest(),
+        "window_model_sha256": _sha256_json(model),
+        "prior_sha256": model["prior_sha256"],
+        "windows": rows,
+    }
+
+
+def _array_json(value: Any) -> list:
+    if not isinstance(value, np.ndarray):
+        raise TypeError(f"unsupported window statistic: {type(value).__name__}")
+    return value.tolist()
+
+
+def confirmation_window_support(estimator: SequentialBayesianEstimator) -> dict[str, Any]:
+    return _confirmation_window_support(estimator.windows, estimator._builder, _confirmation_window_model(estimator))
+
+
+def confirmation_release_fit_inputs(estimator: SequentialBayesianEstimator, now_s: float) -> dict[str, Any]:
+    """Detach the fit inputs at freeze before decisions, observations or truth can advance."""
+    windows = estimator.windows
+    if (
+        not _is_strict_finite_number(now_s) or not windows
+        or any(window.t_raw_end_s > now_s for window in estimator.sealed_boundaries)
+    ):
+        raise ValueError("unavailable_causal_window_inputs")
+    return {
+        "windows": copy.deepcopy(windows),
+        "prior": copy.deepcopy(estimator.prior),
+        "noise": estimator.noise,
+        "t2_samples_k": tuple(estimator._builder.all_t2_values),
+        "target_resolution_k": estimator._config.target_resolution_k,
+        "now_s": now_s,
+        "unique_conversions": estimator._unique_count,
+        "grid_profile": estimator._freeze_grid_profile,
+        "use_q2_eiv": estimator._use_q2_eiv,
+        "compute_mixture_summary": True,
+        "return_mixture_components": True,
+    }
+
+
+def fit_confirmation_release(fit_inputs: Mapping[str, Any]) -> MapLaplaceResult:
+    """Run the appointed fit on detached causal inputs without mutating the policy."""
+    return solve_map_laplace(**fit_inputs)
+
+
+def confirmation_observations(
+    ledger: ObservationLedger, channel: str, cutoff_s: float,
+) -> tuple[InputEvent, ...]:
+    """Good raw scientific observations whose acquisition and delivery both closed."""
+    unit = "W" if channel in OFF_READBACK_CHANNELS else "K"
+    return tuple(sorted(
+        (
+            event for _, event in ledger._scientific_prefix_records(cutoff_s)
+            if _observation_channel(event.channel) == channel
+            and event.quality == "good" and event.unit == unit and math.isfinite(event.value)
+            and event.sample_time_s + 0.5 * event.aperture_s <= cutoff_s
+        ),
+        key=lambda event: (event.sample_time_s, event.available_time_s, event.conversion_id, event.source_id),
+    ))
+
+
+def _confirmation_gamma(terms: int) -> float:
+    errors = terms * 2.0**-53
+    return errors / (1.0 - errors)
+
+
+def update_confirmation_applied_digest(
+    digest: Any, tick: int, now_s: float, power_a_w: float, power_b_w: float, energy_j: float,
+) -> None:
+    event = [tick, float(now_s), float(power_a_w), float(power_b_w), float(energy_j)]
+    digest.update(json.dumps(event, separators=(",", ":"), allow_nan=False).encode() + b"\n")
+
+
+def _confirmation_power_readback(
+    ledger: ObservationLedger, times: list[float], branches: list[tuple[float, float]], config: PlantConfig,
+) -> dict[str, Any]:
+    """Compare measured ZOH with the independent applied trajectory via actual ADC apertures."""
+    end = times[-1]
+    dt = config.dt_control_s
+    period = config.keithley_poll_interval_s
+    if not _is_strict_finite_number(period) or period <= 0.0:
+        raise ValueError("invalid_power_readback_cadence")
+    report: dict[str, Any] = {}
+    for branch in ("P_a", "P_b"):
+        _, unit, _, stagger, aperture, delay, _, source, calibration = next(
+            spec for spec in _CHANNEL_SPECS if spec[0] == branch
+        )
+        events = confirmation_observations(ledger, branch, end)
+        if not events:
+            raise ValueError(f"power_readback_incomplete:{branch}")
+        means, values, sample_times, tolerances = [], [], [], []
+        applied = [row[branch == "P_b"] for row in branches]
+        sample = period + stagger
+        for index, ev in enumerate(events):
+            clock = (sample, (sample + 0.5 * aperture) + delay, aperture) if index else (0.0, 0.0, 0.0)
+            if index:
+                sample += period
+            if ev.conversion_id != index:
+                raise ValueError(f"power_readback_incomplete:{branch}")
+            if (
+                (ev.sample_time_s, ev.available_time_s, ev.aperture_s) != clock
+                or ev.unit != unit or ev.source_id != source or ev.calibration_id != calibration
+                or ev.value < 0.0
+                or ledger._seen[_conversion_key(ev)][1] != times[bisect_left(times, ev.available_time_s)]
+            ):
+                raise ValueError(f"power_readback_clock_or_identity:{branch}")
+            t, _, width = clock
+            left, right = t - 0.5 * width, t + 0.5 * width
+            if width:
+                # Applied powers have right labels in the trace and left labels on these intervals.
+                lo = bisect_right(times, left)
+                hi = bisect_left(times, right)
+                mean = math.fsum(
+                    (min(times[k], right) - max(times[k - 1], left)) * applied[k]
+                    for k in range(lo, hi + 1)
+                ) / (right - left)
+            else:
+                mean = applied[0]  # The initial conversion is pointwise at reset.
+            tolerance = 8.0 * (1e-5 + 1e-4 * abs(mean)) + 1e-8
+            if abs(ev.value - mean) > tolerance:
+                raise ValueError(f"power_readback_aperture_mismatch:{branch}")
+            means.append(mean)
+            values.append(ev.value)
+            tolerances.append(tolerance)
+            sample_times.append(t)
+        if (sample + 0.5 * aperture) + delay <= end:
+            raise ValueError(f"power_readback_incomplete:{branch}")
+        integral = integrate_power_zoh(
+            sample_times, values, times[0], end, power_noise_w=1e-5, power_rel_noise=1e-4,
+            max_hold_gap_s=period + 0.5 * aperture + delay + stagger,
+        )
+        if integral.unknown_duration_s != 0.0:
+            raise ValueError(f"power_readback_unknown_duration:{branch}")
+        weights = [b - a for a, b in zip(sample_times, (*sample_times[1:], end), strict=True)]
+        energy_zoh = end * integral.power_avg_w
+        energy_applied = math.fsum(power * dt for power in applied[1:])
+        expected_zoh = math.fsum(w * v for w, v in zip(weights, means, strict=True))
+        aperture_correction = expected_zoh - energy_applied
+        residual = energy_zoh - energy_applied - aperture_correction
+        uncertainty = math.fsum(w * t for w, t in zip(weights, tolerances, strict=True))
+        uncertainty += _confirmation_gamma(len(events) + 4) * max(1.0, energy_zoh, expected_zoh)
+        if abs(residual) > uncertainty:
+            raise ValueError(f"power_readback_energy_mismatch:{branch}")
+        report[branch] = {
+            "applied_energy_j": energy_applied,
+            "energy_zoh_j": energy_zoh,
+            "aperture_correction_j": aperture_correction,
+            "residual_j": residual,
+            "bound_j": uncertainty,
+        }
+    return report
+
+
+_CONFIRMATION_PHASES = (
+    "PRE_ENGAGE", "ACTIVE_CONTINUOUS_HEATING", "TERMINAL_RAMP_DOWN",
+    "ZERO_LOAD_COOLDOWN_SETTLE", "BASE_SETTLED", "RUN_COMPLETE",
+)
+
+
+def _confirmation_window_builder(model: dict[str, Any]) -> _CausalWindowBuilder:
+    cfg = dict(model["config"])
+    cfg["assembly_prior"] = AssemblyPriorSpec(**cfg["assembly_prior"])
+    return _CausalWindowBuilder(
+        PlantConfig(**cfg), NoiseModelConfig(**model["noise"]), tuple(model["t_grid_k"]), **model["builder"],
+    )
+
+
+def _confirmation_window_step(
+    builder: _CausalWindowBuilder, ledger: ObservationLedger, row: dict[str, Any], new_events: list[InputEvent],
+) -> list[WindowSummary]:
+    t = row["now_s"]
+    target = row["estimator_window_target_s"]
+    if target is not None and not (_is_strict_finite_number(target) and target > 0):
+        raise ValueError("invalid_estimator_window_schedule")
+    builder.record_bad_events(ledger.bad_events_as_of(t))
+    builder.push_state_context(_coerce_plant_state_for_replay(row["state"]))
+    for event in sorted(
+        new_events, key=lambda ev: (ev.sample_time_s, ev.available_time_s, ev.channel, ev.conversion_id, ev.source_id),
+    ):
+        builder.ingest_event(event)
+    if not new_events and builder._reorder_hold_s <= 0.0:
+        return []
+    return builder.try_seal_windows(target_duration_s=target)
+
+
+def _confirmation_event(raw: dict[str, Any]) -> InputEvent:
+    event = _coerce_input_event_for_replay(raw)
+    if (
+        not _is_strict_int(raw["conversion_id"]) or event.conversion_id < 0
+        or not all(_is_strict_finite_number(raw[field]) for field in ("sample_time_s", "available_time_s", "aperture_s"))
+        or (raw["value"] is not None and not _is_strict_finite_number(raw["value"]))
+        or serialize_input_event(event) != raw
+    ):
+        raise ValueError("invalid_primary_event")
+    return event
+
+
+def _confirmation_conflict_arrivals(ledger: ObservationLedger, cutoff_s: float) -> set[tuple]:
+    return {
+        (key, _conversion_payload(alternative), arrival_s)
+        for key, alternatives in ledger._conflicts.items()
+        if key[1] in REPLAY_CONFLICT_CHANNELS
+        for alternative, arrival_s in alternatives
+        if arrival_s <= cutoff_s and alternative.available_time_s <= cutoff_s
+    }
+
+
+def _verify_confirmation_clock_and_journal(
+    trace: Sequence[dict[str, Any]], ledger: ObservationLedger, run_id: str, config: PlantConfig,
+) -> tuple[dict[str, Any], ObservationLedger, list[float], list[tuple[float, float]]]:
+    dt = config.dt_control_s
+    if (
+        not trace or not isinstance(run_id, str) or not run_id
+        or not _is_strict_finite_number(dt) or dt <= 0.0
+        or trace[0]["trace_metadata"]["plant_config_sha256"] != _sha256_json(asdict(config))
+    ):
+        raise ValueError("missing_or_unbound_primary_trace")
+    times, branches, energy_terms = [], [], []
+    replayed = ObservationLedger()
+    phase_start: dict[str, int] = {}
+    phase_changes: list[str] = []
+    model = trace[0]["trace_metadata"].get("confirmation_window_model")
+    builder = None if model is None else _confirmation_window_builder(model)
+    windows: list[WindowSummary] = []
+    freeze_support = None
+    applied_prefix_sha256 = None
+    applied_accumulator_j = None
+    applied_digest = hashlib.sha256()
+    inhibited = False
+    sequential_energy = 0.0
+    latest_t2 = None
+    simulator_channels = {
+        channel: (unit, source, calibration)
+        for channel, unit, _, _, _, _, _, source, calibration in _CHANNEL_SPECS
+    }
+    for tick, row in enumerate(trace):
+        _validate_trace_tick_index(row["tick_index"], tick)
+        now = _trace_tick_time(row, times[-1] if times else None)
+        if row["run_id"] != run_id or now != (times[-1] + dt if times else 0.0):
+            raise ValueError("primary_tick_clock_or_run_id")
+        state, action = row["state"], row["action"]
+        keys = ("power_a_w", "power_b_w", "last_applied_power_w", "energy_delivered_j")
+        if not all(_is_strict_finite_number(state[key]) and state[key] >= 0.0 for key in keys):
+            raise ValueError("invalid_applied_power_or_energy")
+        a, b, total, energy = (state[key] for key in keys)
+        if total != a + b or (tick == 0 and total != 0.0):
+            raise ValueError("applied_power_sum_or_initial_state")
+        if tick:
+            prior = trace[tick - 1]
+            _verify_confirmation_applied_step(prior["state"], prior["action"], config, a, b)
+            energy_terms.append(total * dt)
+            sequential_energy += energy_terms[-1]
+        if energy != sequential_energy:
+            raise ValueError("applied_energy_recurrence")
+        times.append(now)
+        branches.append((a, b))
+        update_confirmation_applied_digest(applied_digest, tick, now, a, b, energy)
+        raw_events = [_confirmation_event(raw) for raw in row["raw_events"]]
+        for event in raw_events:
+            channel = _observation_channel(event.channel)
+            if channel not in REPLAY_CONFLICT_CHANNELS:
+                continue
+            expected_metadata = simulator_channels.get(channel, ("W", event.source_id, event.calibration_id))
+            if (event.unit, event.source_id, event.calibration_id) != expected_metadata:
+                raise ValueError(f"invalid_primary_channel_metadata:{channel}")
+            if not 0.0 <= event.sample_time_s <= event.sample_time_s + 0.5 * event.aperture_s <= event.available_time_s:
+                raise ValueError("primary_event_aperture_not_closed")
+        accepted = replayed.ingest(raw_events, now)
+        for event in accepted:
+            if event.channel == "T2":
+                if event.value <= 0.0:
+                    raise ValueError("invalid_primary_t2_observation")
+                latest_t2 = event.value
+        if state["t2_latest_k"] != latest_t2:
+            raise ValueError("primary_state_t2_disagrees_with_journal")
+        counters = {
+            "new_event_count": len(accepted), "ledger_unique_count": replayed.unique_count,
+            "ledger_duplicate_count": replayed.duplicate_count, "ledger_prefix_schema_version": 2,
+        }
+        if any(not _is_strict_int(row[key]) or row[key] != value for key, value in counters.items()):
+            raise ValueError("primary_journal_counters")
+        if not (
+            _is_strict_finite_number(action["power_w"]) and 0.0 <= action["power_w"] <= config.p_max_w
+            and action["actuator_mode"] in ("TRACK", "TRIP")
+            and type(state["done"]) is bool and type(state["tripped"]) is bool
+            and state["done"] == (now >= config.max_horizon_s - 1e-9)
+        ):
+            raise ValueError("invalid_primary_action_or_permission")
+        permission = validate_external_actuator_permission(_coerce_plant_state_for_replay(state))
+        inhibited |= (
+            not permission.nominal_completion_allowed or (not permission.heat_allowed and action["power_w"] > 0)
+            or action["actuator_mode"] == "TRIP" or action["menu_id"] == "external_status_inhibit"
+        )
+        phase = action["lifecycle_phase"]
+        if phase not in _CONFIRMATION_PHASES:
+            raise ValueError("unknown_lifecycle_phase")
+        if not phase_changes or phase != phase_changes[-1]:
+            phase_changes.append(phase)
+            phase_start.setdefault(phase, tick)
+        if phase == "BASE_SETTLED" and applied_prefix_sha256 is None:
+            applied_prefix_sha256 = applied_digest.hexdigest()
+            applied_accumulator_j = sequential_energy
+        if builder is not None and freeze_support is None and not inhibited:
+            windows.extend(_confirmation_window_step(builder, replayed, row, accepted))
+            if phase == "BASE_SETTLED":
+                freeze_support = _confirmation_window_support(windows, builder, model)
+        if tick != len(trace) - 1 and (action["stopping_status"] != "continue" or phase == "RUN_COMPLETE"):
+            raise ValueError("primary_trace_continues_after_stop")
+    end = times[-1]
+    if trace[-1]["action"]["stopping_status"] == "continue" and trace[-1]["state"]["done"] is not True:
+        raise ValueError("primary_trace_does_not_end_at_stop")
+    if ledger.latest_ingest_s < end or replayed.canonical_prefix_digest(end) != ledger.canonical_prefix_digest(end):
+        raise ValueError("primary_journal_prefix_mismatch")
+    if (
+        any(
+            _conversion_payload(expected) != _conversion_payload(actual) or t_expected != t_actual
+            for (t_expected, expected), (t_actual, actual) in zip(
+                replayed._scientific_prefix_records(end), ledger._scientific_prefix_records(end), strict=True,
+            )
+        )
+        or _confirmation_conflict_arrivals(replayed, end) != _confirmation_conflict_arrivals(ledger, end)
+    ):
+        raise ValueError("primary_journal_arrival_mismatch")
+    applied_energy = math.fsum(energy_terms)
+    gamma = _confirmation_gamma(len(trace) + 1)
+    if (
+        abs(sequential_energy - applied_energy) > gamma * max(1.0, applied_energy)
+        or abs(end - math.fsum(dt for _ in energy_terms)) > gamma * max(1.0, end)
+    ):
+        raise ValueError("primary_integral_or_elapsed_roundoff")
+    return {
+        "applied_energy_j": applied_energy,
+        "stop_s": end,
+        "stop_tick": len(trace) - 1,
+        "window_support": freeze_support,
+        "applied_prefix_sha256": applied_prefix_sha256,
+        "applied_accumulator_j": applied_accumulator_j,
+        "phase_changes": phase_changes,
+        "phase_start": phase_start,
+        "inhibited": inhibited,
+    }, replayed, times, branches
+
+
+def _verify_confirmation_applied_step(
+    state: dict[str, Any], action: dict[str, Any], config: PlantConfig, a: float, b: float,
+) -> None:
+    previous = state["last_applied_power_w"]
+    request = action["power_w"]
+    heater, fixture = state["heater_temp_est_k"], state["tf_top_latest_k"]
+    thermal_ceiling_reduction = request < previous and (
+        (_is_strict_finite_number(heater) and heater >= config.t_heater_max_safe_k - 3.0)
+        or (_is_strict_finite_number(fixture) and fixture >= config.t_heater_max_safe_k - 5.0)
+    )
+    lower = 0.0 if thermal_ceiling_reduction else max(0.0, previous - config.slew_down_w_per_s * config.dt_control_s)
+    upper = min(config.p_max_w, previous + config.slew_up_w_per_s * config.dt_control_s)
+    if action["actuator_mode"] == "TRIP" or state["tripped"]:
+        expected = (0.0, 0.0)
+    else:
+        expected = allocate_ab_equal_current(
+            min(max(request, lower), upper),
+            r_a=config.r_branch_a_ohm, r_b=config.r_branch_b_ohm, k_v=config.k_v, k_i=config.k_i,
+        )
+    if (a, b) != expected:
+        raise ValueError("applied_branches_disagree_with_previous_action")
+
+
+def verify_confirmation_trace(
+    trace: Sequence[dict[str, Any]], ledger: ObservationLedger, *, run_id: str, config: PlantConfig,
+) -> dict[str, Any]:
+    """Verify simulator resources and the causal pre-R4 lifecycle without replaying the fit."""
+    result: dict[str, Any] = {"status": "UNVERIFIED", "physical_complete": False, "elapsed_s": None}
+    try:
+        primary, replayed, times, branches = _verify_confirmation_clock_and_journal(trace, ledger, run_id, config)
+        phases = primary.pop("phase_changes")
+        starts = primary.pop("phase_start")
+        inhibited = primary.pop("inhibited")
+        result.update(primary)
+        active = starts.get("ACTIVE_CONTINUOUS_HEATING")
+        ramp = starts.get("TERMINAL_RAMP_DOWN")
+        if inhibited:
+            result["status"] = "TRIP_OR_INHIBITED"
+            return result
+        active_stop = ramp if ramp is not None else len(times) - 1
+        if active is None or not any(a > 0 and b > 0 for a, b in branches[active + 1:active_stop + 1]):
+            result["status"] = "MISSING_ACTIVE_DESCENT"
+            return result
+        if replayed.relevant_conflicts(("P_a", "P_b", "P_total"), ((0.0, times[-1]),), cutoff_s=times[-1]):
+            raise ValueError("conflicting_applied_power_readback")
+        measured = _confirmation_power_readback(replayed, times, branches, config)
+        result["branch_measurements"] = measured
+        energy_zoh = math.fsum(row["energy_zoh_j"] for row in measured.values())
+        correction = math.fsum(row["aperture_correction_j"] for row in measured.values())
+        residual = energy_zoh - result["applied_energy_j"] - correction
+        bound = math.fsum(row["bound_j"] for row in measured.values())
+        bound += _confirmation_gamma(4) * max(1.0, energy_zoh, result["applied_energy_j"])
+        if abs(residual) > bound:
+            raise ValueError("power_readback_ab_energy_mismatch")
+        result.update(
+            measured_ab_energy_j=energy_zoh, measured_ab_aperture_correction_j=correction,
+            measured_ab_residual_j=residual, measured_ab_bound_j=bound,
+        )
+        stop = trace[-1]["action"]
+        if stop["stopping_status"] not in ("target_reached", "diminishing_returns"):
+            result["status"] = "RUN_INCOMPLETE"
+            return result
+        if (
+            phases != list(_CONFIRMATION_PHASES) or ramp is None or stop["mode"] != "stop"
+            or result["stop_s"] > config.max_horizon_s or result["applied_energy_j"] <= 0.0
+        ):
+            raise ValueError("incomplete_or_out_of_order_lifecycle")
+        initial = trace[0]["state"]["t2_latest_k"]
+        initial_bound = trace[0]["trace_metadata"].get("initial_t2_error_bound_k")
+        if not (
+            _is_strict_finite_number(initial) and _is_strict_finite_number(initial_bound)
+            and initial_bound >= 0.0 and abs(initial - config.t_init_k) <= initial_bound
+        ):
+            raise ValueError("initial_temperature_not_verified")
+        engagement, begin_ramp = times[active], times[ramp]
+        if any(sum(row) > DEFAULT_SIM_ZERO_POWER_TOL_W for row in branches[:active + 1]):
+            raise ValueError("positive_applied_power_before_engagement")
+        shifted = list(zip(times[:-1], branches[1:], strict=True))
+        heating = _invoke_audit_continuous_heating(
+            [(t, a + b) for t, (a, b) in shifted], branch_powers=[(t, a, b) for t, (a, b) in shifted],
+            lifecycle_events=[(engagement, "ACTIVE_CONTINUOUS_HEATING"), (begin_ramp, "TERMINAL_RAMP_DOWN")],
+            require_branch_powers=True, enforce_no_flat_plateau=True,
+        )
+        if (
+            ramp - active < 3 or heating["verdict"] != "nominal_continuous"
+            or not all(a > 0.0 and b > 0.0 for a, b in branches[active + 1:ramp + 1])
+        ):
+            raise ValueError("active_applied_heating_unverified")
+        zero_tick = starts["ZERO_LOAD_COOLDOWN_SETTLE"]
+        freeze_tick = starts["BASE_SETTLED"]
+        if any(
+            sum(current) > sum(prior) + 1e-12
+            for prior, current in zip(branches[ramp:zero_tick], branches[ramp + 1:zero_tick + 1], strict=True)
+        ):
+            raise ValueError("nonmonotone_applied_terminal_ramp")
+        gap = max(2.0, 4.0 * config.keithley_poll_interval_s)
+        candidate = None
+        for tick in range(ramp + 1, zero_tick + 1):
+            if sum(branches[tick]) > DEFAULT_SIM_ZERO_POWER_TOL_W:
+                candidate = None
+                continue
+            if candidate is None:
+                candidate = max(0.0, times[tick] - config.dt_control_s)
+            if verify_dual_branch_off(
+                replayed, t_off_s=candidate, t_end_s=times[tick], max_gap_s=gap, require_continuous=False,
+            ).confirmed:
+                if tick != zero_tick:
+                    raise ValueError("first_confirmed_off_tick_disagrees")
+                break
+        else:
+            raise ValueError("first_confirmed_off_missing")
+        if (
+            freeze_tick != len(trace) - 2
+            or any(sum(row) > DEFAULT_SIM_ZERO_POWER_TOL_W for row in branches[zero_tick:])
+            or any(row["action"]["power_w"] != 0.0 for row in trace[zero_tick:])
+            or not verify_dual_branch_off(
+                replayed, t_off_s=times[zero_tick], t_end_s=times[-1], max_gap_s=gap,
+            ).confirmed
+        ):
+            raise ValueError("off_does_not_cover_freeze_and_release")
+        result.update(
+            status="VERIFIED", physical_complete=True, elapsed_s=times[-1] - times[0],
+            engage_s=engagement, ramp_s=begin_ramp, off_candidate_since_s=candidate,
+            off_s=times[zero_tick], off_tick=zero_tick, freeze_s=times[freeze_tick], freeze_tick=freeze_tick,
+        )
+    except (ArithmeticError, AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+        result["reasons"] = [str(exc)]
+    return result
+
+
 def _execute_closed_loop_core(
     scenario: BenchmarkScenario,
     config: PlantConfig,
     controller: ControllerProtocol,
     *,
     record_trace: bool = False,
+    trace_run_id: str | None = None,
+    before_truth: Callable[[], None] | None = None,
     deadline_ms: float | None = None,
     checkpoint_stride_s: float = ERROR_VS_TIME_STRIDE_S,
     required_protocol_profile: str | None = None,
@@ -6475,6 +7008,14 @@ def _execute_closed_loop_core(
                 else None
             ),
         }
+        if trace_run_id is not None:
+            _trace_meta["plant_config_sha256"] = _sha256_json(asdict(config))
+            _trace_meta["initial_t2_error_bound_k"] = (
+                abs(scenario.sensor_offset_common_k) + abs(scenario.gm_ripple_amp_k)
+                + 8.0 * math.hypot(scenario.white_noise_k, scenario.ou_noise_k)
+            )
+            if isinstance(_est0, SequentialBayesianEstimator):
+                _trace_meta["confirmation_window_model"] = _confirmation_window_model(_est0)
     if deadline_ms is None:
         effective_deadline_ms = (
             float(getattr(_exec_pcfg, "deadline_ms", DEFAULT_DEADLINE_MS))
@@ -6605,6 +7146,12 @@ def _execute_closed_loop_core(
                     bool(raw_cw["deferred_for_budget"]) if raw_cw is not None else False
                 ),
             }
+            if trace_run_id is not None:
+                trace_entry["run_id"] = trace_run_id
+                trace_entry["ramp_veto_count"] = getattr(controller, "_ramp_veto_count", 0)
+                if isinstance(_est0, SequentialBayesianEstimator):
+                    target = getattr(controller, "_confirmation_window_target_s", None)
+                    trace_entry["estimator_window_target_s"] = _est0._target_window_s if target is None else target
             if raw_cw is not None:
                 trace_entry["clock_witness"] = raw_cw
             if tick_index == 0 and _trace_meta is not None:
@@ -6635,6 +7182,8 @@ def _execute_closed_loop_core(
 
     # STRICT ANTI-LEAKAGE BOUNDARY:
     # Truth is requested ONLY AFTER the closed-loop simulation has completely terminated.
+    if before_truth is not None:
+        before_truth()
     truth = (
         plant.truth_for_evaluator()
         if t_grid_k is None

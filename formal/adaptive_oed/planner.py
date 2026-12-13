@@ -161,6 +161,7 @@ class PlannerConfig:
     terminal_ramp_entry_t2_k: float = 12.0
     terminal_ramp_durations_s: tuple[float, ...] = (120.0, 240.0, 320.0)
     # Power-aware braking veto before terminal ramp onset (P1 V3_band_4p8_0p90_nowindup)
+    terminal_ramp_veto_mode: Literal["current_planner", "current_planner_veto_off"] = "current_planner"
     terminal_ramp_veto_t_guard_k: float = 4.8
     terminal_ramp_veto_v_guard_k_per_s: float = 0.10
     terminal_ramp_veto_power_frac: float = 0.90
@@ -178,6 +179,8 @@ class PlannerConfig:
     max_slew_bypass_on_stop: bool = False
 
     def __post_init__(self) -> None:
+        if self.terminal_ramp_veto_mode not in ("current_planner", "current_planner_veto_off"):
+            raise ValueError(f"unknown terminal ramp veto mode: {self.terminal_ramp_veto_mode!r}")
         for fname in ("planning_settle_reserve_s", "max_settle_s"):
             val = getattr(self, fname)
             if (
@@ -1565,7 +1568,11 @@ class Oed2Planner(ControllerProtocol):
         rem_h = max(0.0, float(self._config.max_horizon_s) - float(state.now_s))
         reserve_needed = best_r + h_margin + float(self._planner_cfg.planning_settle_reserve_s)
         rate_triggers_veto = (not math.isfinite(obs_cool_rate)) or (obs_cool_rate > v_guard)
-        if t2_cur > t_guard and rate_triggers_veto and p_avail < p_frac * n_guard:
+        veto_enabled = self._planner_cfg.terminal_ramp_veto_mode == "current_planner"
+        if (
+            (veto_enabled or not math.isfinite(obs_cool_rate))
+            and t2_cur > t_guard and rate_triggers_veto and p_avail < p_frac * n_guard
+        ):
             if rem_h > reserve_needed:
                 self._ramp_veto_count += 1
                 return False, best_r
@@ -2805,6 +2812,7 @@ class Oed2Planner(ControllerProtocol):
                 if t2_cur > self._planner_cfg.cold_brake_entry_k
                 else self._active_window.duration_s
             )
+        self._confirmation_window_target_s = target_win_s
         belief = self._estimator.update(
             state,
             new_events,
