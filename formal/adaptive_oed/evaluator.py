@@ -1439,6 +1439,11 @@ def verify_belief_provenance(
     )
 
 
+def _validate_trace_tick_index(tick_index: Any, expected_index: int) -> None:
+    if type(tick_index) is not int or tick_index != expected_index:
+        raise ValueError(f"non_sequential_tick_index: expected {expected_index}, got {tick_index!r}")
+
+
 def _trace_tick_time(row: dict[str, Any], previous: float | None) -> float:
     raw_state = row["state"]
     now = raw_state.now_s if isinstance(raw_state, PlantState) else raw_state["now_s"]
@@ -1590,13 +1595,52 @@ def verify_closed_loop_decisions_by_replay(
         mismatches.append({"tick_index": None, "field": "trace", "reason": "empty_trace"})
     if review_s is not None and not _is_strict_finite_number(review_s):
         raise ValueError("invalid review time for decision replay")
+    if freeze_s is not None and not _is_strict_finite_number(freeze_s):
+        raise ValueError("invalid freeze time for decision replay")
     for index, row in enumerate(trace):
         try:
             previous_now = _trace_tick_time(row, previous_now)
             tick_times.append(previous_now)
-            if (review_s is None or previous_now <= review_s) and not isinstance(row.get("raw_events"), list):
+            if review_s is not None and previous_now > review_s:
+                continue
+            _validate_trace_tick_index(row.get("tick_index", None if require_clock_witness else index), index)
+            if freeze_s is not None and previous_now > freeze_s:
+                # The review suffix is not stepped through the controller, but retained
+                # clock witnesses must still agree with its observed tick and time.
+                decision = (
+                    decision_records[index] if decision_records is not None and index < len(decision_records) else {}
+                )
+                if isinstance(decision, dict) and "now_s" in decision and not _opt_float_close(
+                    decision["now_s"], previous_now, 1e-9,
+                ):
+                    raise ValueError("review_decision_now_s_mismatch")
+                for raw_witness in (
+                    row.get("clock_witness"),
+                    clock_witnesses[index] if clock_witnesses is not None and index < len(clock_witnesses) else None,
+                    decision.get("clock_witness") if isinstance(decision, dict) else None,
+                ):
+                    if raw_witness is None:
+                        continue
+                    witness = (
+                        raw_witness if isinstance(raw_witness, TickClockWitness) else TickClockWitness.from_dict(raw_witness)
+                    )
+                    _validate_trace_tick_index(witness.tick_index, index)
+                    if not _opt_float_close(witness.now_s, previous_now, 1e-9):
+                        raise ValueError("review_witness_now_s_mismatch")
+            if require_clock_witness and index and previous_now - tick_times[-2] > config.dt_control_s + 1e-9:
+                raise ValueError("missing_control_tick")
+            raw_events = row.get("raw_events")
+            if not isinstance(raw_events, list):
                 mismatches.append(
                     {"tick_index": index, "field": "trace.raw_events", "reason": "missing_or_invalid_raw_events"}
+                )
+                break
+            if any(
+                not (float(ev.available_time_s if isinstance(ev, InputEvent) else ev["available_time_s"]) <= previous_now)
+                for ev in raw_events
+            ):
+                mismatches.append(
+                    {"tick_index": index, "field": "trace.raw_events", "reason": "future_input_event"}
                 )
                 break
         except (ValueError, KeyError, TypeError, OverflowError) as exc:
@@ -4047,14 +4091,19 @@ def _heated_branch_power_evidence_failure(
         branches[branch].append((ts, ev.value))
 
     for branch, samples in branches.items():
+        samples.sort()
         fresh, _ = _check_fresh_dwell_window(
-            sorted(samples), now_s=end_s, dwell_req_s=end_s - start_s,
+            samples, now_s=end_s, dwell_req_s=end_s - start_s,
             max_gap_s=max_gap_s, min_samples=1,
         )
         if not fresh:
             return f"missing_continuous_heated_branch_power_evidence:{branch}"
-        if not any(power > DEFAULT_OFF_READBACK_TOL_W for _, power in samples):
-            return f"heated_branch_power_not_observed:{branch}"
+        positive, _ = _check_fresh_dwell_window(
+            [(ts, power) for ts, power in samples if power > DEFAULT_OFF_READBACK_TOL_W],
+            now_s=end_s, dwell_req_s=end_s - start_s, max_gap_s=max_gap_s, min_samples=2,
+        )
+        if not positive:
+            return f"heated_branch_power_not_sustained:{branch}"
     return None
 
 

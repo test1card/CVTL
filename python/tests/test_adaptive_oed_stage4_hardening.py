@@ -44,6 +44,7 @@ from formal.adaptive_oed.physics import (
     temperature_from_specific_enthalpy_k,
 )
 from formal.adaptive_oed.planner import Oed2Planner
+from formal.adaptive_oed.plant import CoupledCryoPlant, make_benchmark_scenarios
 from formal.adaptive_oed.replay import (
     replay_trace,
     replay_trace_file,
@@ -469,9 +470,10 @@ def test_stage4_root_rejects_omitted_t2_but_accepts_poll_without_new_conversion(
     assert any("missing_t2_observations" in failure for failure in verdict["failures"])
 
 
-@pytest.mark.parametrize("heated_gap_only", [False, True])
-def test_stage4_aba_requires_continuous_measured_heating(_stage4_aba_bundle, heated_gap_only):
+@pytest.mark.parametrize("loss", ["all_readback", "readback_gap", "isolated_positive"])
+def test_stage4_aba_requires_continuous_measured_heating(_stage4_aba_bundle, loss):
     cfg, pcfg, plant, ledger, est, witness, _, applied, branches, lifecycle, _ = _clone_bundle(_stage4_aba_bundle)
+    positive_branches = set()
 
     class HeatedPowerLoss(_AbaPlantProxy):
         heat_start_s = None
@@ -486,7 +488,17 @@ def test_stage4_aba_requires_continuous_measured_heating(_stage4_aba_bundle, hea
             events = super().observe()
             if self.heat_start_s is None or self._post_start_s is not None:
                 return events
-            if heated_gap_only:
+            if loss == "isolated_positive":
+                remaining = []
+                for ev in events:
+                    if ev.channel in ("P_a", "P_b") and ev.value > 1e-6:
+                        if ev.channel in positive_branches:
+                            ev = replace(ev, value=0.0)
+                            self.dropped += 1
+                        else:
+                            positive_branches.add(ev.channel)
+                    remaining.append(ev)
+            elif loss == "readback_gap":
                 remaining = [
                     ev for ev in events
                     if ev.channel != "P_a"
@@ -512,7 +524,11 @@ def test_stage4_aba_requires_continuous_measured_heating(_stage4_aba_bundle, hea
     assert powers["post_off_confirmed"] is True
     assert powers["intervening_heating_occurred"] is True
     assert powers["heated_power_confirmed"] is False
-    assert powers["heated_power_reason"] == "missing_continuous_heated_branch_power_evidence:P_a"
+    if loss == "isolated_positive":
+        assert positive_branches == {"P_a", "P_b"}
+        assert powers["heated_power_reason"] == "heated_branch_power_not_sustained:P_a"
+    else:
+        assert powers["heated_power_reason"] == "missing_continuous_heated_branch_power_evidence:P_a"
     assert powers["status"] == "unresolved"
     assert controls["temp_return_check"]["status"] == "unresolved"
     assert controls["aba_return_check"]["status"] == "unresolved"
@@ -918,26 +934,50 @@ def test_stage4_seam_off_rejects_nonzero_branch_alias():
     assert verdict.reason == "branch_off_readback_exceeds_tol:P_a"
 
 
-def test_stage4_seam_replay_rejects_accepted_record_beyond_exact_prefix(stage4_replay_fixture):
+def test_stage4_seam_replay_rejects_future_input_at_its_delivery_tick(stage4_replay_fixture):
     trace, config = stage4_replay_fixture
     changed = copy.deepcopy(trace)
     for row in changed:
         row.pop("clock_witness", None)
+    tick_index = 4
     produced = {
         (event["channel"], event["conversion_id"], event["source_id"])
-        for row in changed[:-1] for event in row["raw_events"]
+        for row in changed[:tick_index] for event in row["raw_events"]
     }
-    last = changed[-1]
+    tick = changed[tick_index]
     event = next(
-        event for event in last["raw_events"]
-        if event["quality"] == "good"
+        event for event in tick["raw_events"]
+        if event["channel"] == "T2" and event["quality"] == "good"
         and (event["channel"], event["conversion_id"], event["source_id"]) not in produced
     )
-    event["available_time_s"] = math.nextafter(last["now_s"], math.inf)
+    assert tick["now_s"] == 0.8
+    event["available_time_s"] = math.nextafter(tick["now_s"], math.inf)
+    ledger = ObservationLedger()
+    before = ledger.canonical_prefix_digest(tick["now_s"])
+    with pytest.raises(ValueError, match="future leakage detected"):
+        ledger.ingest([evaluator._coerce_input_event_for_replay(event)], tick["now_s"])
+    assert ledger.canonical_prefix_digest(tick["now_s"]) == before
     result = replay_trace(changed, config)
     assert result.passed is False
-    assert result.journal_prefix_count + 1 == result.unique_conversions
-    assert result.mismatches[0]["diffs"]["journal_prefix"]["reason"] == "accepted_records_outside_causal_prefix"
+    assert result.journal_prefix_count == result.unique_conversions
+    assert result.mismatches[0]["tick_index"] == tick_index
+    assert "future leakage detected" in result.mismatches[0]["diffs"]["input"]["reason"]
+
+
+def test_plant_holds_a_conversion_until_its_exact_availability():
+    available_s = 0.27  # First P_a conversion after its aperture and transport delay.
+    before_s = math.nextafter(available_s, -math.inf)
+    plant = CoupledCryoPlant(make_benchmark_scenarios()[0])
+    ledger = ObservationLedger()
+    ledger.ingest(plant.observe(), 0.0)
+
+    state = plant.advance(0.0, dt_s=before_s)
+    assert state.now_s == before_s
+    assert all(ev.available_time_s <= before_s for ev in plant.observe())
+
+    state = plant.advance(0.0, dt_s=0.2)
+    events = ledger.ingest(plant.observe(), state.now_s)
+    assert any(ev.channel == "P_a" and ev.available_time_s == available_s for ev in events)
 
 
 def test_stage4_seam_settlement_off_is_revoked_at_review(_stage4_aba_bundle):
@@ -1030,19 +1070,79 @@ def test_stage4_seam_strict_decisions_reject_unobserved_freeze():
     assert receipt["claim_eligibility"] == "UNVERIFIED"
 
 
-def test_strict_evaluator_release_count_excludes_future_tolerated_by_ingest():
+@pytest.mark.parametrize("during_review", [False, True])
+def test_strict_evaluator_rejects_future_input_at_its_delivery_tick(during_review):
     from test_adaptive_oed_clock_replay import _run_scripted_closed_loop
 
     config, trace, records, *_ = _run_scripted_closed_loop(schedule={}, max_horizon_s=2.0)
     reading = next(ev for ev in trace[0]["raw_events"] if ev["channel"] == "T2")
-    trace[-1]["raw_events"].append({
+    tick = trace[4]
+    assert tick["now_s"] == 0.8
+    tick["raw_events"].append({
         **reading, "conversion_id": 10000,
-        "available_time_s": float(np.nextafter(trace[-1]["now_s"], np.inf)),
+        "available_time_s": math.nextafter(tick["now_s"], math.inf),
     })
     verdict = evaluator.verify_closed_loop_decisions_by_replay(
         trace, config, lambda _cfg: Oed2Planner(clock_fn=lambda: 0.0),
-        decision_records=records,
+        decision_records=records, require_clock_witness=True,
+        freeze_s=trace[3]["now_s"] if during_review else None,
     )
     assert verdict["passed"] is False
     assert verdict["verified_at_freeze"] is False
-    assert any(item.get("reason") == "causal_journal_prefix_mismatch" for item in verdict["mismatches"])
+    assert verdict["claim_eligibility"] == "UNVERIFIED"
+    assert verdict["mismatches"] == [
+        {"tick_index": 4, "field": "trace.raw_events", "reason": "future_input_event"}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("corruption", "reason"),
+    [
+        ("missing", "non_sequential_tick_index"),
+        ("duplicate", "non_sequential_tick_index"),
+        ("renumbered_rows", "non_sequential_tick_index"),
+        ("renumbered_all", "missing_control_tick"),
+        ("explicit_clock", "non_sequential_tick_index"),
+        ("decision_clock", "non_sequential_tick_index"),
+        ("witness_time", "review_witness_now_s_mismatch"),
+    ],
+)
+def test_strict_evaluator_cannot_skip_a_tick_with_post_freeze_conflict(corruption, reason):
+    from test_adaptive_oed_clock_replay import _run_scripted_closed_loop
+
+    config, trace, records, *_ = _run_scripted_closed_loop(schedule={}, max_horizon_s=2.0)
+    freeze_s = trace[7]["now_s"]
+    original = next(ev for ev in trace[0]["raw_events"] if ev["channel"] == "T2")
+    trace[8]["raw_events"].append({**original, "value": original["value"] + 0.7})
+    witnesses = [copy.deepcopy(row["clock_witness"]) for row in trace]
+
+    def verify(review_s=None):
+        return evaluator.verify_closed_loop_decisions_by_replay(
+            trace, config, lambda _cfg: Oed2Planner(clock_fn=lambda: 0.0),
+            decision_records=records, clock_witnesses=witnesses, require_clock_witness=True,
+            freeze_s=freeze_s, review_s=review_s,
+        )
+
+    assert verify()["claim_eligibility"] == "POST_FREEZE_CONFLICT"
+    if corruption in ("missing", "renumbered_rows", "renumbered_all"):
+        del trace[8], records[8], witnesses[8]
+        if corruption != "missing":
+            for index in range(8, len(trace)):
+                trace[index]["tick_index"] = index
+                if corruption == "renumbered_all":
+                    trace[index]["clock_witness"]["tick_index"] = index
+                    records[index]["clock_witness"]["tick_index"] = index
+                    witnesses[index]["tick_index"] = index
+    elif corruption == "duplicate":
+        trace[8]["tick_index"] = 7
+    elif corruption == "decision_clock":
+        records[8]["clock_witness"]["tick_index"] = 723
+    elif corruption == "explicit_clock":
+        witnesses[8]["tick_index"] = 723
+    else:
+        witnesses[8]["now_s"] = 10.0
+    receipt = verify()
+    assert receipt["passed"] is False
+    assert receipt["claim_eligibility"] == "UNVERIFIED"
+    assert reason in receipt["mismatches"][0]["reason"]
+    assert verify(review_s=freeze_s)["passed"] is True

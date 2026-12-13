@@ -56,6 +56,7 @@ from .contracts import (
 from .evaluator import (
     DEFAULT_BASIS_KIND,
     _trace_tick_time,
+    _validate_trace_tick_index,
     compute_prior_spec_digest,
     extract_assembly_parameter_summary,
     serialize_control_action,
@@ -782,6 +783,7 @@ def replay_trace(
     for idx, row in enumerate(trace):
         diffs: dict[str, dict[str, Any]] = {}
         try:
+            _validate_trace_tick_index(row.get("tick_index", idx), idx)
             now_s = _trace_tick_time(row, previous_now)
             previous_now = now_s
             now_sequence.append(now_s)

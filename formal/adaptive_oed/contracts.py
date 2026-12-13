@@ -188,7 +188,7 @@ class ObservationLedger:
         for ev in ordered:
             if not (math.isfinite(ev.available_time_s) and math.isfinite(ev.sample_time_s)):
                 raise ValueError(f"non-finite timestamp in event {ev.channel}#{ev.conversion_id}")
-            if ev.available_time_s > now_s + 1e-12:
+            if ev.available_time_s > now_s:
                 raise ValueError(
                     f"future leakage detected: event {ev.channel}#{ev.conversion_id} "
                     f"available at {ev.available_time_s} > now {now_s}"
