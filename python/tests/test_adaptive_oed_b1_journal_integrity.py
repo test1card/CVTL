@@ -781,7 +781,7 @@ def test_b1_redteam_p1_2_empty_seg0_still_applies_restart_inflation_and_resets(
     from formal.adaptive_oed.contracts import InputEvent
     from formal.adaptive_oed.inference import _CausalWindowBuilder
 
-    # 1. Direct solve_map_laplace test: identical windows labeled segment_id=1 vs segment_id=0
+    # 1. The same zero-power prefix is either an observed start or follows a gap.
     ap = AssemblyPriorSpec(background_b0_w_mean=0.08, background_b0_w_sd=0.25)
     cfg = PlantConfig(assembly_prior=ap)
     prior = build_default_prior(assembly_prior=ap)
@@ -789,7 +789,7 @@ def test_b1_redteam_p1_2_empty_seg0_still_applies_restart_inflation_and_resets(
     wb = _CausalWindowBuilder(cfg, noise, prior.t_grid_k, declared_power_channels=("power_a",))
     cid = 0
     for k in range(25):
-        t_s = 10.0 + float(k)
+        t_s = float(k)
         t_cur = 35.0 - 0.1 * k
         for ch, val, unit in (
             ("T2", t_cur, "K"),
@@ -797,7 +797,7 @@ def test_b1_redteam_p1_2_empty_seg0_still_applies_restart_inflation_and_resets(
             ("Tf_mid", t_cur + 0.4, "K"),
             ("Tf_bot", t_cur + 0.1, "K"),
             ("T_screen", 82.0, "K"),
-            ("P_a", 8.0, "W"),
+            ("P_a", 0.0 if t_s < 12.0 else 8.0, "W"),
         ):
             wb.ingest_event(
                 InputEvent(
@@ -814,13 +814,15 @@ def test_b1_redteam_p1_2_empty_seg0_still_applies_restart_inflation_and_resets(
             cid += 1
     ws = wb.try_seal_windows(target_duration_s=10.0, flush_final=False)
     assert len(ws) >= 2
+    assert wb.sealed_boundaries[0].t_raw_start_s == 0.0
+    assert ws[0].power_avg_w == 0.0
     w_seg0 = [replace(w, segment_id=0) for w in ws]
     w_seg1 = [replace(w, segment_id=1) for w in ws]
     t2_vals = [w.t2_mid_k for w in ws]
 
     res0 = solve_map_laplace(w_seg0, prior, noise, t2_samples_k=t2_vals, now_s=40.0)
     res1 = solve_map_laplace(w_seg1, prior, noise, t2_samples_k=t2_vals, now_s=40.0)
-    # segment_id=1 must inflate sigma_th0 vs segment_id=0 even though it is the first non-empty segment
+    # A zero-power reading after the gap does not establish a cold start.
     assert not np.allclose(res0.cov, res1.cov, atol=1e-9)
 
     # 2. End-to-end replay: short segment 0 [0, 2] seals 0 windows; segment 1 [4, 36] seals windows

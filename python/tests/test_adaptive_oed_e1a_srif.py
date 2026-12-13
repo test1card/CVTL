@@ -52,6 +52,7 @@ from formal.adaptive_oed.inference import (
     WindowSummary,
     _BilinearQuadStats,
     _bivariate_lognormal_nref_moments,
+    _cartridge_segment_initial_power,
     _compute_visited_mask,
     _cov_from_r,
     _evaluate_miscalibration,
@@ -346,6 +347,7 @@ def test_e1a_b1_multisegment_kwargs_and_segment_resets_match_batch() -> None:
         power_fn=lambda st, _: 3.0 if st.t2_latest_k > 25.0 else 1.0,
     )
     assert len(wins) >= 12
+    assert wins[0].segment_id == 0 and _cartridge_segment_initial_power(wins[0]) > noise.power_noise_w
     split = len(wins) // 2
     seg_wins: list[WindowSummary] = []
     for idx, w in enumerate(wins):
@@ -382,8 +384,12 @@ def test_e1a_b1_multisegment_kwargs_and_segment_resets_match_batch() -> None:
         est._apply_window_online(w)
         if idx == split - 1:
             est.relinearize(now_s=w.t_end_s)
-    est.relinearize(now_s=seg_wins[-1].t_end_s, compute_mixture_summary=True)
 
+    # Compare both implementations at the same starting point for the
+    # nonlinear solve. The independent at-prior SRIF comparison follows below.
+    theta_init = est._theta_lin_post.copy()
+    max_iters = 12
+    est.relinearize(now_s=seg_wins[-1].t_end_s, compute_mixture_summary=True, max_iters=max_iters)
     batch = solve_map_laplace(
         windows=seg_wins,
         prior=prior,
@@ -392,10 +398,14 @@ def test_e1a_b1_multisegment_kwargs_and_segment_resets_match_batch() -> None:
         target_resolution_k=cfg.target_resolution_k,
         now_s=seg_wins[-1].t_end_s,
         unique_conversions=100,
+        theta_init=theta_init,
+        max_iters=max_iters,
         grid_profile="freeze",
+        compute_mixture_summary=True,
     )
-    assert float(np.max(np.abs(est.posterior_mean[:13] - batch.theta_map[:13]))) < 1e-3
-    assert abs(est.snapshot().nis_chi2 - batch.nis_chi2) < 1e-4
+    np.testing.assert_allclose(est.posterior_mean, batch.theta_map, rtol=0.0, atol=1e-9)
+    np.testing.assert_allclose(est.raw_posterior_cov, batch.cov, rtol=0.0, atol=1e-9)
+    assert abs(est.snapshot().nis_chi2 - batch.nis_chi2) < 1e-9
 
     # Online multi-segment parity WITHOUT any relinearize() call (direct linear-SRIF + 1D-quad match)
     est_no_relin = SequentialBayesianEstimator(

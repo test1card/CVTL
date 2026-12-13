@@ -1316,6 +1316,22 @@ def propagate_cartridge_window(
     )
 
 
+def _cartridge_window_input(window: WindowSummary, *, clear_gap: bool = False) -> CartridgeWindowInput:
+    return CartridgeWindowInput(
+        t_start_s=window.t_start_s,
+        t_end_s=window.t_end_s,
+        tf_top_start_k=window.tf_top_start_k,
+        tf_top_end_k=window.tf_top_end_k,
+        power_avg_w=window.power_avg_w,
+        gap_power_w=None if clear_gap else window.gap_power_w,
+        power_first_half_w=window.power_first_half_w,
+        power_second_half_w=window.power_second_half_w,
+        substep_profile=window.substep_profile,
+        gap_profile=None if clear_gap else window.gap_profile,
+        segment_id=window.segment_id,
+    )
+
+
 def propagate_cartridge_trajectory(
     windows: Sequence[CartridgeWindowInput],
     s_cp: float,
@@ -5823,8 +5839,19 @@ def _srif_qr_update_batch(
     return signs[:, None] * r_new, signs * rhs_new
 
 
+def _cartridge_segment_initial_power(window: WindowSummary | CartridgeWindowInput) -> float:
+    """Use power at the first drive's start when deciding if segment zero starts cold."""
+    if window.segment_id == 0:
+        if window.substep_profile:
+            _, p1, p2, _, _ = window.substep_profile[0]
+            return p1 - _SDIRK2_GAMMA * (p2 - p1) / _SDIRK2_1MG
+        if window.power_first_half_w is not None and window.power_second_half_w is not None:
+            return float(window.power_first_half_w)
+    return float(window.power_avg_w)
+
+
 def _restart_sigma_th0(sigma_th0_k: float, first_power_w: float, gh_prior: float) -> float:
-    """Restart-segment initial cartridge temperature uncertainty (`segment_id != 0`)."""
+    """Initial cartridge uncertainty after a gap or at an already powered start."""
     return math.hypot(
         sigma_th0_k,
         max(2.0, abs(float(first_power_w)) / max(gh_prior, 0.1) + 2.0),
@@ -7259,6 +7286,7 @@ def solve_map_laplace(
     prior: PriorSpec,
     noise: NoiseModelConfig,
     *,
+    state_history_windows: Sequence[CartridgeWindowInput] | None = None,
     t2_samples_k: Sequence[float] = (),
     target_resolution_k: float = 5.0,
     now_s: float = 0.0,
@@ -7290,6 +7318,8 @@ def solve_map_laplace(
     - Full multi-channel `NIS_full` including `fix`, Watts-only `nis_r_blocks` (`tot`/`fix`/`s2`),
       and separate `R_lin_factor` (pure Laplace) vs marginalized `R_factor`.
     """
+    # windows defines the likelihood. Optional cartridge drives include both the
+    # fixture fit windows and state-only intervals of the same causal prefix.
     n_knots = prior.n_knots
     theta = (
         prior.mean.copy()
@@ -7409,39 +7439,68 @@ def solve_map_laplace(
     sigma_th0_k = max(float(prior.assembly_prior.initial_heater_temp_sd_k), 0.0)
     gh_prior = max(float(prior.assembly_prior.heater_contact_w_per_k_mean), 0.1)
     seg_arr = np.array([int(w.segment_id) for w in windows], dtype=np.int64)
-    is_restart_seg_arr = seg_arr != 0
+    cart_seg_arr = seg_arr.copy()
+    cart_inputs: list[tuple[int | None, CartridgeWindowInput]] = []
+    if state_history_windows is None:
+        # Keep the existing online/relinearization path for unfiltered windows.
+        for i in idx_fix.tolist():
+            window = windows[i]
+            clear_gap = i > 0 and seg_arr[i] != seg_arr[i - 1]
+            cart_inputs.append((i, _cartridge_window_input(window, clear_gap=clear_gap)))
+    else:
+        fit_indices = {(windows[i].t_start_s, windows[i].t_end_s): i for i in idx_fix.tolist()}
+        if len(fit_indices) != len(idx_fix):
+            raise ValueError("duplicate cartridge fit window")
+        previous = None
+        for drive in state_history_windows:
+            if (
+                not math.isfinite(drive.t_start_s) or not math.isfinite(drive.t_end_s)
+                or not math.isfinite(drive.power_avg_w) or drive.power_avg_w < 0.0
+                or not all(math.isfinite(temp) and temp > 0.0 for temp in (drive.tf_top_start_k, drive.tf_top_end_k))
+                or drive.t_end_s <= drive.t_start_s or drive.t_end_s > windows[-1].t_end_s
+                or (previous is not None and (
+                    drive.t_start_s < previous.t_end_s - 1e-9 or drive.segment_id < previous.segment_id
+                ))
+            ):
+                raise ValueError("invalid cartridge state history order or bounds")
+            if previous is not None and drive.segment_id == previous.segment_id:
+                gap = drive.t_start_s - previous.t_end_s
+                if gap > 1e-9 and (
+                    not drive.gap_profile or abs(sum(row[0] for row in drive.gap_profile) - gap) > 1e-4 * max(gap, 1.0)
+                ):
+                    raise ValueError("unbridged cartridge state history gap")
+            index = fit_indices.pop((drive.t_start_s, drive.t_end_s), None)
+            if index is not None:
+                fitted = _cartridge_window_input(windows[index], clear_gap=True)
+                if replace(
+                    drive, segment_id=fitted.segment_id, gap_profile=None, gap_power_w=None,
+                ) != fitted:
+                    raise ValueError("cartridge state input disagrees with fixture fit window")
+                cart_seg_arr[index] = drive.segment_id
+            cart_inputs.append((index, drive))
+            previous = drive
+        if fit_indices:
+            raise ValueError("cartridge state history missing a fixture fit window")
+
+    # Thermal history can be continuous across a likelihood segment break. Whitening
+    # still uses seg_arr; only cartridge initialization and its uncertainty use this map.
     seg_first_power: dict[int, float] = {}
-    for w, sid in zip(windows, seg_arr.tolist()):
-        if sid not in seg_first_power:
-            seg_first_power[sid] = float(w.power_avg_w)
+    if state_history_windows is None:
+        for w in windows:
+            if w.segment_id not in seg_first_power:
+                seg_first_power[w.segment_id] = _cartridge_segment_initial_power(w)
+    else:
+        for _, drive in cart_inputs:
+            if drive.segment_id not in seg_first_power:
+                seg_first_power[drive.segment_id] = _cartridge_segment_initial_power(drive)
+    is_restart_seg_arr = (cart_seg_arr != 0) | (seg_first_power.get(0, 0.0) > noise.power_noise_w)
     sigma_th0_arr = np.array(
         [
-            sigma_th0_k
-            if sid == 0
-            else _restart_sigma_th0(sigma_th0_k, seg_first_power[sid], gh_prior)
-            for sid in seg_arr.tolist()
+            _restart_sigma_th0(sigma_th0_k, seg_first_power.get(sid, 0.0), gh_prior) if restart else sigma_th0_k
+            for sid, restart in zip(cart_seg_arr, is_restart_seg_arr, strict=True)
         ],
         dtype=np.float64,
     )
-    cart_inputs: list[CartridgeWindowInput] = []
-    prev_sid_ci: int | None = None
-    for w, sid in zip(windows, seg_arr.tolist()):
-        is_break = prev_sid_ci is not None and sid != prev_sid_ci
-        cart_inputs.append(
-            CartridgeWindowInput(
-                t_start_s=w.t_start_s,
-                t_end_s=w.t_end_s,
-                tf_top_start_k=w.tf_top_start_k,
-                tf_top_end_k=w.tf_top_end_k,
-                power_avg_w=w.power_avg_w,
-                gap_power_w=None if is_break else w.gap_power_w,
-                power_first_half_w=w.power_first_half_w,
-                power_second_half_w=w.power_second_half_w,
-                substep_profile=w.substep_profile,
-                gap_profile=None if is_break else w.gap_profile,
-            )
-        )
-        prev_sid_ci = sid
 
     aux = (
         _aux_cache.get_or_update(windows, prior, noise, seg_arr)
@@ -7546,20 +7605,17 @@ def solve_map_laplace(
         dq01_dth0_all = np.zeros(m_win, dtype=np.float64)
         cart_st = UnifiedCartridgeState()
         prev_fix_seg: int | None = None
-        for k in idx_fix:
-            k_int = int(k)
-            cur_seg = int(seg_arr[k_int])
-            if prev_fix_seg is not None and cur_seg != prev_fix_seg:
+        for index, drive in cart_inputs:
+            if prev_fix_seg is not None and drive.segment_id != prev_fix_seg:
                 cart_st = UnifiedCartridgeState()
-            co = propagate_cartridge_window(
-                cart_st, cart_inputs[k_int], s_cp, ln_gh, ln_pg, table=node0_table
-            )
-            q01_all[k_int] = co.q01_bar_w
-            dq01_dcp_all[k_int] = co.dq01_ds_cp
-            dq01_dgh_all[k_int] = co.dq01_dln_gh
-            dq01_dpg_all[k_int] = co.dq01_dln_pg
-            dq01_dth0_all[k_int] = co.dq01_dth0
-            prev_fix_seg = cur_seg
+            co = propagate_cartridge_window(cart_st, drive, s_cp, ln_gh, ln_pg, table=node0_table)
+            if index is not None:
+                q01_all[index] = co.q01_bar_w
+                dq01_dcp_all[index] = co.dq01_ds_cp
+                dq01_dgh_all[index] = co.dq01_dln_gh
+                dq01_dpg_all[index] = co.dq01_dln_pg
+                dq01_dth0_all[index] = co.dq01_dth0
+            prev_fix_seg = drive.segment_id
         out_tuple = (
             q01_all,
             dq01_dcp_all,
@@ -9009,14 +9065,15 @@ class SequentialBayesianEstimator:
         for k, w in enumerate(self._windows):
             cur_seg = int(w.segment_id)
             if cur_seg not in seg_first_power:
-                seg_first_power[cur_seg] = float(w.power_avg_w)
+                seg_first_power[cur_seg] = _cartridge_segment_initial_power(w)
+            is_restart_seg = cur_seg != 0 or seg_first_power[cur_seg] > self._noise.power_noise_w
             is_break = last_seg is not None and cur_seg != last_seg
             if w.has_fixture_sensor and last_fix_seg is not None and cur_seg != last_fix_seg:
                 cart_state = UnifiedCartridgeState()
                 joint_whitener = _Joint2x2OuWhitenerState()
             sigma_th0_eff = (
                 self._sigma_th0_k
-                if cur_seg == 0
+                if not is_restart_seg
                 else _restart_sigma_th0(self._sigma_th0_k, seg_first_power[cur_seg], gh_prior)
             )
             pre_cart = (
@@ -9040,7 +9097,7 @@ class SequentialBayesianEstimator:
                 sigma_th0_k=sigma_th0_eff,
                 table=self._node0_table,
                 q01_out=q01_box,
-                is_restart_seg=(cur_seg != 0),
+                is_restart_seg=is_restart_seg,
                 clear_gap=is_break,
                 gnl_out=gnl_raw_list,
                 precomputed_cart=pre_cart,
@@ -9204,13 +9261,14 @@ class SequentialBayesianEstimator:
         cur_seg = int(w.segment_id)
         is_break = self._last_seg_id is not None and cur_seg != self._last_seg_id
         if cur_seg not in self._seg_first_power:
-            self._seg_first_power[cur_seg] = float(w.power_avg_w)
+            self._seg_first_power[cur_seg] = _cartridge_segment_initial_power(w)
+        is_restart_seg = cur_seg != 0 or self._seg_first_power[cur_seg] > self._noise.power_noise_w
         if w.has_fixture_sensor and self._last_fix_seg_id is not None and cur_seg != self._last_fix_seg_id:
             self._cart_state = UnifiedCartridgeState()
             self._joint_whitener = _Joint2x2OuWhitenerState()
         sigma_th0_eff = (
             self._sigma_th0_k
-            if cur_seg == 0
+            if not is_restart_seg
             else _restart_sigma_th0(self._sigma_th0_k, self._seg_first_power[cur_seg], gh_prior)
         )
 
@@ -9225,7 +9283,7 @@ class SequentialBayesianEstimator:
             sigma_th0_k=sigma_th0_eff,
             table=self._node0_table,
             q01_out=q01_box,
-            is_restart_seg=(cur_seg != 0),
+            is_restart_seg=is_restart_seg,
             clear_gap=is_break,
             gnl_out=gnl_raw_list,
         )

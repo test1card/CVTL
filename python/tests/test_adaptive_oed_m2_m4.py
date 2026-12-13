@@ -2986,7 +2986,7 @@ def test_sdirk2_cartridge_profile_matches_window_zoh_electrical_integral() -> No
 
 
 def test_bg_fix_frac_quadrature_resolves_narrow_posterior() -> None:
-    """Concentrated bg_fix_frac posterior (sd ~ 0.001) keeps positive variance & accurate off-grid mean."""
+    """Concentrated bg_fix_frac posterior keeps positive variance and an accurate off-grid mean."""
     from dataclasses import replace
 
     from formal.adaptive_oed.inference import (
@@ -2999,9 +2999,9 @@ def test_bg_fix_frac_quadrature_resolves_narrow_posterior() -> None:
 
     ap = AssemblyPriorSpec(
         background_b0_w_mean=5.0,
-        background_b0_w_sd=0.002,  # tightly anchored B0 so f*B0 resolves f to sd ~ 0.001
+        background_b0_w_sd=0.002,  # tightly anchored B0 so f*B0 constrains f
         bg_fix_frac_mean=0.45,
-        bg_fix_frac_sd=0.15,  # wide prior (coarse 35-pt spacing would be ~0.035 >> 0.001!)
+        bg_fix_frac_sd=0.15,  # coarse 35-point spacing is ~0.035, wider than the target SD
         rad_eps_a_log_sd=1e-4,
         cu_cp_scale_sd=1e-4,
         stage2_mass_cu_kg_sd=1e-4,
@@ -3019,18 +3019,24 @@ def test_bg_fix_frac_quadrature_resolves_narrow_posterior() -> None:
     theta_true[n_knots + IDX_BG_FIX_FRAC] = f_true
 
     # Seal real WindowSummary records from a brief plant snippet, then assign exact noise-free
-    # observations at theta_true with tight fixture/s2 variances so f posterior SD ~ 0.001.
+    # observations at theta_true with tight fixture/s2 variances.
     sc = make_benchmark_scenarios()[0]
     plant = CoupledCryoPlant(sc, cfg)
     st = plant.state()
     led = ObservationLedger()
     est = SequentialBayesianEstimator(cfg, prior=prior)
+    # Keep the heater off through the first sealed window to establish the
+    # equilibrium initial condition used to generate the synthetic observations.
+    heater_on_s = 8.0
     for _ in range(70):
         evs = led.ingest(plant.observe(), st.now_s)
         est.update(st, evs, led, target_window_s=6.0)
-        st = plant.advance(10.0, dt_s=1.0)
+        st = plant.advance(0.0 if st.now_s < heater_on_s else 10.0, dt_s=1.0)
 
     assert len(est.windows) >= 6
+    noise = NoiseModelConfig()
+    assert est.windows[0].t_end_s <= heater_on_s
+    assert abs(est.windows[0].power_avg_w) < noise.power_noise_w
     cart_st = UnifiedCartridgeState()
     synth_wins = []
     for w in est.windows[:8]:
@@ -3056,7 +3062,7 @@ def test_bg_fix_frac_quadrature_resolves_narrow_posterior() -> None:
     res = solve_map_laplace(
         windows=synth_wins,
         prior=prior,
-        noise=NoiseModelConfig(),
+        noise=noise,
         t2_samples_k=[w.t2_mid_k for w in synth_wins],
         target_resolution_k=2.0,
         now_s=float(synth_wins[-1].t_end_s),
@@ -3068,7 +3074,7 @@ def test_bg_fix_frac_quadrature_resolves_narrow_posterior() -> None:
     f_post_sd = math.sqrt(max(f_post_var, 0.0))
 
     assert f_post_var > 0.0
-    assert 3e-4 < f_post_sd < 0.01, f"Expected narrow positive posterior SD ~ 0.001, got {f_post_sd}"
+    assert 3e-4 < f_post_sd < 0.01, f"Expected narrow positive posterior SD below 0.01, got {f_post_sd}"
     assert abs(f_post_mean - f_true) < 0.003, (
         f"Expected off-grid f_true={f_true}, got f_post_mean={f_post_mean} (snapped to coarse grid?)"
     )
