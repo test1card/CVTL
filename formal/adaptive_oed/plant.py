@@ -17,6 +17,10 @@ import math
 import uuid
 from bisect import bisect_right
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .pride import PridePair
 
 import numpy as np
 
@@ -127,7 +131,10 @@ class CoupledCryoPlant:
         self,
         scenario: BenchmarkScenario | None = None,
         config: PlantConfig | None = None,
+        *,
+        pride: PridePair | None = None,
     ) -> None:
+        self._pride = pride
         self._scenario: BenchmarkScenario | None = None
         self._config: PlantConfig = config if config is not None else PlantConfig()
         # 5 thermal nodes: [T_heater, T_cu_top, T_cu_mid, T_cu_bot, T2]
@@ -193,6 +200,8 @@ class CoupledCryoPlant:
         config: PlantConfig | None = None,
     ) -> PlantState:
         """Reset thermal states, energy ledger, and independent per-channel sensor generators."""
+        if self._pride is not None and scenario.t1_coupling_w_per_k != 0:
+            raise ValueError("PRIDE replaces the linear T1 term")
         self._scenario = scenario
         if config is not None:
             self._config = config
@@ -433,6 +442,8 @@ class CoupledCryoPlant:
         self, t2_k: float, t1_k: float, z_val: float, sc: BenchmarkScenario
     ) -> float:
         q_ref = true_q2_curve_w(t2_k, sc)
+        if self._pride is not None:
+            q_ref = self._pride.cooling(t1_k, t2_k, q_ref)
         if q_ref <= 0.0:
             return 0.0
         # Smooth thermodynamic roll-off so memory and T1 coupling vanish as Q2_ref -> 0 at base T
@@ -519,7 +530,8 @@ class CoupledCryoPlant:
         gamma_h: float,
         p_applied_w: float,
         sc: BenchmarkScenario,
-    ) -> tuple[list[float], list[float], float, float, float]:
+        head_base: float | None = None,
+    ) -> tuple[list[float], list[float], float, float, float, float]:
         """Solve implicit SDIRK2 stage H(T) - h_base - gamma_h * f(T) == 0 via tridiagonal Newton."""
         t = list(t_guess)
         tau_mem = max(sc.memory_tau_s, 1.0)
@@ -531,14 +543,26 @@ class CoupledCryoPlant:
             return (z_base + z_coeff + (gamma_h / tau_mem) * _z_eq(t2_k)) / z_denom
 
         for _ in range(14):
+            # Enthalpy correction for the first head inside the existing thermal Newton loop.
+            head_error_per_kg = 0.0
+            if head_base is not None and self._pride is not None:
+                delta_h = (
+                    head_base
+                    - self._pride.enthalpy(t1_stage)
+                    + gamma_h * self._pride.balance(t1_stage, t[4])
+                )
+                head_error_per_kg = abs(delta_h) / max(1.0, self._pride.equivalent_cu_kg)
+                t1_stage += delta_h / self._pride.capacity(t1_stage)
             z_cur = stage_z(t[4])
             f, q_bg, q_cool, _ = self._rhs_thermal(
                 t, t1_stage, t_screen_stage, z_cur, p_applied_w, sc
             )
             res = [self._node_enthalpy_j(i, t[i]) - h_base[i] - gamma_h * f[i] for i in range(5)]
             max_res = max(abs(r) for r in res)
-            if max_res <= 1e-11:
-                return t, f, z_cur, q_bg, q_cool
+            # Scale the absolute energy tolerance by mass for large heads.
+            # Both ledgers are checked in W independently of this solver tolerance.
+            if max_res <= 1e-11 and head_error_per_kg <= 1e-10:
+                return t, f, z_cur, q_bg, q_cool, t1_stage
 
             g01, g12, g23, g34 = self._link_conductances(t, sc)
             # Numerical derivative of Q2_eff(T2, T1, stage_z(T2)) w.r.t. T2 for fast quadratic convergence
@@ -583,14 +607,16 @@ class CoupledCryoPlant:
             for i in range(5):
                 t[i] = min(max(t[i] + alpha * dt_step[i], T_MIN_K + 0.02), T_MAX_K - 0.02)
 
-            if max(abs(alpha * d) for d in dt_step) <= 1e-12:
+            if head_base is None and max(abs(alpha * d) for d in dt_step) <= 1e-12:
                 break
 
         z_cur = stage_z(t[4])
         f, q_bg, q_cool, _ = self._rhs_thermal(
             t, t1_stage, t_screen_stage, z_cur, p_applied_w, sc
         )
-        return t, f, z_cur, q_bg, q_cool
+        if head_base is not None:
+            raise ArithmeticError(f"PRIDE stage failed at {t[4]} K: residuals {max_res}, {head_error_per_kg} (scaled J)")
+        return t, f, z_cur, q_bg, q_cool, t1_stage
 
     def _integrate_substep(self, dt_sub: float, p_applied_w: float, sc: BenchmarkScenario) -> None:
         """Advance coupled thermal + Stage-1 + screen + memory states by one SDIRK2 substep."""
@@ -600,7 +626,7 @@ class CoupledCryoPlant:
         w2 = gamma
 
         # Auxiliary Stage-1 and radiation screen evolution (smooth first-order ODEs)
-        tau1 = 750.0
+        tau1 = self._pride.warm_tau_s if self._pride is not None else 750.0
         tau_scr = 1050.0
         t1_eq_base = 48.0 + 0.04 * max(0.0, self._temps[4] - 4.2)
         t1_stage1 = (self._t1_k + g_h * t1_eq_base / tau1) / (1.0 + g_h / tau1)
@@ -622,7 +648,9 @@ class CoupledCryoPlant:
         tau_mem = max(sc.memory_tau_s, 1.0)
 
         # Stage 1
-        t1_nodes, f1, z1, q_bg_1, q_cool_1 = self._solve_sdirk2_stage(
+        coupled = self._pride is not None and self._temps[4] <= self._pride.warm_k + 2.0
+        t1_nodes, f1, z1, q_bg_1, q_cool_1, t1_stage1 = self._solve_sdirk2_stage(
+            head_base=self._pride.enthalpy(self._t1_k) if coupled else None,
             h_base=h_old,
             t_guess=self._temps,
             t1_stage=t1_stage1,
@@ -637,7 +665,12 @@ class CoupledCryoPlant:
         # Stage 2
         h_base_2 = [h_old[i] + w1 * dt_sub * f1[i] for i in range(5)]
         z_coeff_2 = w1 * dt_sub * (_z_eq(t1_nodes[4]) - z1) / tau_mem
-        t2_nodes, _f2, z2, q_bg_2, q_cool_2 = self._solve_sdirk2_stage(
+        head_base = None
+        if coupled:
+            rate1 = self._pride.balance(t1_stage1, t1_nodes[4])
+            head_base = self._pride.enthalpy(self._t1_k) + w1 * dt_sub * rate1
+        t2_nodes, _f2, z2, q_bg_2, q_cool_2, t1_end = self._solve_sdirk2_stage(
+            head_base=head_base,
             h_base=h_base_2,
             t_guess=t1_nodes,
             t1_stage=t1_end,
@@ -656,6 +689,15 @@ class CoupledCryoPlant:
         e_cool_step = dt_sub * (w1 * q_cool_1 + w2 * q_cool_2)
 
         step_resid_w = abs((e_in_step + e_bg_step - e_cool_step) - dh_step) / max(dt_sub, 1e-12)
+
+        if coupled:
+            rate2 = self._pride.balance(t1_end, t2_nodes[4])
+            head_resid_w = abs(
+                (self._pride.enthalpy(t1_end) - self._pride.enthalpy(self._t1_k)) / dt_sub
+                - w1 * rate1
+                - w2 * rate2
+            )
+            step_resid_w = max(step_resid_w, head_resid_w)
 
         self._temps = t2_nodes
         self._enthalpies = h_new
@@ -935,6 +977,8 @@ class CoupledCryoPlant:
         # Sub-step to maintain high 2nd-order accuracy across arbitrary dt_s while freezing
         # aperture integrals strictly inside each substep [t_sub_a, t_sub_b].
         max_sub = 0.5 if self._temps[4] <= 20.0 else 1.0
+        if self._pride is not None and self._temps[4] <= 30:
+            max_sub = min(max_sub, self._pride.max_cold_step_s)
         n_sub = max(1, math.ceil(step_dt / max_sub))
         dt_sub = step_dt / n_sub
         t_cursor = t_prev
@@ -1041,7 +1085,13 @@ class CoupledCryoPlant:
         """Return evaluator-only hidden ground truth and exact signed energy ledger residual."""
         sc = self._require_scenario()
         grid = DEFAULT_T_GRID_K if t_grid_k is None else validate_t_grid_k(t_grid_k)
-        q2_true = tuple(true_q2_curve_w(t, sc) for t in grid)
+        # Nominal stationary slice at T1 = 50 K. Path truth uses actual T1 in history_q2_w.
+        q2_true = tuple(
+            self._pride.cooling(50.0, t, true_q2_curve_w(t, sc))
+            if self._pride is not None
+            else true_q2_curve_w(t, sc)
+            for t in grid
+        )
         rad_cold = sum(_RAD_EPS_A_M2) * SIGMA_SB * (sc.screen_final_k**4 - 4.5**4)
         rad_leak_cold = max(0.0, float(sc.warm_rad_leak_eps_a_m2)) * SIGMA_SB * (300.0**4 - 4.5**4)
         return TruthReference(
