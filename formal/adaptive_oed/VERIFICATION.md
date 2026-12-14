@@ -192,3 +192,11 @@ In [certify_trace.py](certify_trace.py), Python `binary64` values ($\varepsilon_
    - Remaining P1 items: archived full `22,059`-tick kernel CI artifact + optional `L1.1` per-chunk `maxTime` pre-settlement pruning (`~5 GB/worker` Mathlib RSS bound); tighten `T2` freshness (`7d2`) and `DecisionKind.Hold` (`5a2`) in `ClosedLoop.lean`; align `evaluator.py` path-scoring support if window-averaged $e_N$ is reported alongside instantaneous $Q_{2,\mathrm{eff}}$.
 4. **External Hardware Gate — Physical Cryostat Validation (`C1` & `C2`):**
    - All simulator and Lean results remain **conditional on the modeled physics** until physical `C1` (independent weighing of Cu/SS304/cartridge/cover, `>= 8 Hz` `LS218S #1` `Ch1+Ch5` = `T2`/`T2_opp`, pre-cooled LN2 screen + vacuum `< 5e-4 Pa`, frozen descent before post-freeze A-B-A return check, `Tf_check` holdout) and strictly blind `C2` (`2.0 kg` OFHC Cu monolith transfer, strictly excluded from development and tuning) are executed under the approved Rust/hardware safety envelope.
+
+### 2026-12-14 · PRIDE two-stage sensitivity (opt-in)
+
+[PRIDE_PAIR.md](PRIDE_PAIR.md) documents the model, diagnostics and reproduction.
+`test_adaptive_oed_pride.py` exercises the inverse map, stage coupling, no-extrapolation rule,
+stationary slice, join and energy ledger. Status TESTED / CALC_OR_SIM only. The load map,
+transient closure and paired trajectory estimates are outside Lean coverage. The legacy
+default plant and the experimental PRIDE branch have distinct stationary references.
